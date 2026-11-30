@@ -19,14 +19,19 @@ import { buildV6BootstrapPlan } from '../cli/src/commands/v6-bootstrap.js';
 import { buildV6GovernancePayload } from '../cli/src/commands/v6-governance.js';
 import {
     assertTxnSuccess, createAptos, ed25519PrivateKeyHex, fundAccount,
-    log, startLocalnet, submitTxn, waitFor,
+    log, setupBaseAceActors, startLocalnet, submitTxn, waitFor,
 } from './common/helpers.js';
 import { buildRustWorkspace, spawnNetworkNode, spawnNetworkNodeSplit } from './common/network-clients.js';
-import { LOCALNET_URL } from './common/config.js';
+import { CHAIN_ID, LOCALNET_URL } from './common/config.js';
+import {
+    deployAndInitAccessControl, domainForBlob, encryptForAccessControl, registerAllowlistBlob,
+} from './common/access-control-app.js';
+import { buildAptosWalletFullMessage } from './common/aptos-wallet-message.js';
 
 const THRESHOLD = 2;
 const COMMITTEE_SIZE = 3;
 const SHARED_NODE_MAINTAINER_PORT = 19180;
+const SHARED_NODE_HANDLER_URL = 'http://localhost:19080';
 
 type EpochView = {
     address: string;
@@ -174,6 +179,17 @@ async function main(): Promise<void> {
     const localnet = await startLocalnet();
     const nodeProcs: ChildProcess[] = [];
     try {
+        // Publish the independent dapp ACL before E0 starts its 60-second
+        // serving timer. The package's fixed admin address matches this
+        // existing scenario fixture.
+        const appActors = await setupBaseAceActors();
+        const bob = Account.generate();
+        await fundAccount(bob.accountAddress);
+        await deployAndInitAccessControl(appActors.admin, appActors.adminAddr, appActors.adminKeyHex);
+        await registerAllowlistBlob(createAptos(), appActors.alice, bob.accountAddress,
+            appActors.adminAddr, 'v6-removed-secret');
+        const removedSecretDomain = domainForBlob(appActors.alice, 'v6-removed-secret');
+
         const owners = Array.from({ length: COMMITTEE_SIZE }, () => Account.generate());
         const pkeKeys = await Promise.all(owners.map(() => ace.pke.keygen()));
         for (const owner of owners) await fundAccount(owner.accountAddress);
@@ -216,6 +232,11 @@ async function main(): Promise<void> {
                         entryFunction: `${plan.ace_address}::worker_config::register_pke_enc_key`,
                         args: [pkeKeys[i]!.encryptionKey.toBytes()],
                     }), `register worker ${i}`);
+                    assertTxnSuccess(await submitTxn({
+                        signer: owners[i]!,
+                        entryFunction: `${plan.ace_address}::worker_config::register_endpoint`,
+                        args: [`http://localhost:${19080 + i}`],
+                    }), `register worker endpoint ${i}`);
                 }
             }
             log(`M0 step ${step.ordinal}/${plan.steps.length}: ${step.action}`);
@@ -252,6 +273,48 @@ async function main(): Promise<void> {
         if (e0.secretSessions.length !== 2) throw new Error('E0 did not install both DKG secrets');
         log('Native M0 multisig bootstrap and E0 activation passed.');
 
+        // Capture a signed request while E0 is active. The SDK session keeps
+        // E0's committee and secret session after E1 becomes current.
+        const aceDeployment = new ace.AceDeployment({
+            apiEndpoint: LOCALNET_URL,
+            contractAddr: AccountAddress.fromString(plan.ace_address),
+        });
+        const removedKeypairId = AccountAddress.fromString(e0.secretSessions[1]!);
+        const dappAddress = AccountAddress.fromString(appActors.adminAddr);
+        const ciphertext = await encryptForAccessControl(
+            aceDeployment, dappAddress, removedKeypairId, removedSecretDomain,
+            new TextEncoder().encode('PING'),
+        );
+        const decryptionSession = await ace.IBE_Aptos.BasicDecryptionSession.create({
+            aceDeployment,
+            keypairId: removedKeypairId,
+            chainId: CHAIN_ID,
+            moduleAddr: dappAddress,
+            moduleName: 'access_control',
+            label: removedSecretDomain,
+            ciphertext,
+        });
+        const message = await decryptionSession.getRequestToSign();
+        const fullMessage = buildAptosWalletFullMessage({
+            accountAddress: bob.accountAddress,
+            chainId: CHAIN_ID,
+            message,
+            nonce: 'v6-removed-secret-grace',
+        });
+        const signedRequest = {
+            userAddr: bob.accountAddress,
+            publicKey: bob.publicKey,
+            signature: bob.sign(fullMessage),
+            fullMessage,
+        };
+        const perNodeRequest = (await decryptionSession.buildPerNodeRequest({
+            ...signedRequest,
+            targetEndpoint: SHARED_NODE_HANDLER_URL,
+        })).unwrapOrThrow('build split-handler E0 request failed');
+        if (perNodeRequest.epoch !== 0 || perNodeRequest.sdkIdx !== 0) {
+            throw new Error('split-handler request did not target the E0 shared node');
+        }
+
         // M1 replaces two owners but keeps owners[0]. That node has one
         // running network-node process and must run E0 HANDOFF and E1 INIT
         // epoch CLI instances concurrently during the shared transition.
@@ -273,6 +336,11 @@ async function main(): Promise<void> {
                 entryFunction: `${plan.ace_address}::worker_config::register_pke_enc_key`,
                 args: [newPkeKeys[i]!.encryptionKey.toBytes()],
             }), `register M1 newcomer ${i}`);
+            assertTxnSuccess(await submitTxn({
+                signer: newcomers[i]!,
+                entryFunction: `${plan.ace_address}::worker_config::register_endpoint`,
+                args: [`http://localhost:${19083 + i}`],
+            }), `register M1 newcomer endpoint ${i}`);
         }
 
         log('M0 approves E0→E1 with M1 as next admin committee.');
@@ -334,6 +402,22 @@ async function main(): Promise<void> {
             return shares.get(0) === 2 && shares.get(1) === 1 && await splitHandlerHealthy();
         }, 15_000, 300);
 
+        // One authenticated request goes directly to the split public
+        // handler, so threshold success from the other two E0 nodes cannot
+        // mask a broken maintainer-to-handler share path.
+        const graceResponse = await fetch(SHARED_NODE_HANDLER_URL, {
+            method: 'POST', body: perNodeRequest.encReqHex,
+        });
+        await graceResponse.body?.cancel();
+        if (graceResponse.status !== 200) {
+            throw new Error(`split handler rejected the removed E0 secret during grace: HTTP ${graceResponse.status}`);
+        }
+        const decrypted = await decryptionSession.decryptWithProof(signedRequest);
+        if (!decrypted.isOk || new TextDecoder().decode(decrypted.okValue!) !== 'PING') {
+            throw new Error(`removed E0 secret failed to decrypt during grace: ${String(decrypted.errValue)}`);
+        }
+        log('Split handler served the removed E0 secret; SDK decrypted it during grace.');
+
         await waitFor('E0 GRACE retired', async () => {
             const state = await stateView(plan.ace_address);
             return state.active?.epoch === 1 && state.grace === undefined;
@@ -346,6 +430,13 @@ async function main(): Promise<void> {
             const shares = await splitMaintainerShareCounts();
             return !shares.has(0) && shares.get(1) === 1 && await splitHandlerHealthy();
         }, 15_000, 300);
+        const retiredResponse = await fetch(SHARED_NODE_HANDLER_URL, {
+            method: 'POST', body: perNodeRequest.encReqHex,
+        });
+        await retiredResponse.body?.cancel();
+        if (retiredResponse.status !== 404) {
+            throw new Error(`split handler served the removed E0 secret after grace: HTTP ${retiredResponse.status}`);
+        }
         log('E0 HANDOFF / E1 INIT, M1 activation, and E0 GRACE expiry passed.');
     } finally {
         for (const proc of nodeProcs) proc.kill('SIGTERM');

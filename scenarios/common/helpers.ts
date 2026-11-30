@@ -178,7 +178,8 @@ export async function publishMovePackage(packageDir: string, privateKeyHex: stri
         '--assume-yes',
         '--skip-fetch-latest-git-deps',
     ];
-    console.log(`  $ aptos ${args.join(' ')}`);
+    const safeArgs = args.map((arg, index) => args[index - 1] === '--private-key' ? '<redacted>' : arg);
+    console.log(`  $ aptos ${safeArgs.join(' ')}`);
     await spawnExitZero('aptos', args, 'aptos move publish');
 }
 

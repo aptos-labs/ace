@@ -153,6 +153,7 @@ jobs:
     strategy:
       matrix:
         scenario:
+          - test-v6-lifecycle
           - test-vss-protocol
           - test-vss-protocol-g1
           - test-dkg-protocol

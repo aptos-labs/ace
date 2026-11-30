@@ -454,6 +454,7 @@ async fn run_with_maintainer(
     let local = LocalSecrets {
         shares: shares.clone(),
         visible_epochs: Arc::new(RwLock::new(None)),
+        state_valid_until_micros: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
     };
     let deployment_dependency =
         http_server::DependencyTarget::aptos("ace_deployment_api", rpc.clone(), None);
@@ -768,6 +769,7 @@ async fn run_with_maintainer(
                                 expected_usage,
                                 eval_point,
                                 note,
+                                serve_until_micros: None,
                             },
                         );
                         wlog!(

@@ -15,6 +15,7 @@ export { NetworkState };
 import { ContractID as AptosContractID, ProofOfPermission as AptosProofOfPermission } from "./aptos";
 import { AceDeployment } from "./deployment";
 import { ChainReader, DiscoveryChainReader, DiscoveryViewV1, SessionPks } from "./discovery";
+import { postWorkerWithActivationRetry } from "./worker-post";
 import {
     ContractID as SolanaContractID,
     ProofOfPermission as SolanaProofOfPermission,
@@ -790,10 +791,7 @@ export async function fetchIdentityKeySharesCore({reader, networkState, request,
                 const nodeAddr = networkState.curNodes[i].toStringLong();
                 try {
                     const encReqHex = (await pke.encrypt({encryptionKey: nodeEncKey, plaintext: reqBytes})).toHex();
-                    const ctrl = new AbortController();
-                    const tid = setTimeout(() => ctrl.abort(), 8000);
-                    const resp = await fetch(endpoint, {method: 'POST', body: encReqHex, signal: ctrl.signal});
-                    clearTimeout(tid);
+                    const resp = await postWorkerWithActivationRetry(endpoint, encReqHex, 8000);
                     if (!resp.ok) {
                         const body = await resp.text().catch(() => '');
                         console.log(`  [decrypt] worker ${nodeAddr} (${endpoint}): HTTP ${resp.status} — ${body.trim().slice(0, 120)}`);
@@ -902,10 +900,7 @@ export async function fetchIdentityKeySharesCoreCustom({reader, networkState, cu
                 const nodeAddr = networkState.curNodes[i].toStringLong();
                 try {
                     const encReqHex = (await pke.encrypt({encryptionKey: nodeEncKey, plaintext: reqBytes})).toHex();
-                    const ctrl = new AbortController();
-                    const tid = setTimeout(() => ctrl.abort(), 8000);
-                    const resp = await fetch(endpoint, {method: 'POST', body: encReqHex, signal: ctrl.signal});
-                    clearTimeout(tid);
+                    const resp = await postWorkerWithActivationRetry(endpoint, encReqHex, 8000);
                     if (!resp.ok) {
                         const body = await resp.text().catch(() => '');
                         console.log(`  [decrypt-custom] worker ${nodeAddr} (${endpoint}): HTTP ${resp.status} — ${body.trim().slice(0, 120)}`);

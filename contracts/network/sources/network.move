@@ -113,6 +113,8 @@ module ace::network {
         active_epoch_bcs: Option<vector<u8>>,
         initializing_epoch_bcs: Option<vector<u8>>,
         grace_epoch_bcs: Option<vector<u8>>,
+        /// Ledger time from the same snapshot as the epoch pointers.
+        observed_at_micros: u64,
     }
 
     struct NodeDiscoveryV0 has drop {
@@ -183,6 +185,7 @@ module ace::network {
             active_epoch_bcs,
             initializing_epoch_bcs,
             grace_epoch_bcs,
+            observed_at_micros: timestamp::now_microseconds(),
         })
     }
 
@@ -389,6 +392,11 @@ module ace::network {
         if (state.initializing_epoch.is_some()) {
             let next_addr = *state.initializing_epoch.borrow();
             if (epoch::ready_to_serve(next_addr)) {
+                if (state.active_epoch.is_some()) {
+                    let old_addr = *state.active_epoch.borrow();
+                    let (old_nodes, old_threshold, _) = epoch::nodes_threshold_secrets(old_addr);
+                    assert_multisig_matches(epoch::admin_multisig(old_addr), &old_nodes, old_threshold);
+                };
                 let (next_nodes, next_threshold, _) = epoch::nodes_threshold_secrets(next_addr);
                 assert_multisig_matches(epoch::admin_multisig(next_addr), &next_nodes, next_threshold);
                 let controller = (&SignerStore[@ace]).extend_ref.generate_signer_for_extending();
@@ -527,12 +535,15 @@ module ace::network {
         assert!(string::length(&proposal.description) <= MAX_DESCRIPTION_BYTES, error::invalid_argument(E_DESCRIPTION_TOO_LONG));
         validate_committee(&proposal.nodes, proposal.threshold);
         assert_multisig_matches(proposal.next_admin_multisig, &proposal.nodes, proposal.threshold);
+        let (current_nodes, current_threshold, active_secrets) = epoch::nodes_threshold_secrets(active_addr);
+        if (proposal.nodes != current_nodes || proposal.threshold != current_threshold) {
+            assert!(proposal.next_admin_multisig != epoch::admin_multisig(active_addr), error::invalid_argument(E_ADMIN_COMMITTEE_MISMATCH));
+        };
         assert!(proposal.epoch_duration_micros >= MIN_RESHARING_INTERVAL_SECS * 1_000_000, error::invalid_argument(E_INVALID_RESHARING_INTERVAL));
         proposal.nodes.for_each_ref(|node| {
             assert!(worker_config::has_pke_enc_key(*node), error::invalid_argument(E_INVALID_NODE));
         });
         proposal.new_secrets.for_each_ref(|request| { secret_usage::validate_request(request); });
-        let (_, _, active_secrets) = epoch::nodes_threshold_secrets(active_addr);
         let retained: vector<address> = vector[];
         proposal.secrets_to_retain.for_each_ref(|secret_addr| {
             assert!(active_secrets.contains(secret_addr), error::invalid_argument(E_CAN_ONLY_RETAIN_ACTIVE_SECRET));

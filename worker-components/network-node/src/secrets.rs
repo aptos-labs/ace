@@ -21,12 +21,20 @@
 //! NotFound in both cases, which is the right answer for both.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+
+fn unix_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
 
 /// JSON wire format returned by the maintainer's `GET /secrets`.
 ///
@@ -64,6 +72,10 @@ pub struct ShareWire {
     pub group_scheme: u8,
     pub expected_usage: u64,
     pub note: String,
+    /// V6 serving deadline: the earlier of the grace cutoff and the chain
+    /// state freshness cutoff. Split handlers enforce it even on cached data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve_until_micros: Option<u64>,
 }
 
 /// Parsed, in-memory form of a snapshot.
@@ -79,13 +91,24 @@ pub struct ShareEntry {
     pub expected_usage: u64,
     pub eval_point: u64,
     pub note: String,
+    pub serve_until_micros: Option<u64>,
+}
+
+impl ShareEntry {
+    pub fn is_live(&self) -> bool {
+        self.serve_until_micros.is_none_or(|deadline| unix_micros() < deadline)
+    }
 }
 
 impl Snapshot {
     pub fn lookup(&self, keypair_id: &str, epoch: u64) -> Option<ShareEntry> {
         // `HashMap<(String, u64), _>::get` needs an owned key here — there's
         // no `Borrow<(String, u64)>` impl for `(&str, u64)`.
-        self.entries.get(&(keypair_id.to_string(), epoch)).cloned()
+        let entry = self.entries.get(&(keypair_id.to_string(), epoch))?;
+        if !entry.is_live() {
+            return None;
+        }
+        Some(entry.clone())
     }
 }
 
@@ -100,14 +123,44 @@ pub struct LocalSecrets {
     /// of None means SERVING/HANDOFF; Some(deadline) means GRACE. Absent epochs
     /// are hidden. Legacy V5 deployments leave the inner value unset.
     pub visible_epochs: Arc<RwLock<Option<HashMap<u64, Option<u64>>>>>,
+    /// V6 must refresh its on-chain state before this absolute deadline.
+    /// V5 uses u64::MAX because it has no V6 phase visibility protocol.
+    pub state_valid_until_micros: Arc<AtomicU64>,
 }
 
 impl LocalSecrets {
+    pub fn ensure_state_fresh(&self) -> Result<()> {
+        let deadline = self.state_valid_until_micros.load(Ordering::Acquire);
+        if unix_micros() >= deadline {
+            return Err(anyhow!("v6 network state view expired before the next successful refresh"));
+        }
+        Ok(())
+    }
+
+    fn serve_deadline(
+        visibility: &Option<HashMap<u64, Option<u64>>>,
+        epoch: u64,
+        state_valid_until_micros: u64,
+    ) -> Option<u64> {
+        let grace = visibility
+            .as_ref()
+            .and_then(|epochs| epochs.get(&epoch).copied().flatten());
+        match (grace, state_valid_until_micros) {
+            (Some(grace), u64::MAX) => Some(grace),
+            (Some(grace), state) => Some(grace.min(state)),
+            (None, u64::MAX) => None,
+            (None, state) => Some(state),
+        }
+    }
     async fn visible_epochs(&self) -> Option<HashMap<u64, Option<u64>>> {
         self.visible_epochs.read().await.clone()
     }
 
-    fn epoch_is_visible(visibility: &Option<HashMap<u64, Option<u64>>>, epoch: u64, now_micros: u64) -> bool {
+    fn epoch_is_visible(
+        visibility: &Option<HashMap<u64, Option<u64>>>,
+        epoch: u64,
+        now_micros: u64,
+    ) -> bool {
         match visibility {
             None => true,
             Some(epochs) => match epochs.get(&epoch) {
@@ -119,29 +172,44 @@ impl LocalSecrets {
     }
 
     pub async fn snapshot(&self) -> Snapshot {
+        // Read the validity limit before the visibility map. The supervisor
+        // writes the map first, then extends the limit, so a fresh limit can
+        // never authorize an older phase snapshot.
+        let state_valid_until = self.state_valid_until_micros.load(Ordering::Acquire);
         let visibility = self.visible_epochs().await;
-        let now_micros = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
+        let now_micros = unix_micros();
         Snapshot {
-            entries: Arc::new(self.shares.read().await.iter()
-                .filter(|((_, epoch), _)| Self::epoch_is_visible(&visibility, *epoch, now_micros))
-                .map(|(key, share)| (key.clone(), share.clone()))
-                .collect()),
+            entries: Arc::new(
+                self.shares
+                    .read()
+                    .await
+                    .iter()
+                    .filter(|((_, epoch), _)| {
+                        now_micros < state_valid_until
+                            && Self::epoch_is_visible(&visibility, *epoch, now_micros)
+                    })
+                    .map(|(key, share)| {
+                        let mut share = share.clone();
+                        share.serve_until_micros =
+                            Self::serve_deadline(&visibility, key.1, state_valid_until);
+                        (key.clone(), share)
+                    })
+                    .collect(),
+            ),
         }
     }
 
     pub async fn snapshot_wire(&self) -> SecretsSnapshotWire {
+        let state_valid_until = self.state_valid_until_micros.load(Ordering::Acquire);
         let visibility = self.visible_epochs().await;
-        let now_micros = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
+        let now_micros = unix_micros();
         let entries = self.shares.read().await;
         let mut shares: Vec<ShareWire> = entries
             .iter()
-            .filter(|((_, epoch), _)| Self::epoch_is_visible(&visibility, *epoch, now_micros))
+            .filter(|((_, epoch), _)| {
+                now_micros < state_valid_until
+                    && Self::epoch_is_visible(&visibility, *epoch, now_micros)
+            })
             .map(|((kp, epoch), e)| ShareWire {
                 keypair_id: kp.clone(),
                 epoch: *epoch,
@@ -150,6 +218,7 @@ impl LocalSecrets {
                 group_scheme: e.group_scheme,
                 expected_usage: e.expected_usage,
                 note: e.note.clone(),
+                serve_until_micros: Self::serve_deadline(&visibility, *epoch, state_valid_until),
             })
             .collect();
         shares.sort_by_key(|s| (s.epoch, s.keypair_id.clone()));
@@ -269,6 +338,7 @@ impl RemoteSecrets {
                     expected_usage: sh.expected_usage,
                     eval_point: sh.eval_point,
                     note: sh.note,
+                    serve_until_micros: sh.serve_until_micros,
                 },
             );
         }
@@ -288,14 +358,20 @@ pub enum SecretsProvider {
 impl SecretsProvider {
     pub async fn snapshot(&self) -> Result<Arc<Snapshot>> {
         match self {
-            SecretsProvider::Local(l) => Ok(Arc::new(l.snapshot().await)),
+            SecretsProvider::Local(l) => {
+                l.ensure_state_fresh()?;
+                Ok(Arc::new(l.snapshot().await))
+            },
             SecretsProvider::Remote(r) => r.snapshot().await,
         }
     }
 
     pub async fn snapshot_for(&self, keypair_id: &str, epoch: u64) -> Result<Arc<Snapshot>> {
         match self {
-            SecretsProvider::Local(local) => Ok(Arc::new(local.snapshot().await)),
+            SecretsProvider::Local(local) => {
+                local.ensure_state_fresh()?;
+                Ok(Arc::new(local.snapshot().await))
+            },
             SecretsProvider::Remote(remote) => remote.snapshot_for(keypair_id, epoch).await,
         }
     }
@@ -316,6 +392,7 @@ mod tests {
                 expected_usage: crate::secret_usage::USAGE_BFIBE_BLS12381_SHORTPK_OTP_HMAC,
                 eval_point: 2,
                 note: "legacy ibe".to_string(),
+                serve_until_micros: None,
             },
         );
         shares.insert(
@@ -326,12 +403,14 @@ mod tests {
                 expected_usage: crate::secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD,
                 eval_point: 2,
                 note: "default ibe".to_string(),
+                serve_until_micros: None,
             },
         );
 
         let local = LocalSecrets {
             shares: Arc::new(RwLock::new(shares)),
             visible_epochs: Arc::new(RwLock::new(None)),
+            state_valid_until_micros: Arc::new(AtomicU64::new(u64::MAX)),
         };
 
         let wire = local.snapshot_wire().await;
@@ -363,6 +442,7 @@ mod tests {
         let local = LocalSecrets {
             shares: Arc::new(RwLock::new(HashMap::new())),
             visible_epochs: Arc::new(RwLock::new(None)),
+            state_valid_until_micros: Arc::new(AtomicU64::new(u64::MAX)),
         };
         let SecretsSnapshotWire::V1 { shares } = local.snapshot_wire().await;
         assert!(shares.is_empty());
@@ -375,6 +455,7 @@ mod tests {
         let local = LocalSecrets {
             shares: Arc::new(RwLock::new(HashMap::new())),
             visible_epochs: Arc::new(RwLock::new(None)),
+            state_valid_until_micros: Arc::new(AtomicU64::new(u64::MAX)),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -394,10 +475,72 @@ mod tests {
             expected_usage: 2,
             eval_point: 1,
             note: String::new(),
+            serve_until_micros: None,
         });
         assert!(remote.snapshot().await.unwrap().lookup(&keypair_id, 6).is_none());
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(remote.snapshot_for(&keypair_id, 6).await.unwrap().lookup(&keypair_id, 6).is_some());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn cached_grace_share_stops_at_deadline() {
+        use axum::{routing::get, Json, Router};
+
+        let keypair_id = format!("0x{}", "cd".repeat(32));
+        let deadline = unix_micros() + 200_000;
+        let mut shares = HashMap::new();
+        shares.insert((keypair_id.clone(), 5), ShareEntry {
+            scalar_le32: [9; 32],
+            group_scheme: 1,
+            expected_usage: 2,
+            eval_point: 1,
+            note: String::new(),
+            serve_until_micros: None,
+        });
+        let local = LocalSecrets {
+            shares: Arc::new(RwLock::new(shares)),
+            visible_epochs: Arc::new(RwLock::new(Some(HashMap::from([(5, Some(deadline))])))),
+            state_valid_until_micros: Arc::new(AtomicU64::new(u64::MAX)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let serving = local.clone();
+        let router = Router::new().route("/", get(move || {
+            let local = serving.clone();
+            async move { Json(local.snapshot_wire().await) }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let remote = RemoteSecrets::new(url);
+        let cached = remote.snapshot().await.unwrap();
+        assert_eq!(cached.lookup(&keypair_id, 5).unwrap().serve_until_micros, Some(deadline));
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(cached.lookup(&keypair_id, 5).is_none());
+        assert!(remote.snapshot().await.unwrap().lookup(&keypair_id, 5).is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cached_share_stops_when_chain_state_goes_stale() {
+        let keypair_id = "0xkp".to_string();
+        let deadline = unix_micros() + 200_000;
+        let local = LocalSecrets {
+            shares: Arc::new(RwLock::new(HashMap::from([((keypair_id.clone(), 5), ShareEntry {
+                scalar_le32: [9; 32],
+                group_scheme: 1,
+                expected_usage: 2,
+                eval_point: 1,
+                note: String::new(),
+                serve_until_micros: None,
+            })]))),
+            visible_epochs: Arc::new(RwLock::new(Some(HashMap::from([(5, None)])))),
+            state_valid_until_micros: Arc::new(AtomicU64::new(deadline)),
+        };
+        let cached = local.snapshot().await;
+        assert_eq!(cached.lookup(&keypair_id, 5).unwrap().serve_until_micros, Some(deadline));
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(cached.lookup(&keypair_id, 5).is_none());
+        assert!(local.snapshot().await.lookup(&keypair_id, 5).is_none());
+        assert!(matches!(local.snapshot_wire().await, SecretsSnapshotWire::V1 { shares } if shares.is_empty()));
     }
 }

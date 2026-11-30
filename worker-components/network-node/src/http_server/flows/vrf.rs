@@ -6,7 +6,7 @@ use std::time::Instant;
 use super::super::outcome::{Outcome, RequestContext};
 use super::super::shares::{encrypt_response_bytes, keypair_id_str};
 use super::super::state::AppState;
-use super::forbidden;
+use super::{expired_share, forbidden};
 use super::timing::timed_vrf_preflight;
 use super::vrf_share::derive_threshold_vrf_share;
 use crate::secrets::{ShareEntry, Snapshot};
@@ -29,6 +29,9 @@ pub(crate) async fn handle_threshold_vrf(
         return forbidden(e);
     }
     ctx.pfn_ms = Some(pfn_start.elapsed().as_millis() as u64);
+    if let Some(outcome) = expired_share(&entry) {
+        return outcome;
+    }
     timed_vrf_response(ctx, &req, &entry)
 }
 

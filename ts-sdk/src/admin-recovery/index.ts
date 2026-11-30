@@ -22,6 +22,7 @@ import * as pke from "../pke";
 import * as sig from "../sig";
 import * as tibe from "../t-ibe";
 import { lagrangeAtZero } from "../vss/dealing";
+import { postWorkerWithActivationRetry } from "../_internal/worker-post";
 import {
     AceDeployment,
     WorkerRequest,
@@ -158,14 +159,7 @@ export async function reconstructSecret({
                     const encReqHex = (
                         await pke.encrypt({ encryptionKey: nodeEncKey, plaintext: reqBytes })
                     ).toHex();
-                    const ctrl = new AbortController();
-                    const tid = setTimeout(() => ctrl.abort(), perNodeTimeoutMs);
-                    const resp = await fetch(endpoint, {
-                        method: "POST",
-                        body: encReqHex,
-                        signal: ctrl.signal,
-                    });
-                    clearTimeout(tid);
+                    const resp = await postWorkerWithActivationRetry(endpoint, encReqHex, perNodeTimeoutMs);
                     if (!resp.ok) {
                         const body = await resp.text().catch(() => "");
                         log(`  node ${addrStr} (${endpoint}): HTTP ${resp.status} — ${body.trim().slice(0, 120)}`);

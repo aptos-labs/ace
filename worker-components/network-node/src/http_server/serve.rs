@@ -78,8 +78,12 @@ async fn handle_user_debug_status(State(state): State<AppState>) -> Json<DebugSt
     Json(state.status.debug_response().await)
 }
 
-async fn handle_get_secrets(State(state): State<SecretsServerState>) -> Json<SecretsSnapshotWire> {
-    Json(state.local.snapshot_wire().await)
+async fn handle_get_secrets(State(state): State<SecretsServerState>) -> Result<Json<SecretsSnapshotWire>, StatusCode> {
+    if let Err(error) = state.local.ensure_state_fresh() {
+        wlog!("network-node: refusing stale /secrets snapshot: {error:#}");
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(Json(state.local.snapshot_wire().await))
 }
 
 async fn handle_secrets_healthz() -> StatusCode {
@@ -156,6 +160,7 @@ mod tests {
         LocalSecrets {
             shares: Arc::new(RwLock::new(HashMap::new())),
             visible_epochs: Arc::new(RwLock::new(None)),
+            state_valid_until_micros: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
         }
     }
 
@@ -209,6 +214,13 @@ mod tests {
             get_status(secrets_router(secrets_state()), "/debug/status").await,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn stale_v6_state_makes_secrets_unavailable() {
+        let state = secrets_state();
+        state.local.state_valid_until_micros.store(0, std::sync::atomic::Ordering::Release);
+        assert_eq!(get_status(secrets_router(state), "/secrets").await, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

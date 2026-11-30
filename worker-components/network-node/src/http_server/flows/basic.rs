@@ -6,7 +6,7 @@ use std::time::Instant;
 use super::super::outcome::{Outcome, RequestContext};
 use super::super::shares::keypair_id_str;
 use super::super::state::AppState;
-use super::forbidden;
+use super::{expired_share, forbidden};
 use super::timing::{timed_tibe_preflight, timed_tibe_response};
 use crate::secrets::Snapshot;
 use crate::verify::{self, BasicFlowRequest};
@@ -30,6 +30,9 @@ pub(crate) async fn handle_basic_flow(
         return forbidden(e);
     }
     ctx.pfn_ms = Some(pfn_start.elapsed().as_millis() as u64);
+    if let Some(outcome) = expired_share(&entry) {
+        return outcome;
+    }
     let identity = verify::identity_bytes(
         &req.payload.keypair_id,
         &req.payload.contract_id,

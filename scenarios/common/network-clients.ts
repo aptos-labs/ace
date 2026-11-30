@@ -272,7 +272,9 @@ function spawnWithLog(bin: string, args: string[], label: string): ChildProcess 
     const logPath = path.join(os.tmpdir(), `${label}.log`);
     const logFd = fs.openSync(logPath, 'w');
     _nodeLogPaths.push(logPath);
-    console.log(`  $ ${bin} ${args.join(' ')} (spawn)`);
+    const secretFlags = new Set(['--account-sk', '--pke-dk', '--ace-deployment-apikey', '--ace-deployment-gaskey']);
+    const safeArgs = args.map((arg, i) => secretFlags.has(args[i - 1] ?? '') ? '<redacted>' : arg);
+    console.log(`  $ ${bin} ${safeArgs.join(' ')} (spawn)`);
     const child = spawn(bin, args, {
         env: { ...process.env, RUST_LOG: 'info' },
         stdio: ['ignore', logFd, logFd],

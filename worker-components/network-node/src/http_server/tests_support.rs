@@ -49,6 +49,7 @@ pub(crate) fn app_state_with_reconstructor(
         provider: Arc::new(SecretsProvider::Local(LocalSecrets {
             shares: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             visible_epochs: Arc::new(tokio::sync::RwLock::new(None)),
+            state_valid_until_micros: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
         })),
         chain_rpc: Arc::new(dummy_chain_rpc()),
         concurrency: Arc::new(Semaphore::new(1)),

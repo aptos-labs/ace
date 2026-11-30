@@ -52,6 +52,22 @@ impl TryFrom<u8> for Phase {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::parse_address;
+
+    #[test]
+    fn parses_short_aptos_resource_addresses() {
+        let one = parse_address("0x1").unwrap();
+        assert_eq!(one[..31], [0; 31]);
+        assert_eq!(one[31], 1);
+
+        let odd_length = parse_address(&format!("0x{}", "a".repeat(63))).unwrap();
+        assert_eq!(odd_length[0], 0x0a);
+        assert!(odd_length[1..].iter().all(|byte| *byte == 0xaa));
+    }
+}
+
 /// Exact BCS mirror of `ace::epoch::Session`; keep field order in sync with Move.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct EpochSession {
@@ -250,7 +266,10 @@ async fn stop_child(child: Child) {
 }
 
 fn parse_address(input: &str) -> Result<[u8; 32]> {
-    let raw = input.trim().strip_prefix("0x").unwrap_or(input.trim());
+    // Aptos REST resource JSON omits leading zeroes, including a single hex
+    // nibble. Normalize before decoding so an odd-length address is valid.
+    let normalized = normalize_account_addr(input);
+    let raw = normalized.trim_start_matches("0x");
     let decoded = hex::decode(raw).with_context(|| format!("invalid account address {input}"))?;
     if decoded.len() > 32 {
         bail!("account address exceeds 32 bytes");

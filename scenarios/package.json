@@ -5,6 +5,7 @@
   "type": "module",
   "description": "ACE integration tests",
   "scripts": {
+    "test-v6-lifecycle": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-v6-lifecycle.ts",
     "test-vss-protocol": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-vss-protocol.ts",
     "test-vss-protocol-g1": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-vss-protocol-g1.ts",
     "test-vss-feature-flag-compat": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-vss-feature-flag-compat.ts",

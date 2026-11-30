@@ -27,6 +27,7 @@ fn extract_rejects_vrf_only_share_for_tibe() {
             expected_usage: secret_usage::USAGE_BLS12381_THRESHOLD_VRF,
             eval_point: 2,
             note: "vrf only".to_string(),
+            serve_until_micros: None,
         },
     );
 
@@ -126,6 +127,7 @@ async fn reconstruction_serves_raw_share_to_valid_signature() {
             expected_usage: secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD,
             eval_point: 3,
             note: "test".to_string(),
+            serve_until_micros: None,
         },
     );
 
@@ -165,6 +167,7 @@ async fn reconstruction_rejects_wrong_signature() {
             expected_usage: secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD,
             eval_point: 3,
             note: "test".to_string(),
+            serve_until_micros: None,
         },
     );
     let (eph_ek, _) = eph_pke_keypair();
@@ -195,6 +198,7 @@ async fn reconstruction_rejects_ace_addr_mismatch() {
             expected_usage: secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD,
             eval_point: 3,
             note: "test".to_string(),
+            serve_until_micros: None,
         },
     );
     let (eph_ek, _) = eph_pke_keypair();
@@ -226,6 +230,7 @@ async fn reconstruction_rejects_chain_id_mismatch() {
             expected_usage: secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD,
             eval_point: 3,
             note: "test".to_string(),
+            serve_until_micros: None,
         },
     );
     let (eph_ek, _) = eph_pke_keypair();
@@ -257,6 +262,7 @@ async fn reconstruction_disabled_when_no_reconstructor_pk() {
             expected_usage: secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD,
             eval_point: 3,
             note: "test".to_string(),
+            serve_until_micros: None,
         },
     );
     let (eph_ek, _) = eph_pke_keypair();

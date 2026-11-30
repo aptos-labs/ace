@@ -6,6 +6,7 @@
 //! invoke the two sides of the same lower-level epoch-change protocol.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -21,6 +22,12 @@ use vss_common::{
 use crate::secrets::{LocalSecrets, ShareEntry};
 use crate::MaintainerConfig;
 
+// A transition can enter GRACE immediately after an observed state snapshot.
+// Accepted ledger lag plus subsequent read age stays below the 60s grace.
+const MAX_VIEW_LAG_MICROS: u64 = 10_000_000;
+const MAX_STATE_READ_AGE_MICROS: u64 = 45_000_000;
+const MAX_FUTURE_CLOCK_SKEW_MICROS: u64 = 5_000_000;
+
 #[derive(Deserialize)]
 pub(crate) struct StateViewV1 {
     active_epoch_addr: Option<[u8; 32]>,
@@ -30,6 +37,7 @@ pub(crate) struct StateViewV1 {
     active_epoch_bcs: Option<Vec<u8>>,
     initializing_epoch_bcs: Option<Vec<u8>>,
     grace_epoch_bcs: Option<Vec<u8>>,
+    observed_at_micros: u64,
 }
 
 fn address_hex(address: &[u8; 32]) -> String {
@@ -99,6 +107,21 @@ struct Epochs {
 }
 
 impl StateViewV1 {
+    fn validate_freshness(&self) -> Result<()> {
+        let now = now_micros();
+        if now.saturating_sub(self.observed_at_micros) > MAX_VIEW_LAG_MICROS
+            || self.observed_at_micros > now.saturating_add(MAX_FUTURE_CLOCK_SKEW_MICROS)
+        {
+            bail!(
+                "V6 state view is stale or has future ledger time: ledger={} local={} max_lag={}us",
+                self.observed_at_micros,
+                now,
+                MAX_VIEW_LAG_MICROS
+            );
+        }
+        Ok(())
+    }
+
     fn decode(self) -> Result<Epochs> {
         let transition = self.transition_addr;
         let active = decode_epoch(
@@ -179,6 +202,7 @@ async fn receive_shares(mut rx: mpsc::Receiver<ShareEvent>, local: LocalSecrets)
                             expected_usage: share.expected_usage,
                             eval_point: share.eval_point,
                             note: share.note,
+                            serve_until_micros: None,
                         },
                     );
                 }
@@ -197,21 +221,10 @@ async fn receive_shares(mut rx: mpsc::Receiver<ShareEvent>, local: LocalSecrets)
                 phase,
                 grace_until_micros,
             } => {
-                let mut visibility = local.visible_epochs.write().await;
-                let visible = visibility.get_or_insert_with(HashMap::new);
-                match phase {
-                    Phase::Init | Phase::Finished => {
-                        visible.remove(&epoch);
-                    }
-                    Phase::Serving | Phase::Handoff => {
-                        visible.insert(epoch, None);
-                    }
-                    Phase::Grace => {
-                        visible.insert(epoch, Some(grace_until_micros));
-                    }
-                }
+                // Only the supervisor's single network state view controls
+                // public visibility. This worker may observe an older phase.
                 crate::wlog!(
-                    "network-node: epoch={} phase={:?} grace_until={}",
+                    "network-node: epoch worker observed epoch={} phase={:?} grace_until={}",
                     epoch,
                     phase,
                     grace_until_micros
@@ -230,6 +243,17 @@ async fn receive_shares(mut rx: mpsc::Receiver<ShareEvent>, local: LocalSecrets)
             }
         }
     }
+}
+
+fn visible_epochs(epochs: &Epochs) -> HashMap<u64, Option<u64>> {
+    let mut visible = HashMap::new();
+    if let Some(active) = &epochs.active {
+        visible.insert(active.session.epoch, None);
+    }
+    if let Some(grace) = &epochs.grace {
+        visible.insert(grace.session.epoch, Some(grace.session.grace_until_micros));
+    }
+    visible
 }
 
 fn should_touch(epochs: &Epochs, account: &[u8; 32]) -> bool {
@@ -290,6 +314,7 @@ pub(crate) async fn run(
     let ace = normalize_account_addr(&config.ace_deployment_addr);
 
     *local.visible_epochs.write().await = Some(HashMap::new());
+    local.state_valid_until_micros.store(0, Ordering::Release);
     local.shares.write().await.clear();
     let (share_tx, share_rx) = mpsc::channel(32);
     tokio::spawn(receive_shares(share_rx, local.clone()));
@@ -316,6 +341,10 @@ pub(crate) async fn run(
                 }
             },
         };
+        if let Err(error) = state.validate_freshness() {
+            crate::wlog!("network-node: invalid v6 state freshness: {error:#}");
+            continue;
+        }
         let epochs = match state.decode() {
             Ok(epochs) => epochs,
             Err(error) => {
@@ -323,6 +352,12 @@ pub(crate) async fn run(
                 continue;
             }
         };
+        // Install the phase snapshot before extending its validity limit.
+        *local.visible_epochs.write().await = Some(visible_epochs(&epochs));
+        local.state_valid_until_micros.store(
+            now_micros().saturating_add(MAX_STATE_READ_AGE_MICROS),
+            Ordering::Release,
+        );
         if should_touch(&epochs, &account) {
             if let Err(error) = rpc
                 .submit_txn(
@@ -412,13 +447,33 @@ pub(crate) async fn run(
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
     use tokio::sync::RwLock;
+
+    #[test]
+    fn rejects_lagging_and_future_chain_views() {
+        let view_at = |observed_at_micros| StateViewV1 {
+            active_epoch_addr: None,
+            initializing_epoch_addr: None,
+            grace_epoch_addr: None,
+            transition_addr: None,
+            active_epoch_bcs: None,
+            initializing_epoch_bcs: None,
+            grace_epoch_bcs: None,
+            observed_at_micros,
+        };
+        let now = now_micros();
+        assert!(view_at(now - 4_000_000).validate_freshness().is_ok());
+        assert!(view_at(now - 11_000_000).validate_freshness().is_err());
+        assert!(view_at(now + 6_000_000).validate_freshness().is_err());
+    }
 
     #[tokio::test]
     async fn init_share_is_hidden_until_serving_and_grace_expires() {
         let local = LocalSecrets {
             shares: Arc::new(RwLock::new(HashMap::new())),
             visible_epochs: Arc::new(RwLock::new(Some(HashMap::new()))),
+            state_valid_until_micros: Arc::new(AtomicU64::new(u64::MAX)),
         };
         let (tx, rx) = mpsc::channel(8);
         let receiver = tokio::spawn(receive_shares(rx, local.clone()));
@@ -449,13 +504,7 @@ mod tests {
             matches!(local.snapshot_wire().await, crate::secrets::SecretsSnapshotWire::V1 { shares } if shares.is_empty())
         );
 
-        tx.send(ShareEvent::Phase {
-            epoch: 6,
-            phase: Phase::Serving,
-            grace_until_micros: 0,
-        })
-        .await
-        .unwrap();
+        local.visible_epochs.write().await.as_mut().unwrap().insert(6, None);
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 if !local.snapshot().await.entries.is_empty() {
@@ -468,13 +517,7 @@ mod tests {
         .unwrap();
         assert!(local.snapshot().await.lookup("0xabc", 6).is_some());
 
-        tx.send(ShareEvent::Phase {
-            epoch: 6,
-            phase: Phase::Grace,
-            grace_until_micros: now_micros() - 1,
-        })
-        .await
-        .unwrap();
+        local.visible_epochs.write().await.as_mut().unwrap().insert(6, Some(now_micros() - 1));
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 if local.snapshot().await.entries.is_empty() {

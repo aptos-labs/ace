@@ -54,7 +54,7 @@ jobs:
             echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: aptos-labs/actions/gar-auth@main
+      - uses: aptos-labs/actions/gar-auth@38ff090efe9c51a78da0dc0fbe50de5d4b319f77 # main
         with:
           GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           GCP_SERVICE_ACCOUNT_EMAIL: ${{ vars.GCP_SERVICE_ACCOUNT_EMAIL }}
@@ -83,7 +83,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: aptos-labs/actions/gar-auth@main
+      - uses: aptos-labs/actions/gar-auth@38ff090efe9c51a78da0dc0fbe50de5d4b319f77 # main
         with:
           GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           GCP_SERVICE_ACCOUNT_EMAIL: ${{ vars.GCP_SERVICE_ACCOUNT_EMAIL }}

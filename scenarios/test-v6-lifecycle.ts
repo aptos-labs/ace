@@ -202,9 +202,15 @@ async function nativeExecutionOutcome(hash: string, sequence: number): Promise<N
     const aptos = createAptos();
     let outcome: NativeExecutionEvent | undefined;
     await waitFor(`native multisig execution outcome for sequence ${sequence}`, async () => {
-        const txn = await aptos.getTransactionByHash({ transactionHash: hash }) as unknown as {
-            events?: NativeExecutionEvent[];
-        };
+        let txn: { events?: NativeExecutionEvent[] };
+        try {
+            txn = await aptos.getTransactionByHash({ transactionHash: hash }) as unknown as {
+                events?: NativeExecutionEvent[];
+            };
+        } catch {
+            // A committed transaction may not yet be indexed by this fullnode.
+            return false;
+        }
         outcome = txn.events?.find(event => event.type.endsWith('::multisig_account::TransactionExecutionSucceeded')
             || event.type.endsWith('::multisig_account::TransactionExecutionFailed'));
         return outcome !== undefined;

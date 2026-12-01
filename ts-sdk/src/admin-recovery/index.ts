@@ -22,11 +22,13 @@ import * as pke from "../pke";
 import * as sig from "../sig";
 import * as tibe from "../t-ibe";
 import { lagrangeAtZero } from "../vss/dealing";
+import { postWorkerWithActivationRetry } from "../_internal/worker-post";
 import {
     AceDeployment,
     WorkerRequest,
     getChainReader,
     fetchTibePublicKey,
+    readyNodeIndices,
 } from "../_internal/common";
 
 /** Fields the reconstructor signs over. BCS layout must match the Rust
@@ -126,6 +128,7 @@ export async function reconstructSecret({
     const reader = getChainReader(aceDeployment);
     const networkState = await reader.networkState();
     const { epoch, curThreshold, curNodes } = networkState;
+    const readyIndices = await readyNodeIndices(reader, networkState);
 
     const aceAddr = aceDeployment.contractAddr;
     const eph = await pke.keygen();
@@ -141,11 +144,12 @@ export async function reconstructSecret({
         new ReconstructionRequest(payload, signature),
     ).toBytes();
 
-    log(`Requesting shares for keypair ${keypairId.toStringLong()} at epoch ${epoch} from ${curNodes.length} nodes (threshold ${curThreshold})…`);
+    log(`Requesting shares for keypair ${keypairId.toStringLong()} at epoch ${epoch} from ${readyIndices.length} ready nodes (threshold ${curThreshold})…`);
 
     const points = (
         await Promise.all(
-            curNodes.map(async (nodeAddr) => {
+            readyIndices.map(async (sdkIdx) => {
+                const nodeAddr = curNodes[sdkIdx];
                 const addrStr = nodeAddr.toStringLong();
                 try {
                     const [endpoint, nodeEncKey] = await Promise.all([
@@ -155,14 +159,7 @@ export async function reconstructSecret({
                     const encReqHex = (
                         await pke.encrypt({ encryptionKey: nodeEncKey, plaintext: reqBytes })
                     ).toHex();
-                    const ctrl = new AbortController();
-                    const tid = setTimeout(() => ctrl.abort(), perNodeTimeoutMs);
-                    const resp = await fetch(endpoint, {
-                        method: "POST",
-                        body: encReqHex,
-                        signal: ctrl.signal,
-                    });
-                    clearTimeout(tid);
+                    const resp = await postWorkerWithActivationRetry(endpoint, encReqHex, perNodeTimeoutMs);
                     if (!resp.ok) {
                         const body = await resp.text().catch(() => "");
                         log(`  node ${addrStr} (${endpoint}): HTTP ${resp.status} — ${body.trim().slice(0, 120)}`);

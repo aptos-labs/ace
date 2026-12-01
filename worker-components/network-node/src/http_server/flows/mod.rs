@@ -9,6 +9,7 @@ mod vrf;
 mod vrf_share;
 
 use super::outcome::{Outcome, Reason};
+use crate::secrets::ShareEntry;
 
 pub(crate) use basic::handle_basic_flow;
 pub(crate) use custom::handle_custom_flow;
@@ -20,4 +21,11 @@ fn forbidden(e: anyhow::Error) -> Outcome {
         reason: Reason::Forbidden,
         detail: Some(format!("{:#}", e)),
     }
+}
+
+fn expired_share(entry: &ShareEntry) -> Option<Outcome> {
+    (!entry.is_live()).then(|| Outcome::Rejected {
+        reason: Reason::NotFound,
+        detail: Some("share expired while verifying the request".to_string()),
+    })
 }

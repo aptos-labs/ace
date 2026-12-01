@@ -14,12 +14,16 @@
 import { Account, AccountAddress, Deserializer } from '@aptos-labs/ts-sdk';
 import * as ace from '@aptos-labs/ace-sdk';
 import { execFileSync, type ChildProcess } from 'child_process';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'fs';
+import * as path from 'path';
 
 import { buildV6BootstrapPlan } from '../cli/src/commands/v6-bootstrap.js';
-import { buildV6GovernancePayload } from '../cli/src/commands/v6-governance.js';
+import { buildV6GovernancePayload, serializeV6EpochConfig } from '../cli/src/commands/v6-governance.js';
+import { prepareContractsPublishScratch, REPO_ROOT, rmContractsPublishScratch } from '../cli/src/deploy-contracts.js';
+import { NetworkClient } from '../cli/src/network-client.js';
 import {
     assertTxnSuccess, createAptos, ed25519PrivateKeyHex, fundAccount,
-    log, setupBaseAceActors, startLocalnet, submitTxn, waitFor,
+    getDKRSession, log, setupBaseAceActors, startLocalnet, submitTxn, waitFor,
 } from './common/helpers.js';
 import { buildRustWorkspace, spawnNetworkNode, spawnNetworkNodeSplit } from './common/network-clients.js';
 import { CHAIN_ID, LOCALNET_URL } from './common/config.js';
@@ -37,6 +41,7 @@ type EpochView = {
     address: string;
     epoch: number;
     phase: number;
+    nodes: string[];
     admin: string;
     secretSessions: string[];
     features: bigint;
@@ -78,6 +83,38 @@ async function splitHandlerHealthy(): Promise<boolean> {
     return response.ok;
 }
 
+/** Build a source-identical Network release with only its package version bumped. */
+function compileNoopNetworkUpgrade(aceAddress: string): Uint8Array {
+    const scratch = prepareContractsPublishScratch(path.join(REPO_ROOT, 'contracts'), aceAddress);
+    try {
+        const packageDir = path.join(scratch.contractsDir, 'network');
+        const manifestPath = path.join(packageDir, 'Move.toml');
+        const manifest = readFileSync(manifestPath, 'utf8');
+        if (!manifest.includes('version = "1.0.0"')) {
+            throw new Error('Network package does not have the expected initial version');
+        }
+        writeFileSync(manifestPath, manifest.replace('version = "1.0.0"', 'version = "1.0.1"'));
+        execFileSync('aptos', [
+            'move', 'compile', '--package-dir', packageDir,
+            '--skip-fetch-latest-git-deps', '--save-metadata',
+        ], { cwd: REPO_ROOT, stdio: 'pipe', maxBuffer: 16 * 1024 * 1024 });
+        const buildDir = path.join(packageDir, 'build', 'Network');
+        const metadataPath = path.join(buildDir, 'package-metadata.bcs');
+        const modulesDir = path.join(buildDir, 'bytecode_modules');
+        if (!existsSync(metadataPath) || !existsSync(modulesDir)) {
+            throw new Error('Network no-op upgrade did not produce package artifacts');
+        }
+        const modules = readdirSync(modulesDir).filter(name => name.endsWith('.mv')).sort();
+        if (modules.length === 0) throw new Error('Network no-op upgrade compiled no modules');
+        return buildV6GovernancePayload('publish-upgrade', aceAddress, {
+            metadata_hex: readFileSync(metadataPath).toString('hex'),
+            modules_hex: modules.map(name => readFileSync(path.join(modulesDir, name)).toString('hex')),
+        });
+    } finally {
+        rmContractsPublishScratch(scratch);
+    }
+}
+
 function decodeEpoch(address: AccountAddress | undefined, bytes: Uint8Array | undefined): EpochView | undefined {
     if (!address && !bytes) return undefined;
     if (!address || !bytes) throw new Error('V1 state has mismatched epoch address and BCS');
@@ -100,7 +137,8 @@ function decodeEpoch(address: AccountAddress | undefined, bytes: Uint8Array | un
     if (nodes.length !== COMMITTEE_SIZE || threshold !== THRESHOLD || readyNodes.length !== nodes.length) {
         throw new Error(`E${epoch} committee or readiness bitmap differs from expected 2-of-3`);
     }
-    return { address: address.toStringLong(), epoch, phase, admin, secretSessions, features, graceUntilMicros, readyNodes };
+    return { address: address.toStringLong(), epoch, phase, nodes: nodes.map(node => node.toStringLong()),
+        admin, secretSessions, features, graceUntilMicros, readyNodes };
 }
 
 async function stateView(aceAddress: string): Promise<StateView> {
@@ -125,19 +163,87 @@ async function stateView(aceAddress: string): Promise<StateView> {
     };
 }
 
-async function executeMultisig(creator: Account, multisig: string): Promise<void> {
+function runNativeMultisig(creator: Account, multisig: string): string {
     // The Aptos CLI builds the native multisig transaction from the stored
     // proposal. A regular entry-function call to an ACE module would not set
     // transaction_context::is_multisig_payload_txn().
     try {
-        execFileSync('aptos', [
+        return execFileSync('aptos', [
             'multisig', 'execute', '--multisig-address', multisig,
             '--private-key', `0x${ed25519PrivateKeyHex(creator)}`,
             '--url', LOCALNET_URL, '--assume-yes',
-        ], { stdio: 'pipe', maxBuffer: 16 * 1024 * 1024 });
+        ], { stdio: 'pipe', maxBuffer: 16 * 1024 * 1024 }).toString('utf8');
     } catch {
         // Node's exec error includes its full argv, including the ephemeral SK.
         throw new Error(`native multisig execution failed for ${multisig}`);
+    }
+}
+
+function executeMultisig(creator: Account, multisig: string): string {
+    const output = runNativeMultisig(creator, multisig);
+    const hash = output.match(/"transaction_hash"\s*:\s*"(0x[0-9a-fA-F]+)"/)?.[1];
+    if (!hash) throw new Error('native multisig execution returned no transaction hash');
+    return hash;
+}
+
+type NativeExecutionEvent = {
+    type: string;
+    data?: {
+        sequence_number?: string | number;
+        execution_error?: {
+            abort_location?: string;
+            error_type?: string;
+            error_code?: string | number;
+        };
+    };
+};
+
+async function nativeExecutionOutcome(hash: string, sequence: number): Promise<NativeExecutionEvent> {
+    const aptos = createAptos();
+    let outcome: NativeExecutionEvent | undefined;
+    await waitFor(`native multisig execution outcome for sequence ${sequence}`, async () => {
+        const txn = await aptos.getTransactionByHash({ transactionHash: hash }) as unknown as {
+            events?: NativeExecutionEvent[];
+        };
+        outcome = txn.events?.find(event => event.type.endsWith('::multisig_account::TransactionExecutionSucceeded')
+            || event.type.endsWith('::multisig_account::TransactionExecutionFailed'));
+        return outcome !== undefined;
+    }, 60_000, 500);
+    if (Number(outcome!.data?.sequence_number) !== sequence) {
+        throw new Error(`native multisig outcome had wrong sequence for ${sequence}`);
+    }
+    return outcome!;
+}
+
+async function proposeApproveExpectAceAuthAbort(
+    owners: Account[], multisig: string, payload: Uint8Array,
+): Promise<void> {
+    const sequence = await multisigNumber(multisig, 'next_sequence_number');
+    assertTxnSuccess(await submitTxn({
+        signer: owners[0]!,
+        entryFunction: '0x1::multisig_account::create_transaction',
+        args: [multisig, payload],
+    }), `old M0 proposal ${sequence}`);
+    assertTxnSuccess(await submitTxn({
+        signer: owners[1]!,
+        entryFunction: '0x1::multisig_account::approve_transaction',
+        args: [multisig, sequence],
+    }), `old M0 approval ${sequence}`);
+    const [ready] = await view('0x1::multisig_account::can_be_executed', [multisig, sequence]);
+    if (ready !== true) throw new Error('old M0 proposal did not reach its native multisig quorum');
+
+    // Aptos resolves an approved multisig transaction even when its inner
+    // payload aborts. The outer transaction can succeed, so inspect the VM's
+    // TransactionExecutionFailed event rather than the CLI exit code.
+    const outcome = await nativeExecutionOutcome(executeMultisig(owners[0]!, multisig), sequence);
+    const error = outcome.data?.execution_error;
+    if (!outcome.type.endsWith('::multisig_account::TransactionExecutionFailed')
+        || error?.error_type !== 'MoveAbort' || !error.abort_location?.endsWith('::network')
+        || BigInt(error.error_code ?? -1) !== 0x50001n) {
+        throw new Error('old M0 payload did not fail with the ACE admin authorization abort');
+    }
+    if (await multisigNumber(multisig, 'last_resolved_sequence_number') !== sequence) {
+        throw new Error('old M0 rejected proposal was not resolved by native multisig');
     }
 }
 
@@ -168,7 +274,11 @@ async function proposeApproveExecute(
         if (ready !== true) throw new Error(`M0 proposal ${sequence} was not executable at quorum`);
     }
 
-    await executeMultisig(owners[0]!, multisig);
+    const outcome = await nativeExecutionOutcome(executeMultisig(owners[0]!, multisig), sequence);
+    if (!outcome.type.endsWith('::multisig_account::TransactionExecutionSucceeded')) {
+        const error = outcome.data?.execution_error;
+        throw new Error(`M0 proposal ${sequence} inner payload failed: ${error?.error_type} ${error?.abort_location} ${error?.error_code}`);
+    }
     const resolved = await multisigNumber(multisig, 'last_resolved_sequence_number');
     if (resolved !== sequence) {
         throw new Error(`M0 proposal ${sequence} did not resolve (last=${resolved})`);
@@ -223,6 +333,9 @@ async function main(): Promise<void> {
             ],
         });
         if (plan.steps.length !== 16) throw new Error(`Expected 16 M0 steps, got ${plan.steps.length}`);
+        // Compile before E0's serving timer starts; only the package version
+        // changes, and on-chain publication checks compatibility.
+        const upgradePayload = compileNoopNetworkUpgrade(plan.ace_address);
 
         for (const step of plan.steps) {
             if (step.action === 'M0 start initial epoch') {
@@ -271,7 +384,24 @@ async function main(): Promise<void> {
         }, 120_000, 1000);
         const e0 = (await stateView(plan.ace_address)).active!;
         if (e0.secretSessions.length !== 2) throw new Error('E0 did not install both DKG secrets');
+        if (e0.features !== 0n) throw new Error('E0 activated a feature before its transition');
         log('Native M0 multisig bootstrap and E0 activation passed.');
+
+        const packageClient = new NetworkClient(LOCALNET_URL, plan.ace_address);
+        if (await packageClient.getDeployedContractVersion('Network') !== '1.0.0') {
+            throw new Error('Network package did not start at version 1.0.0');
+        }
+        await proposeApproveExecute(owners, multisig,
+            `0x${Buffer.from(upgradePayload).toString('hex')}`, true);
+        if (await packageClient.getDeployedContractVersion('Network') !== '1.0.1') {
+            throw new Error('M0 no-op Network package upgrade did not publish version 1.0.1');
+        }
+        const afterUpgrade = await stateView(plan.ace_address);
+        if (afterUpgrade.active?.address !== e0.address || afterUpgrade.active.features !== 0n
+            || afterUpgrade.initializing || afterUpgrade.grace) {
+            throw new Error('compatible package upgrade changed the active epoch or features');
+        }
+        log('M0 published compatible Network 1.0.1; E0 feature set stayed unchanged.');
 
         // Capture a signed request while E0 is active. The SDK session keeps
         // E0's committee and secret session after E1 becomes current.
@@ -347,7 +477,7 @@ async function main(): Promise<void> {
         const config = {
             nodes: m1Owners.map(o => o.accountAddress.toStringLong()),
             threshold: THRESHOLD,
-            epoch_duration_micros: 180_000_000,
+            epoch_duration_micros: 150_000_000,
             secrets_to_retain: [e0.secretSessions[0]!],
             new_secrets: [],
             description: 'v6 native committee handoff scenario',
@@ -355,6 +485,24 @@ async function main(): Promise<void> {
             next_admin_multisig: m1,
             features_to_activate: [1],
         };
+        const direct = await submitTxn({
+            signer: owners[0]!,
+            entryFunction: `${plan.ace_address}::network::execute_epoch_config`,
+            args: [serializeV6EpochConfig(config)],
+        });
+        // waitForTransaction throws for committed Move aborts on recent Aptos
+        // SDKs; older helpers may return a CommittedTxnAbort instead.
+        const rejectedByAce = direct.isOk
+            ? !direct.okValue!.succeeded && direct.okValue!.asAbortOrThrow().abortCode === 0x50001
+            : /Move abort in .*::network: E_ONLY_GOVERNANCE_ACCOUNT\(0x50001\)/.test(String(direct.errValue));
+        if (!rejectedByAce) {
+            throw new Error(`individual owner call did not hit ACE multisig guard: ${String(direct.errValue).slice(0, 240)}`);
+        }
+        const afterDirect = await stateView(plan.ace_address);
+        if (afterDirect.active?.address !== e0.address || afterDirect.active.phase !== 1
+            || afterDirect.initializing || afterDirect.grace) {
+            throw new Error('individual owner call changed E0 state');
+        }
         const payload = buildV6GovernancePayload('epoch-config', plan.ace_address, config);
         await proposeApproveExecute(owners, multisig, `0x${Buffer.from(payload).toString('hex')}`, true);
 
@@ -384,6 +532,7 @@ async function main(): Promise<void> {
                 && state.active.secretSessions.length === 1
                 && state.active.secretSessions[0] !== e0.secretSessions[0]
                 && state.grace?.address === e0.address && state.grace.phase === 3
+                && state.grace.features === 0n
                 && state.grace.secretSessions.length === 2
                 && !state.initializing && !state.transition;
         }, 240_000, 1000);
@@ -437,7 +586,54 @@ async function main(): Promise<void> {
         if (retiredResponse.status !== 404) {
             throw new Error(`split handler served the removed E0 secret after grace: HTTP ${retiredResponse.status}`);
         }
+        const e1 = (await stateView(plan.ace_address)).active!;
+        const oldM0Payload = buildV6GovernancePayload('epoch-config', plan.ace_address, {
+            nodes: m1Owners.map(owner => owner.accountAddress.toStringLong()),
+            threshold: THRESHOLD,
+            epoch_duration_micros: 150_000_000,
+            secrets_to_retain: e1.secretSessions,
+            new_secrets: [],
+            description: 'old M0 must not govern E1',
+            target_epoch: 1,
+            next_admin_multisig: m1,
+            features_to_activate: [],
+        });
+        await proposeApproveExpectAceAuthAbort(owners, multisig, oldM0Payload);
+        const afterOldM0 = await stateView(plan.ace_address);
+        if (afterOldM0.active?.address !== e1.address || afterOldM0.active.phase !== 1
+            || afterOldM0.initializing || afterOldM0.grace) {
+            throw new Error('old M0 changed E1 state after admin handoff');
+        }
         log('E0 HANDOFF / E1 INIT, M1 activation, and E0 GRACE expiry passed.');
+
+        // No new proposal is needed: after the configured E1 interval, the
+        // active committee's periodic touch starts a same-committee DKR.
+        await waitFor('automatic E1 HANDOFF and E2 INIT', async () => {
+            const state = await stateView(plan.ace_address);
+            return state.active?.address === e1.address && state.active.phase === 2
+                && state.initializing?.epoch === 2 && state.initializing.phase === 0
+                && state.initializing.admin === m1 && !!state.transition && !state.grace;
+        }, 180_000, 1000);
+        await waitFor('automatic E2 SERVING and E1 GRACE', async () => {
+            const state = await stateView(plan.ace_address);
+            return state.active?.epoch === 2 && state.active.phase === 1
+                && state.active.admin === m1 && state.active.features === e1.features
+                && JSON.stringify(state.active.nodes) === JSON.stringify(e1.nodes)
+                && state.active.secretSessions.length === 1
+                && state.active.secretSessions[0] !== e1.secretSessions[0]
+                && state.grace?.address === e1.address && state.grace.phase === 3
+                && !state.initializing && !state.transition;
+        }, 180_000, 1000);
+        const e2 = (await stateView(plan.ace_address)).active!;
+        const aceAddress = AccountAddress.fromString(plan.ace_address);
+        const e1Dkr = (await getDKRSession(aceAddress, AccountAddress.fromString(e1.secretSessions[0]!)))
+            .unwrapOrThrow('E1 DKR session missing');
+        const e2Dkr = (await getDKRSession(aceAddress, AccountAddress.fromString(e2.secretSessions[0]!)))
+            .unwrapOrThrow('E2 DKR session missing');
+        if (e1Dkr.secretlyScaledElement.toHex() !== e2Dkr.secretlyScaledElement.toHex()) {
+            throw new Error('automatic resharing changed the retained secret public key');
+        }
+        log('Automatic E1→E2 same-committee resharing preserved the secret public key.');
     } finally {
         for (const proc of nodeProcs) proc.kill('SIGTERM');
         localnet.kill('SIGTERM');

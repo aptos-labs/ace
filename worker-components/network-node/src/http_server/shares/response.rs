@@ -51,3 +51,33 @@ fn internal(detail: String) -> Outcome {
         detail: Some(detail),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vss_common::pke::{self, SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305};
+    use vss_common::pke_xwing;
+
+    #[test]
+    fn xwing_response_key_round_trips() {
+        let (ek, dk) = pke_xwing::keygen();
+        let out = encrypt_response_bytes(&EncryptionKey::XWing(ek), b"share-bytes");
+        let Outcome::Ok { share_hex } = out else { panic!("expected Ok") };
+        let mut dk_bytes = vec![SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305];
+        dk_bytes.extend(dk.to_bytes());
+        let pt = pke::pke_decrypt_bytes(&dk_bytes, &hex::decode(share_hex).unwrap()).unwrap();
+        assert_eq!(pt, b"share-bytes");
+    }
+
+    #[test]
+    fn invalid_xwing_response_key_is_rejected_not_panicking() {
+        let (mut ek, _) = pke_xwing::keygen();
+        ek.pk[0] = 0xff;
+        ek.pk[1] |= 0x0f; // ML-KEM coefficient >= q
+        let out = encrypt_response_bytes(&EncryptionKey::XWing(ek), b"x");
+        assert!(matches!(out, Outcome::Rejected { reason: Reason::Internal, .. }));
+        let short = pke_xwing::EncryptionKey { pk: vec![0u8; 32] };
+        let out = encrypt_response_bytes(&EncryptionKey::XWing(short), b"x");
+        assert!(matches!(out, Outcome::Rejected { reason: Reason::Internal, .. }));
+    }
+}

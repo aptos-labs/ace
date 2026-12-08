@@ -1,0 +1,95 @@
+// Copyright (c) Aptos Labs
+// SPDX-License-Identifier: Apache-2.0
+
+//! Integration tests against real Redis / Postgres / S3-compatible servers.
+//!
+//! Ignored by default. Run with the backend features and the server URLs:
+//!
+//! ```sh
+//! ACE_TEST_REDIS_URL=redis://127.0.0.1:6379/0 \
+//! ACE_TEST_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres \
+//! ACE_TEST_S3_URL='s3://ace-test/it?endpoint=http://127.0.0.1:9000&region=us-east-1' \
+//! AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
+//!   cargo test -p ace-state-store --all-features --test backends -- --ignored
+//! ```
+//!
+//! `scripts/state-store-it.sh` starts the three servers in docker and runs this.
+
+#![allow(dead_code, unused_imports)]
+
+use ace_state_store::{open, PqState, StateStore};
+use std::sync::Arc;
+
+fn url(var: &str) -> String {
+    std::env::var(var).unwrap_or_else(|_| panic!("{var} must be set for this ignored test"))
+}
+
+fn unique_prefix() -> String {
+    let n: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    format!("it-{n:x}")
+}
+
+async fn exercise(url: &str) {
+    let raw = open(url).await.expect("open backend");
+    ace_state_store::conformance::run(raw.as_ref(), &unique_prefix()).await;
+
+    // Typed + encrypted layer end to end, including reopen and GC.
+    let sk = [0x42u8; 32];
+    // Fresh namespace per run is not possible for the manifest key, so start
+    // by GC'ing everything a previous run may have left behind.
+    let st = PqState::open_encrypted(raw.clone(), &sk).await.expect("open typed");
+    st.gc(u64::MAX).await.unwrap();
+    for k in st.pending_keys().await {
+        st.delete_pending(&k).await.unwrap();
+    }
+    st.put_epoch_seed(1, &[1u8; 32]).await.unwrap();
+    st.put_epoch_seed(2, &[2u8; 32]).await.unwrap();
+    st.put_epoch_seed(3, &[3u8; 32]).await.unwrap();
+    let share = vec![0x5Au8; 487 * 1024];
+    st.put_share("0xsecret", 1, &share).await.unwrap();
+    st.put_share("0xsecret", 3, &share).await.unwrap();
+    st.put_pending("dkr/0xsession", b"pending").await.unwrap();
+    drop(st);
+
+    let raw = open(url).await.expect("reopen backend");
+    let st = PqState::open_encrypted(raw.clone(), &sk).await.expect("reopen typed");
+    assert_eq!(st.epochs().await, vec![1, 2, 3]);
+    assert_eq!(&**st.get_share("0xsecret", 3).await.unwrap().unwrap(), &share[..]);
+    let r = st.gc(3).await.unwrap();
+    assert_eq!(r.seeds_deleted, vec![1]);
+    assert_eq!(r.shares_deleted, vec![("0xsecret".to_string(), 1)]);
+    assert!(st.get_share("0xsecret", 1).await.unwrap().is_none());
+    assert_eq!(*st.get_epoch_seed(2).await.unwrap().unwrap(), [2u8; 32]);
+
+    // Wrong account key cannot read anything.
+    assert!(PqState::open_encrypted(raw.clone(), &[0x43u8; 32]).await.is_err());
+
+    // Clean up.
+    st.gc(u64::MAX).await.unwrap();
+    st.delete_pending("dkr/0xsession").await.unwrap();
+    assert!(st.epochs().await.is_empty());
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+#[ignore = "needs a Redis server; set ACE_TEST_REDIS_URL"]
+async fn redis_backend() {
+    exercise(&url("ACE_TEST_REDIS_URL")).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "needs a Postgres server; set ACE_TEST_POSTGRES_URL"]
+async fn postgres_backend() {
+    exercise(&url("ACE_TEST_POSTGRES_URL")).await;
+}
+
+#[cfg(feature = "s3")]
+#[tokio::test]
+#[ignore = "needs an S3-compatible server (e.g. MinIO); set ACE_TEST_S3_URL + AWS_* creds"]
+async fn s3_backend() {
+    exercise(&url("ACE_TEST_S3_URL")).await;
+}

@@ -23,6 +23,8 @@ mod serialize;
 
 #[cfg(feature = "test-utils")]
 mod dealer;
+#[cfg(all(test, feature = "test-utils"))]
+mod kat;
 
 pub use decode::{binom, robust_decode};
 pub use hash::{hash_input, H_DST, Y};

@@ -48,7 +48,7 @@ The cost: a small per-transaction gas footprint for every protocol step, and a d
 
 | Module | File | Purpose |
 |--------|------|---------|
-| `ace::worker_config` | `contracts/worker_config/sources/worker_config.move` | Each worker registers `(endpoint, pke_enc_key)`. Read by `vss::new_session`, `network::start_initial_epoch`, etc. |
+| `ace::worker_config` | `contracts/worker_config/sources/worker_config.move` | Each worker registers `(endpoint, pke_enc_key)`, plus an optional X-Wing `PkeEncryptionKeyV2` (PKE scheme 2, not used by v5 flows). Read by `vss::new_session`, `network::start_initial_epoch`, etc. |
 | `ace::vss` | `contracts/vss/sources/vss.move` | Single-dealer Verifiable Secret Sharing session. |
 | `ace::dkg` | `contracts/dkg/sources/dkg.move` | Distributed Key Generation: composes `n` parallel VSS sessions. |
 | `ace::dkr` | `contracts/dkr/sources/dkr.move` | Distributed Key Resharing: hands a secret from an old committee to a new one via `n_old` resharing-VSS sessions + Lagrange. |

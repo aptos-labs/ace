@@ -39,18 +39,21 @@ Defined in `worker-components/vss-common/src/pke.rs`, mirrored in `ts-sdk/src/pk
 enum EncryptionKey {
     ElGamalOtpRistretto255(ElGamalOtpRistretto255EncKey),    // tag 0
     HpkeX25519ChaCha20Poly1305(HpkeEncryptionKey),           // tag 1
+    XWing(XWingEncryptionKey),                               // tag 2
 }
 
 struct ElGamalOtpRistretto255EncKey { enc_base: Vec<u8>, public_point: Vec<u8> }
 struct HpkeEncryptionKey { pk: Vec<u8> }   // (pke_hpke_x25519_chacha20poly1305::EncryptionKey)
+struct XWingEncryptionKey { pk: Vec<u8> }  // (pke_xwing::EncryptionKey), 1216 B = pk_M || pk_X
 ```
 
 | Variant | Wire bytes (total) |
 |---------|---------------------|
 | ElGamalOtpRistretto255 | `00 \| 20 \| 32B enc_base \| 20 \| 32B public_point` = **67 B** |
 | HpkeX25519ChaCha20Poly1305 | `01 \| 20 \| 32B pk` = **34 B** |
+| XWing | `02 \| c0 09 \| 1216B pk` = **1219 B** |
 
-Where `20` = ULEB128(32). Inner `Vec<u8>` is sized but variable in principle; canonical lengths are 32 for all current uses.
+Where `20` = ULEB128(32) and `c0 09` = ULEB128(1216). Inner `Vec<u8>` is sized but variable in principle. Canonical lengths are 32 for schemes 0 and 1 and 1216 for scheme 2. Every decoder (Move, Rust, TS) rejects any other length for scheme 2. Rust and TS also run the ML-KEM-768 encapsulation-key check.
 
 ### 1.2 `pke::Ciphertext`
 
@@ -58,6 +61,7 @@ Where `20` = ULEB128(32). Inner `Vec<u8>` is sized but variable in principle; ca
 enum Ciphertext {
     ElGamalOtpRistretto255(ElGamalOtpRistretto255Ciphertext),  // tag 0
     HpkeX25519ChaCha20Poly1305(HpkeCiphertext),                // tag 1
+    XWing(XWingCiphertext),                                    // tag 2
 }
 
 struct ElGamalOtpRistretto255Ciphertext {
@@ -66,12 +70,17 @@ struct ElGamalOtpRistretto255Ciphertext {
 struct HpkeCiphertext {
     enc: Vec<u8>, aead_ct: Vec<u8>
 }
+struct XWingCiphertext {
+    kem_ct: Vec<u8>,   // 1120 B = ct_M(1088) || ct_X(32)
+    aead_ct: Vec<u8>,  // ChaCha20-Poly1305 ct || 16 B tag
+}
 ```
 
 | Variant | Wire bytes |
 |---------|------------|
 | ElGamalOtpRistretto255 | `00 \| 20 \| 32B c0 \| 20 \| 32B c1 \| ULEB(L) \| L B sym_ciph \| 20 \| 32B mac` |
 | HpkeX25519ChaCha20Poly1305 | `01 \| 20 \| 32B enc \| ULEB(L) \| L B aead_ct` (aead_ct = ct \|\| 16B Poly1305 tag) |
+| XWing | `02 \| e0 08 \| 1120B kem_ct \| ULEB(L) \| L B aead_ct` (L = \|pt\| + 16, L >= 16). Overhead = 1139 B + \|ULEB(L)\| |
 
 ### 1.3 `pke::DecryptionKey` (per scheme)
 
@@ -81,8 +90,16 @@ These never appear on the wire as part of a request — they live only on the wo
 |--------|--------|------:|
 | ElGamalOtpRistretto255 | `00 \| 20 \| 32B enc_base \| 20 \| 32B priv_scalar` | **67 B** |
 | HpkeX25519ChaCha20Poly1305 | `01 \| 20 \| 32B sk` | **34 B** |
+| XWing | `02 \| 20 \| 32B sk` (X-Wing seed; expanded with SHAKE256) | **34 B** |
 
 The leading scheme byte is consumed by `pke_decrypt_bytes` (`worker-components/vss-common/src/pke.rs`) to dispatch.
+
+### 1.4 Scheme 2 (X-Wing) notes and the V2 worker key
+
+- **Tag.** The scheme byte equals the BCS enum variant index in Move and Rust (`XWing` is the third variant). Variants are append-only. A v5 decoder (Move, Rust or TS) given tag `02` aborts or errors with "unsupported scheme". This is why v1 `worker_config::PkeEncryptionKey` refuses scheme 2 (below).
+- **Cryptography** (KEM, KDF label, AEAD, derand rules): [`cryptography/pke.md`](./cryptography/pke.md) §2. KDF `info` = ASCII `ACE/PKE/XWING-HKDF-SHA256-CHACHA20POLY1305/v1`.
+- **`worker_config::PkeEncryptionKeyV2 { ek: pke::EncryptionKey }`** is a new resource holding the worker's X-Wing request key. `register_pke_enc_key_v2(bytes)` accepts only `02 | c0 09 | 1216B` (1219 B) and overwrites on re-registration. The view `get_pke_enc_key_v2_bcs(worker)` returns those 1219 bytes, and `has_pke_enc_key_v2` / `get_pke_enc_key_v2` are the Move accessors. The v1 resource, its entry function and its view are unchanged, except that `register_pke_enc_key` now aborts (`EV1_SCHEME_NOT_ALLOWED`) on scheme 2.
+- **Fixtures.** `test-fixtures/xwing-kem-draft-vectors.json` (draft-11 KATs) and `test-fixtures/xwing-pke-cross-impl.json` (Rust/TS/Move goldens; inner bytes, without the scheme byte).
 
 ---
 
@@ -547,6 +564,9 @@ Round-trip / cross-implementation tests that gate wire-format changes:
 | `pke::tests::round_trip` (Rust) | `worker-components/vss-common/src/pke_hpke_x25519_chacha20poly1305.rs:170-180` | HPKE encrypt then decrypt yields original plaintext |
 | `pke::tests::*_bcs_round_trip` (Rust) | same | EncryptionKey / Ciphertext BCS round-trip with byte-count assertions |
 | Move `test_*_from_bytes_golden` | `contracts/pke/tests/` | Move decoder matches a TS-produced golden vector |
+| `pke_xwing::tests::{draft_kem_test_vectors,cross_impl_fixtures,bcs_layout_and_validation}` (Rust) | `worker-components/vss-common/src/pke_xwing.rs` | X-Wing draft-11 KATs; Rust and TS derand ciphertexts byte-identical; cross-decrypt; scheme-2 byte layout |
+| `tests/pke_xwing.test.ts` (TS) | `ts-sdk/tests/` | Same KATs and fixtures from the TS side; outer `02` enum dispatch; legacy schemes reject AD |
+| Move `pke_xwing::test_*`, `pke::test_xwing_*`, `worker_config::test_v*` | `contracts/pke/sources/`, `contracts/worker_config/sources/` | Scheme-2 decoder on fixture goldens; V2 key register/rotate/view; v1 rejects scheme 2 |
 | `pnpm vitest` (TS) | `ts-sdk/tests/` | t-IBE schemes 0 and 1 round-trip; AEAD tamper rejection; wire-shape size assertions |
 | Scenarios (`pnpm full-happy-path`, etc.) | `scenarios/` | End-to-end: encrypt → DKG → decrypt across TS / Rust / Move |
 

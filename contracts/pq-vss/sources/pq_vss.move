@@ -504,6 +504,32 @@ module ace::pq_vss {
     }
 
     #[test_only]
+    /// Commit dummy digests and an all-zero z: enough for flows that never reveal.
+    public fun deal_dummy_for_testing(dealer: &signer, session_addr: address) acquires Session, PublicPolynomial {
+        let n = Session[session_addr].share_holders.length();
+        let t = Session[session_addr].threshold;
+        let digests = range(0, n).map(|k| sha3_256(bcs::to_bytes(&k)));
+        on_dealer_commit(dealer, session_addr, digests, digests);
+        on_dealer_post_z(dealer, session_addr, range(0, t).map(|_| pq_rq::zero()));
+    }
+
+    #[test_only]
+    /// Dummy deal, then ACKs from every signer in `ackers` that is a share holder.
+    public fun deal_and_ack_for_testing(dealer: &signer, session_addr: address, ackers: &vector<signer>) acquires Session, PublicPolynomial {
+        deal_dummy_for_testing(dealer, session_addr);
+        ackers.for_each_ref(|a| {
+            if (Session[session_addr].share_holders.contains(&address_of(a))) {
+                on_share_holder_ack(a, session_addr);
+            }
+        });
+    }
+
+    #[test_only]
+    public fun dealer_of(session_addr: address): address acquires Session {
+        Session[session_addr].dealer
+    }
+
+    #[test_only]
     public fun state_code(session_addr: address): u8 acquires Session {
         Session[session_addr].state_code
     }

@@ -1,0 +1,158 @@
+// Copyright (c) Aptos Labs
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pilvi distributed (weak) PRF (Cini–Lai–Woo, ePrint 2025/1691, Fig. 7) with the frozen
+//! **ACE-PQPRF-v1** conventions. See `SPEC.md` in this crate for every interoperability
+//! convention and `docs/proposals/pq-threshold-prf.md` (ace-pq-spec) for the design.
+//!
+//! Parameters: R_q = Z_q[X]/(X^256+1), module rank 49, log2 q ≈ 318.2, p = 2^95, u = 2,
+//! K = 32 evaluation points ζ_32^i = X^{16 i}, fixed ξ = 8, committees of n ≤ 20 with
+//! f = ⌊(n−1)/3⌋ and t = f+1.
+//!
+//! Flow:
+//! - worker: `y = hash_input(x)`, `c_i = par_eval(&share, &y)`, send `serialize_partial(i, &c_i)`;
+//! - client: collect `(i, c_i)`, `v = robust_decode(&responses, n, t, f)?`,
+//!   `key = derive_output(&v, x)`.
+
+mod decode;
+mod field;
+mod hash;
+mod prf;
+mod ring;
+mod serialize;
+
+#[cfg(feature = "test-utils")]
+mod dealer;
+
+pub use decode::{binom, robust_decode};
+pub use hash::{hash_input, H_DST, Y};
+pub use prf::{derive_output, par_eval, reconstruct, Partial, PrfValue, Share, KDF_DST};
+pub use ring::{K, PHI};
+pub use serialize::{
+    deserialize_partial, deserialize_share, serialize_partial, serialize_share, HEADER_LEN,
+    KIND_PARTIAL, KIND_SHARE, PARTIAL_BODY_LEN, PARTIAL_LEN, Q_BITS, SHARE_BODY_LEN, SHARE_LEN,
+    WIRE_VERSION,
+};
+
+#[cfg(feature = "test-utils")]
+pub use dealer::{deal, deal_from_seed, prf_direct, PrfKey, TEST_DEALER_DST};
+
+/// Module rank n (number of R_q elements in a key, share or hashed input).
+pub const RANK: usize = 49;
+/// log2 p: partials live in R_p with p = 2^95.
+pub const LOG_P: u32 = 95;
+/// Final rounding modulus u (one output bit per coefficient).
+pub const U: u32 = 2;
+/// Fixed subtractive constant ξ (valid for every t ≤ 8 subset of the 32 points).
+pub const XI: u64 = 8;
+/// Maximum committee size (committee slots are 0..20).
+pub const MAX_N: usize = 20;
+/// Maximum threshold covered by the parameter set (t = 7 at n = 20).
+pub const MAX_T: usize = 7;
+/// The prime q in big-endian hex.
+pub const Q_HEX: &str =
+    "4984461aeb99d300000000000000000000000000000000000000000000000000000000000000f001";
+
+/// Byzantine fault bound f = ⌊(n−1)/3⌋ (spec §3.4).
+pub const fn fault_bound(n: usize) -> usize {
+    n.saturating_sub(1) / 3
+}
+
+/// Reconstruction threshold t = f + 1 (spec §3.4).
+pub const fn threshold(n: usize) -> usize {
+    fault_bound(n) + 1
+}
+
+/// The derived (n, t, f) of a PQ committee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Threshold {
+    pub n: usize,
+    pub t: usize,
+    pub f: usize,
+}
+
+impl Threshold {
+    /// f = ⌊(n−1)/3⌋, t = f+1, for 1 ≤ n ≤ 20.
+    pub fn for_committee(n: usize) -> Result<Self, Error> {
+        if n == 0 || n > MAX_N {
+            return Err(Error::InvalidParameters("committee size must be in 1..=20"));
+        }
+        Ok(Threshold {
+            n,
+            t: threshold(n),
+            f: fault_bound(n),
+        })
+    }
+}
+
+/// Errors returned by this crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Parameters out of the supported range.
+    InvalidParameters(&'static str),
+    /// A committee slot index ≥ n (or ≥ 20).
+    InvalidIndex(u8),
+    /// The same committee slot appears twice.
+    DuplicateIndex(u8),
+    /// Fewer than t+f responses were supplied to robust decoding.
+    NotEnoughResponses { got: usize, need: usize },
+    /// No set of t+f responders has all t-subsets agreeing.
+    NoConsistentSet,
+    /// Unknown wire-format version.
+    UnsupportedVersion(u8),
+    /// Malformed encoding.
+    Malformed(&'static str),
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Error::InvalidParameters(m) => write!(f, "invalid parameters: {m}"),
+            Error::InvalidIndex(i) => write!(f, "invalid committee slot index {i}"),
+            Error::DuplicateIndex(i) => write!(f, "duplicate committee slot index {i}"),
+            Error::NotEnoughResponses { got, need } => {
+                write!(f, "not enough responses: got {got}, need {need}")
+            }
+            Error::NoConsistentSet => {
+                write!(f, "no consistent responder set (too many faulty responses)")
+            }
+            Error::UnsupportedVersion(v) => write!(f, "unsupported wire-format version {v}"),
+            Error::Malformed(m) => write!(f, "malformed encoding: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threshold_policy() {
+        let cases = [
+            (1, 1, 0),
+            (3, 1, 0),
+            (4, 2, 1),
+            (7, 3, 2),
+            (10, 4, 3),
+            (16, 6, 5),
+            (20, 7, 6),
+        ];
+        for (n, t, f) in cases {
+            assert_eq!(Threshold::for_committee(n), Ok(Threshold { n, t, f }));
+            assert!(n >= t + 2 * f);
+        }
+        assert!(Threshold::for_committee(0).is_err());
+        assert!(Threshold::for_committee(21).is_err());
+    }
+
+    #[test]
+    fn q_hex_matches_limbs() {
+        let mut s = String::new();
+        for l in field::Q.iter().rev() {
+            s.push_str(&format!("{l:016x}"));
+        }
+        assert_eq!(s.trim_start_matches('0'), Q_HEX);
+    }
+}

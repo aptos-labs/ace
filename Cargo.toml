@@ -16,4 +16,5 @@ members = [
     "worker-components/epoch-change-nxt",
     "worker-components/network-node",
     "worker-components/aptos-keyless-common",
+    "worker-components/pilvi",
 ]

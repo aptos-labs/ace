@@ -2212,6 +2212,7 @@ name = "network-node"
 version = "0.1.0"
 dependencies = [
  "ace-anchor-kit",
+ "ace-state-store",
  "anyhow",
  "aptos-keyless-common",
  "ark-bls12-381",
@@ -2240,6 +2241,7 @@ dependencies = [
  "tower-http",
  "uuid",
  "vss-common",
+ "zeroize",
 ]
 
 [[package]]

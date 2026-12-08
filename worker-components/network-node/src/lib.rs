@@ -19,6 +19,14 @@
 //! The split lets the maintainer remain a `min/max=1` singleton (it owns the
 //! on-chain DKR ordering invariant) while handlers scale out horizontally
 //! behind a load balancer.
+//!
+//! **Optional persistent state store.** When `MaintainerConfig::state_store`
+//! is set (`--state-store <url>`), the maintainer (monolith or maintainer
+//! mode) opens an [`ace_state_store::PqState`] — AEAD-encrypted at rest with a
+//! key derived from the account key — for post-quantum secret material that
+//! cannot be re-read from chain. The maintainer is its only writer; handlers
+//! never open it and keep pulling from `GET /secrets`. When unset, behavior is
+//! exactly as before.
 
 pub mod crypto;
 mod http_server;
@@ -218,6 +226,10 @@ pub struct MaintainerConfig {
     /// share decryption during DKR/URH); also passed to monolith/handler
     /// for user-request decryption. Never crosses the `/secrets` wire.
     pub pke_dk: String,
+    /// Optional `--state-store <url>` (file://, sqlite://, redis://,
+    /// postgres://, s3://). `None` ⇒ no persistent state store; v5 behavior
+    /// is unchanged.
+    pub state_store: Option<String>,
 }
 
 /// Fields needed for the user-request HTTP server when running in the same
@@ -401,6 +413,43 @@ fn parse_ace_addr_opt(ace_addr: &str) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
+// ── Persistent state store ───────────────────────────────────────────────────
+
+/// Open the optional persistent state store. `None`/empty URL ⇒ `Ok(None)`.
+///
+/// Values are encrypted with `k_state = KDF(account_sk, "ace-state-v1")`, so
+/// the store must be opened with the same account key that wrote it.
+pub async fn open_state_store(
+    url: Option<&str>,
+    account_sk: &ed25519_dalek::SigningKey,
+) -> Result<Option<Arc<ace_state_store::PqState>>> {
+    let Some(url) = url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let spec = ace_state_store::StoreUrl::parse(url)?;
+    let raw = ace_state_store::open_spec(&spec)
+        .await
+        .map_err(|e| anyhow!("open state store {}: {:#}", spec.redacted(), e))?;
+    let seed = zeroize::Zeroizing::new(account_sk.to_bytes());
+    let state = ace_state_store::PqState::open_encrypted(raw, seed.as_ref())
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "load state store {}: {:#} (if the account key changed, the old store \
+                 cannot be decrypted; point --state-store at an empty location)",
+                spec.redacted(),
+                e
+            )
+        })?;
+    wlog!(
+        "network-node: state store opened (backend={} url={} epochs={:?})",
+        spec.backend.name(),
+        spec.redacted(),
+        state.epochs().await
+    );
+    Ok(Some(Arc::new(state)))
+}
+
 // ── Maintainer / monolith ─────────────────────────────────────────────────────
 
 async fn run_with_maintainer(
@@ -418,6 +467,12 @@ async fn run_with_maintainer(
     let vk = sk.verifying_key();
     let account_addr = normalize_account_addr(&config.account_addr);
     let ace = normalize_account_addr(&config.ace_deployment_addr);
+
+    // Optional persistent PQ state (single writer: this process). Nothing
+    // produces epoch seeds or PQ shares yet; for now the maintainer only keeps
+    // the store garbage-collected to the current + previous epoch.
+    let pq_state = open_state_store(config.state_store.as_deref(), &sk).await?;
+    let mut pq_state_gc_epoch: Option<u64> = None;
 
     let pke_dk_bytes: Arc<Vec<u8>> = {
         let raw = config.pke_dk.trim().trim_start_matches("0x");
@@ -566,6 +621,23 @@ async fn run_with_maintainer(
                 continue;
             }
         };
+
+        if let Some(pq) = &pq_state {
+            if pq_state_gc_epoch != Some(state.epoch) {
+                match pq.gc(state.epoch).await {
+                    Ok(report) => {
+                        if !report.is_empty() {
+                            wlog!(
+                                "network-node: [state-store] gc at epoch={} deleted seeds={:?} shares={:?}",
+                                state.epoch, report.seeds_deleted, report.shares_deleted
+                            );
+                        }
+                        pq_state_gc_epoch = Some(state.epoch);
+                    }
+                    Err(e) => wlog!("network-node: [state-store] gc error: {:#}", e),
+                }
+            }
+        }
 
         let cur_node_idx = state
             .cur_nodes
@@ -875,6 +947,39 @@ mod tests {
             cfg.aptos_rpc_for_chain_id(119).unwrap().base_url,
             "https://shelbynet.example/v1"
         );
+    }
+
+    fn test_sk(b: u8) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[b; 32])
+    }
+
+    #[tokio::test]
+    async fn state_store_absent_means_none() {
+        assert!(open_state_store(None, &test_sk(1)).await.unwrap().is_none());
+        assert!(open_state_store(Some("  "), &test_sk(1)).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn state_store_rejects_bad_url() {
+        assert!(open_state_store(Some("ftp://x/y"), &test_sk(1)).await.is_err());
+        assert!(open_state_store(Some("/no/scheme"), &test_sk(1)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn state_store_file_backend_persists_and_is_bound_to_account_key() {
+        let dir = std::env::temp_dir().join(format!("ace-nn-state-{}", uuid::Uuid::new_v4()));
+        let url = format!("file://{}", dir.display());
+        {
+            let st = open_state_store(Some(&url), &test_sk(1)).await.unwrap().unwrap();
+            st.put_epoch_seed(4, &[9u8; 32]).await.unwrap();
+        }
+        let st = open_state_store(Some(&url), &test_sk(1)).await.unwrap().unwrap();
+        assert_eq!(*st.get_epoch_seed(4).await.unwrap().unwrap(), [9u8; 32]);
+        drop(st);
+        // A different account key cannot open (decrypt) the same store.
+        let err = open_state_store(Some(&url), &test_sk(2)).await.err().unwrap();
+        assert!(format!("{err:#}").contains("account key changed"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

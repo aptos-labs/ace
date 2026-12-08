@@ -25,6 +25,10 @@ ark-serialize = { version = "0.4", default-features = false }
 curve25519-dalek = { version = "4", features = ["rand_core"] }
 rand = "0.8"
 hpke = { version = "0.12", default-features = false, features = ["std", "x25519"] }
+# X-Wing hybrid KEM (draft-connolly-cfrg-xwing-kem: ML-KEM-768 + X25519), PKE scheme 2.
+x-wing = { version = "0.1.1", features = ["hazmat", "zeroize"] }
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }

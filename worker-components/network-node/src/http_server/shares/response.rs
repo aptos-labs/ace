@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-use vss_common::crypto::pke_encrypt;
+use vss_common::crypto::try_pke_encrypt;
 use vss_common::pke::EncryptionKey;
 
 use super::super::outcome::{Outcome, Reason};
@@ -33,7 +33,10 @@ pub(crate) fn encrypt_response_bytes(
     response_enc_key: &EncryptionKey,
     share_bytes: &[u8],
 ) -> Outcome {
-    let resp_ct = pke_encrypt(response_enc_key, share_bytes);
+    let resp_ct = match try_pke_encrypt(response_enc_key, share_bytes) {
+        Ok(ct) => ct,
+        Err(e) => return internal(format!("encrypt response: {:#}", e)),
+    };
     match bcs::to_bytes(&resp_ct) {
         Ok(b) => Outcome::Ok {
             share_hex: hex::encode(b),

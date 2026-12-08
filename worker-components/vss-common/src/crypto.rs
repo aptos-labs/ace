@@ -159,6 +159,23 @@ pub fn pke_encrypt(key: &pke::EncryptionKey, plaintext: &[u8]) -> pke::Ciphertex
                 .expect("HPKE encrypt: invalid public key");
             pke::Ciphertext::HpkeX25519ChaCha20Poly1305(ct)
         }
+        pke::EncryptionKey::XWing(ek) => {
+            let ct = crate::pke_xwing::encrypt(ek, plaintext, b"")
+                .expect("X-Wing encrypt: invalid encryption key");
+            pke::Ciphertext::XWing(ct)
+        }
+    }
+}
+
+/// Like [`pke_encrypt`], but returns an error instead of panicking when an X-Wing key fails
+/// validation (ML-KEM-768 encapsulation-key check). Use this for keys taken from untrusted
+/// input. Legacy schemes keep `pke_encrypt`'s behavior unchanged.
+pub fn try_pke_encrypt(key: &pke::EncryptionKey, plaintext: &[u8]) -> anyhow::Result<pke::Ciphertext> {
+    match key {
+        pke::EncryptionKey::XWing(ek) => {
+            Ok(pke::Ciphertext::XWing(crate::pke_xwing::encrypt(ek, plaintext, b"")?))
+        }
+        _ => Ok(pke_encrypt(key, plaintext)),
     }
 }
 

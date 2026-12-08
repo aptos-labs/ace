@@ -728,6 +728,35 @@ impl AptosRpc {
         bcs::from_bytes(&bytes).map_err(|e| anyhow!("EncryptionKey BCS decode: {}", e))
     }
 
+    /// Fetch a worker's V2 (X-Wing, PKE scheme 2) encryption key via the
+    /// `get_pke_enc_key_v2_bcs` view function. Errors if the key is absent or not X-Wing.
+    pub async fn get_pke_enc_key_v2_bcs(
+        &self,
+        ace: &str,
+        worker_addr: &str,
+    ) -> Result<crate::pke_xwing::EncryptionKey> {
+        let result = self
+            .call_view(
+                &format!("{}::worker_config::get_pke_enc_key_v2_bcs", ace),
+                &[json!(worker_addr)],
+            )
+            .await?;
+        let hex = result
+            .first()
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("expected string in view result"))?;
+        let bytes = hex::decode(hex.trim_start_matches("0x"))?;
+        match bcs::from_bytes::<crate::pke::EncryptionKey>(&bytes)
+            .map_err(|e| anyhow!("EncryptionKey BCS decode: {}", e))?
+        {
+            crate::pke::EncryptionKey::XWing(ek) => {
+                ek.validate()?;
+                Ok(ek)
+            }
+            _ => Err(anyhow!("V2 worker key is not X-Wing")),
+        }
+    }
+
     pub async fn wait_for_txn(&self, hash: &str) -> Result<()> {
         let url = format!(
             "{}/transactions/by_hash/{}",

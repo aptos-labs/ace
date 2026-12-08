@@ -1,0 +1,360 @@
+# ACE-PQPRF-v1: frozen conventions for the Pilvi dPRF
+
+This document freezes every convention an independent implementation needs to interoperate
+with this crate: the TypeScript and Python SDKs, and any future Rust rewrite. It covers the field, the
+NTT, input hashing, rounding, output encoding, the KDF, wire formats and robust decoding.
+
+The scheme itself is Pilvi Fig. 7 (Cini–Lai–Woo, ePrint 2025/1691) as profiled in
+`docs/proposals/pq-threshold-prf.md` (§2, §3.3, §4) of the `ace-pq-spec` repo. Where this
+document and the proposal differ, this document wins for v1; the differences are listed in §9.
+
+- **Version string:** `ACE-PQPRF-v1`. Any change to anything below requires a new version
+  string, new domain separators and a new wire version byte.
+- **Known-answer vectors:** `test-fixtures/pilvi-dprf-kat-v1.json` (§7).
+- **Independent reference:** `scripts/kat_reference.py` re-derives every vector from this document
+  alone, using plain big integers and no code shared with the Rust crate.
+
+Notation:
+- All integers are unsigned unless stated otherwise.
+- `a mod m` is the representative in `[0, m)`.
+- "LE" means little-endian.
+- `brv8(j)` reverses the 8 bits of `j ∈ [0, 256)`.
+
+---
+
+## 1. Algebra and parameters
+
+| Symbol | Value |
+|---|---|
+| ring | `R_q = Z_q[X]/(X^256 + 1)`. `ζ_512` is identified with `X`. `φ = 256` |
+| module rank `n` | 49 |
+| `q` | see §1.1, `log2 q = 318.2000…` |
+| `p` | `2^95` |
+| `u` | 2 |
+| `K` | 32. Evaluation points are `ζ_32^i = X^{16 i}` |
+| `ξ` | 8, fixed for all `t` |
+| committee | `1 ≤ n_c ≤ 20`, `f = ⌊(n_c − 1)/3⌋`, `t = f + 1 ≤ 7` |
+
+### 1.1 The prime q
+
+```
+q = c · 2^264 + d
+c = ⌈2^(271/5)⌉ = 0x4984461aeb99d3      (the least integer with c^5 ≥ 2^271, so c ≥ 2^54.2)
+d = 0xf001                               (the least d ≡ 1 mod 512 for which q is prime)
+
+q = 613401198614335552831892344111384452071717771555313143364838540671751846765077631362941237391361
+  = 0x4984461aeb99d300000000000000000000000000000000000000000000000000000000000000f001
+LE 64-bit limbs: [0x000000000000f001, 0, 0, 0, 0x4984461aeb99d300]
+```
+
+**How it was chosen.**
+- The rule is fixed and has no free parameters, so the prime is reproducible: run
+  `python3 scripts/derive_params.py`. It rejects 120 smaller candidates for `d`, and the
+  prime check is Baillie–PSW (64 Miller–Rabin bases plus a strong Lucas test).
+- **`q ≡ 1 (mod 512)`.** `Z_q` then contains a primitive 512-th root of unity, so the
+  negacyclic NTT over `X^256 + 1` splits completely.
+- **`log2 q`.** `q ≥ 2^318.2`, and `q − 2^318.2 < 2^265`, so `log2 q = 318.2 + O(2^−53)`. This is
+  the verified parameter of proposal §3.3. `q < 2^319` and `3q < 2^320`, as §2.3 and the
+  5-limb arithmetic require.
+- **Sparse.** The three middle 64-bit limbs are zero, which makes Montgomery reduction cheaper
+  (the prototype measured about 18% on the worker path). Special-form moduli have no known
+  effect on (M)LWE/LWR hardness: Kyber and Dilithium use special primes too.
+- This prime differs from both prototype primes. The prototype's sparse prime used
+  `c = …d4`, a floating-point rounding of `2^54.2`; v1 uses the exact integer rule above.
+
+### 1.2 NTT domain
+
+- `ψ = 7^((q−1)/512) mod q`, where 7 is the least quadratic non-residue mod q. `ψ` is a
+  primitive 512-th root of unity (`ψ^256 = −1`).
+  `ψ = 0x24454d6d06344508845108965a179dc06b91586a9613dd985be86006461e4eb6a1c4b1e07ef52908`.
+- The NTT of `a = Σ_m a_m X^m ∈ R_q` is the vector `â ∈ Z_q^256` with
+
+  ```
+  â[j] = a(ψ^{e_j}) = Σ_m a_m ψ^{e_j·m}   (mod q),    e_j = 2·brv8(j) + 1.
+  ```
+
+  This is the bit-reversed output order of the standard Cooley–Tukey negacyclic NTT
+  (Kyber/Dilithium style). The inverse is `a_m = 256^{−1} Σ_j â[j] ψ^{−e_j·m}`.
+- **Shares and the hashed input are held in the NTT domain.** Products in `R_q` are
+  slot-wise products of NTT vectors.
+
+### 1.3 Evaluation points
+
+- Committee slot `i ∈ [0, 20)` (0-based) uses the point `ζ_32^i = X^{16 i} ∈ R`.
+- In NTT slot `j` this point takes the value `ψ^{16·i·e_j} = ζ_32^{(i·e_j) mod 32}`, where
+  `ζ_32 = ψ^16`.
+- Shamir over `R_q` is therefore 256 independent Shamir instances over `Z_q`, one per NTT
+  slot (proposal §2.3).
+
+---
+
+## 2. Input hash `H(x) → y ∈ R_q^49`
+
+### 2.1 XOF
+
+```
+stream = SHAKE256("ACE-PQPRF-v1/H" ‖ x)
+```
+
+- The domain separator is the 14 ASCII bytes `ACE-PQPRF-v1/H`.
+- `x` is the raw derivation input bytes, with no length prefix. The separator has a fixed
+  length and `x` is the whole suffix, so the encoding is injective.
+
+### 2.2 Order: sampled directly in the NTT domain
+
+- The sampler (§2.3) produces 49·256 elements of `Z_q`. They are assigned in this order:
+  ring element `k = 0..48` (outer loop), then NTT slot `j = 0..255` (inner loop), to `ŷ_k[j]`.
+- `ŷ_k` is the NTT (§1.2) of the `k`-th component `y_k` of `y`. Implementations never need
+  `y` in the coefficient domain.
+- **Why the NTT domain.** The NTT is a bijection of `Z_q^256`. Uniform `ŷ` is therefore
+  exactly uniform `y`: the distribution required by proposal §2 is unchanged. Sampling
+  in the NTT domain saves 49 forward NTTs per request, about half of the worker's cost
+  (as in Kyber's matrix `A`).
+
+### 2.3 Rejection sampling
+
+- Read the stream in consecutive 40-byte chunks.
+- For each chunk, let `v` be the chunk read as a **little-endian** 320-bit integer.
+  - If `v < 3q`, **accept** and output `v mod q`.
+  - Otherwise **reject**: discard the chunk and continue with the next one.
+- Chunks are never split or reused.
+- Every residue has exactly three preimages in `[0, 3q)`, so accepted outputs are exactly
+  uniform.
+- The acceptance rate is `3q/2^320 ≈ 0.857`. A typical `H(x)` squeezes about 572 KiB.
+
+---
+
+## 3. Evaluation, rounding and output
+
+General rounding `⌊a⌉_m` from `Z_M` to `Z_m` means `floor(a·m/M + 1/2) mod m`, applied to
+the canonical lift `a ∈ [0, M)`. The exact integer formulas below are normative.
+
+### 3.1 Partial evaluation `ParEval(s_i, y) = ⌊s_iᵀ y⌉_p`
+
+- Compute `z = Σ_k s_{i,k} · y_k ∈ R_q`, i.e. `ẑ[j] = Σ_k ŝ_{i,k}[j] · ŷ_k[j]`, then invert the NTT.
+- For each coefficient `z_m ∈ [0, q)`:
+
+  ```
+  c_m = floor((z_m · 2^95 + (q − 1)/2) / q)  mod 2^95
+  ```
+
+- **Ties cannot occur.** `z·2^95/q` would need to equal `h + 1/2`, i.e.
+  `2^96·z = (2h+1)·q`. The left side is even and the right side is odd. Round-half-up and
+  round-half-down therefore agree.
+- **The lift does not matter.** Replacing `z_m` by `z_m − q` (a centered lift) shifts
+  `z_m·2^95/q` by exactly `−2^95 ≡ 0 (mod p)`. The result mod `p` is the same for any
+  representative.
+- **Wraparound.** Values `z_m > q − q/2^96` round to `2^95`, which is reduced to `0`.
+  So `c_m ∈ [0, 2^95)` always.
+
+### 3.2 The PRF value `⌊ξ · rᵀ y⌉_u`
+
+This is the normative definition, computable only from the root key (test dealer, §6):
+
+```
+z = rᵀ y ∈ R_q,  for each coefficient: b_m = floor((2·((8·z_m) mod q) + (q − 1)/2) / q)  mod 2
+```
+
+- No ties occur (`q` is odd).
+- `b_m = 1` iff `(8·z_m mod q) ∈ [q/4, 3q/4)`, approximately.
+
+### 3.3 Reconstruction `Rec(T, (c_i)_{i∈T}) = ⌊ Σ_{i∈T} ξλ_i(T) · c_i mod p ⌉_u`
+
+This uses the proposal's mod-`p` erratum (proposal §2.2).
+
+1. **Lagrange coefficients at 0** for the points `ζ_32^i`, `i ∈ T`:
+   `λ_i(T) = Π_{k∈T, k≠i} 1 / (1 − ζ_32^{(i−k) mod 32})`.
+2. **Integral form.** They lie in `Q(ζ_32)`. Write `Y = ζ_32 = X^16`, with `Y^16 = −1`. For
+   `1 ≤ d < 32`:
+   ```
+   D[d] = 2 / (1 − Y^d) = Σ_{k=0}^{h−1} Y^{d·k},   h = 16 / 2^{v2(d)}
+   ```
+   - This holds because `(1 − Y^d)·Σ_{k<h} Y^{dk} = 1 − Y^{dh} = 1 − (−1) = 2`.
+   - Each `D[d] ∈ Z[Y]` has coefficients in `{−1, 0, 1}` after reducing with `Y^16 = −1`.
+   - Then:
+     ```
+     ξλ_i(T) = 8 · Π_{k∈T, k≠i} D[(i − k) mod 32]  /  2^{|T|−1}
+     ```
+3. **Exactness.** The division by `2^{|T|−1−3}` is exact (`ξλ_i(T) ∈ Z[Y]`) for every
+   `T ⊆ Z_32` with `|T| ≤ 8`. The 2-adic deficit of `λ_i` is `Σ_{k≠i} 2^{v2(i−k)−4}`. The
+   worst 7 neighbours give `1 + ½ + ½ + 4·¼ = 3 = log2 ξ`. v1 caps `|T| ≤ 7`.
+4. **Coefficients.** Let `ℓ_{i,m}` (`m < 16`) be the integer coefficients of
+   `ξλ_i(T) = Σ_m ℓ_{i,m} Y^m = Σ_m ℓ_{i,m} X^{16m}`, reduced mod `2^95`.
+5. **Combine.** Compute `w = Σ_{i∈T} ξλ_i(T) · c_i` in `Z_{2^95}[X]/(X^256 + 1)`. That is,
+   `X^{16m} · c` shifts coefficient `j` to `j + 16m`, and negates it when it wraps past 255.
+6. **Final rounding** `⌊·⌉_u` from `Z_p` to `Z_2`. Ties do exist here (`w = 2^93·odd`), and
+   they round half up:
+   ```
+   b_m = ((w_m + 2^93) mod 2^95) >> 94
+   ```
+   So `[0, 2^93) → 0`, `[2^93, 3·2^93) → 1` and `[3·2^93, 2^95) → 0` (the wrap).
+7. **Agreement.** For honest partials, `Rec` equals the direct value of §3.2 for every
+   t-subset `T`, except with probability ≤ `2^−64` (proposal §3.1, Thm 5).
+
+### 3.4 Bit order of the 256-bit PRF value
+
+- Coefficient bit `b_m` (`m = 0..255`) is bit `m mod 8` (LSB = bit 0) of byte `⌊m/8⌋`.
+- So `prf_value[0] = b_0 + 2·b_1 + … + 128·b_7`.
+
+### 3.5 Output KDF (proposal §2)
+
+```
+out = SHA3-256("ACE-PQPRF-v1/KDF" ‖ prf_value ‖ x)        (32 bytes)
+```
+
+- The separator is the 16 ASCII bytes `ACE-PQPRF-v1/KDF`.
+- `prf_value` is the 32 bytes of §3.4.
+- `x` is the same raw input bytes as in §2.1.
+- No length prefix: the first two fields have fixed lengths.
+
+---
+
+## 4. Wire formats (version 0x01)
+
+Every object starts with a 3-byte header:
+
+| byte | meaning |
+|---|---|
+| 0 | wire version, `0x01` (= ACE-PQPRF-v1: this q, ψ, NTT order, rank, p) |
+| 1 | kind: `0x01` share, `0x02` partial |
+| 2 | committee slot index `i`, `0 ≤ i < 20` |
+
+**Body bit-packing.**
+- The body is one little-endian bit stream: bit `b` of element `e` (width `w`) is stream
+  bit `e·w + b`, and stream bit `s` is bit `s mod 8` of body byte `⌊s/8⌋`.
+- Neither body has padding: `49·256·319` and `256·95` are both multiples of 8.
+
+| object | body | total |
+|---|---|---|
+| **Share** | 49·256 elements, 319 bits each. Ring element `k` outer, NTT slot `j` inner. Each element is the **canonical** integer `ŝ_{i,k}[j] ∈ [0, q)` (not a Montgomery form). Body 500,192 B | **500,195 B** (488.5 KiB) |
+| **Partial** | 256 coefficients `c_m ∈ [0, 2^95)`, 95 bits each, `m = 0..255`. Body **3040 B** | **3043 B** |
+
+**Decoders MUST reject:**
+- a wrong total length;
+- an unknown version;
+- a wrong kind;
+- `i ≥ 20`;
+- any share element `≥ q`.
+
+Every 3040-byte partial body is valid.
+
+**Index binding.** A partial's header index is the worker's own committee slot. A client
+MUST check that it matches the slot of the worker whose (authenticated, X-Wing-encrypted)
+channel delivered it, before passing it to decoding.
+
+Serialized shares are secret material. This crate returns them in a zeroize-on-drop buffer.
+
+---
+
+## 5. Robust decoding (proposal §4.3)
+
+**Rule.** Given responses from distinct slots of a committee `(n_c, t, f)` with
+`n_c ≥ t + 2f`, output `V` iff there is a set `S` of at least `t + f` responders such that
+**every** t-subset of `S` reconstructs (§3.3) to `V`.
+
+- **Soundness.** `S` contains ≥ `t` honest responders. An all-honest t-subset yields the true
+  value, and all t-subsets of `S` agree with it. So the accepted `V` does not depend on which
+  `S` is found.
+- **Completeness.** If ≥ `t + f` honest responses are present, the set of honest responders
+  satisfies the rule.
+
+**Algorithm (normative behaviour, reference order).**
+- Enumerate the `(t+f)`-subsets `S` of the responses in lexicographic order of response
+  position. Responses are listed in arrival order.
+- For each `S`, check all `C(t+f, t)` t-subsets and stop at the first disagreement. Values of
+  t-subsets are memoized.
+- Return the common value of the first `S` that passes. Return `NoConsistentSet` if none
+  passes, and `NotEnoughResponses` if fewer than `t + f` responses are given.
+- Searching only sets of size exactly `t + f` is complete: any larger valid `S` has valid
+  `(t+f)`-subsets.
+
+**Not allowed.** Accepting `V` because "a few" t-subsets agree (the proposal's
+"optimistic path") does not ensure that an all-honest subset was checked. It is **unsound**
+and is not implemented.
+
+**Cost.** The honest case costs `C(t+f, t)` reconstructions: 3, 35 and 1716 at
+`(n_c, t, f) = (4,2,1), (10,4,3), (20,7,6)`. Under faults the cost is at most
+`C(m, t)` distinct reconstructions for `m` responses.
+
+---
+
+## 6. Test-only deterministic dealer
+
+This dealer is for KATs only. Production shares come from DKG/DKR.
+
+1. Squeeze `SHAKE256("ACE-PQPRF-v1/TEST-DEALER" ‖ seed)`.
+2. Rejection-sample it exactly as §2.3. The resulting element stream gives the canonical
+   NTT-domain coefficients of `a_0 = r, a_1, …, a_{t−1} ∈ R_q^49`, in that order. Within
+   each `a_d`: element `k` outer, slot `j` inner.
+3. The share of slot `i` is `s_i = Σ_{d<t} a_d · (X^{16 i})^d`. Per NTT slot `j`:
+   `ŝ_{i,k}[j] = Σ_d â_{d,k}[j] · ζ_32^{(i·e_j·d) mod 32}`.
+
+---
+
+## 7. Known-answer vectors
+
+`test-fixtures/pilvi-dprf-kat-v1.json` contains:
+- `params`: `q`, `ψ`, sizes and domain separators.
+- `hash_input`: for 3 inputs, selected `ŷ` elements and the SHA3-256 of all 49·256 elements,
+  each as 40-byte LE, in §2.2 order.
+- `rounding`: §3.1 `q→p`, §3.2 direct `q→u` and §3.3 `p→u` vectors. They include the `0`,
+  `q−1` and `(q±1)/2` edges, rounding boundaries and ties.
+- `xi_lambda`: `ℓ_{i,m} mod 2^95` for several sets, including the worst-case set
+  `{0,16,8,24,4,12,20}`.
+- `end_to_end`, for `(n_c, t) = (4,2)` and `(10,4)` with the §6 dealer:
+  - SHA3-256 of each serialized share;
+  - every serialized partial;
+  - two subset reconstructions;
+  - the PRF value (equal to the direct value);
+  - the KDF output.
+- `robust_decode`: responses in arrival order with junk partials and the expected value or
+  error.
+
+Regenerate the fixture with `cargo test -p pilvi regenerate_kat_fixture -- --ignored`, but
+only together with a version bump. Verify it independently with
+`python3 worker-components/pilvi/scripts/kat_reference.py`.
+
+---
+
+## 8. Implementation notes (non-normative)
+
+- **Representation.**
+  - Shares: NTT domain, Montgomery form `a·2^320 mod q`.
+  - `ŷ`: raw canonical integers.
+  - A Montgomery product of the two is then the canonical product, and the INTT (Montgomery
+    twiddles) preserves this, so ParEval needs no domain conversions.
+- **Constant time.** Everything that touches share data runs without secret-dependent
+  branches or memory indices:
+  - field arithmetic, with masked conditional subtraction;
+  - the NTT and the inner product;
+  - Barrett rounding, which uses one masked correction and is proven sufficient in
+    `ring.rs`;
+  - share (de)serialization.
+
+  The rejection sampler branches only on public XOF output. Reconstruction uses
+  data-independent `u128` arithmetic, and PRF values compare in constant time.
+- **Zeroization.** Shares, partials, PRF values, the test root key, intermediate
+  accumulators and serialized-share buffers are zeroized on drop or after use.
+
+---
+
+## 9. Interpretations of, and deviations from, the proposal
+
+1. **Prime.** The proposal fixes only `log2 q ≈ 318.2` and `q ≡ 1 mod 512`. v1 fixes the
+   rule-based sparse prime of §1.1.
+2. **H in the NTT domain.** Proposal §2 says "uniform per coefficient". v1 samples uniformly
+   per NTT slot. The distribution is identical (§2.2), and this halves the worker's cost.
+3. **§4.3 optimistic path.** It is unsound as written and is dropped (§5). The full rule is
+   implemented with a search over responder sets.
+4. **Rec mod p.** v1 uses the proposal's erratum (mod `p`, not mod `q`).
+   - `ξλ_i ∈ Z[X^16]` has 16 nonzero coefficients.
+   - Rec needs no `q` arithmetic at all.
+   - `ξ = 8` is valid for **every** subset of the 32 points with `|T| ≤ 8`, not only for the
+     "first t points".
+5. **Sizes.**
+   - A share serializes to 500,195 B, not "487 KB": element-wise 319-bit packing cannot reach
+     the fractional 318.2 bits.
+   - A partial is a 3040 B body plus a 3 B header.
+6. **Parameter checks.**
+   - Decoding requires `1 ≤ t ≤ 7`, `n_c ≤ 20` and `n_c ≥ t + 2f`.
+   - Committee slot indices are `< 20`, even though `K = 32` points exist.

@@ -18,9 +18,9 @@ import os
 import sys
 from fractions import Fraction
 
-C = 0x4984461AEB99D3
-Q = C * 2**264 + 0xF001
-PSI = pow(7, (Q - 1) // 512, Q)
+C = 0x4B95623E69F937  # SPEC.md §1.1: least odd c >= ceil(2^54.24) with c*2^264 + 1 prime
+Q = C * 2**264 + 1
+PSI = pow(3, (Q - 1) // 512, Q)  # 3 is the least quadratic non-residue mod q
 PHI, RANK, LOG_P, XI, K = 256, 49, 95, 8, 32
 P = 2**LOG_P
 H_DST = b"ACE-PQPRF-v1/H"
@@ -396,6 +396,10 @@ def main():
     pr = kat["params"]
     assert int(pr["q_hex"], 16) == Q and int(pr["q_dec"]) == Q and int(pr["psi_hex"], 16) == PSI
     assert pow(PSI, 256, Q) == Q - 1 and Q % 512 == 1
+    assert pr["psi_generator"] == 3 and PSI == pow(pr["psi_generator"], (Q - 1) // 512, Q)
+    # SPEC.md §1.1: q - 1 = c * 2^264 with c odd (2-adicity 264), and the Proth witness 3 proves
+    # q prime (3^((q-1)/2) = -1 mod q, c < 2^264).
+    assert (Q - 1) % 2**264 == 0 and ((Q - 1) >> 264) % 2 == 1 and pow(3, (Q - 1) // 2, Q) == Q - 1
     print("params ok")
 
     for case in kat["hash_input"]:

@@ -13,34 +13,35 @@ use zeroize::Zeroize;
 pub(crate) const LIMBS: usize = 5;
 pub(crate) type Limbs = [u64; LIMBS];
 
-/// q = c·2^264 + d with c = ⌈2^(271/5)⌉ = 0x4984461aeb99d3, d = 0xf001 (SPEC.md §1).
-/// q = 613401198614335552831892344111384452071717771555313143364838540671751846765077631362941237391361
-pub(crate) const Q: Limbs = [0x000000000000f001, 0, 0, 0, 0x4984461aeb99d300];
-/// −q^{-1} mod 2^64.
-const QINV: u64 = 0x2a3fd2ef1f00efff;
+/// q = c·2^264 + 1 with c = 0x4b95623e69f937 the least odd c ≥ ⌈2^54.24⌉ that makes q prime
+/// (SPEC.md §1.1). log2 q = 318.24, 2-adicity 264.
+/// q = 630646253582802659741402643514281393121333538491601957180938082073745205016810583546044400795649
+pub(crate) const Q: Limbs = [0x0000000000000001, 0, 0, 0, 0x4b95623e69f93700];
+/// −q^{-1} mod 2^64 (q ≡ 1 mod 2^64, so this is 2^64 − 1).
+const QINV: u64 = 0xffffffffffffffff;
 /// 2^320 mod q (Montgomery one).
 const R1: Limbs = [
-    0xfffffffffffd2ffd,
+    0xfffffffffffffffd,
     0xffffffffffffffff,
     0xffffffffffffffff,
     0xffffffffffffffff,
-    0x23732daf3d3286ff,
+    0x1d3fd944c2145aff,
 ];
 /// 2^640 mod q.
 const R2: Limbs = [
-    0xb0bd339f7717de34,
-    0x2ae372e49e4f7669,
-    0xd463cacc3ad2bc28,
-    0x34d6594ba45677d3,
-    0x1c525667ae460aed,
+    0x8ba7b551b2774441,
+    0x73fd238c4c5cffce,
+    0x4ad8139c72ea67c0,
+    0xb0f7b2e7b70922b7,
+    0x296544131e357cb5,
 ];
-/// ψ = 7^((q−1)/512) mod q, canonical (7 is the smallest quadratic non-residue mod q).
+/// ψ = 3^((q−1)/512) mod q, canonical (3 is the smallest quadratic non-residue mod q).
 pub(crate) const PSI: Limbs = [
-    0xa1c4b1e07ef52908,
-    0x5be86006461e4eb6,
-    0x6b91586a9613dd98,
-    0x845108965a179dc0,
-    0x24454d6d06344508,
+    0x4e4c5fdbb0902134,
+    0x0d0654ac2fec56b5,
+    0x5c1cdfbaee3c15a5,
+    0x2b037cbe48ec1873,
+    0x0bfce273c3fe4f17,
 ];
 /// 2q and 3q (both < 2^320).
 const Q2: Limbs = small_mul(Q, 2);
@@ -279,7 +280,7 @@ mod tests {
         assert_eq!(Q[0] % 512, 1);
         // R2 = R1·2^320, i.e. mont(R2, 1) == R1.
         assert_eq!(Fq(R2).mul(&Fq([1, 0, 0, 0, 0])).0, R1);
-        // ψ^256 = −1 and ψ = 7^((q−1)/512).
+        // ψ^256 = −1 and ψ = 3^((q−1)/512).
         let psi = Fq::from_canonical(&PSI);
         let mut p = psi;
         for _ in 0..8 {
@@ -291,14 +292,23 @@ mod tests {
         for i in 0..LIMBS {
             e[i] = (e[i] >> 9) | if i + 1 < LIMBS { e[i + 1] << 55 } else { 0 };
         }
-        assert_eq!(Fq::from_u64(7).pow(&e), psi);
-        // 7 is the smallest QNR: Euler's criterion for 2..=7.
+        assert_eq!(Fq::from_u64(3).pow(&e), psi);
+        // 3 is the smallest QNR: Euler's criterion for 2 and 3.
         let half = HALF_Q;
-        for g in 2..7u64 {
-            assert_eq!(Fq::from_u64(g).pow(&half), Fq::one(), "{g} should be a QR");
-        }
-        assert_eq!(Fq::from_u64(7).pow(&half), Fq::one().neg());
-        // Fermat check for q's primality (the full BPSW check is in scripts/derive_params.py).
+        assert_eq!(Fq::from_u64(2).pow(&half), Fq::one(), "2 should be a QR");
+        assert_eq!(Fq::from_u64(3).pow(&half), Fq::one().neg());
+        // Primality proof (Proth's theorem, SPEC.md §1.1): q = c·2^264 + 1 with c odd and
+        // c < 2^264, and 3^((q−1)/2) ≡ −1 (mod q) (checked just above). Montgomery arithmetic is
+        // exact for any odd modulus, so that check does not presuppose that q is prime.
+        assert_eq!(Q[..4], [1, 0, 0, 0]);
+        assert_eq!(Q[4] & 0xff, 0);
+        let c = Q[4] >> 8;
+        assert_eq!(c, 0x4b95623e69f937);
+        assert_eq!(c & 1, 1, "c must be odd: 2-adicity of q is exactly 264");
+        // log2 q ∈ [318.24, 318.4): c ≥ ⌈2^54.24⌉ = 0x4b95623e69f92e and
+        // c < 0x54000000000000 < 2^54.4.
+        assert!((0x4b95623e69f92e..0x54000000000000).contains(&c));
+        // Fermat sanity check.
         let qm1 = sub_limbs(&Q, &[1, 0, 0, 0, 0]).0;
         for a in [2u64, 3, 5, 7, 11, 13] {
             assert_eq!(Fq::from_u64(a).pow(&qm1), Fq::one());

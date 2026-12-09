@@ -5,7 +5,7 @@
 //! **ACE-PQPRF-v1** conventions. See `SPEC.md` in this crate for every interoperability
 //! convention and `docs/proposals/pq-threshold-prf.md` (ace-pq-spec) for the design.
 //!
-//! Parameters: `R_q = Z_q[X]/(X^256+1)`, module rank 49, log2 q ≈ 318.2, p = 2^95, u = 2,
+//! Parameters: `R_q = Z_q[X]/(X^256+1)`, module rank 49, log2 q = 318.24, p = 2^95, u = 2,
 //! K = 32 evaluation points ζ_32^i = X^{16 i}, fixed ξ = 8, committees of n ≤ 20 with
 //! f = ⌊(n−1)/3⌋ and t = f+1.
 //!
@@ -69,7 +69,7 @@ pub const MAX_N: usize = 20;
 pub const MAX_T: usize = 7;
 /// The prime q in big-endian hex.
 pub const Q_HEX: &str =
-    "4984461aeb99d300000000000000000000000000000000000000000000000000000000000000f001";
+    "4b95623e69f937000000000000000000000000000000000000000000000000000000000000000001";
 
 /// Byzantine fault bound f = ⌊(n−1)/3⌋ (spec §3.4).
 pub const fn fault_bound(n: usize) -> usize {

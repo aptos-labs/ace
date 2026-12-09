@@ -293,7 +293,7 @@ fn build() -> Value {
             "q_dec": dec(&Q),
             "q_hex": be_hex(&Q),
             "psi_hex": be_hex(&PSI),
-            "psi_generator": 7,
+            "psi_generator": 3,
             "phi": PHI, "rank": RANK, "log_p": LOG_P, "u": U, "xi": XI, "K": K,
             "max_n": MAX_N, "max_t": MAX_T,
             "h_dst": String::from_utf8(H_DST.to_vec()).unwrap(),
@@ -325,7 +325,7 @@ fn kat_fixture_matches() {
     assert_eq!(expected["params"]["q_hex"], Q_HEX);
     assert_eq!(
         expected["params"]["q_dec"],
-        "613401198614335552831892344111384452071717771555313143364838540671751846765077631362941237391361"
+        "630646253582802659741402643514281393121333538491601957180938082073745205016810583546044400795649"
     );
 }
 

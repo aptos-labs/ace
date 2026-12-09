@@ -5,8 +5,8 @@
 //!
 //! Flow for one secret (old committee (n, t, f) → new committee (n', t', f')):
 //! 1. Each dealer j samples a [`DualPolynomial`] (a_j toward the old committee, b_j toward the new
-//!    one, a_j(0) = b_j(0) = ρ_j) and deals a_j(β_i) / b_j(β_k). Π_LA over the joint code is out of
-//!    scope here.
+//!    one, a_j(0) = b_j(0) = ρ_j) and deals a_j(β_i) / b_j(β_k) through a dual `pq_vss`
+//!    session ([`crate::vss::Dealing::dual`], Π_LA over the joint code).
 //! 2. Q_ρ = the first t completed dealings. Old holder i computes ρ_i = Σ_{j∈Q_ρ} a_j(β_i)
 //!    ([`aggregate`]) and sends y_i = ρ_i − s_i ([`masked_opening`]) to every new holder.
 //! 3. New holder k decodes x = Δ(0) from the y_i ([`decode_masked_openings`]), computes
@@ -187,6 +187,30 @@ impl DualPolynomial {
     /// coefficient domain, 256 × 5 little-endian u64 limbs, canonical. Shape:
     /// `[t + t' − 1][49][1280]`. Secret material: the caller must zeroize.
     pub fn coefficients_pq_rq(&self) -> Vec<Vec<Vec<u64>>> {
+        let mut cd = self.coefficient_domain();
+        let out = cd
+            .iter()
+            .map(|coef| {
+                coef.iter()
+                    .map(|p| {
+                        let mut out = Vec::with_capacity(PHI * 5);
+                        for x in p.iter() {
+                            out.extend_from_slice(&x.to_canonical());
+                        }
+                        out
+                    })
+                    .collect()
+            })
+            .collect();
+        for c in cd.iter_mut() {
+            zeroize_polys(c);
+        }
+        out
+    }
+
+    /// The coefficients in layout order, each ring element INTT'd to the coefficient domain
+    /// (still Montgomery form). Secret material: the caller must zeroize.
+    pub(crate) fn coefficient_domain(&self) -> Vec<Vec<Poly>> {
         let c = ctx();
         self.coeffs
             .iter()
@@ -195,16 +219,17 @@ impl DualPolynomial {
                     .map(|poly| {
                         let mut p = *poly;
                         c.intt(&mut p);
-                        let mut out = Vec::with_capacity(PHI * 5);
-                        for x in p.iter_mut() {
-                            out.extend_from_slice(&x.to_canonical());
-                            x.zeroize();
-                        }
-                        out
+                        p
                     })
                     .collect()
             })
             .collect()
+    }
+
+    /// Overwrites the shared constant c_0 (NTT domain, Montgomery form, RANK ring elements).
+    pub(crate) fn set_constant(&mut self, c0: &[Poly]) {
+        debug_assert_eq!(c0.len(), RANK);
+        self.coeffs[0].copy_from_slice(c0);
     }
 }
 

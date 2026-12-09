@@ -5,7 +5,7 @@
 //! **ACE-PQPRF-v1** conventions. See `SPEC.md` in this crate for every interoperability
 //! convention and `docs/proposals/pq-threshold-prf.md` (ace-pq-spec) for the design.
 //!
-//! Parameters: R_q = Z_q[X]/(X^256+1), module rank 49, log2 q ≈ 318.2, p = 2^95, u = 2,
+//! Parameters: `R_q = Z_q[X]/(X^256+1)`, module rank 49, log2 q ≈ 318.2, p = 2^95, u = 2,
 //! K = 32 evaluation points ζ_32^i = X^{16 i}, fixed ξ = 8, committees of n ≤ 20 with
 //! f = ⌊(n−1)/3⌋ and t = f+1.
 //!
@@ -13,6 +13,12 @@
 //! - worker: `y = hash_input(x)`, `c_i = par_eval(&share, &y)`, send `serialize_partial(i, &c_i)`;
 //! - client: collect `(i, c_i)`, `v = robust_decode(&responses, n, t, f)?`,
 //!   `key = derive_output(&v, x)`.
+//!
+//! Key management (SPEC.md §10, §11):
+//! - DKG: each dealer runs [`vss::Dealing::single`]; recipients run [`vss::verify_plaintext`] and
+//!   sum the verified contributions of the qualified dealers with [`aggregate`];
+//! - DKR Option C: dealers run [`vss::Dealing::dual`]; old holders send
+//!   [`masked_opening`]s, new holders [`decode_masked_openings`] and [`assemble_new_share`].
 
 mod decode;
 mod dkr;
@@ -22,11 +28,14 @@ mod prf;
 mod ring;
 mod serialize;
 mod sharing;
+pub mod vss;
 
 #[cfg(feature = "test-utils")]
 mod dealer;
 #[cfg(all(test, feature = "test-utils"))]
 mod kat;
+#[cfg(all(test, feature = "test-utils"))]
+mod kat_vss;
 
 pub use decode::{binom, robust_decode};
 pub use dkr::{
@@ -111,6 +120,12 @@ pub enum Error {
     UnsupportedVersion(u8),
     /// Malformed encoding.
     Malformed(&'static str),
+    /// `pq_vss`: the received z does not hash to the on-chain `z_hash` (SPEC.md §11).
+    ZHashMismatch,
+    /// `pq_vss`: the opening does not match its on-chain commitment c_p (SPEC.md §11).
+    CommitmentMismatch,
+    /// `pq_vss`: the opening violates the Π_LA relation e_49 + Σ d_m e_m = z(β) (SPEC.md §11).
+    RelationMismatch,
 }
 
 impl core::fmt::Display for Error {
@@ -127,6 +142,11 @@ impl core::fmt::Display for Error {
             }
             Error::UnsupportedVersion(v) => write!(f, "unsupported wire-format version {v}"),
             Error::Malformed(m) => write!(f, "malformed encoding: {m}"),
+            Error::ZHashMismatch => write!(f, "pq_vss: z does not match z_hash"),
+            Error::CommitmentMismatch => {
+                write!(f, "pq_vss: opening does not match its commitment")
+            }
+            Error::RelationMismatch => write!(f, "pq_vss: opening violates the Π_LA relation"),
         }
     }
 }

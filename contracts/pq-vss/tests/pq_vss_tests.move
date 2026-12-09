@@ -445,7 +445,7 @@ module ace::pq_vss_tests {
     /// (computed independently in Python; preimage 20536 bytes).
     fun test_z_hash_known_answer() {
         let z = vector[pq_rq::test_element(1), pq_rq::test_element(2)];
-        let expected = x"53cf608ea85d83735a2ecfd06f12eb53033bc58a7b6f3ea859b95de060b4c466";
+        let expected = x"06ca272cc523e604df279a9cd7d284c9c33acf654ce37ecde04246c29517eb08";
         assert!(pq_vss::z_hash_for_testing(@0xdead, &z) == expected, 0);
         assert!(z_hash_of(@0xdead, &z) == expected, 1);
     }

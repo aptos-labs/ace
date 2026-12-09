@@ -587,7 +587,7 @@ These are the formats the Rust side must reproduce byte for byte. All hashes are
 - An element is a `vector<u64>` of exactly 1280 limbs in coefficient form (not NTT form).
 - Coefficient $j$ ($0 \le j < 256$) occupies limbs $[5j, 5j+5)$, as little-endian 64-bit limbs.
 - Every coefficient must be canonical, i.e. $< q$. The chain aborts on a non-canonical element (`pq_rq::E_BAD_ELEMENT`).
-- $q$ is the ACE-PQPRF-v1 prime ($c \cdot 2^{264} + \texttt{0xf001}$, $c = \texttt{0x4984461aeb99d3}$).
+- $q$ is the ACE-PQPRF-v1 prime: the Proth prime $c \cdot 2^{264} + 1$ with $c = \texttt{0x4b95623e69f937}$ ($\log_2 q = 318.24$; frozen in `worker-components/pilvi/SPEC.md` §1.1).
 - BCS(element) = `80 0a` (ULEB128 of 1280) ‖ 10240 bytes, for a total of 10242 bytes.
 - Evaluation point $\beta_i = X^{16i}$ (a 32nd root of unity), with $i$ the 0-based index **within a committee**.
 

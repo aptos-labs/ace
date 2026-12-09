@@ -36,6 +36,12 @@ pub enum TxnArg<'a> {
     Address(&'a str),
     /// A Move `vector<u8>` — raw bytes.
     Bytes(&'a [u8]),
+    /// A Move `u64`.
+    U64(u64),
+    /// A Move `vector<vector<u8>>`.
+    VecBytes(&'a [Vec<u8>]),
+    /// A Move `vector<vector<u64>>` (e.g. `pq_rq` ring elements).
+    VecVecU64(&'a [Vec<u64>]),
 }
 
 impl<'a> TxnArg<'a> {
@@ -43,6 +49,16 @@ impl<'a> TxnArg<'a> {
         match self {
             TxnArg::Address(s) => json!(s),
             TxnArg::Bytes(b) => Value::String(format!("0x{}", hex::encode(b))),
+            // The REST JSON encoding carries u64 as a decimal string.
+            TxnArg::U64(v) => Value::String(v.to_string()),
+            TxnArg::VecBytes(vs) => Value::Array(
+                vs.iter().map(|b| Value::String(format!("0x{}", hex::encode(b)))).collect(),
+            ),
+            TxnArg::VecVecU64(vs) => Value::Array(
+                vs.iter()
+                    .map(|v| Value::Array(v.iter().map(|x| Value::String(x.to_string())).collect()))
+                    .collect(),
+            ),
         }
     }
 
@@ -51,6 +67,11 @@ impl<'a> TxnArg<'a> {
         match self {
             TxnArg::Address(s) => Ok(parse_addr(s)?.to_vec()),
             TxnArg::Bytes(b) => bcs::to_bytes(b).map_err(|e| anyhow!("bcs Bytes arg: {}", e)),
+            TxnArg::U64(v) => bcs::to_bytes(v).map_err(|e| anyhow!("bcs U64 arg: {}", e)),
+            TxnArg::VecBytes(vs) => bcs::to_bytes(vs).map_err(|e| anyhow!("bcs VecBytes arg: {}", e)),
+            TxnArg::VecVecU64(vs) => {
+                bcs::to_bytes(vs).map_err(|e| anyhow!("bcs VecVecU64 arg: {}", e))
+            }
         }
     }
 }
@@ -840,6 +861,24 @@ mod tests {
         assert_eq!(bytes[99], 0x01); // replay_nonce: Some
         assert_eq!(&bytes[100..108], &42u64.to_le_bytes());
         assert_eq!(bytes.len(), 108);
+    }
+
+    #[test]
+    fn extended_txn_args_encode() {
+        let vb = vec![vec![1u8, 2], vec![]];
+        let vv = vec![vec![1u64, u64::MAX]];
+        assert_eq!(TxnArg::U64(7).to_json(), json!("7"));
+        assert_eq!(TxnArg::VecBytes(&vb).to_json(), json!(["0x0102", "0x"]));
+        assert_eq!(
+            TxnArg::VecVecU64(&vv).to_json(),
+            json!([["1", "18446744073709551615"]])
+        );
+        assert_eq!(TxnArg::U64(7).bcs_inner().unwrap(), 7u64.to_le_bytes().to_vec());
+        assert_eq!(TxnArg::VecBytes(&vb).bcs_inner().unwrap(), vec![2, 2, 1, 2, 0]);
+        let mut expect = vec![1u8, 2];
+        expect.extend_from_slice(&1u64.to_le_bytes());
+        expect.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(TxnArg::VecVecU64(&vv).bcs_inner().unwrap(), expect);
     }
 
     fn sample_raw_txn() -> RawTransaction {

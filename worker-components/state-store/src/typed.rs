@@ -315,20 +315,27 @@ impl PqState {
     /// blobs are not epoch-scoped and are left to their owner.
     pub async fn gc(&self, current_epoch: u64) -> Result<GcReport> {
         let min_keep = current_epoch.saturating_sub(RETAINED_EPOCHS - 1);
+        self.gc_where(|epoch| epoch >= min_keep).await
+    }
+
+    /// Delete every seed, share and scratch entry whose epoch (key label) fails `keep`. For
+    /// callers whose epoch keys are not consecutive numbers (PQ key labels, one per transition
+    /// attempt). Pending-dealing blobs are left alone.
+    pub async fn gc_where(&self, keep: impl Fn(u64) -> bool) -> Result<GcReport> {
         let mut m = self.manifest.lock().await;
         let mut report = GcReport::default();
         let mut doomed = Vec::new();
         for k in m.iter() {
             match parse_key(k) {
-                Parsed::Seed { epoch } if epoch < min_keep => {
+                Parsed::Seed { epoch } if !keep(epoch) => {
                     report.seeds_deleted.push(epoch);
                     doomed.push(k.clone());
                 }
-                Parsed::Share { epoch, secret_id } if epoch < min_keep => {
+                Parsed::Share { epoch, secret_id } if !keep(epoch) => {
                     report.shares_deleted.push((secret_id.to_string(), epoch));
                     doomed.push(k.clone());
                 }
-                Parsed::Scratch { epoch, name } if epoch < min_keep => {
+                Parsed::Scratch { epoch, name } if !keep(epoch) => {
                     report.scratch_deleted.push((epoch, name.to_string()));
                     doomed.push(k.clone());
                 }
@@ -453,6 +460,23 @@ mod tests {
         drop(st);
         let st = PqState::open_encrypted(mem, &SK).await.unwrap();
         assert_eq!(st.epochs().await, vec![3, 4, 5, 6]);
+    }
+
+    #[tokio::test]
+    async fn gc_where_keeps_non_consecutive_labels() {
+        let (_, st) = fresh().await;
+        for l in [0u64, 3, 7, 9] {
+            st.put_epoch_seed(l, &[l as u8; 32]).await.unwrap();
+            st.put_scratch(l, "x/1", b"x").await.unwrap();
+        }
+        st.put_share("0xa", 7, b"a").await.unwrap();
+        st.put_pending("p", b"x").await.unwrap();
+        let r = st.gc_where(|l| l == 7 || l > 8).await.unwrap();
+        assert_eq!(r.seeds_deleted, vec![0, 3]);
+        assert_eq!(r.scratch_deleted, vec![(0, "x/1".to_string()), (3, "x/1".to_string())]);
+        assert!(r.shares_deleted.is_empty());
+        assert_eq!(st.epochs().await, vec![7, 9]);
+        assert!(st.get_pending("p").await.unwrap().is_some());
     }
 
     #[tokio::test]

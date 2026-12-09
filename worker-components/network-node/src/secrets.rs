@@ -15,6 +15,14 @@
 //! identity secret across processes; the snapshot only carries per-epoch
 //! material.
 //!
+//! **PQ epoch keys.** With a state store, the snapshot also carries this
+//! worker's per-epoch X-Wing decryption keys (proposal §8.2–§8.3): the key of
+//! the current epoch's label (`network::pq_key_labels().current`), which is the
+//! request-envelope key, and the previous label's key while it is still in the
+//! buffer window. They are per-epoch material like the shares, so this channel
+//! must stay private and authenticated. Old handlers ignore the field; new
+//! handlers read an absent field as "none".
+//!
 //! No "in committee" flag: an empty `shares` map means "can't serve" whether
 //! that's because the node is genuinely not in the committee or because URH
 //! reconstruction hasn't completed yet. The handler's lookup-miss path returns
@@ -27,6 +35,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+use vss_common::pke_xwing;
 
 /// JSON wire format returned by the maintainer's `GET /secrets`.
 ///
@@ -39,7 +48,26 @@ use tokio::sync::RwLock;
 #[serde(tag = "schema")]
 pub enum SecretsSnapshotWire {
     #[serde(rename = "v1")]
-    V1 { shares: Vec<ShareWire> },
+    V1 {
+        shares: Vec<ShareWire>,
+        /// PQ per-epoch X-Wing decryption keys (absent = none).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pq_epoch_keys: Vec<PqEpochKeyWire>,
+    },
+}
+
+/// One per-epoch X-Wing decryption key, identified by its `pq_share_key` label.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct PqEpochKeyWire {
+    pub label: u64,
+    /// The 32-byte X-Wing decapsulation key, `0x`-prefixed hex.
+    pub xwing_dk_hex: String,
+}
+
+impl std::fmt::Debug for PqEpochKeyWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqEpochKeyWire").field("label", &self.label).finish_non_exhaustive()
+    }
 }
 
 /// Per-(keypair, epoch) share with its evaluation point and originating group
@@ -70,6 +98,8 @@ pub struct ShareWire {
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub entries: Arc<HashMap<(String, u64), ShareEntry>>,
+    /// PQ per-epoch X-Wing decryption keys by `pq_share_key` label.
+    pub pq_epoch_keys: Arc<HashMap<u64, pke_xwing::DecryptionKey>>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +117,12 @@ impl Snapshot {
         // no `Borrow<(String, u64)>` impl for `(&str, u64)`.
         self.entries.get(&(keypair_id.to_string(), epoch)).cloned()
     }
+
+    /// This worker's PQ X-Wing decryption key registered under `label` (the request path
+    /// looks up `network::pq_key_labels().current`, or the label a request names).
+    pub fn pq_epoch_dk(&self, label: u64) -> Option<&pke_xwing::DecryptionKey> {
+        self.pq_epoch_keys.get(&label)
+    }
 }
 
 // ── Local provider (monolith + maintainer) ───────────────────────────────────
@@ -96,12 +132,20 @@ impl Snapshot {
 #[derive(Clone)]
 pub struct LocalSecrets {
     pub shares: Arc<RwLock<HashMap<(String, u64), ShareEntry>>>,
+    /// PQ per-epoch X-Wing decryption keys by label, refreshed by the maintainer loop from the
+    /// state store. Empty without a state store.
+    pub pq_epoch_keys: Arc<RwLock<HashMap<u64, pke_xwing::DecryptionKey>>>,
 }
 
 impl LocalSecrets {
+    pub fn new(shares: Arc<RwLock<HashMap<(String, u64), ShareEntry>>>) -> Self {
+        LocalSecrets { shares, pq_epoch_keys: Arc::new(RwLock::new(HashMap::new())) }
+    }
+
     pub async fn snapshot(&self) -> Snapshot {
         Snapshot {
             entries: Arc::new(self.shares.read().await.clone()),
+            pq_epoch_keys: Arc::new(self.pq_epoch_keys.read().await.clone()),
         }
     }
 
@@ -120,7 +164,16 @@ impl LocalSecrets {
             })
             .collect();
         shares.sort_by_key(|s| (s.epoch, s.keypair_id.clone()));
-        SecretsSnapshotWire::V1 { shares }
+        drop(entries);
+        let mut pq_epoch_keys: Vec<PqEpochKeyWire> = self
+            .pq_epoch_keys
+            .read()
+            .await
+            .iter()
+            .map(|(label, dk)| PqEpochKeyWire { label: *label, xwing_dk_hex: format!("0x{}", hex::encode(&dk.sk)) })
+            .collect();
+        pq_epoch_keys.sort_by_key(|k| k.label);
+        SecretsSnapshotWire::V1 { shares, pq_epoch_keys }
     }
 }
 
@@ -192,34 +245,54 @@ impl RemoteSecrets {
             ));
         }
         let wire: SecretsSnapshotWire = resp.json().await.context("decode SecretsSnapshotWire")?;
-        let SecretsSnapshotWire::V1 { shares } = wire;
-        let mut entries: HashMap<(String, u64), ShareEntry> = HashMap::new();
-        for sh in shares {
-            let scalar_bytes = hex::decode(sh.scalar_le32_hex.trim_start_matches("0x"))
-                .with_context(|| format!("decode scalar for keypair_id={}", sh.keypair_id))?;
-            if scalar_bytes.len() != 32 {
-                return Err(anyhow!(
-                    "scalar for keypair_id={} has length {} (want 32)",
-                    sh.keypair_id, scalar_bytes.len()
-                ));
-            }
-            let mut scalar = [0u8; 32];
-            scalar.copy_from_slice(&scalar_bytes);
-            entries.insert(
-                (sh.keypair_id, sh.epoch),
-                ShareEntry {
-                    scalar_le32: scalar,
-                    group_scheme: sh.group_scheme,
-                    expected_usage: sh.expected_usage,
-                    eval_point: sh.eval_point,
-                    note: sh.note,
-                },
-            );
-        }
-        Ok(Snapshot {
-            entries: Arc::new(entries),
-        })
+        snapshot_from_wire(wire)
     }
+}
+
+/// Parse a `/secrets` snapshot (handler side).
+pub fn snapshot_from_wire(wire: SecretsSnapshotWire) -> Result<Snapshot> {
+    let SecretsSnapshotWire::V1 { shares, pq_epoch_keys } = wire;
+    let mut entries: HashMap<(String, u64), ShareEntry> = HashMap::new();
+    for sh in shares {
+        let scalar_bytes = hex::decode(sh.scalar_le32_hex.trim_start_matches("0x"))
+            .with_context(|| format!("decode scalar for keypair_id={}", sh.keypair_id))?;
+        if scalar_bytes.len() != 32 {
+            return Err(anyhow!(
+                "scalar for keypair_id={} has length {} (want 32)",
+                sh.keypair_id, scalar_bytes.len()
+            ));
+        }
+        let mut scalar = [0u8; 32];
+        scalar.copy_from_slice(&scalar_bytes);
+        entries.insert(
+            (sh.keypair_id, sh.epoch),
+            ShareEntry {
+                scalar_le32: scalar,
+                group_scheme: sh.group_scheme,
+                expected_usage: sh.expected_usage,
+                eval_point: sh.eval_point,
+                note: sh.note,
+            },
+        );
+    }
+    let mut pq = HashMap::new();
+    for k in pq_epoch_keys {
+        let sk = hex::decode(k.xwing_dk_hex.trim_start_matches("0x"))
+            .with_context(|| format!("decode PQ epoch key label={}", k.label))?;
+        if sk.len() != pke_xwing::DECAPSULATION_KEY_BYTES {
+            return Err(anyhow!(
+                "PQ epoch key label={} has length {} (want {})",
+                k.label,
+                sk.len(),
+                pke_xwing::DECAPSULATION_KEY_BYTES
+            ));
+        }
+        pq.insert(k.label, pke_xwing::DecryptionKey { sk });
+    }
+    Ok(Snapshot {
+        entries: Arc::new(entries),
+        pq_epoch_keys: Arc::new(pq),
+    })
 }
 
 // ── Enum facade used by http_server ──────────────────────────────────────────
@@ -266,17 +339,18 @@ mod tests {
             },
         );
 
-        let local = LocalSecrets {
-            shares: Arc::new(RwLock::new(shares)),
-        };
+        let local = LocalSecrets::new(Arc::new(RwLock::new(shares)));
 
         let wire = local.snapshot_wire().await;
         let json = serde_json::to_string(&wire).unwrap();
         // Ensure the version tag is on the wire — that's the whole point of
         // the tagged-enum shape.
         assert!(json.contains("\"schema\":\"v1\""), "json missing schema tag: {json}");
+        // No PQ keys: the field is omitted (the v5 wire shape).
+        assert!(!json.contains("pq_epoch_keys"), "{json}");
         let parsed: SecretsSnapshotWire = serde_json::from_str(&json).unwrap();
-        let SecretsSnapshotWire::V1 { shares } = parsed;
+        let SecretsSnapshotWire::V1 { shares, pq_epoch_keys } = parsed;
+        assert!(pq_epoch_keys.is_empty());
         assert_eq!(shares.len(), 2);
         assert_eq!(shares[0].epoch, 5);
         assert_eq!(shares[0].group_scheme, 0);
@@ -296,10 +370,40 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_wire_empty_when_no_shares() {
-        let local = LocalSecrets {
-            shares: Arc::new(RwLock::new(HashMap::new())),
-        };
-        let SecretsSnapshotWire::V1 { shares } = local.snapshot_wire().await;
+        let local = LocalSecrets::new(Arc::new(RwLock::new(HashMap::new())));
+        let SecretsSnapshotWire::V1 { shares, pq_epoch_keys } = local.snapshot_wire().await;
         assert!(shares.is_empty());
+        assert!(pq_epoch_keys.is_empty());
+    }
+
+    /// The maintainer → handler channel carries the PQ epoch decryption keys by label.
+    #[tokio::test]
+    async fn snapshot_wire_carries_pq_epoch_keys() {
+        let local = LocalSecrets::new(Arc::new(RwLock::new(HashMap::new())));
+        let (ek7, dk7) = pke_xwing::keygen_from_seed(&[7u8; 32]);
+        let (_, dk9) = pke_xwing::keygen_from_seed(&[9u8; 32]);
+        local.pq_epoch_keys.write().await.insert(9, dk9.clone());
+        local.pq_epoch_keys.write().await.insert(7, dk7.clone());
+
+        let json = serde_json::to_string(&local.snapshot_wire().await).unwrap();
+        let parsed: SecretsSnapshotWire = serde_json::from_str(&json).unwrap();
+        let SecretsSnapshotWire::V1 { pq_epoch_keys, .. } = &parsed;
+        assert_eq!(pq_epoch_keys.iter().map(|k| k.label).collect::<Vec<_>>(), vec![7, 9]);
+        assert!(!format!("{parsed:?}").contains(&hex::encode(&dk7.sk)), "Debug must not print keys");
+
+        let snap = snapshot_from_wire(parsed).unwrap();
+        assert_eq!(snap.pq_epoch_dk(7), Some(&dk7));
+        assert_eq!(snap.pq_epoch_dk(9), Some(&dk9));
+        assert!(snap.pq_epoch_dk(8).is_none());
+        let ct = pke_xwing::encrypt(&ek7, b"envelope", b"ad").unwrap();
+        assert_eq!(pke_xwing::decrypt(snap.pq_epoch_dk(7).unwrap(), &ct, b"ad").unwrap(), b"envelope");
+
+        // A v5 maintainer's snapshot (no field) parses as "no PQ keys".
+        let old = r#"{"schema":"v1","shares":[]}"#;
+        let snap = snapshot_from_wire(serde_json::from_str(old).unwrap()).unwrap();
+        assert!(snap.pq_epoch_keys.is_empty());
+        // Malformed key length is rejected.
+        let bad = r#"{"schema":"v1","shares":[],"pq_epoch_keys":[{"label":1,"xwing_dk_hex":"0x00"}]}"#;
+        assert!(snapshot_from_wire(serde_json::from_str(bad).unwrap()).is_err());
     }
 }

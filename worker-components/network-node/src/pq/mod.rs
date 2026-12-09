@@ -30,9 +30,13 @@
 //!   role this node has (DKG dealer / recipient, DKR dual dealer, recipient in
 //!   both committees, masked opening sender, decoder, digest poster). Nothing
 //!   authoritative lives in memory, so a restart resumes from the store.
+//! * [`maintainer`] — [`PqMaintainer`]: wires the node into the maintainer
+//!   loop (view from the network state, tick loop, state-store GC by key
+//!   label, epoch decryption keys for the `/secrets` snapshot).
 
 pub mod chain;
 pub mod keys;
+pub mod maintainer;
 pub mod node;
 pub mod transport;
 pub mod types;
@@ -45,6 +49,7 @@ mod fake_chain;
 mod tests;
 
 pub use chain::{AptosPqChain, PqChain};
+pub use maintainer::{NetworkObservation, PqMaintainer};
 pub use node::{PqConfig, PqNode, PqView, TouchPolicy};
 pub use transport::{pq_router, HttpTransport, PqInbound, PqInboundTarget, PqTransport};
 pub use types::{Addr, VssLayout};

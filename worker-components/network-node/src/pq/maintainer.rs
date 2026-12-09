@@ -1,0 +1,250 @@
+// Copyright (c) Aptos Labs
+// SPDX-License-Identifier: Apache-2.0
+
+//! Maintainer glue for [`PqNode`] (monolith and maintainer modes, only with `--state-store`).
+//!
+//! * builds the node over the Aptos chain ([`AptosPqChain`]), HTTP transport and `pilvi::vss`,
+//!   and runs its tick loop (every [`TICK_INTERVAL`], on every inbound message, and whenever
+//!   the view changes);
+//! * derives the [`PqView`] from the network state each maintainer iteration
+//!   ([`PqMaintainer::on_state`]): the running attempt's key label
+//!   (`network::pq_key_labels().pending`) if this node is in `cur_nodes ∪ nxt_nodes`, and the
+//!   sessions to work on (the running epoch change's subsessions plus the current PQ secrets, so
+//!   a late node can still finish);
+//! * collects the state store by key label ([`label_retained`]);
+//! * publishes this node's epoch decryption keys (current label, and previous label while it
+//!   is retained) to the `/secrets` snapshot, for the handlers' request-envelope path.
+//!
+//! Not here (out of scope for this step): the FAILED exit of an epoch change and the node-side
+//! erasure of an abandoned attempt (its label is collected once a later attempt reaches DONE),
+//! and the PQ request path.
+
+use super::chain::{AptosPqChain, PqChain};
+use super::keys::share_keypair;
+use super::node::{PqConfig, PqNode, PqView};
+use super::transport::{HttpTransport, PqInboundTarget};
+use super::types::{addr_hex, Addr};
+use super::vss::PilviVss;
+use crate::wlog;
+use ace_state_store::PqState;
+use anyhow::Result;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, RwLock};
+use vss_common::{pke_xwing, AptosRpc};
+
+/// Tick period of the PQ node when nothing wakes it earlier.
+pub const TICK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long the previous epoch's key label (its seed, decryption key, old shares and their
+/// mask shares `A(β_i)`) is kept after this node first sees the new `current` label: the v5
+/// buffer window during which previous-epoch shares are still served (the URH eviction delay).
+pub const BUFFER_WINDOW: Duration = Duration::from_secs(30);
+
+/// Whether the state store keeps `label` (proposal §6.4, §8.2). `current` / `previous` are
+/// `network::pq_key_labels()`; `buffer_passed`: [`BUFFER_WINDOW`] has passed since this node
+/// first saw them.
+///
+/// - Labels above `current` belong to a running (or abandoned) attempt: kept.
+/// - `current` (this epoch's key and shares): kept.
+/// - `previous`: kept until the buffer window has passed.
+/// - Anything else below `current` (older epochs, abandoned attempts, the bootstrap label 0):
+///   deleted.
+///
+/// `current == 0` means the epoch was entered without a PQ secret (BLS-only transition); then
+/// everything up to `previous` is old. Before any PQ epoch (`current == previous == 0`) nothing
+/// is collected.
+pub fn label_retained(label: u64, current: u64, previous: u64, buffer_passed: bool) -> bool {
+    if current == 0 && previous == 0 {
+        return true;
+    }
+    let floor = if current != 0 { current } else { previous + 1 };
+    label >= floor || (label == previous && !buffer_passed)
+}
+
+struct Watermark {
+    current: u64,
+    previous: u64,
+    since: Instant,
+}
+
+/// What the maintainer loop observed in `network::state_view_v0_bcs` this iteration.
+pub struct NetworkObservation {
+    pub cur_nodes: Vec<Addr>,
+    /// The running epoch change: its session and `nxt_nodes`.
+    pub epoch_change: Option<(Addr, Vec<Addr>)>,
+    /// `current_session` of every current secret with `scheme == GROUP_SCHEME_NONE`.
+    pub pq_secret_sessions: Vec<Addr>,
+}
+
+pub struct PqMaintainer {
+    node: Arc<PqNode>,
+    chain: Arc<AptosPqChain>,
+    store: Arc<PqState>,
+    rpc: AptosRpc,
+    ace: String,
+    view_tx: watch::Sender<PqView>,
+    watermark: Mutex<Option<Watermark>>,
+}
+
+impl PqMaintainer {
+    /// Build the node and spawn its tick loop. The first tick waits for the first
+    /// [`PqMaintainer::on_state`].
+    pub fn start(
+        rpc: AptosRpc,
+        ace: String,
+        account_addr: &str,
+        sk: ed25519_dalek::SigningKey,
+        store: Arc<PqState>,
+    ) -> Result<Arc<Self>> {
+        let chain = Arc::new(AptosPqChain::new(rpc.clone(), ace.clone(), account_addr, sk.clone())?);
+        let transport = Arc::new(HttpTransport::new(chain.clone()));
+        let node = Arc::new(PqNode::new(
+            chain.clone(),
+            store.clone(),
+            Arc::new(PilviVss),
+            transport,
+            sk,
+            PqConfig::default(),
+        ));
+        let (view_tx, mut view_rx) = watch::channel(PqView::default());
+        {
+            let node = node.clone();
+            let wake = node.wake_handle();
+            tokio::spawn(async move {
+                if view_rx.changed().await.is_err() {
+                    return;
+                }
+                loop {
+                    let view = view_rx.borrow_and_update().clone();
+                    node.tick(&view).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(TICK_INTERVAL) => {}
+                        _ = wake.notified() => {}
+                        r = view_rx.changed() => if r.is_err() { return; },
+                    }
+                }
+            });
+        }
+        wlog!("network-node: [pq] node started (backend {})", "pilvi::vss");
+        Ok(Arc::new(PqMaintainer { node, chain, store, rpc, ace, view_tx, watermark: Mutex::new(None) }))
+    }
+
+    /// Where this process's PQ HTTP routes deliver (verify and store in-process).
+    pub fn inbound(&self) -> PqInboundTarget {
+        PqInboundTarget::Local(self.node.clone())
+    }
+
+    /// One maintainer iteration: update the node's view, collect the store, publish the epoch
+    /// decryption keys into `epoch_keys` (the `/secrets` snapshot).
+    pub async fn on_state(&self, obs: &NetworkObservation, epoch_keys: &RwLock<HashMap<u64, pke_xwing::DecryptionKey>>) {
+        let labels = match self.rpc.get_pq_key_labels(&self.ace).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                wlog!("network-node: [pq] read network::pq_key_labels: {:#}", e);
+                None
+            }
+        };
+        let me = self.chain.me();
+        let in_change = obs.cur_nodes.contains(&me) || obs.epoch_change.as_ref().is_some_and(|(_, nxt)| nxt.contains(&me));
+        let key_label = match (&obs.epoch_change, labels) {
+            (Some(_), Some((_, _, pending))) if pending != 0 && in_change => Some(pending),
+            _ => None,
+        };
+        let mut sessions = Vec::new();
+        if let Some((ec, _)) = &obs.epoch_change {
+            match self.chain.epoch_change_subsessions(ec).await {
+                Ok((dkrs, dkgs)) => sessions.extend(dkrs.into_iter().chain(dkgs)),
+                Err(e) => wlog!("network-node: [pq] epoch change {} subsessions: {:#}", addr_hex(ec), e),
+            }
+        }
+        for s in &obs.pq_secret_sessions {
+            if !sessions.contains(s) {
+                sessions.push(*s);
+            }
+        }
+        let view = PqView { key_label, sessions };
+        self.view_tx.send_if_modified(|v| {
+            let changed = v.key_label != view.key_label || v.sessions != view.sessions;
+            *v = view;
+            changed
+        });
+
+        let Some((current, previous, _)) = labels else { return };
+        self.collect(current, previous).await;
+        self.publish_epoch_keys(current, previous, epoch_keys).await;
+    }
+
+    async fn collect(&self, current: u64, previous: u64) {
+        let buffer_passed = {
+            let mut w = self.watermark.lock().unwrap();
+            match w.as_ref() {
+                Some(m) if m.current == current && m.previous == previous => m.since.elapsed() >= BUFFER_WINDOW,
+                _ => {
+                    *w = Some(Watermark { current, previous, since: Instant::now() });
+                    false
+                }
+            }
+        };
+        match self.store.gc_where(|l| label_retained(l, current, previous, buffer_passed)).await {
+            Ok(r) if !r.is_empty() => wlog!(
+                "network-node: [pq] state-store gc (labels current={} previous={}): seeds={:?} shares={:?} scratch={}",
+                current,
+                previous,
+                r.seeds_deleted,
+                r.shares_deleted,
+                r.scratch_deleted.len()
+            ),
+            Ok(_) => {}
+            Err(e) => wlog!("network-node: [pq] state-store gc: {:#}", e),
+        }
+    }
+
+    async fn publish_epoch_keys(&self, current: u64, previous: u64, out: &RwLock<HashMap<u64, pke_xwing::DecryptionKey>>) {
+        let mut keys = HashMap::new();
+        for label in [current, previous] {
+            if label == 0 || keys.contains_key(&label) {
+                continue;
+            }
+            match self.store.get_epoch_seed(label).await {
+                Ok(Some(seed)) => {
+                    keys.insert(label, share_keypair(&seed).1);
+                }
+                Ok(None) => {}
+                Err(e) => wlog!("network-node: [pq] read epoch seed {}: {:#}", label, e),
+            }
+        }
+        *out.write().await = keys;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::label_retained;
+
+    #[test]
+    fn retention_by_label() {
+        // No PQ epoch yet: nothing is collected (bootstrap label 0, running attempts).
+        assert!(label_retained(0, 0, 0, true));
+        assert!(label_retained(5, 0, 0, true));
+        // First PQ epoch (current 3, previous none): bootstrap and abandoned attempts go.
+        assert!(label_retained(0, 3, 0, false), "previous = 0 = bootstrap: kept for the buffer window");
+        assert!(!label_retained(0, 3, 0, true));
+        assert!(!label_retained(2, 3, 0, false));
+        assert!(label_retained(3, 3, 0, true));
+        assert!(label_retained(4, 3, 0, true), "a running attempt's label is kept");
+        // Steady state: previous kept only during the buffer window; abandoned in between go.
+        assert!(label_retained(3, 6, 3, false));
+        assert!(!label_retained(3, 6, 3, true));
+        assert!(!label_retained(4, 6, 3, false), "abandoned attempt");
+        assert!(!label_retained(2, 6, 3, false));
+        assert!(label_retained(6, 6, 3, true));
+        assert!(label_retained(7, 6, 3, true));
+        // BLS-only epoch after a PQ one (current 0, previous 6).
+        assert!(label_retained(6, 0, 6, false));
+        assert!(!label_retained(6, 0, 6, true));
+        assert!(!label_retained(5, 0, 6, false));
+        assert!(label_retained(7, 0, 6, true), "a running attempt's label is kept");
+    }
+}

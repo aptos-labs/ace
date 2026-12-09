@@ -15,17 +15,26 @@ use super::state::{AppState, SecretsServerState};
 use crate::secrets::SecretsSnapshotWire;
 use crate::wlog;
 
-/// Spawn the user-request server. Runs until the process exits.
-pub async fn run_user_server(port: u16, state: AppState) {
-    serve(port, user_router(state), "http-server (user)").await;
+/// Spawn the user-request server. Runs until the process exits. `pq`: the PQ inbound routes
+/// (`crate::pq::pq_router`), served on the same port.
+pub async fn run_user_server(port: u16, state: AppState, pq: Option<Router>) {
+    serve(port, with_extra(user_router(state), pq), "http-server (user)").await;
+}
+
+fn with_extra(router: Router, extra: Option<Router>) -> Router {
+    match extra {
+        Some(e) => router.merge(e),
+        None => router,
+    }
 }
 
 pub async fn run_user_admin_server(port: u16, state: AppState) {
     serve_loopback(port, user_admin_router(state), "http-server (user-admin)").await;
 }
 
-pub async fn run_secrets_server(port: u16, state: SecretsServerState) {
-    serve(port, secrets_router(state), "http-server (secrets)").await;
+/// `pq`: the PQ inbound routes, handled in this (maintainer) process; handlers forward theirs here.
+pub async fn run_secrets_server(port: u16, state: SecretsServerState, pq: Option<Router>) {
+    serve(port, with_extra(secrets_router(state), pq), "http-server (secrets)").await;
 }
 
 pub async fn run_secrets_admin_server(port: u16, state: SecretsServerState) {
@@ -153,9 +162,7 @@ mod tests {
     }
 
     fn local_secrets() -> LocalSecrets {
-        LocalSecrets {
-            shares: Arc::new(RwLock::new(HashMap::new())),
-        }
+        LocalSecrets::new(Arc::new(RwLock::new(HashMap::new())))
     }
 
     fn node_status() -> Arc<NodeStatus> {

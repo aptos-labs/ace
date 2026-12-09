@@ -15,6 +15,10 @@ pub const USAGE_BFIBE_BLS12381_SHORTSIG_AEAD: u64 = 2;
 pub const USAGE_BLS12381_THRESHOLD_VRF: u64 = 4;
 pub const USAGE_BFIBE_BLS12381_SHORTSIG_AEADSTREAM: u64 = 8;
 
+/// `secret_usage::group_scheme_none()`: the `SecretInfo.scheme` of a secret with no group
+/// (the PQ Pilvi dPRF secrets of `pq_dkg` / `pq_dkr`). Such secrets are not reconstructed by URH.
+pub const GROUP_SCHEME_NONE: u8 = 254;
+
 pub fn usage_for_primitive(primitive: u8) -> Result<u64> {
     match primitive {
         SCHEME_BFIBE_BLS12381_SHORTPK_OTP_HMAC => Ok(USAGE_BFIBE_BLS12381_SHORTPK_OTP_HMAC),

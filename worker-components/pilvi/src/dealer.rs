@@ -6,10 +6,10 @@
 //! Production shares come from DKG/DKR and the root key r is never materialized. These helpers
 //! exist for tests, benchmarks and known-answer vectors (SPEC.md §6).
 
-use crate::field::{sample_from_40_bytes, Fq, Limbs};
 use crate::hash::{UniformSampler, Y};
 use crate::prf::{inner_product_coeff, PrfValue, Share};
-use crate::ring::{ctx, slot_exponent, Poly, K, PHI, ZERO_POLY};
+use crate::ring::{ctx, Poly, PHI};
+use crate::sharing::{eval_at_slot, rng_element, sample_polys, zeroize_polys};
 use crate::{Error, MAX_N, MAX_T, RANK, XI};
 use rand_core::{CryptoRng, RngCore};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -39,29 +39,6 @@ impl Drop for PrfKey {
 }
 impl ZeroizeOnDrop for PrfKey {}
 
-fn sample_polys(count: usize, next: &mut impl FnMut() -> Limbs) -> Vec<Poly> {
-    let mut v = vec![ZERO_POLY; count];
-    for poly in v.iter_mut() {
-        for x in poly.iter_mut() {
-            let mut c = next();
-            *x = Fq::from_canonical(&c);
-            c.zeroize();
-        }
-    }
-    v
-}
-
-fn rng_element<R: RngCore + CryptoRng>(rng: &mut R) -> Limbs {
-    let mut b = [0u8; 40];
-    loop {
-        rng.fill_bytes(&mut b);
-        if let Some(v) = sample_from_40_bytes(&b) {
-            b.zeroize();
-            return v;
-        }
-    }
-}
-
 impl PrfKey {
     /// Uniform key from a CSPRNG.
     pub fn random<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
@@ -83,34 +60,17 @@ fn check_deal_params(n: usize, t: usize) -> Result<(), Error> {
 
 fn zeroize_coeffs(coeffs: &mut [Vec<Poly>]) {
     for c in coeffs.iter_mut() {
-        for poly in c.iter_mut() {
-            for x in poly.iter_mut() {
-                x.zeroize();
-            }
-        }
+        zeroize_polys(c);
     }
 }
 
-/// s_i = Σ_{d<t} a_d · (X^{16 i})^d, evaluated per NTT slot j where X^{16 i} ↦ ζ_32^{i·e_j}.
+/// s_i = Σ_{d<t} a_d · (X^{16 i})^d for i = 0..n−1.
 fn evaluate_shares(coeffs: &[Vec<Poly>], n: usize) -> Vec<Share> {
-    let c = ctx();
-    let t = coeffs.len();
+    let refs: Vec<&[Poly]> = coeffs.iter().map(|c| c.as_slice()).collect();
     (0..n)
-        .map(|i| {
-            let pts: Vec<Fq> = (0..PHI)
-                .map(|j| c.zeta32_pow[(i * slot_exponent(j)) % K])
-                .collect();
-            let mut s = vec![ZERO_POLY; RANK];
-            for (k, poly) in s.iter_mut().enumerate() {
-                for (j, x) in poly.iter_mut().enumerate() {
-                    let mut acc = coeffs[t - 1][k][j];
-                    for d in (0..t - 1).rev() {
-                        acc = acc.mul(&pts[j]).add(&coeffs[d][k][j]);
-                    }
-                    *x = acc;
-                }
-            }
-            Share { idx: i as u8, s }
+        .map(|i| Share {
+            idx: i as u8,
+            s: eval_at_slot(&refs, i),
         })
         .collect()
 }

@@ -15,11 +15,13 @@
 //!   `key = derive_output(&v, x)`.
 
 mod decode;
+mod dkr;
 mod field;
 mod hash;
 mod prf;
 mod ring;
 mod serialize;
+mod sharing;
 
 #[cfg(feature = "test-utils")]
 mod dealer;
@@ -27,12 +29,17 @@ mod dealer;
 mod kat;
 
 pub use decode::{binom, robust_decode};
+pub use dkr::{
+    aggregate, assemble_new_share, decode_masked_openings, masked_opening, opening_digest,
+    DecodedOpening, DualPolynomial, OpenedValue, DKR_DIGEST_DST, DKR_DUAL_DEAL_DST,
+};
 pub use hash::{hash_input, H_DST, Y};
 pub use prf::{derive_output, par_eval, reconstruct, Partial, PrfValue, Share, KDF_DST};
 pub use ring::{K, PHI};
 pub use serialize::{
-    deserialize_partial, deserialize_share, serialize_partial, serialize_share, HEADER_LEN,
-    KIND_PARTIAL, KIND_SHARE, PARTIAL_BODY_LEN, PARTIAL_LEN, Q_BITS, SHARE_BODY_LEN, SHARE_LEN,
+    deserialize_masked_opening, deserialize_partial, deserialize_share, serialize_masked_opening,
+    serialize_partial, serialize_share, HEADER_LEN, KIND_MASKED_OPENING, KIND_PARTIAL, KIND_SHARE,
+    MODULE_BODY_LEN, PARTIAL_BODY_LEN, PARTIAL_LEN, Q_BITS, SHARE_BODY_LEN, SHARE_LEN,
     WIRE_VERSION,
 };
 

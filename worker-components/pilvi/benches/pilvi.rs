@@ -7,8 +7,8 @@
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use pilvi::{
-    deal_from_seed, hash_input, par_eval, reconstruct, robust_decode, serialize_partial, Partial,
-    Threshold, PHI,
+    aggregate, deal_from_seed, decode_masked_openings, hash_input, masked_opening, par_eval,
+    reconstruct, robust_decode, serialize_partial, DualPolynomial, Partial, Share, Threshold, PHI,
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -82,5 +82,43 @@ fn client(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, worker, client);
+fn dkr(c: &mut Criterion) {
+    let (n, n_new) = (20usize, 20usize);
+    let th = Threshold::for_committee(n).unwrap();
+    let (_, old) = deal_from_seed(b"bench-dkr", n, th.t).unwrap();
+    let dealers: Vec<DualPolynomial> = (0..th.t as u8)
+        .map(|j| DualPolynomial::from_seed(&[j], th.t, th.t).unwrap())
+        .collect();
+    let dealt: Vec<_> = dealers.iter().map(|d| d.deal(n, n_new).unwrap()).collect();
+    let y: Vec<Share> = (0..n)
+        .map(|i| {
+            let parts: Vec<&Share> = dealt.iter().map(|(a, _)| &a[i]).collect();
+            masked_opening(&aggregate(&parts).unwrap(), &old[i]).unwrap()
+        })
+        .collect();
+    let mut bad = y.clone();
+    for (i, b) in bad.iter_mut().enumerate().take(th.f) {
+        *b = DualPolynomial::from_seed(b"junk", 1, 1)
+            .unwrap()
+            .eval_old(i as u8)
+            .unwrap();
+    }
+    let mut g = c.benchmark_group("dkr_n20_t7_f6");
+    g.sample_size(20);
+    g.bench_function("dual_deal_one_dealer_20_plus_20_evals", |b| {
+        b.iter(|| dealers[0].deal(n, n_new).unwrap())
+    });
+    g.bench_function("decode_honest_20_openings", |b| {
+        b.iter(|| decode_masked_openings(black_box(&y), n, th.t, th.f, &[1; 32]).unwrap())
+    });
+    g.bench_function("decode_f_junk_20_openings", |b| {
+        b.iter(|| decode_masked_openings(black_box(&bad), n, th.t, th.f, &[1; 32]).unwrap())
+    });
+    g.bench_function("decode_f_missing_14_openings", |b| {
+        b.iter(|| decode_masked_openings(black_box(&y[th.f..]), n, th.t, th.f, &[1; 32]).unwrap())
+    });
+    g.finish();
+}
+
+criterion_group!(benches, worker, client, dkr);
 criterion_main!(benches);

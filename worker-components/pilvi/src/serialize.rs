@@ -11,7 +11,7 @@
 
 use crate::field::{lt_limbs, Fq, Limbs, LIMBS, Q};
 use crate::prf::{Partial, Share};
-use crate::ring::{PHI, ZERO_POLY};
+use crate::ring::{Poly, PHI, ZERO_POLY};
 use crate::{Error, LOG_P, MAX_N, RANK};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -21,12 +21,16 @@ pub const WIRE_VERSION: u8 = 0x01;
 pub const KIND_SHARE: u8 = 0x01;
 /// Object kind byte: partial evaluation.
 pub const KIND_PARTIAL: u8 = 0x02;
+/// Object kind byte: DKR masked opening y_i = ρ_i − s_i (SPEC.md §10.2).
+pub const KIND_MASKED_OPENING: u8 = 0x03;
 /// Header length (version, kind, idx).
 pub const HEADER_LEN: usize = 3;
 /// Bits per packed Z_q element (q < 2^319).
 pub const Q_BITS: usize = 319;
-/// Share body length: 49·256·319 / 8.
-pub const SHARE_BODY_LEN: usize = RANK * PHI * Q_BITS / 8;
+/// Module-element body length: 49·256·319 / 8 = 500,192.
+pub const MODULE_BODY_LEN: usize = RANK * PHI * Q_BITS / 8;
+/// Share body length (a module-element body).
+pub const SHARE_BODY_LEN: usize = MODULE_BODY_LEN;
 /// Full serialized share length.
 pub const SHARE_LEN: usize = HEADER_LEN + SHARE_BODY_LEN;
 /// Partial body length: 256·95 / 8 = 3040.
@@ -152,34 +156,26 @@ fn check_header(b: &[u8], kind: u8, len: usize) -> Result<u8, Error> {
     Ok(b[2])
 }
 
-/// Serialize a share: header ‖ 49·256 canonical NTT-domain elements of 319 bits each,
-/// ring element k outer, NTT slot j inner. 500,195 bytes. The buffer holds secret material
-/// and is zeroized on drop.
-pub fn serialize_share(share: &Share) -> Zeroizing<Vec<u8>> {
-    let mut w = BitWriter::new(SHARE_LEN);
-    w.put(WIRE_VERSION as u64, 8);
-    w.put(KIND_SHARE as u64, 8);
-    w.put(share.idx as u64, 8);
-    for poly in &share.s {
+/// Append the module-element body (SPEC.md §4): 49·256 canonical NTT-domain elements of 319
+/// bits each, ring element k outer, NTT slot j inner.
+fn put_module_body(w: &mut BitWriter, v: &[Poly]) {
+    debug_assert_eq!(v.len(), RANK);
+    for poly in v {
         for x in poly.iter() {
             let mut c = x.to_canonical();
-            put_element(&mut w, &c);
+            put_element(w, &c);
             c.zeroize();
         }
     }
-    Zeroizing::new(w.finish())
 }
 
-/// Strict inverse of [`serialize_share`].
-pub fn deserialize_share(b: &[u8]) -> Result<Share, Error> {
-    let idx = check_header(b, KIND_SHARE, SHARE_LEN)?;
-    let mut r = BitReader::new(&b[HEADER_LEN..]);
-    let mut share = Share {
-        idx,
-        s: vec![ZERO_POLY; RANK],
-    };
+/// Parse a module-element body (exactly `MODULE_BODY_LEN` bytes, every element < q).
+fn get_module_body(b: &[u8]) -> Result<Vec<Poly>, Error> {
+    debug_assert_eq!(b.len(), MODULE_BODY_LEN);
+    let mut r = BitReader::new(b);
+    let mut v = vec![ZERO_POLY; RANK];
     let mut ok = subtle::Choice::from(1u8);
-    for poly in share.s.iter_mut() {
+    for poly in v.iter_mut() {
         for x in poly.iter_mut() {
             let mut l = get_element(&mut r);
             ok &= lt_limbs(&l, &Q);
@@ -188,9 +184,61 @@ pub fn deserialize_share(b: &[u8]) -> Result<Share, Error> {
         }
     }
     if !bool::from(ok) {
-        return Err(Error::Malformed("non-canonical share element"));
+        return Err(Error::Malformed("non-canonical element"));
     }
-    Ok(share)
+    Ok(v)
+}
+
+/// Headerless module-element body of `v` (500,192 bytes). Zeroized on drop.
+pub(crate) fn module_body(v: &[Poly]) -> Zeroizing<Vec<u8>> {
+    let mut w = BitWriter::new(MODULE_BODY_LEN);
+    put_module_body(&mut w, v);
+    Zeroizing::new(w.finish())
+}
+
+pub(crate) fn module_from_body(b: &[u8]) -> Result<Vec<Poly>, Error> {
+    if b.len() != MODULE_BODY_LEN {
+        return Err(Error::Malformed("wrong length"));
+    }
+    get_module_body(b)
+}
+
+fn serialize_indexed(kind: u8, share: &Share) -> Zeroizing<Vec<u8>> {
+    let mut w = BitWriter::new(SHARE_LEN);
+    w.put(WIRE_VERSION as u64, 8);
+    w.put(kind as u64, 8);
+    w.put(share.idx as u64, 8);
+    put_module_body(&mut w, &share.s);
+    Zeroizing::new(w.finish())
+}
+
+fn deserialize_indexed(kind: u8, b: &[u8]) -> Result<Share, Error> {
+    let idx = check_header(b, kind, SHARE_LEN)?;
+    let s = get_module_body(&b[HEADER_LEN..])?;
+    Ok(Share { idx, s })
+}
+
+/// Serialize a share: header ‖ 49·256 canonical NTT-domain elements of 319 bits each,
+/// ring element k outer, NTT slot j inner. 500,195 bytes. The buffer holds secret material
+/// and is zeroized on drop.
+pub fn serialize_share(share: &Share) -> Zeroizing<Vec<u8>> {
+    serialize_indexed(KIND_SHARE, share)
+}
+
+/// Strict inverse of [`serialize_share`].
+pub fn deserialize_share(b: &[u8]) -> Result<Share, Error> {
+    deserialize_indexed(KIND_SHARE, b)
+}
+
+/// Serialize a DKR masked opening y_i (SPEC.md §10.2): same layout as a share, kind 0x03,
+/// header index = old committee slot i. 500,195 bytes.
+pub fn serialize_masked_opening(y: &Share) -> Vec<u8> {
+    serialize_indexed(KIND_MASKED_OPENING, y).to_vec()
+}
+
+/// Strict inverse of [`serialize_masked_opening`].
+pub fn deserialize_masked_opening(b: &[u8]) -> Result<Share, Error> {
+    deserialize_indexed(KIND_MASKED_OPENING, b)
 }
 
 /// Serialize a partial: header ‖ 256 coefficients of 95 bits = 3 + 3040 bytes.

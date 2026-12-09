@@ -572,6 +572,7 @@ Round-trip / cross-implementation tests that gate wire-format changes:
 | Move `pq_rq::test_*_known_answers`, `test_eval_at_root_split` | `contracts/pq-vss/sources/pq_rq.move` | $R_q$ multiply-accumulate and evaluation against Python reference values |
 | Move `pq_vss_tests::test_dual_*`, `test_cancel*` | `contracts/pq-vss/tests/` | Dual layout, per-segment caps and evaluation, dual challenge preimage, cancellation |
 | Move `pq_dkr_tests::test_opened_mask_digest_known_answer` | `contracts/pq-dkr/tests/` | §11.6 digest preimage against a Python-computed value |
+| Move `pq_vss_tests::test_z_hash_known_answer`, `test_*z*` | `contracts/pq-vss/tests/` | §11.2 `z_hash` preimage against a Python-computed value; z upload (chunked, in order, once), mismatch → FAILED |
 
 If you change a wire format and any of the above breaks but the others pass, you have introduced a silent cross-implementation drift. CI runs all four.
 
@@ -605,6 +606,16 @@ c_p = SHA3-256( "ACE-PQVSS-v1/commit"   (19 B)
 ```
 
 - **ct digest:** SHA3-256(BCS(`pke::Ciphertext`)) of the X-Wing ciphertext sent to position $p$.
+- **z hash:** posted in `on_dealer_commit`. $z$ itself travels off chain with every ciphertext.
+
+```
+z_hash = SHA3-256( "ACE-PQVSS-v1/z-hash"   (19 B)
+                 ‖ session_addr           (32 B)
+                 ‖ BCS(z) )               z: vector<vector<u64>>, all L elements, z_0 first
+BCS(z) = ULEB128(L) ‖ BCS(z_0) ‖ … ‖ BCS(z_{L-1})        L = t (single) or t + t' - 1 (dual)
+```
+
+  Every element must be canonical. The test `test_z_hash_known_answer` pins a value: session `0x…dead`, $z$ = [`test_element(1)`, `test_element(2)`] gives `53cf608ea85d83735a2ecfd06f12eb53033bc58a7b6f3ea859b95de060b4c466` (20,536-byte preimage). The challenge (§11.3) depends only on the commitments, so a dealer computes $d_m$, then $z$, then `z_hash`, and submits all of them in one commit transaction.
 
 ### 11.3 Fiat–Shamir challenge
 
@@ -634,7 +645,9 @@ $d_m < 2^{256} < q$, and the same scalar applies in every CRT slot. `challenge_s
 
 Here $z_l = r_l + \sum_{m<49} d_m f^{(m+1)}_l$, coefficient by coefficient (a scalar times a ring element). In dual mode, $f^{(m+1)}$ is the combined coefficient list $[c_0, a_1.., b_1..]$. On reveal, the chain checks $e_{49} + \sum_{m<49} d_m e_m = P(\beta)$ in $R_q$, where $P$ is the polynomial checked at $p$ in the table above.
 
-`on_dealer_post_z(elements)` takes at most 5 elements per call, in order. `on_dealer_reveal(position, element_start, salt, elements)` takes at most 5 elements per call, in order, with the salt only on the chunk that has `element_start = 0`.
+Both reveal-path entry points take at most 5 elements per call:
+- `on_dealer_upload_z(element_start, elements)` uploads $z$ in order, once per session. After the last element the chain recomputes `z_hash` and moves the session to FAILED on a mismatch.
+- `on_dealer_reveal(position, element_start, salt, elements)` reveals one opening in order, with the salt only on the chunk that has `element_start = 0`. It requires all of $z$ to be uploaded first (`E_Z_NOT_UPLOADED`).
 
 ### 11.5 `pq_vss` on-chain state (BCS)
 
@@ -646,18 +659,18 @@ struct PqVssSession {
     share_holders:        Vec<[u8; 32]>,   // dual: old ++ new (n + n')
     threshold:            u64,             // dual: t of the old segment
     recipient_key_epochs: Vec<u64>,        // pq_share_key epoch pinned per position
-    state_code:           u8,              // 0 COMMIT, 1 POST_Z, 2 ACK, 3 REVEAL, 4 SUCCESS, 5 FAILED, 6 CANCELLED
-    deal_time_micros:     u64,
+    state_code:           u8,              // 0 COMMIT, 2 ACK, 3 REVEAL, 4 SUCCESS, 5 FAILED, 6 CANCELLED (1 retired)
+    deal_time_micros:     u64,             // commit time = ACK window start
     commitments:          Vec<Vec<u8>>,    // c_p, 32 B each
     ct_digests:           Vec<Vec<u8>>,
     challenge_seed:       Vec<u8>,         // 32 B once committed
-    num_z_posted:         u64,
+    z_hash:               Vec<u8>,         // 32 B once committed
     share_holder_acks:    Vec<bool>,       // per position
     reveal_verified:      Vec<bool>,       // per position
 }
 ```
 
-A dual session also has `DualSegments { old_size: u64, new_threshold: u64, success_time_micros: u64 }`. It is read through the views `is_dual`, `dual_layout` (returns $(n, t, n', t')$) and `success_time_micros`. The `z` elements are read with `get_z_element(session, l)`, and revealed elements with `get_revealed_element(session, p, m)` and `get_revealed_salt(session, p)`. The RevealStore key is $p \cdot 50 + m$.
+A dual session also has `DualSegments { old_size: u64, new_threshold: u64, success_time_micros: u64 }`. It is read through the views `is_dual`, `dual_layout` (returns $(n, t, n', t')$) and `success_time_micros`. $z$ is on chain only after a reveal-path upload: `num_z_uploaded(session)` gives the count, and elements are read with `get_z_element(session, l)`. Revealed elements are read with `get_revealed_element(session, p, m)` and `get_revealed_salt(session, p)`. The RevealStore key is $p \cdot 50 + m$.
 
 ### 11.6 `pq_dkr` digest and on-chain state
 

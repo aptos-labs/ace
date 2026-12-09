@@ -14,7 +14,7 @@
 /// 2. Freeze Q_rho. The first `touch` that sees at least t completed dual sessions freezes Q_rho:
 ///    the t that completed first, ordered by `pq_vss::success_time_micros` (ties by dealer
 ///    index). Every other session that is still open is cancelled in the same transaction, so it
-///    accepts no more z, ACKs or reveals. t = f + 1 dealers include an honest one. No chain
+///    accepts no more commits, ACKs, z uploads or reveals. t = f + 1 dealers include an honest one. No chain
 ///    randomness.
 /// 3. Masked opening (off chain). Old holder i computes rho_i = sum_{j in Q_rho} a_j(beta_i) and
 ///    sends y_i = rho_i - s_i to every new holder. rho_i must be erased together with s_i.

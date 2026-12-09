@@ -4,15 +4,17 @@
 /// Post-quantum VSS session: k-batched Π_LA hash-commitment VSS over R_q, run per CRT slot.
 /// See docs/proposals/pq-threshold-prf.md §2.3, §5.1-§5.3. No `group::Element` anywhere.
 ///
-/// Shares never touch the chain. The dealer sends `ct_k = X-Wing.Enc(epk_k, opening_k)` to
-/// recipient k point-to-point. On chain go only:
-/// - the dealer contribution (`DealerContributionPq0`): per-recipient hash commitments `c_k`,
-///   per-recipient ciphertext digests `SHA3-256(ct_k)`, and the public polynomial `z` (t R_q
-///   elements, posted over several transactions because t * 10 KB can exceed the 64 KB
-///   transaction limit);
+/// Shares never touch the chain. The dealer sends `ct_k = X-Wing.Enc(epk_k, opening_k)` and the
+/// public Π_LA polynomial `z` to recipient k point-to-point. On chain go only:
+/// - the dealer contribution (`DealerContributionPq0`, one transaction): per-recipient hash
+///   commitments `c_k`, per-recipient ciphertext digests `SHA3-256(ct_k)`, and `z_hash`, a
+///   32-byte hash of `z` ("z by hash", pq-dkr-check-options.md §8.3). Every recipient checks the
+///   `z` it received against `z_hash` before ACKing;
 /// - ACKs ("I verified and durably stored my share");
-/// - on complaint (missing ACK), a public reveal of the recipient's opening, chunked over many
-///   transactions, which the chain verifies against `c_k` and `z`.
+/// - on complaint (missing ACK): first `z` itself (t R_q elements, ~10 KB each, uploaded once per
+///   session in chunks because of the 64 KB transaction limit), which the chain checks against
+///   `z_hash`; then a public reveal of each non-ACKer's opening, chunked over many transactions,
+///   which the chain verifies against `c_k` and `z`.
 /// A dealer that does not complete is simply never `completed()`, so `pq_dkg` / `pq_dkr` leave
 /// it out of the qualified set Q.
 ///
@@ -40,6 +42,9 @@
 ///   checks. A scalar d_m acts as the same challenge in every CRT slot, which is the per-slot
 ///   k-batched Π_LA relation.
 /// - ct digest = SHA3-256(BCS(pke::Ciphertext)) of the X-Wing ciphertext the dealer sends.
+/// - z_hash = SHA3-256("ACE-PQVSS-v1/z-hash" || BCS(session_addr) || BCS(z)), with z the
+///   `vector<vector<u64>>` of all t (dual: t + t' - 1) canonical elements, z_0 first. The challenge
+///   depends only on the commitments, so it does not change.
 ///
 /// ## Dual (two-segment) sessions, used by `pq_dkr` (Option C, mask-and-open resharing)
 ///
@@ -66,8 +71,8 @@
 ///   verified.
 /// - `cancel` (creator only) moves an unfinished session to CANCELLED; it then accepts nothing.
 ///   `pq_dkr` cancels the dual sessions left open when it freezes Q_rho.
-/// Single-mode sessions (`new_session`, used by `pq_dkg`) are unaffected: same struct, state
-/// codes, hashes and checks.
+/// Single-mode sessions (`new_session`, used by `pq_dkg`) have no `DualSegments`; their
+/// commitments, challenge, ACK and reveal checks are as described above.
 module ace::pq_vss {
     use std::bcs;
     use std::error;
@@ -100,6 +105,9 @@ module ace::pq_vss {
     /// Dual sessions must ACK a position (`on_share_holder_ack_at`); an address may hold two.
     const E_POSITION_REQUIRED: u64 = 14;
     const E_ONLY_CREATOR_CAN_CANCEL: u64 = 15;
+    /// A reveal needs all of z uploaded (and matching z_hash) first.
+    const E_Z_NOT_UPLOADED: u64 = 16;
+    const E_INVALID_Z_CHUNK: u64 = 17;
 
     // ── Protocol constants ───────────────────────────────────────────────────
 
@@ -119,7 +127,7 @@ module ace::pq_vss {
     const ACK_WINDOW_MICROS: u64 = 10_000_000;
 
     const STATE__DEALER_COMMIT: u8 = 0;
-    const STATE__DEALER_POST_Z: u8 = 1;
+    // Code 1 (DEALER_POST_Z) is retired: z is no longer posted on chain in the normal path.
     const STATE__RECIPIENT_ACK: u8 = 2;
     const STATE__DEALER_REVEAL: u8 = 3;
     const STATE__SUCCESS: u8 = 4;
@@ -131,6 +139,7 @@ module ace::pq_vss {
     const DOMAIN_COMMIT: vector<u8> = b"ACE-PQVSS-v1/commit";
     const DOMAIN_CHALLENGE: vector<u8> = b"ACE-PQVSS-v1/challenge";
     const DOMAIN_DUAL_CHALLENGE: vector<u8> = b"ACE-PQVSS-v1/dual-challenge";
+    const DOMAIN_Z_HASH: vector<u8> = b"ACE-PQVSS-v1/z-hash";
 
     // ── On-chain session state ───────────────────────────────────────────────
 
@@ -146,23 +155,23 @@ module ace::pq_vss {
         /// encrypts ct_k to `pq_share_key::get_key(share_holders[k], recipient_key_epochs[k])`.
         recipient_key_epochs: vector<u64>,
         state_code: u8,
-        /// When z was completed (ACK window start).
+        /// When the dealer committed (ACK window start).
         deal_time_micros: u64,
         /// c_k, 32 bytes each. Empty until the dealer commits.
         commitments: vector<vector<u8>>,
         /// SHA3-256 of ct_k, 32 bytes each. Empty until the dealer commits.
         ct_digests: vector<vector<u8>>,
         challenge_seed: vector<u8>,
-        /// Number of z elements posted so far (complete when == threshold, or t + t' - 1 in a
-        /// dual session).
-        num_z_posted: u64,
+        /// SHA3-256 commitment to z (see module docs). Empty until the dealer commits.
+        z_hash: vector<u8>,
         share_holder_acks: vector<bool>,
         /// reveal_verified[k]: the opening for k was publicly revealed and verified.
         reveal_verified: vector<bool>,
     }
 
-    /// The public Π_LA polynomial z (t R_q elements, ~10 KB each). Kept apart from `Session` so
-    /// polling `completed()` does not load it.
+    /// The public Π_LA polynomial z (t R_q elements, ~10 KB each) as uploaded on the reveal path.
+    /// Empty unless a recipient failed to ACK. Kept apart from `Session` so polling `completed()`
+    /// does not load it.
     struct PublicPolynomial has key {
         z: vector<vector<u64>>,
     }
@@ -293,7 +302,7 @@ module ace::pq_vss {
             commitments: vector[],
             ct_digests: vector[],
             challenge_seed: vector[],
-            num_z_posted: 0,
+            z_hash: vector[],
             share_holder_acks: range(0, n).map(|_| false),
             reveal_verified: range(0, n).map(|_| false),
         });
@@ -319,13 +328,14 @@ module ace::pq_vss {
 
     // ── Dealer: contribution ─────────────────────────────────────────────────
 
-    /// First part of `DealerContributionPq0`: per-recipient commitments and ciphertext digests.
-    /// Fixes the Π_LA challenge.
+    /// `DealerContributionPq0`: per-recipient commitments, ciphertext digests and z_hash. Fixes
+    /// the Π_LA challenge (from the commitments only) and opens the ACK window.
     entry fun on_dealer_commit(
         dealer: &signer,
         session_addr: address,
         commitments: vector<vector<u8>>,
         ct_digests: vector<vector<u8>>,
+        z_hash: vector<u8>,
     ) acquires Session, DualSegments {
         let session = &mut Session[session_addr];
         assert!(address_of(dealer) == session.dealer, error::permission_denied(E_ONLY_DEALER_CAN_DO_THIS));
@@ -334,6 +344,7 @@ module ace::pq_vss {
         assert!(commitments.length() == n && ct_digests.length() == n, error::invalid_argument(E_INVALID_CONTRIBUTION));
         assert!(commitments.all(|c| c.length() == DIGEST_BYTES), error::invalid_argument(E_INVALID_CONTRIBUTION));
         assert!(ct_digests.all(|c| c.length() == DIGEST_BYTES), error::invalid_argument(E_INVALID_CONTRIBUTION));
+        assert!(z_hash.length() == DIGEST_BYTES, error::invalid_argument(E_INVALID_CONTRIBUTION));
         session.challenge_seed = if (exists<DualSegments>(session_addr)) {
             let dual = &DualSegments[session_addr];
             compute_dual_challenge_seed(session_addr, dual.old_size, n - dual.old_size, session.threshold, dual.new_threshold, &commitments)
@@ -342,40 +353,16 @@ module ace::pq_vss {
         };
         session.commitments = commitments;
         session.ct_digests = ct_digests;
-        session.state_code = STATE__DEALER_POST_Z;
-    }
-
-    /// Second part of `DealerContributionPq0`: the next coefficients of z, in order
-    /// (z_0 first), at most MAX_ELEMENTS_PER_TX per call. Once all t (dual: t + t' - 1) are
-    /// posted, the ACK window opens.
-    entry fun on_dealer_post_z(
-        dealer: &signer,
-        session_addr: address,
-        elements: vector<vector<u64>>,
-    ) acquires Session, PublicPolynomial, DualSegments {
-        let z_len = z_length(session_addr);
-        let session = &mut Session[session_addr];
-        assert!(address_of(dealer) == session.dealer, error::permission_denied(E_ONLY_DEALER_CAN_DO_THIS));
-        assert!(session.state_code == STATE__DEALER_POST_Z, error::invalid_state(E_WRONG_STATE));
-        let num = elements.length();
-        assert!(num > 0 && num <= MAX_ELEMENTS_PER_TX, error::invalid_argument(E_INVALID_CONTRIBUTION));
-        assert!(session.num_z_posted + num <= z_len, error::invalid_argument(E_INVALID_CONTRIBUTION));
-        let z = &mut PublicPolynomial[session_addr].z;
-        elements.for_each(|e| {
-            pq_rq::assert_canonical(&e);
-            z.push_back(e);
-        });
-        session.num_z_posted += num;
-        if (session.num_z_posted == z_len) {
-            session.state_code = STATE__RECIPIENT_ACK;
-            session.deal_time_micros = timestamp::now_microseconds();
-        };
+        session.z_hash = z_hash;
+        session.state_code = STATE__RECIPIENT_ACK;
+        session.deal_time_micros = timestamp::now_microseconds();
     }
 
     // ── Recipient: ACK ───────────────────────────────────────────────────────
 
-    /// ACK = "I fetched ct_k, its digest matched, it decrypted, the Π_LA check against c_k and
-    /// z(beta_k) passed, and I durably stored the share". Must only be sent after persisting.
+    /// ACK = "I fetched ct_k and z, the ct digest and z_hash matched, ct_k decrypted, the Π_LA
+    /// check against c_k and z(beta_k) passed, and I durably stored the share". Must only be sent
+    /// after persisting.
     /// Single sessions only (a dual-session address may hold two positions).
     public entry fun on_share_holder_ack(recipient: &signer, session_addr: address) acquires Session {
         assert!(!exists<DualSegments>(session_addr), error::invalid_argument(E_POSITION_REQUIRED));
@@ -416,15 +403,79 @@ module ace::pq_vss {
 
     // ── Dealer: public reveal on complaint ───────────────────────────────────
 
-    /// Reveal part of recipient `recipient_idx`'s opening: elements
-    /// [element_start, element_start + elements.length()) of the 50, in order. `salt` (gamma_k)
-    /// must be given with the first chunk and be empty afterwards.
+    /// Reveal path, step 1: upload z, elements [element_start, element_start + elements.length())
+    /// in order (z_0 first), at most MAX_ELEMENTS_PER_TX per call, once per session.
     ///
-    /// The first reveal call closes the ACK window. It is allowed only after ACK_WINDOW_MICROS
-    /// and only if at least n - f recipients ACKed, so at most f openings ever become public
-    /// (more would hand an adversary t evaluations of the dealer's polynomial). In a dual
-    /// session this holds per segment (n - f old and n' - f' new ACKs), `recipient_idx` is the
-    /// global position, and check 2 evaluates the segment's part of z (see module docs).
+    /// The first call closes the ACK window. It is allowed only after ACK_WINDOW_MICROS and only
+    /// if at least n - f recipients ACKed, so at most f openings ever become public (more would
+    /// hand an adversary t evaluations of the dealer's polynomial). In a dual session this holds
+    /// per segment (n - f old and n' - f' new ACKs).
+    ///
+    /// When the last element arrives the chain checks the uploaded z against z_hash. A mismatch
+    /// proves the dealer faulty (it committed to a z it cannot produce) and moves the session to
+    /// FAILED. A dealer that never completes the upload never completes the session.
+    entry fun on_dealer_upload_z(
+        dealer: &signer,
+        session_addr: address,
+        element_start: u64,
+        elements: vector<vector<u64>>,
+    ) acquires Session, PublicPolynomial, SignerStore, DualSegments {
+        let z_len = z_length(session_addr);
+        let session = &mut Session[session_addr];
+        assert!(address_of(dealer) == session.dealer, error::permission_denied(E_ONLY_DEALER_CAN_DO_THIS));
+        if (session.state_code == STATE__RECIPIENT_ACK) {
+            open_reveal_phase(session, session_addr);
+        };
+        assert!(session.state_code == STATE__DEALER_REVEAL, error::invalid_state(E_WRONG_STATE));
+        let z = &mut PublicPolynomial[session_addr].z;
+        let num = elements.length();
+        assert!(
+            element_start == z.length() && num > 0 && num <= MAX_ELEMENTS_PER_TX && element_start + num <= z_len,
+            error::invalid_argument(E_INVALID_Z_CHUNK),
+        );
+        elements.for_each(|e| {
+            pq_rq::assert_canonical(&e);
+            z.push_back(e);
+        });
+        if (z.length() == z_len && compute_z_hash(session_addr, z) != session.z_hash) {
+            session.state_code = STATE__FAILED;
+        };
+    }
+
+    /// Closes the ACK window (see `on_dealer_upload_z`) and creates the RevealStore.
+    fun open_reveal_phase(session: &mut Session, session_addr: address) acquires SignerStore, DualSegments {
+        let n = session.share_holders.length();
+        assert!(
+            timestamp::now_microseconds() - session.deal_time_micros > ACK_WINDOW_MICROS,
+            error::invalid_state(E_TOO_EARLY_TO_REVEAL),
+        );
+        if (exists<DualSegments>(session_addr)) {
+            let dual = &DualSegments[session_addr];
+            let n_old = dual.old_size;
+            let f_old = session.threshold - 1;
+            let f_new = dual.new_threshold - 1;
+            assert!(count_acks(session, 0, n_old) + f_old >= n_old, error::invalid_state(E_NOT_ENOUGH_ACKS));
+            assert!(count_acks(session, n_old, n) + f_new >= n - n_old, error::invalid_state(E_NOT_ENOUGH_ACKS));
+        } else {
+            let num_acks = session.share_holder_acks.filter(|ack| *ack).length();
+            let f = session.threshold - 1;
+            assert!(num_acks + f >= n, error::invalid_state(E_NOT_ENOUGH_ACKS));
+        };
+        session.state_code = STATE__DEALER_REVEAL;
+        let signer_store = &SignerStore[session_addr];
+        let object_signer = signer_store.extend_ref.generate_signer_for_extending();
+        move_to(&object_signer, RevealStore {
+            progress: table::new(),
+            elements: table::new(),
+            salts: table::new(),
+        });
+    }
+
+    /// Reveal path, step 2 (after all of z is uploaded and matched z_hash): reveal part of
+    /// recipient `recipient_idx`'s opening: elements [element_start, element_start +
+    /// elements.length()) of the 50, in order. `salt` (gamma_k) must be given with the first chunk
+    /// and be empty afterwards. In a dual session `recipient_idx` is the global position and
+    /// check 2 evaluates the segment's part of z (see module docs).
     ///
     /// When the last chunk of an opening arrives the chain checks
     ///   1. c_k == SHA3("ACE-PQVSS-v1/commit" || session || k || gamma_k || leaf_0..leaf_49), and
@@ -438,38 +489,14 @@ module ace::pq_vss {
         element_start: u64,
         salt: vector<u8>,
         elements: vector<vector<u64>>,
-    ) acquires Session, PublicPolynomial, SignerStore, RevealStore, DualSegments {
+    ) acquires Session, PublicPolynomial, RevealStore, DualSegments {
         let is_dual = exists<DualSegments>(session_addr);
+        let z_len = z_length(session_addr);
         let session = &mut Session[session_addr];
         assert!(address_of(dealer) == session.dealer, error::permission_denied(E_ONLY_DEALER_CAN_DO_THIS));
         let n = session.share_holders.length();
-        if (session.state_code == STATE__RECIPIENT_ACK) {
-            assert!(
-                timestamp::now_microseconds() - session.deal_time_micros > ACK_WINDOW_MICROS,
-                error::invalid_state(E_TOO_EARLY_TO_REVEAL),
-            );
-            if (is_dual) {
-                let dual = &DualSegments[session_addr];
-                let n_old = dual.old_size;
-                let f_old = session.threshold - 1;
-                let f_new = dual.new_threshold - 1;
-                assert!(count_acks(session, 0, n_old) + f_old >= n_old, error::invalid_state(E_NOT_ENOUGH_ACKS));
-                assert!(count_acks(session, n_old, n) + f_new >= n - n_old, error::invalid_state(E_NOT_ENOUGH_ACKS));
-            } else {
-                let num_acks = session.share_holder_acks.filter(|ack| *ack).length();
-                let f = session.threshold - 1;
-                assert!(num_acks + f >= n, error::invalid_state(E_NOT_ENOUGH_ACKS));
-            };
-            session.state_code = STATE__DEALER_REVEAL;
-            let signer_store = &SignerStore[session_addr];
-            let object_signer = signer_store.extend_ref.generate_signer_for_extending();
-            move_to(&object_signer, RevealStore {
-                progress: table::new(),
-                elements: table::new(),
-                salts: table::new(),
-            });
-        };
         assert!(session.state_code == STATE__DEALER_REVEAL, error::invalid_state(E_WRONG_STATE));
+        assert!(PublicPolynomial[session_addr].z.length() == z_len, error::invalid_state(E_Z_NOT_UPLOADED));
         assert!(recipient_idx < n, error::invalid_argument(E_RECIPIENT_NOT_FOUND));
         assert!(
             !session.share_holder_acks[recipient_idx] && !session.reveal_verified[recipient_idx],
@@ -590,6 +617,13 @@ module ace::pq_vss {
         sha3_256(preimage)
     }
 
+    fun compute_z_hash(session_addr: address, z: &vector<vector<u64>>): vector<u8> {
+        let preimage = DOMAIN_Z_HASH;
+        preimage.append(bcs::to_bytes(&session_addr));
+        preimage.append(bcs::to_bytes(z));
+        sha3_256(preimage)
+    }
+
     /// d_m for element m; d_49 (the r term) is 1.
     fun challenge_scalar(challenge_seed: &vector<u8>, m: u64): u256 {
         if (m == MODULE_RANK) return 1;
@@ -656,7 +690,14 @@ module ace::pq_vss {
     }
 
     #[view]
-    /// z coefficient `l` (one R_q element) as posted by the dealer.
+    /// Number of z elements uploaded on the reveal path so far (0 in the normal path).
+    public fun num_z_uploaded(session_addr: address): u64 acquires PublicPolynomial {
+        PublicPolynomial[session_addr].z.length()
+    }
+
+    #[view]
+    /// z coefficient `l` (one R_q element) as uploaded by the dealer on the reveal path. Matches
+    /// z_hash once all of z is uploaded and the session is not FAILED.
     public fun get_z_element(session_addr: address, l: u64): vector<u64> acquires PublicPolynomial {
         PublicPolynomial[session_addr].z[l]
     }
@@ -690,34 +731,58 @@ module ace::pq_vss {
     // ── Test-only API ────────────────────────────────────────────────────────
 
     #[test_only]
-    public fun commit_for_testing(dealer: &signer, session_addr: address, commitments: vector<vector<u8>>, ct_digests: vector<vector<u8>>) acquires Session, DualSegments {
-        on_dealer_commit(dealer, session_addr, commitments, ct_digests);
+    public fun commit_for_testing(
+        dealer: &signer, session_addr: address, commitments: vector<vector<u8>>, ct_digests: vector<vector<u8>>, z_hash: vector<u8>,
+    ) acquires Session, DualSegments {
+        on_dealer_commit(dealer, session_addr, commitments, ct_digests, z_hash);
     }
 
     #[test_only]
-    public fun post_z_for_testing(dealer: &signer, session_addr: address, elements: vector<vector<u64>>) acquires Session, PublicPolynomial, DualSegments {
-        on_dealer_post_z(dealer, session_addr, elements);
+    public fun upload_z_for_testing(
+        dealer: &signer, session_addr: address, element_start: u64, elements: vector<vector<u64>>,
+    ) acquires Session, PublicPolynomial, SignerStore, DualSegments {
+        on_dealer_upload_z(dealer, session_addr, element_start, elements);
+    }
+
+    #[test_only]
+    /// z_hash exactly as the chain computes it.
+    public fun z_hash_for_testing(session_addr: address, z: &vector<vector<u64>>): vector<u8> {
+        compute_z_hash(session_addr, z)
+    }
+
+    #[test_only]
+    /// Number of z elements of the session: t, or t + t' - 1 in a dual session.
+    public fun z_length_for_testing(session_addr: address): u64 acquires Session, DualSegments {
+        z_length(session_addr)
     }
 
     #[test_only]
     public fun reveal_for_testing(
         dealer: &signer, session_addr: address, recipient_idx: u64, element_start: u64,
         salt: vector<u8>, elements: vector<vector<u64>>,
-    ) acquires Session, PublicPolynomial, SignerStore, RevealStore, DualSegments {
+    ) acquires Session, PublicPolynomial, RevealStore, DualSegments {
         on_dealer_reveal(dealer, session_addr, recipient_idx, element_start, salt, elements);
     }
 
     #[test_only]
-    /// Commit dummy digests and an all-zero z: enough for flows that never reveal.
-    public fun deal_dummy_for_testing(dealer: &signer, session_addr: address) acquires Session, PublicPolynomial, DualSegments {
+    /// Commit dummy digests and the hash of an all-zero z: enough for flows that never verify a
+    /// reveal (`upload_dummy_z_for_testing` uploads the matching z).
+    public fun deal_dummy_for_testing(dealer: &signer, session_addr: address) acquires Session, DualSegments {
         let n = Session[session_addr].share_holders.length();
         let z_len = z_length(session_addr);
         let digests = range(0, n).map(|k| sha3_256(bcs::to_bytes(&k)));
-        on_dealer_commit(dealer, session_addr, digests, digests);
+        let z_hash = compute_z_hash(session_addr, &range(0, z_len).map(|_| pq_rq::zero()));
+        on_dealer_commit(dealer, session_addr, digests, digests, z_hash);
+    }
+
+    #[test_only]
+    /// Upload the all-zero z committed by `deal_dummy_for_testing`, in chunks.
+    public fun upload_dummy_z_for_testing(dealer: &signer, session_addr: address) acquires Session, PublicPolynomial, SignerStore, DualSegments {
+        let z_len = z_length(session_addr);
         let posted = 0;
         while (posted < z_len) {
             let num = if (z_len - posted < MAX_ELEMENTS_PER_TX) z_len - posted else MAX_ELEMENTS_PER_TX;
-            on_dealer_post_z(dealer, session_addr, range(0, num).map(|_| pq_rq::zero()));
+            on_dealer_upload_z(dealer, session_addr, posted, range(0, num).map(|_| pq_rq::zero()));
             posted += num;
         };
     }
@@ -725,7 +790,7 @@ module ace::pq_vss {
     #[test_only]
     /// Dummy deal, then ACKs from every signer in `ackers` that is a share holder (in a dual
     /// session: for every position it holds).
-    public fun deal_and_ack_for_testing(dealer: &signer, session_addr: address, ackers: &vector<signer>) acquires Session, PublicPolynomial, DualSegments {
+    public fun deal_and_ack_for_testing(dealer: &signer, session_addr: address, ackers: &vector<signer>) acquires Session, DualSegments {
         deal_dummy_for_testing(dealer, session_addr);
         ack_for_testing(session_addr, ackers);
     }

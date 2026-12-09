@@ -166,6 +166,7 @@ module ace::pq_dkr_tests {
             pq_vss::on_share_holder_ack_at(&ws[w], vss[0], p);
         });
         timestamp::fast_forward_seconds(11);
+        pq_vss::upload_dummy_z_for_testing(&ws[0], vss[0]); // matches z_hash; only the opening is bad
         let chunk = pq_vss::max_elements_per_tx();
         let start = 0;
         while (start < pq_vss::opening_elements()) {
@@ -189,20 +190,37 @@ module ace::pq_dkr_tests {
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x30005, location = ace::pq_vss)]
-    /// Dealer 3 committed but had not posted z when Q_rho froze: its session is cancelled and its
-    /// post_z is rejected.
+    /// Dealer 3 had not committed when Q_rho froze: its session is cancelled and its commit is
+    /// rejected.
     fun test_late_dealer_cancelled_at_freeze(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
-        let digests = range(0, 11).map(|p| sha3_256(bcs::to_bytes(&p)));
-        pq_vss::commit_for_testing(&ws[3], vss[3], digests, digests);
         complete_dealing(&ws, &vss, 0);
         complete_dealing(&ws, &vss, 1);
         pq_dkr::touch(dkr);
         assert!(pq_dkr::q_rho(dkr) == vector[0, 1], 0);
         assert!(pq_vss::cancelled(vss[3]) && pq_vss::cancelled(vss[2]), 1);
-        pq_vss::post_z_for_testing(&ws[3], vss[3], vector[pq_rq::zero()]);
+        let digests = range(0, 11).map(|p| sha3_256(bcs::to_bytes(&p)));
+        pq_vss::commit_for_testing(&ws[3], vss[3], digests, digests, sha3_256(b"z"));
+    }
+
+    #[test(framework = @0x1)]
+    #[expected_failure(abort_code = 0x30005, location = ace::pq_vss)]
+    /// Dealer 2 had committed and was waiting for ACKs when Q_rho froze: after cancellation it
+    /// cannot start the reveal path (no z upload).
+    fun test_cancelled_session_rejects_z_upload(framework: signer) {
+        let ws = setup(&framework, 7);
+        let dkg = completed_dkg(&framework, &ws, 4);
+        let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
+        pq_vss::deal_dummy_for_testing(&ws[2], vss[2]);
+        range(0, 10).for_each(|p| pq_vss::on_share_holder_ack_at(&ws[if (p < 4) p else p - 4], vss[2], p));
+        complete_dealing(&ws, &vss, 0);
+        complete_dealing(&ws, &vss, 1);
+        pq_dkr::touch(dkr);
+        assert!(pq_vss::cancelled(vss[2]), 0);
+        timestamp::fast_forward_seconds(11);
+        pq_vss::upload_dummy_z_for_testing(&ws[2], vss[2]);
     }
 
     #[test(framework = @0x1)]
@@ -232,6 +250,7 @@ module ace::pq_dkr_tests {
         });
         timestamp::fast_forward_seconds(11);
         range(0, 3).for_each(|j| {
+            pq_vss::upload_dummy_z_for_testing(&ws[j], vss[j]);
             let start = 0;
             while (start < pq_vss::opening_elements()) {
                 let salt = if (start == 0) sha3_256(b"salt") else vector[];

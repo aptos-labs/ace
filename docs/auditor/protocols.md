@@ -570,21 +570,23 @@ Secrets with a post-quantum usage (`secret_usage::usage_is_pq`, today only the P
 
 ### 9.1 `pq_vss` single-dealer session
 
-`contracts/pq-vss/sources/pq_vss.move`. One dealer shares a vector of 49 $R_q$ polynomials of degree $\le t-1$ (plus the Π_LA mask polynomial $r$) to $n$ recipients. Recipient $k$ gets its opening (50 $R_q$ elements and a 32-byte salt) point-to-point, encrypted with X-Wing to its pinned `pq_share_key`.
+`contracts/pq-vss/sources/pq_vss.move`. One dealer shares a vector of 49 $R_q$ polynomials of degree $\le t-1$ (plus the Π_LA mask polynomial $r$) to $n$ recipients. Recipient $k$ gets its opening (50 $R_q$ elements and a 32-byte salt) point-to-point, encrypted with X-Wing to its pinned `pq_share_key`, together with the public Π_LA polynomial $z$.
+
+**$z$ by hash** (`pq-dkr-check-options.md` §8.3). The chain stores only `z_hash` = H($z$), never $z$ itself, in the normal path. Each recipient checks the $z$ it received against `z_hash`, and the opening against $c_k$ and $z(\beta_k)$, before it ACKs. A recipient that did not get a matching $z$ does not ACK. $z$ goes on chain only on the reveal path, uploaded once per session.
 
 ```
 STATE__DEALER_COMMIT (0)
-   │ on_dealer_commit(commitments c_0..c_{n-1}, ct_digests)   fixes the Π_LA challenge
-   ▼
-STATE__DEALER_POST_Z (1)
-   │ on_dealer_post_z(≤ 5 elements per call) until all of z is posted; ACK window starts
+   │ on_dealer_commit(commitments c_0..c_{n-1}, ct_digests, z_hash)   one transaction;
+   │   fixes the Π_LA challenge (from the commitments only), starts the ACK window
    ▼
 STATE__RECIPIENT_ACK (2)
    │ on_share_holder_ack ...   all ACKed ──────────────────────────────▶ STATE__SUCCESS (4)
-   │ on_dealer_reveal (first call): needs ACK_WINDOW elapsed and ≤ f non-ACKers
+   │ on_dealer_upload_z (first call): needs ACK_WINDOW elapsed and ≤ f non-ACKers
    ▼
 STATE__DEALER_REVEAL (3)
-   │ on_dealer_reveal chunks (≤ 5 elements per call, in order)
+   │ on_dealer_upload_z chunks (≤ 5 elements per call, in order, once per session)
+   │   last chunk: H(uploaded z) ≠ z_hash ─────────────────────────────▶ STATE__FAILED (5)
+   │ on_dealer_reveal chunks (≤ 5 elements per call, in order; only after all of z)
    │   last chunk of an opening: check c_p and the R_q relation
    │     either check fails ───────────────────────────────────────────▶ STATE__FAILED (5)
    │   every non-ACKer verified ───────────────────────────────────────▶ STATE__SUCCESS (4)
@@ -592,8 +594,10 @@ STATE__DEALER_REVEAL (3)
 any non-terminal state ── cancel (creator only) ───────────────────────▶ STATE__CANCELLED (6)
 ```
 
-- **Reveal cap.** The first reveal is allowed only if at most $f$ recipients did not ACK. Every non-ACKer must then be revealed, so at most $f$ openings ever become public. Non-ACKers count toward the cap whether or not they are faulty.
-- **Relation check.** On the last chunk of opening $p$, the chain recomputes $c_p$ from the revealed elements and salt, and checks $e_{49} + \sum_{m<49} d_m e_m = z(\beta_p)$ in $R_q$. Here $\beta_p = X^{16p}$, so evaluation is signed rotations plus scalar multiply-accumulate; there is no ring multiplication.
+State code 1 (formerly `DEALER_POST_Z`) is retired, and the other codes keep their values. A dealer that never finishes uploading $z$ never completes the session, so `pq_dkg` / `pq_dkr` leave it out.
+
+- **Reveal cap.** The reveal phase (the first `on_dealer_upload_z`) may start only if at most $f$ recipients did not ACK. Every non-ACKer must then be revealed, so at most $f$ openings ever become public. Non-ACKers count toward the cap whether or not they are faulty.
+- **Relation check.** On the last chunk of opening $p$, the chain recomputes $c_p$ from the revealed elements and salt, and checks $e_{49} + \sum_{m<49} d_m e_m = z(\beta_p)$ in $R_q$, using the uploaded $z$ that already matched `z_hash`. Here $\beta_p = X^{16p}$, so evaluation is signed rotations plus scalar multiply-accumulate; there is no ring multiplication.
 - **Cancellation.** `cancel(caller, session)` succeeds only for the object owner, i.e. the `caller` passed at creation. On a non-terminal session it sets `STATE__CANCELLED`, after which every dealer and recipient entry point aborts with `E_WRONG_STATE`. On a terminal session it is a no-op. `pq_dkg` never cancels; `pq_dkr` cancels the dual sessions left open when it freezes $Q_\rho$ (§9.4).
 
 ### 9.2 `pq_vss` dual (two-segment) session
@@ -613,12 +617,12 @@ Together the two sharings form one codeword of a linear code of dimension $t + t
 | Evaluation points | Restart per segment: position $i$ uses $\beta_i$, position $n + k$ uses $\beta_k$. |
 | Threshold fields | `Session.threshold` = $t$. A `DualSegments` resource next to `Session` holds $n$, $t'$ and `success_time_micros`. |
 | Challenge | Own domain `ACE-PQVSS-v1/dual-challenge`, binding $n, n', t, t'$ and all $n + n'$ commitments. |
-| $z$ | $t + t' - 1$ elements laid out $[z_0, z^a_1..z^a_{t-1}, z^b_1..z^b_{t'-1}]$. Position $i$ is checked against $(z_0, z^a_1, ..)(\beta_i)$, position $n + k$ against $(z_0, z^b_1, ..)(\beta_k)$. The shared $z_0$ is what enforces $a(0) = b(0)$. |
+| $z$ | Off chain, committed by `z_hash` and uploaded only on the reveal path, as in single mode. $t + t' - 1$ elements laid out $[z_0, z^a_1..z^a_{t-1}, z^b_1..z^b_{t'-1}]$. Position $i$ is checked against $(z_0, z^a_1, ..)(\beta_i)$, position $n + k$ against $(z_0, z^b_1, ..)(\beta_k)$. The shared $z_0$ is what enforces $a(0) = b(0)$. |
 | ACK | `on_share_holder_ack_at(recipient, session, position)`. The address-based `on_share_holder_ack` aborts (`E_POSITION_REQUIRED`) because an address may hold two positions. |
-| Reveal cap | Per segment: the first reveal needs at most $f$ non-ACKers among old positions **and** at most $f'$ among new positions. |
+| Reveal cap | Per segment: the reveal phase needs at most $f$ non-ACKers among old positions **and** at most $f'$ among new positions. |
 | Success | Every position of both segments ACKed or verified. `success_time_micros` records the block timestamp of the move to SUCCESS. |
 
-The state codes and transitions are the same as in §9.1. Single-mode sessions have no `DualSegments`, and their struct, hashes and checks are unchanged.
+The state codes, the $z$-by-hash commit and the reveal path are the same as in §9.1. Single-mode sessions have no `DualSegments`; their commitment and challenge formats and their checks do not depend on the dual mode.
 
 ### 9.3 `pq_dkg`
 
@@ -674,8 +678,8 @@ DONE and FAIL keep the codes they have in `dkg`, `dkr` and `pq_dkg`; AWAIT_DIGES
 
 **Worker behavior.**
 
-1. *Old holder $j$, as dealer.* Deal the dual session `vss_sessions[j]`: sample $a_j$, $b_j$ with $a_j(0) = b_j(0) = \rho_j$ uniform, then commit, post $z$ and reveal on complaint as in §9.2.
-2. *Every holder, as recipient.* For each dual session, verify the opening for each position you hold and ACK it with `on_share_holder_ack_at`.
+1. *Old holder $j$, as dealer.* Deal the dual session `vss_sessions[j]`: sample $a_j$, $b_j$ with $a_j(0) = b_j(0) = \rho_j$ uniform. Commit (commitments, ct digests and `z_hash`), send every position its opening plus $z$, and on complaint upload $z$ and reveal, as in §9.2.
+2. *Every holder, as recipient.* For each dual session, check $z$ against `z_hash`, verify the opening for each position you hold, and ACK each position with `on_share_holder_ack_at`.
 3. *Old holder $i$, after $Q_\rho$ is frozen.* Compute $\rho_i = \sum_{j \in Q_\rho} a_j(\beta_i)$ and $y_i = \rho_i - s_i$. Send $y_i$ to every new holder off chain (X-Wing encryption recommended). **Erase $\rho_i$ together with $s_i$.**
 4. *New holder $k$.* RS-decode the unique degree-$(t-1)$ polynomial $\Delta$ that agrees with at least $t + f$ of the received $y_i$. Set $x = \Delta(0)$ and $s'_k = \sum_{j \in Q_\rho} b_j(\beta_k) - x$. Persist $s'_k$, erase $x$, then call `on_new_holder_digest` with $d_k$ = SHA3-256(`ACE-PQDKR-v1/opened-mask` ‖ BCS(dkr session) ‖ BCS($x$)).
 5. *Anyone.* `touch` the session.

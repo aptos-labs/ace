@@ -15,6 +15,7 @@ test-fixtures/pq-vss-dealing-kat-v1.json it:
      Pi_LA relation via eval_at_root / eval_at_root_split) on the recorded z.
 
     python3 vss_reference.py [path/to/pq-vss-dealing-kat-v1.json]
+    python3 vss_reference.py --move-known-answers   # print the Move-pinned values for this q
 
 Exit status 0 iff every vector matches.
 """
@@ -146,33 +147,85 @@ def test_element(seed):
     return coeffs_of(out)
 
 
-def check_move_known_answers():
-    def coeff(e, j):
-        return [(e[j] >> (64 * i)) & M64 for i in range(5)]
+# Known answers the Move tests pin (`pq_rq::test_mul_acc_known_answers`,
+# `test_mul_acc_worst_case_inputs`, `test_eval_at_root_known_answers`,
+# `pq_vss_tests::test_z_hash_known_answer`), for the SPEC.md §1.1 prime. The Rust unit tests in
+# src/vss.rs pin the same values. `python3 vss_reference.py --move-known-answers` prints them as
+# Move asserts (to re-pin the Move tests after a change of q).
+MOVE_KNOWN = {
+    "mul_acc": {
+        0: [5871878775327886362, 2267024716599512212, 15253079077612836116, 7001279656796620661, 424291425925831016],
+        1: [8056861809915044447, 536313136042611639, 4203729297647362804, 12773148137674883194, 3451568908133974334],
+        100: [7019749243662405772, 5073873139990265946, 12135937686456651199, 10208472378383788977, 4752052050564739213],
+        255: [17489088600412585646, 17642889289674916598, 11875938867578923111, 3503488621556715437, 3016657296874868443],
+    },
+    "mul_acc_worst_case": {
+        0: [3246809288, 3458978961873255618, 12475830192055012923, 10373433882910765159, 2989467004630237890],
+        1: [13393946658098489863, 797952065351160278, 9109147070044386165, 6030330755079789651, 1180763319054660390],
+        100: [961812835688496680, 17233939493719730591, 13694949179326698636, 16481726638611013797, 1717732860168972447],
+        255: [8138065644175220097, 10657976954478968262, 193548856734057789, 11308878250506274935, 2041622795325338146],
+    },
+    "eval_at_root_3": {
+        0: [2229356033480493685, 437286637571424779, 1466790831121497942, 11901959735231992997, 5187136334356046529],
+        1: [1376310580336454164, 7376078229566983244, 9957302836944191357, 12406686663892322507, 1428131579534863306],
+        100: [10179832407959172493, 7839199355171761573, 12996805528504262719, 5869246003208072526, 2934763541909008605],
+        255: [11041655913572663327, 13534844492784815762, 2854357982435437880, 8986434307611214246, 1384169266090086994],
+    },
+    "eval_at_root_17": {
+        0: [15289997370737509306, 1679580259657942399, 581806815677383931, 15833726532626728078, 3038565935028107030],
+        1: [1470123663412282376, 6021993517963090688, 7466541631246779928, 11625748779262674005, 4560725133856681404],
+        100: [16139932846116624488, 10116125920503212744, 9616241105357430974, 17291484612110222143, 346563141930810484],
+        255: [17761782808030950833, 6500917303221886044, 14280942492517277859, 7022124054915561631, 2339712942299412012],
+    },
+    "z_hash": "06ca272cc523e604df279a9cd7d284c9c33acf654ce37ecde04246c29517eb08",
+}
+
+
+def move_known_answers():
+    """The Move-pinned values, computed with this file's pq_rq mirror (plain big integers)."""
+
+    def coeffs(e):
+        return {j: [(e[j] >> (64 * i)) & M64 for i in range(5)] for j in (0, 1, 100, 255)}
 
     z = [test_element(s) for s in (1, 2, 3)]
-    assert coeff(eval_at_root(z, 3), 100) == [
-        10179832407959111053, 7839199355171761573, 12996805528504262719,
-        5869246003208072526, 3232625944808110301,
-    ]
-    assert coeff(eval_at_root(z, 17), 255) == [
-        17761782808030950833, 6500917303221886044, 14280942492517277859,
-        7022124054915561631, 2488644143748962860,
-    ]
-    zz = [test_element(s) for s in (4, 5, 6, 7)]
-    assert eval_at_root_split(zz, 3, 2, 19) == eval_at_root([zz[0], zz[3]], 19)
     a = [test_element(1), test_element(2)]
     d0 = 2**256 - 1
     d1 = 0x1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF
-    acc = [(d0 * x + d1 * y) % Q for x, y in zip(*a)]
-    assert coeff(acc, 0) == [
-        10196656491382489010, 13236229488346100893, 15796962111668929649,
-        17062937376043035837, 2160206873756341556,
-    ]
+    zz = [test_element(s) for s in (4, 5, 6, 7)]
+    assert eval_at_root_split(zz, 3, 2, 19) == eval_at_root([zz[0], zz[3]], 19)
+    assert eval_at_root_split(zz, 1, 3, 5) == eval_at_root(zz[:3], 5)
+    # beta_0 = 1: z(1) = z[0] + z[1] + z[2].
+    assert eval_at_root(z, 0) == [sum(c) % Q for c in zip(*z)]
     session = bytes(30) + b"\xde\xad"
-    zh = sha3(DOMAIN_Z_HASH + session + elems_bcs(a)).hex()
-    assert zh == "53cf608ea85d83735a2ecfd06f12eb53033bc58a7b6f3ea859b95de060b4c466"
+    return {
+        "mul_acc": coeffs([(d0 * x + d1 * y) % Q for x, y in zip(*a)]),
+        # acc = test_element(3), five elements of all (q - 1), every scalar 2^256 - 1.
+        "mul_acc_worst_case": coeffs([(c + 5 * d0 * (Q - 1)) % Q for c in test_element(3)]),
+        "eval_at_root_3": coeffs(eval_at_root(z, 3)),
+        "eval_at_root_17": coeffs(eval_at_root(z, 17)),
+        "z_hash": sha3(DOMAIN_Z_HASH + session + elems_bcs(a)).hex(),
+    }
+
+
+def check_move_known_answers():
+    assert move_known_answers() == MOVE_KNOWN
     print("Move pq_rq / pq_vss known answers ok")
+
+
+def print_move_known_answers():
+    k = move_known_answers()
+    tests = [
+        ("pq_rq::test_mul_acc_known_answers", "acc", k["mul_acc"]),
+        ("pq_rq::test_mul_acc_worst_case_inputs", "acc", k["mul_acc_worst_case"]),
+        ("pq_rq::test_eval_at_root_known_answers", "e3", k["eval_at_root_3"]),
+        ("pq_rq::test_eval_at_root_known_answers", "e17", k["eval_at_root_17"]),
+    ]
+    for test, var, vals in tests:
+        print(f"// {test}")
+        for j, v in vals.items():
+            print(f"assert!(coeff(&{var}, {j}) == vector[{', '.join(map(str, v))}], _);")
+    print("// pq_vss_tests::test_z_hash_known_answer")
+    print(f'let expected = x"{k["z_hash"]}";')
 
 
 # ---- own radix-2 transforms --------------------------------------------------------------
@@ -387,6 +440,9 @@ def replay_reveal_on_chain(case):
 
 
 def main():
+    if sys.argv[1:] == ["--move-known-answers"]:
+        print_move_known_answers()
+        return
     path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "../../../test-fixtures/pq-vss-dealing-kat-v1.json"
     )

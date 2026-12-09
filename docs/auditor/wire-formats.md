@@ -94,11 +94,11 @@ These never appear on the wire as part of a request — they live only on the wo
 
 The leading scheme byte is consumed by `pke_decrypt_bytes` (`worker-components/vss-common/src/pke.rs`) to dispatch.
 
-### 1.4 Scheme 2 (X-Wing) notes and the V2 worker key
+### 1.4 Scheme 2 (X-Wing) notes and the per-epoch worker key
 
 - **Tag.** The scheme byte equals the BCS enum variant index in Move and Rust (`XWing` is the third variant). Variants are append-only. A v5 decoder (Move, Rust or TS) given tag `02` aborts or errors with "unsupported scheme". This is why v1 `worker_config::PkeEncryptionKey` refuses scheme 2 (below).
 - **Cryptography** (KEM, KDF label, AEAD, derand rules): [`cryptography/pke.md`](./cryptography/pke.md) §2. KDF `info` = ASCII `ACE/PKE/XWING-HKDF-SHA256-CHACHA20POLY1305/v1`.
-- **`worker_config::PkeEncryptionKeyV2 { ek: pke::EncryptionKey }`** is a new resource holding the worker's X-Wing request key. `register_pke_enc_key_v2(bytes)` accepts only `02 | c0 09 | 1216B` (1219 B) and overwrites on re-registration. The view `get_pke_enc_key_v2_bcs(worker)` returns those 1219 bytes, and `has_pke_enc_key_v2` / `get_pke_enc_key_v2` are the Move accessors. The v1 resource, its entry function and its view are unchanged, except that `register_pke_enc_key` now aborts (`EV1_SCHEME_NOT_ALLOWED`) on scheme 2.
+- **Worker X-Wing keys live in `pq_share_key`, one per worker per epoch** (§11.7). There is no separate request key and no V2 resource in `worker_config`. The v1 `worker_config::PkeEncryptionKey` resource, its entry function and its view are unchanged, except that `register_pke_enc_key` now aborts (`EV1_SCHEME_NOT_ALLOWED`) on scheme 2.
 - **Fixtures.** `test-fixtures/xwing-kem-draft-vectors.json` (draft-11 KATs) and `test-fixtures/xwing-pke-cross-impl.json` (Rust/TS/Move goldens; inner bytes, without the scheme byte).
 
 ---
@@ -578,7 +578,7 @@ If you change a wire format and any of the above breaks but the others pass, you
 
 ---
 
-## 11. Post-quantum session formats (`pq_rq`, `pq_vss`, `pq_dkr`)
+## 11. Post-quantum formats (`pq_rq`, `pq_vss`, `pq_dkg`, `pq_dkr`, `pq_share_key`, PQ messages)
 
 These are the formats the Rust side must reproduce byte for byte. All hashes are SHA3-256. `‖` is byte concatenation. `u64` is 8 bytes little-endian (BCS). Addresses are 32 raw bytes (BCS). Domain strings are ASCII without a terminator. The protocols are described in [`protocols.md`](./protocols.md) §9.
 
@@ -593,7 +593,7 @@ These are the formats the Rust side must reproduce byte for byte. All hashes are
 
 ### 11.2 Openings, leaves, commitments
 
-- **Opening for position $p$:** 50 elements $e_0..e_{48}$ (the rank-49 secret vector evaluated at the position's $\beta$), $e_{49}$ (the Π_LA mask $r$ at the same point), and a 32-byte salt $\gamma_p$. The X-Wing plaintext that carries it point-to-point is an off-chain format; the chain fixes only the values below.
+- **Opening for position $p$:** 50 elements $e_0..e_{48}$ (the rank-49 secret vector evaluated at the position's $\beta$), $e_{49}$ (the Π_LA mask $r$ at the same point), and a 32-byte salt $\gamma_p$. The chain fixes only the values below. The X-Wing plaintext that carries the opening (and $z$) point-to-point is specified in `worker-components/pilvi/SPEC.md` §11.5 (plaintext version 1), and the dealer's derivations (polynomials, mask, salts and the per-position X-Wing `eseed`, all from one dealing seed) in SPEC.md §11.3. The point-to-point message framing is §11.8 below.
 - **Leaf:** $\text{leaf}_m$ = SHA3-256(BCS($e_m$)).
 - **Commitment** (1691-byte preimage, the same in both modes):
 
@@ -658,7 +658,7 @@ struct PqVssSession {
     dealer:               [u8; 32],
     share_holders:        Vec<[u8; 32]>,   // dual: old ++ new (n + n')
     threshold:            u64,             // dual: t of the old segment
-    recipient_key_epochs: Vec<u64>,        // pq_share_key epoch pinned per position
+    recipient_key_epochs: Vec<u64>,        // pq_share_key label pinned per position; u64::MAX = NO_KEY (§11.7)
     state_code:           u8,              // 0 COMMIT, 2 ACK, 3 REVEAL, 4 SUCCESS, 5 FAILED, 6 CANCELLED (1 retired)
     deal_time_micros:     u64,             // commit time = ACK window start
     commitments:          Vec<Vec<u8>>,    // c_p, 32 B each
@@ -706,5 +706,46 @@ struct PqDkrSession {
     q_rho:              Vec<u64>,      // completion order; empty until frozen, then t entries
     new_holder_digests: Vec<Vec<u8>>,  // empty until frozen, then n' entries (empty = not posted)
     agreed_digest:      Vec<u8>,       // 32 B once DONE
+    key_epoch:          u64,           // transition attempt label (§11.7); appended field
 }
 ```
+
+`pq_dkg::get_session_bcs(session)` likewise ends with `key_epoch: u64` after `qualified: Vec<bool>`. Both modules abort `new_session` with `E_INVALID_KEY_EPOCH` for `key_epoch = u64::MAX`, and pass `key_epoch` as `min_key_epoch` to `pq_vss::new_session_fresh_keys` / `new_dual_session_fresh_keys`.
+
+### 11.7 Per-epoch worker keys and key labels
+
+- **`pq_share_key`** (`contracts/worker_config/sources/pq_share_key.move`). `register(worker, key_epoch, ek_bytes)` with `ek_bytes` = BCS(`pke::EncryptionKey`) = `02 | c0 09 | 1216 B` (1219 B, X-Wing only). Labels must strictly increase per worker; at most 4 keys are retained (oldest pruned). `u64::MAX` is reserved (`E_RESERVED_KEY_EPOCH`). Views: `get_key_bcs(worker, key_epoch)`, `get_all_keys_bcs(worker)` (ascending `(key_epoch, ek)` pairs), `latest_key_epoch(worker)`.
+- **Key label** (`key_epoch`). One per epoch-change attempt, from a monotonic counter in `network` (`PqKeyLabels.last_assigned`, starting at 1, at the service account). It is not the epoch number: a retried transition gets a new label. Label 0 is a node's bootstrap key (never pinned). `epoch_change` stores the attempt's label in a `PqKeyEpoch { key_epoch, wait_start_micros }` resource next to its `Session` (only for transitions with a PQ secret; view `pq_key_epoch_of(session)`, 0 if none; `awaiting_keys(session)`).
+- **`network::pq_key_labels() → (current, previous, pending)`**. `current` is the label of the attempt that started the current epoch (0 if the epoch was entered without a PQ secret); each worker's key under it is its request-envelope key for the epoch. Clients must look up this label, not the worker's latest key, which may already belong to the next transition. `previous` is the previous epoch's `current`. `pending` is the running epoch change's label (0 if none, or BLS-only).
+- **Pins.** `pq_vss::fresh_key_or_none(holder, min_key_epoch)` returns the holder's latest label if it is ≥ `min_key_epoch`, else `NO_KEY_EPOCH = u64::MAX` (view `no_key_epoch()`). A `NO_KEY_EPOCH` position gets no ciphertext (the dealer commits an all-zero `ct_digest`, which the chain ignores) and cannot ACK (`E_NO_KEY_PINNED`, `0x30012` via `error::invalid_state(18)`); it is served by the reveal path.
+- **Key derivation** (off chain, PQ proposal §8.2): `epoch_seed` is 32 random bytes persisted in the state store under the label; the X-Wing key pair is `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))`; the dealing seed of VSS session `s` is `KDF(epoch_seed, s)` (32 raw address bytes). `KDF` is `vss_common::crypto::kdf`. A DKG dealer uses the seed of the session's `key_epoch`; a DKR dealer uses the seed of its DKR's old label (`previous_session.key_epoch`).
+
+### 11.8 Point-to-point PQ messages
+
+`POST {worker endpoint}/pq/v1/dealing` and `/pq/v1/opening`, body = BCS, `application/octet-stream`, ≤ 4 MiB. 200 = verified and durably stored; 400 = rejected; 503 = not ready (retry); 500 = local failure (retry). Handlers forward both routes to their maintainer.
+
+```rust
+struct DealingMsg { version: u8 /* 1 */, vss_session: [u8; 32], position: u64, ct: Vec<u8> }
+//   ct = BCS(pke::Ciphertext::XWing) to the position's pinned key, AD = "ACE-PQVSS-v1/dealing-ct" ‖ vss_session ‖ u64 position;
+//   accepted only if SHA3-256(ct) equals the on-chain ct_digests[position]
+
+struct OpeningMsg {
+    version: u8 /* 1 */, dkr_session: [u8; 32], sender: [u8; 32], sender_pos: u64,
+    recipient: [u8; 32], recipient_pos: u64, recipient_key_epoch: u64,
+    ct: Vec<u8>, sender_pk: Vec<u8> /* 32 B Ed25519 */, sig: Vec<u8> /* 64 B */,
+}
+//   ct  = BCS(pke::Ciphertext::XWing) of the pilvi masked opening (wire kind 0x03) to the recipient's key
+//         `recipient_key_epoch` (its pin in the first Q_rho session),
+//         AD = "ACE-PQ-DKR-OPENING-v1/ct" ‖ dkr_session ‖ u64 sender_pos ‖ u64 recipient_pos
+//   sig = Ed25519 by the sender's account key over
+//         "ACE-PQ-DKR-OPENING-v1" ‖ dkr_session ‖ u64 sender_pos ‖ recipient ‖ SHA3-256(ct)
+//   accepted only if SHA3-256(sender_pk ‖ 0x00) is the sender's on-chain authentication key,
+//   sender = current_nodes[sender_pos], recipient = new_nodes[recipient_pos] = this node,
+//   and recipient_key_epoch equals that pin
+```
+
+Source: `worker-components/network-node/src/pq/wire.rs` (`opening_signing_message`, `opening_ad`) and `pq/keys.rs` (`dealing_ad`).
+
+### 11.9 Epoch decryption keys in the maintainer's `/secrets` snapshot
+
+`GET /secrets` (maintainer → handler, private channel) returns `{"schema":"v1","shares":[…]}`. With a state store, a maintainer adds `"pq_epoch_keys":[{"label":<u64>,"xwing_dk_hex":"0x<64 hex>"}]`: the 32-byte X-Wing decapsulation key of this worker's key under `network::pq_key_labels().current`, and under `previous` while the previous label is still retained (buffer window). The field is omitted when empty; handlers read an absent field as "no PQ keys", and older handlers ignore it. Handler-side accessor: `Snapshot::pq_epoch_dk(label)` (`worker-components/network-node/src/secrets.rs`).

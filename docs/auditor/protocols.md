@@ -48,7 +48,7 @@ The cost: a small per-transaction gas footprint for every protocol step, and a d
 
 | Module | File | Purpose |
 |--------|------|---------|
-| `ace::worker_config` | `contracts/worker_config/sources/worker_config.move` | Each worker registers `(endpoint, pke_enc_key)`, plus an optional X-Wing `PkeEncryptionKeyV2` (PKE scheme 2, not used by v5 flows). Read by `vss::new_session`, `network::start_initial_epoch`, etc. |
+| `ace::worker_config` | `contracts/worker_config/sources/worker_config.move` | Each worker registers `(endpoint, pke_enc_key)` (v1 key, PKE schemes 0/1 only). Read by `vss::new_session`, `network::start_initial_epoch`, etc. |
 | `ace::vss` | `contracts/vss/sources/vss.move` | Single-dealer Verifiable Secret Sharing session. |
 | `ace::dkg` | `contracts/dkg/sources/dkg.move` | Distributed Key Generation: composes `n` parallel VSS sessions. |
 | `ace::dkr` | `contracts/dkr/sources/dkr.move` | Distributed Key Resharing: hands a secret from an old committee to a new one via `n_old` resharing-VSS sessions + Lagrange. |
@@ -57,7 +57,7 @@ The cost: a small per-transaction gas footprint for every protocol step, and a d
 | `ace::network` | `contracts/network/sources/network.move` | The top-level state: epoch, committee, active secrets, pending proposals. Drives `epoch_change`. |
 | `ace::group` | `contracts/group/sources/group.move` (+ `group_bls12381_g1.move`, `group_bls12381_g2.move`) | Abstract `Element` enum over BLS12-381 G1 / G2; MSM, hash-to-curve, generators. |
 | `ace::pke` | `contracts/pke/sources/pke.move` | Decoders for `EncryptionKey` / `Ciphertext` enums (no on-chain encrypt or decrypt). |
-| `ace::pq_share_key` | `contracts/worker_config/sources/pq_share_key.move` | Per-epoch X-Wing share-receiving keys for post-quantum dealings. |
+| `ace::pq_share_key` | `contracts/worker_config/sources/pq_share_key.move` | Each worker's one X-Wing key per epoch, labelled per transition attempt: receives the PQ dealings and masked openings of the transition, then is the epoch's request-envelope key (§9.5). |
 | `ace::pq_rq` | `contracts/pq-vss/sources/pq_rq.move` | The $R_q$ arithmetic the PQ reveal check needs (rotations, scalar multiply-accumulate, Barrett). |
 | `ace::pq_vss` | `contracts/pq-vss/sources/pq_vss.move` | Post-quantum VSS session: single-committee mode (DKG) and dual two-committee mode (DKR). §9. |
 | `ace::pq_dkg` | `contracts/pq-dkg/sources/pq_dkg.move` | Post-quantum DKG over `pq_vss`. §9.3. |
@@ -350,13 +350,21 @@ struct Session {
 ### 6.2 State machine
 
 ```
-   STATE__START_DKRS        → touch() lazily creates one dkr::new_session per secret_to_reshare
-   STATE__START_DKGS        → touch() lazily creates one dkg::new_session per new_secret_scheme
-                              (each fresh DKG uses a freshly-sampled basePoint via aptos_framework::randomness)
-   STATE__AWAIT_SUBSESSION_COMPLETION
+   STATE__AWAIT_KEYS (4)    → only if the transition involves a PQ secret (see §9.5): touch() waits until
+                              every node of cur_nodes ∪ nxt_nodes has a pq_share_key labelled ≥ this
+                              attempt's key_epoch, or KEY_WAIT_DEADLINE_MICROS (600 s) has passed and
+                              ≥ n−f of cur_nodes and ≥ n'−f' of nxt_nodes have one
+   STATE__START_DKRS (0)    → touch() lazily creates one dkr::new_session (BLS) or pq_dkr::new_session
+                              (PQ, with key_epoch) per secret_to_reshare
+   STATE__START_DKGS (1)    → touch() lazily creates one dkg::new_session (BLS) or pq_dkg::new_session
+                              (PQ, with key_epoch) per new secret request
+                              (each fresh BLS DKG uses a freshly-sampled basePoint via aptos_framework::randomness)
+   STATE__AWAIT_SUBSESSION_COMPLETION (2)
                             → touch() polls; if all (dkrs + dkgs) report completed(), transition
-   STATE__DONE              → results() returns the new secrets list to network
+   STATE__DONE (3)          → results() returns the new secrets list to network
 ```
+
+`network::touch` creates every epoch change with `new_session_with_key_epoch(next label)`. A BLS-only transition starts in START_DKRS and has no `PqKeyEpoch`; the legacy `new_session` (no label) aborts with `E_PQ_REQUIRES_KEY_EPOCH` if a PQ secret is involved. There is no FAILED state yet (§9.5).
 
 ---
 
@@ -605,6 +613,7 @@ So a stuck session can never block a DKG, a DKR or the epoch change.
 - **Reveal cap.** The reveal phase (the first `on_dealer_upload_z`) may start only if at most $f$ recipients did not ACK. Every non-ACKer must then be revealed, so at most $f$ openings ever become public. Non-ACKers count toward the cap whether or not they are faulty.
 - **Relation check.** On the last chunk of opening $p$, the chain recomputes $c_p$ from the revealed elements and salt, and checks $e_{49} + \sum_{m<49} d_m e_m = z(\beta_p)$ in $R_q$, using the uploaded $z$ that already matched `z_hash`. Here $\beta_p = X^{16p}$, so evaluation is signed rotations plus scalar multiply-accumulate; there is no ring multiplication.
 - **Cancellation.** `cancel(caller, session)` succeeds only for the object owner, i.e. the `caller` passed at creation. On a non-terminal session it sets `STATE__CANCELLED`, after which every dealer and recipient entry point aborts with `E_WRONG_STATE`. On a terminal session it is a no-op. `pq_dkg` never cancels; `pq_dkr` cancels the dual sessions left open when it freezes $Q_\rho$ (§9.4).
+- **Recipient keys.** A session pins one `pq_share_key` label per position at creation (`recipient_key_epochs`). `pq_dkg` and `pq_dkr` create their sessions with `new_session_fresh_keys` / `new_dual_session_fresh_keys(min_key_epoch = the attempt's key_epoch)`, which pin a holder's latest key only if its label is ≥ `min_key_epoch` and `NO_KEY_EPOCH` (`u64::MAX`) otherwise, so a stale key is never pinned. A `NO_KEY_EPOCH` position gets no ciphertext (its `ct_digest` is ignored), cannot ACK (`E_NO_KEY_PINNED`), and is served by the reveal path, so it counts toward the reveal cap. Pins are fixed when each session is created (one per `touch`), so a key registered after a session was created is pinned only by later sessions.
 
 ### 9.2 `pq_vss` dual (two-segment) session
 
@@ -632,7 +641,7 @@ The state codes, the $z$-by-hash commit and the reveal path are the same as in �
 
 ### 9.3 `pq_dkg`
 
-`contracts/pq-dkg/sources/pq_dkg.move`. Same shape as `dkg` (§3): every worker deals one single-mode `pq_vss` toward all workers. `touch` finalizes once at least $t$ sessions completed. $Q$ is the set completed at that moment, and $s_k = \sum_{j \in Q} f_j(\beta_k)$ is computed off chain. No public key is produced.
+`contracts/pq-dkg/sources/pq_dkg.move`. Same shape as `dkg` (§3): every worker deals one single-mode `pq_vss` toward all workers. `touch` finalizes once at least $t$ sessions completed. $Q$ is the set completed at that moment, and $s_k = \sum_{j \in Q} f_j(\beta_k)$ is computed off chain. No public key is produced. `new_session(caller, workers, expected_usage, note, key_epoch)` records the attempt's label (`Session.key_epoch`, the last field), and every VSS session pins only keys with that label or newer (§9.1). The worker stores $s_k$ under the same label and derives its dealing seed from that label's epoch seed (§9.5).
 
 ### 9.4 `pq_dkr`: mask-and-open resharing
 
@@ -648,16 +657,17 @@ struct Session {
     q_rho: vector<u64>,                     // indices into vss_sessions, completion order; empty until frozen
     new_holder_digests: vector<vector<u8>>, // [k] = digest posted by new_nodes[k] (empty = not yet)
     agreed_digest: vector<u8>,              // empty until DONE
+    key_epoch: u64,                         // the transition attempt's key label (§9.5); dual sessions pin keys ≥ it
 }
 ```
 
 ```
    ┌──────────────────────────┐
-   │ STATE__START_VSSS (0)    │ ← new_session(previous_session, new_nodes)
+   │ STATE__START_VSSS (0)    │ ← new_session(previous_session, new_nodes, key_epoch)
    └──────┬───────────────────┘
           │ touch(), one call per old node j:
-          │   pq_vss::new_dual_session(dealer = current_nodes[j],
-          │                            old = current_nodes, new = new_nodes)
+          │   pq_vss::new_dual_session_fresh_keys(dealer = current_nodes[j],
+          │                            old = current_nodes, new = new_nodes, key_epoch)
           ▼
    ┌──────────────────────────┐
    │ STATE__VSS_IN_PROGRESS(1)│
@@ -684,10 +694,10 @@ DONE and FAIL keep the codes they have in `dkg`, `dkr` and `pq_dkg`; AWAIT_DIGES
 
 **Worker behavior.**
 
-1. *Old holder $j$, as dealer.* Deal the dual session `vss_sessions[j]`: sample $a_j$, $b_j$ with $a_j(0) = b_j(0) = \rho_j$ uniform. Commit (commitments, ct digests and `z_hash`), send every position its opening plus $z$, and on complaint upload $z$ and reveal, as in §9.2.
-2. *Every holder, as recipient.* For each dual session, check $z$ against `z_hash`, verify the opening for each position you hold, and ACK each position with `on_share_holder_ack_at`.
-3. *Old holder $i$, after $Q_\rho$ is frozen.* Compute $\rho_i = \sum_{j \in Q_\rho} a_j(\beta_i)$ and $y_i = \rho_i - s_i$. Send $y_i$ to every new holder off chain (X-Wing encryption recommended). **Erase $\rho_i$ together with $s_i$.**
-4. *New holder $k$.* RS-decode the unique degree-$(t-1)$ polynomial $\Delta$ that agrees with at least $t + f$ of the received $y_i$. Set $x = \Delta(0)$ and $s'_k = \sum_{j \in Q_\rho} b_j(\beta_k) - x$. Persist $s'_k$, erase $x$, then call `on_new_holder_digest` with the opening digest $d_k$ = SHA3-256(`ACE-PQPRF-v1/DKR-X` ‖ dkr session as 32 raw bytes ‖ module-element body of $x$). The body is 500,192 bytes of NTT-domain values with no header and no length prefixes. **`worker-components/pilvi/SPEC.md` §10.5 (`pilvi::opening_digest`) is normative.** The chain only compares these opaque 32-byte digests and never computes one (wire-formats §11.6).
+1. *Old holder $j$, as dealer.* Deal the dual session `vss_sessions[j]`: sample $a_j$, $b_j$ with $a_j(0) = b_j(0) = \rho_j$ uniform, all from a dealing seed derived from the epoch seed of the DKR's *old* label (`previous_session.key_epoch`, the label $s_j$ is stored under), so $a_j$, $b_j$ become unrecoverable no later than $s_j$. Commit (commitments, ct digests and `z_hash`), send every position its opening plus $z$, and on complaint upload $z$ and reveal, as in §9.2.
+2. *Every holder, as recipient.* For each dual session, check $z$ against `z_hash`, verify the opening for each position you hold, persist it, and ACK each position with `on_share_holder_ack_at`. A received $a_j(\beta_i)$ is stored under the old label (erased with $s_i$); a received $b_j(\beta'_k)$ under the pinned label. A `NO_KEY_EPOCH` position receives nothing and uses the public reveal.
+3. *Old holder $i$, after $Q_\rho$ is frozen.* Compute $\rho_i = \sum_{j \in Q_\rho} a_j(\beta_i)$ and $y_i = \rho_i - s_i$. Send $y_i$ to every new holder off chain, X-Wing-encrypted to the recipient's key pinned in the first $Q_\rho$ session and signed with the sender's account key (wire-formats §11.8). **Erase $\rho_i$ together with $s_i$.** If position $i$ was revealed publicly in any $Q_\rho$ session, (part of) $\rho_i$ is public and $y_i$ could expose $s_i$, so the node withholds $y_i$; it is one of the tolerated faults.
+4. *New holder $k$.* RS-decode the unique degree-$(t-1)$ polynomial $\Delta$ that agrees with at least $t + f$ of the received $y_i$. Set $x = \Delta(0)$ and $s'_k = \sum_{j \in Q_\rho} b_j(\beta_k) - x$. Persist $s'_k$ (under the DKR's `key_epoch`), erase $x$ and the $b_j(\beta'_k)$, then call `on_new_holder_digest` with the opening digest $d_k$ = SHA3-256(`ACE-PQPRF-v1/DKR-X` ‖ dkr session as 32 raw bytes ‖ module-element body of $x$). The body is 500,192 bytes of NTT-domain values with no header and no length prefixes. **`worker-components/pilvi/SPEC.md` §10.5 (`pilvi::opening_digest`) is normative.** The chain only compares these opaque 32-byte digests and never computes one (wire-formats §11.6). A new holder whose key was pinned `NO_KEY_EPOCH` in the first $Q_\rho$ session receives no openings and sits this DKR out (it gets a share at the next one, §7 of the PQ proposal).
 5. *Anyone.* `touch` the session.
 
 **What DONE certifies.** At least $t'$ honest new holders decoded the same $x$, so the honest new shares are mutually consistent shares of $\rho - x = r$ on $B = \sum_{j \in Q_\rho} b_j$. $Q_\rho$ has $t = f + 1$ dealers, so it contains an honest one. With $n' \ge 3f' + 1$, the honest new holders alone reach the $t' + f'$ quorum.
@@ -697,3 +707,15 @@ DONE and FAIL keep the codes they have in `dkg`, `dkr` and `pq_dkg`; AWAIT_DIGES
 **Open proof obligations.** These come from `pq-dkr-check-options.md` §10:
 - Π_LA soundness over the dual code with 256-bit challenge scalars.
 - Privacy of the fully public $\Delta = A - S$ under mobile corruption, given the erasure rule.
+
+### 9.5 Per-epoch worker keys, AWAIT_KEYS and key labels
+
+PQ proposal §6.6 and §8.2. **Each worker has exactly one X-Wing key per epoch** (`pq_share_key`). There is no separate request key and no V2 key in `worker_config`.
+
+- **Labels.** Every epoch-change attempt gets a key label `key_epoch` from a monotonic counter in `network` (`PqKeyLabels`, starting at 1). The label is unique per attempt, so a retry after an abandoned attempt registers new keys; it is not the epoch number. Label 0 is a node's bootstrap key (registered once so the node has some key; never pinned). `epoch_change` keeps the label in `PqKeyEpoch` next to its session.
+- **AWAIT_KEYS** (first state of a transition with a PQ secret, §6.2). When a node in `cur_nodes ∪ nxt_nodes` sees the attempt (`network::pq_key_labels().pending`), its maintainer samples a fresh 32-byte `epoch_seed`, persists it in its state store, and registers `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))` under the label (store before chain, so a crash in between re-registers the same seed). The epoch change proceeds once every node has a key labelled ≥ the attempt's label, or after `KEY_WAIT_DEADLINE_MICROS` = 600 s once at least $n - f$ of the old and $n' - f'$ of the new committee have one ($f = \lfloor (n-1)/3 \rfloor$, defined for every $n$). Below that it keeps waiting. BLS-only transitions skip AWAIT_KEYS. There is no key wait inside `pq_dkr`.
+- **Pins.** The PQ subsessions created after AWAIT_KEYS pin only keys with this attempt's label (or newer); everyone else is `NO_KEY_EPOCH` (§9.1). The key therefore receives exactly this transition's dealings and masked openings.
+- **After DONE.** `network::touch` records the successful attempt's label: `pq_key_labels()` returns `(current, previous, pending)`, and each worker's key under `current` is its request-envelope key for the whole epoch (clients look up that label, not the worker's latest key). The maintainer passes this key's decryption key (and the previous label's, during the buffer window) to its handlers in the `/secrets` snapshot (wire-formats §11.9). The transition out of the epoch does not use this key: every node registers its next key first.
+- **Seeds and erasure (§6.4, §8.2).** All randomness of a dealing derives from `KDF(epoch_seed, vss_session)`. The maintainer stores every share and scratch value under a label: a DKG/DKR output share under the session's `key_epoch`, a DKR old share and the received old-segment values $a_j(\beta_i)$ under the old label. It deletes everything below the `current` label, except that the `previous` label survives a 30-second buffer window (the v5 eviction delay) after the node first sees the new `current`; labels above `current` (a running attempt) are kept. So $A(\beta_i)$ and the dealer's seed die with $s_i$, and old shares are never erased before DONE. New holders erase $x$ and $b_j(\beta'_k)$ as soon as $s'_k$ is persisted.
+- **Lost seed.** A node whose registered key for the running attempt has no seed in its store cannot replace it within the attempt (labels strictly increase per worker); it does not ACK, its positions are revealed, and it registers a fresh key at the next attempt.
+- **Not implemented yet: FAILED.** An abandoned attempt (PQ proposal §6.6 item 5) would hook into `epoch_change::touch`: AWAIT_KEYS below threshold at the deadline, any failed subsession in AWAIT_SUBSESSION_COMPLETION, or an overall deadline measured from `PqKeyEpoch.wait_start_micros`. On the node side, the abandoned label's seed, scratch and any assembled $s'_k$ would be erased when the attempt is seen as FAILED; today they are collected only once a later attempt reaches DONE (labels below `current`).

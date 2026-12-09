@@ -2,19 +2,22 @@
 
 Post-quantum secrets keep a little worker state that cannot be re-read from chain: a per-epoch seed and one share per PQ secret. The maintainer stores it in a persistent key/value store chosen with `--state-store <url>`.
 
-**Status.** The flag is optional. If you leave it unset, the worker behaves exactly like v5. Today the maintainer only opens the store, checks it can decrypt it, and garbage-collects it. Nothing writes seeds or shares to it until PQ DKG ships. Configuring it now validates connectivity and permissions ahead of time.
+**Status.** The flag is optional. If you leave it unset, the worker behaves exactly like v5. With it, the maintainer runs the PQ node: it registers the worker's per-epoch X-Wing key (one transaction per epoch-change attempt that involves a PQ secret, plus a one-time bootstrap key), takes part in PQ DKG/DKR, serves `/pq/v1/*`, and hands the epoch decryption key to its handlers over `/secrets`. The PQ contracts (`pq_share_key`, `pq_vss`, `pq_dkg`, `pq_dkr`) must be deployed for that; until they are, the key registration fails and is retried quietly.
 
 ## What is stored
 
+Entries are grouped by **key label**: the label of the epoch-change attempt that registered the worker's X-Wing key (`network::pq_key_labels()`, a counter that increases with every attempt; it is not the epoch number). The key format still says `e/`.
+
 | Item | Size | Key |
 |---|---|---|
-| Epoch seed | 32 B per epoch | `v1/e/<epoch>/seed` |
-| Share | ≈ 500 KB per PQ secret per epoch | `v1/e/<epoch>/share/<secret_id>` |
+| Epoch seed | 32 B per label | `v1/e/<label>/seed` |
+| Share | ≈ 500 KB per PQ secret per label | `v1/e/<label>/share/<secret_id>` |
+| Scratch (received dealings, masked openings, digests during a DKG/DKR) | ≈ 0.5 MB per received value, short-lived | `v1/e/<label>/x/<name>` |
 | Pending dealing metadata | small, opaque | `v1/pending/<key>` |
 | Manifest (key index) | small | `v1/manifest` |
 
-- **Retention.** Only the current and previous epoch are kept. Entries for older epochs are deleted when the maintainer sees the chain epoch advance.
-- **Sizing.** Plan for roughly `2 × (number of PQ secrets) × 500 KB`.
+- **Retention.** The maintainer keeps the current label (this epoch's key and shares) and any newer label (a running epoch change). The previous label is kept for a 30-second buffer window after the maintainer first sees the new current label, then deleted together with everything older, including labels of abandoned attempts.
+- **Sizing.** Plan for roughly `2 × (number of PQ secrets) × 500 KB`, plus a few MB of scratch per PQ secret during an epoch change.
 - **Encryption at rest.** Every value is encrypted with XChaCha20-Poly1305 under `k_state = HKDF-SHA256(account_sk, "ace-state-v1")`, with the key name as associated data.
   - Someone who can read the backend but doesn't have the account key learns nothing beyond the key names. Epochs and secret ids are public on chain anyway.
   - A value that was tampered with or moved to another key fails to decrypt.
@@ -161,8 +164,8 @@ Deleting a key is a real delete in every backend. The worker always writes new s
 | Lost | When | Effect |
 |---|---|---|
 | anything | routine restart | None. The store is persistent. |
-| epoch seed | during an epoch change | This node's own dealings fail and its incoming shares aren't acknowledged. The protocol tolerates both (`n ≥ t + 2f`). |
-| epoch seed | otherwise | The worker generates a fresh seed and re-registers its keys. |
+| epoch seed | during an epoch change | This node's own dealings fail and its incoming shares aren't acknowledged. The protocol tolerates both (`n ≥ t + 2f`). Its key can't be replaced within the same attempt. |
+| epoch seed | otherwise | This epoch's key can't be replaced (clients use the key under the current label), so the node can't open PQ request envelopes until the next epoch change. It generates a fresh seed and registers a new key at the next epoch-change attempt. |
 | share | after resharing | The node **sits out until the next resharing**. It stays in the committee, receives a fresh share at the next epoch change, and counts as one of the `f` tolerated faults until then. Operators may trigger an early epoch change to shorten the gap. |
 | whole store, on more than `n − (t + f)` nodes in the same epoch | — | The PQ secret is lost. (v5 has the same property if every PKE key is lost.) |
 

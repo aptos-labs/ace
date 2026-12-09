@@ -24,7 +24,7 @@
 /// A session pins one `pq_share_key` key_epoch per position at creation
 /// (`recipient_key_epochs`). `new_session` and `new_dual_session` pin each holder's latest key.
 /// `new_session_fresh_keys` (used by `pq_dkg`) and `new_dual_session_fresh_keys` (used by
-/// `pq_dkr`), both called with the epoch being transitioned into (`ace::epoch_change` waits for
+/// `pq_dkr`), both called with the transition attempt's key label (`ace::epoch_change` waits for
 /// fresh keys first), pin a holder's latest key only if its key_epoch is at least
 /// `min_key_epoch`, and `NO_KEY_EPOCH` otherwise: a stale key is never pinned. A `NO_KEY_EPOCH`
 /// position gets no ciphertext (its ct digest is ignored) and cannot ACK, so its opening goes

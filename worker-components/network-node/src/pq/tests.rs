@@ -138,12 +138,23 @@ fn consistent_prf(shares: &[pilvi::Share], t: usize) -> [u8; 32] {
     first
 }
 
-/// Register keys for `epoch`, create a pq_dkg among `members` and run it (output label
-/// `epoch + 1`). Restarts node `restart` before every round.
-async fn run_dkg(h: &mut Harness, members: &[usize], epoch: u64, restart: Option<usize>) -> Addr {
-    h.round(members, &PqView { epoch, sessions: vec![] }).await;
-    let g = h.world.new_pq_dkg(h.addrs(members));
-    let view = PqView { epoch, sessions: vec![(g, epoch + 1)] };
+/// The AWAIT_KEYS phase of transition attempt `label`: every (online) node in `who` registers its
+/// epoch key under `label`.
+async fn await_keys(h: &Harness, who: &[usize], label: u64) {
+    h.round(who, &PqView { key_label: Some(label), sessions: vec![] }).await;
+}
+
+/// The latest `pq_share_key` label of node `i`.
+async fn latest_label(h: &Harness, i: usize) -> Option<u64> {
+    let a = h.nodes[i].addr;
+    h.world.client(a).share_keys(&a).await.unwrap().last().map(|(l, _)| *l)
+}
+
+/// Transition attempt `label`: register keys, create a pq_dkg among `members` and run it (output
+/// label `label`). Restarts node `restart` before every round. Every member ends with a share.
+async fn run_dkg(h: &mut Harness, members: &[usize], label: u64, restart: Option<usize>) -> Addr {
+    let g = start_dkg(h, members, label).await;
+    let view = PqView { key_label: Some(label), sessions: vec![g] };
     for _ in 0..30 {
         if let Some(i) = restart {
             h.restart(i).await;
@@ -151,7 +162,7 @@ async fn run_dkg(h: &mut Harness, members: &[usize], epoch: u64, restart: Option
         h.round(members, &view).await;
         let mut all = true;
         for &i in members {
-            all &= h.share(i, &g, epoch + 1).await.is_some_and(|(s, _)| s == g);
+            all &= h.share(i, &g, label).await.is_some_and(|(s, _)| s == g);
         }
         if all {
             assert_eq!(h.world.dkg(&g).state, DKG_STATE_DONE);
@@ -159,6 +170,12 @@ async fn run_dkg(h: &mut Harness, members: &[usize], epoch: u64, restart: Option
         }
     }
     panic!("DKG did not finish: {:?}", h.world.dkg(&g));
+}
+
+/// AWAIT_KEYS for `label` among the online `members`, then `pq_dkg::new_session`.
+async fn start_dkg(h: &mut Harness, members: &[usize], label: u64) -> Addr {
+    await_keys(h, members, label).await;
+    h.world.new_pq_dkg(h.addrs(members), label)
 }
 
 #[tokio::test]
@@ -169,7 +186,7 @@ async fn dkg_n4_with_restarts_and_rejected_dealing() {
 
     let mut shares = Vec::new();
     for i in members {
-        let (from, s) = h.share(i, &g, 2).await.unwrap();
+        let (from, s) = h.share(i, &g, 1).await.unwrap();
         assert_eq!(from, g);
         assert_eq!(s.index() as usize, i);
         shares.push(s);
@@ -195,17 +212,120 @@ async fn dkg_n4_with_restarts_and_rejected_dealing() {
     ));
 }
 
+/// One epoch key per transition attempt: bootstrap label 0, then exactly the attempt's label;
+/// re-checking is idempotent; a node that lost its seed cannot replace the key within the attempt
+/// but gets a fresh one for the next attempt.
+#[tokio::test]
+async fn epoch_keys_are_per_attempt_label() {
+    use super::keys::{ensure_attempt_key, ensure_bootstrap_key, KeyAction};
+    async fn open_store(h: &Harness) -> PqState {
+        let raw = ace_state_store::open(&format!("file://{}", h.nodes[0].dir.display())).await.unwrap();
+        PqState::open_encrypted(raw, &h.nodes[0].sk.to_bytes()).await.unwrap()
+    }
+    let mut h = Harness::new(1).await;
+    let a = h.nodes[0].addr;
+    let chain = h.world.client(a);
+    let st = open_store(&h).await;
+    assert_eq!(
+        ensure_bootstrap_key(chain.as_ref(), &st).await.unwrap(),
+        Some(KeyAction::Registered { label: 0, fresh_seed: true })
+    );
+    assert_eq!(ensure_bootstrap_key(chain.as_ref(), &st).await.unwrap(), None);
+    assert_eq!(
+        ensure_attempt_key(chain.as_ref(), &st, 1).await.unwrap(),
+        KeyAction::Registered { label: 1, fresh_seed: true }
+    );
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, 1).await.unwrap(), KeyAction::Existing { label: 1 });
+    drop(st);
+
+    // The node's view drives the same logic (no new registration for label 1).
+    h.restart(0).await;
+    let txns = h.world.txns();
+    h.round(&[0], &PqView { key_label: Some(1), sessions: vec![] }).await;
+    assert_eq!(latest_label(&h, 0).await, Some(1));
+    assert_eq!(h.world.txns(), txns);
+
+    // Store lost after registering label 1: unusable for attempt 1, fresh key for attempt 2.
+    std::fs::remove_dir_all(&h.nodes[0].dir).unwrap();
+    h.restart(0).await;
+    let st = open_store(&h).await;
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, 1).await.unwrap(), KeyAction::Unusable { label: 1 });
+    drop(st);
+    h.round(&[0], &PqView { key_label: Some(2), sessions: vec![] }).await;
+    assert_eq!(latest_label(&h, 0).await, Some(2));
+    let st = open_store(&h).await;
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, 2).await.unwrap(), KeyAction::Existing { label: 2 });
+}
+
+/// A worker that missed AWAIT_KEYS (offline) is pinned `NO_KEY_EPOCH` in every dealing: it gets no
+/// ciphertext, cannot ACK, and its positions are revealed (one per session, within f = 1 for
+/// n = 4). Its late-registered key is never pinned; it still deals from this attempt's seed, and
+/// all four shares are consistent.
+#[tokio::test]
+async fn dkg_n4_worker_without_fresh_key_is_revealed() {
+    let mut h = Harness::new(4).await;
+    let members = [0, 1, 2, 3];
+    let stale = 3;
+    h.round(&members, &PqView::default()).await; // bootstrap keys (label 0)
+    h.set_offline(stale);
+    let g = start_dkg(&mut h, &members, 1).await;
+    // Create every VSS session while the stale worker is away (pins are fixed at creation).
+    let c = h.world.client(h.nodes[0].addr);
+    while h.world.dkg(&g).state == DKG_STATE_START_VSSS {
+        c.touch_pq_dkg(&g).await.unwrap();
+    }
+    h.offline.remove(&stale);
+    h.net.set_offline(h.nodes[stale].addr, false);
+    assert_eq!(latest_label(&h, stale).await, Some(0));
+
+    let view = PqView { key_label: Some(1), sessions: vec![g] };
+    let mut done = false;
+    for _ in 0..30 {
+        h.round(&members, &view).await;
+        let mut all = true;
+        for &i in &members {
+            all &= h.share(i, &g, 1).await.is_some_and(|(s, _)| s == g);
+        }
+        if all {
+            done = true;
+            break;
+        }
+    }
+    let dkg = h.world.dkg(&g);
+    assert!(done, "DKG did not finish: {dkg:?}");
+    assert_eq!(latest_label(&h, stale).await, Some(1), "late key registered");
+    for (j, v) in dkg.vss_sessions.iter().enumerate() {
+        let pins = h.world.client(h.nodes[0].addr).pq_vss(v).await.unwrap().s.recipient_key_epochs;
+        assert_eq!(pins, vec![1, 1, 1, NO_KEY_EPOCH], "session {j}");
+        let (state, acks, revealed) = h.world.vss_state(v);
+        if state == VSS_STATE_SUCCESS {
+            assert!(!acks[stale] && revealed[stale]);
+        }
+    }
+    let (state, _, _) = h.world.vss_state(&dkg.vss_sessions[stale]);
+    assert_ne!(state, VSS_STATE_DEALER_COMMIT, "the stale worker still deals from this attempt's seed");
+    let mut shares = Vec::new();
+    for i in members {
+        shares.push(h.share(i, &g, 1).await.unwrap().1);
+    }
+    consistent_prf(&shares, 2);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum DkrFault {
     /// Old holder sends a wrong masked opening (correctly signed and encrypted).
     CorruptOpening(usize),
-    /// Node is offline for the whole DKR (no dealing, no ACKs, no openings): exercises the
-    /// public reveal path.
+    /// Node registers its key in AWAIT_KEYS, then is offline for the whole DKR (no dealing, no
+    /// ACKs, no openings) and returns after DONE: exercises the public reveal path.
     Offline(usize),
+    /// Node misses AWAIT_KEYS (its key is registered only after the DKR was created), so every
+    /// position of it is pinned `NO_KEY_EPOCH`: it deals but cannot ACK, its positions are
+    /// revealed, it withholds its masked opening and sits the DKR out as a new holder.
+    StaleKey(usize),
 }
 
-/// DKG among 0..4, then DKR 4 → 7 (0..7) with one fault (f = 1 for n = 4). Restarts node
-/// `restart` before every DKR round.
+/// DKG among 0..4 (attempt label 1), then DKR 4 → 7 (0..7, attempt label 2) with one fault
+/// (f = 1 for n = 4). Restarts node `restart` before every DKR round.
 async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
     let mut h = Harness::new(7).await;
     let old = [0usize, 1, 2, 3];
@@ -213,19 +333,40 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
     let g = run_dkg(&mut h, &old, 1, None).await;
     let mut old_shares = Vec::new();
     for i in old {
-        old_shares.push(h.share(i, &g, 2).await.unwrap().1);
+        old_shares.push(h.share(i, &g, 1).await.unwrap().1);
     }
     let value = consistent_prf(&old_shares, 2);
 
+    // AWAIT_KEYS of attempt 2: every node in cur ∪ nxt registers its key under label 2 (a stale
+    // node misses it; the deadline path lets the attempt proceed without it).
     match fault {
         DkrFault::CorruptOpening(i) => h.set_faults(i, Faults { corrupt_openings: true, ..Default::default() }).await,
-        DkrFault::Offline(i) => h.set_offline(i),
+        DkrFault::Offline(_) => {}
+        DkrFault::StaleKey(i) => h.set_offline(i),
     }
-    // Epoch 2: everyone (online) registers a key for the new epoch.
-    h.round(&all, &PqView { epoch: 2, sessions: vec![] }).await;
-    let d = h.world.new_pq_dkr(g, h.addrs(&all)).unwrap();
-    let view = PqView { epoch: 2, sessions: vec![(d, 3)] };
-    let online: Vec<usize> = all.iter().copied().filter(|i| !h.offline.contains(i)).collect();
+    await_keys(&h, &all, 2).await;
+    let d = h.world.new_pq_dkr(g, h.addrs(&all), 2).unwrap();
+    // Create every dual VSS session now (pins are fixed at creation; a key registered later is
+    // never pinned).
+    let c = h.world.client(h.nodes[0].addr);
+    while h.world.dkr(&d).state_code == DKR_STATE_START_VSSS {
+        c.touch_pq_dkr(&d).await.unwrap();
+    }
+    match fault {
+        DkrFault::Offline(i) => h.set_offline(i),
+        DkrFault::StaleKey(i) => {
+            h.offline.remove(&i);
+            h.net.set_offline(h.nodes[i].addr, false);
+        }
+        DkrFault::CorruptOpening(_) => {}
+    }
+    let view = PqView { key_label: Some(2), sessions: vec![d] };
+    // New holders expected to assemble a share during the DKR.
+    let receivers: Vec<usize> = all
+        .iter()
+        .copied()
+        .filter(|i| !h.offline.contains(i) && !matches!(fault, DkrFault::StaleKey(s) if s == *i))
+        .collect();
     let mut forged = false;
     let mut done = false;
     for _ in 0..40 {
@@ -237,8 +378,8 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
             forged = true;
         }
         let mut have = true;
-        for &i in &online {
-            have &= h.share(i, &g, 3).await.is_some_and(|(from, _)| from == d);
+        for &i in &receivers {
+            have &= h.share(i, &g, 2).await.is_some_and(|(from, _)| from == d);
         }
         if s.state_code == DKR_STATE_DONE && have {
             done = true;
@@ -249,23 +390,41 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
     assert!(done, "DKR did not finish: state {} q_rho {:?} digests {:?}", s.state_code, s.q_rho, s.new_holder_digests);
     assert_eq!(s.q_rho.len(), 2);
     assert!(!forge_checks || forged);
-    let mut holders = online.clone();
-    if let DkrFault::Offline(i) = fault {
-        assert!(!s.q_rho.contains(&(i as u64)), "an offline dealer cannot be in Q_rho");
+    // Every Q_rho session pinned exactly this attempt's label, except a stale node's positions.
+    for &j in &s.q_rho {
+        let pins = h.world.client(h.nodes[0].addr).pq_vss(&s.vss_sessions[j as usize]).await.unwrap().s.recipient_key_epochs;
+        for (p, pin) in pins.iter().enumerate() {
+            let node = if p < 4 { p } else { p - 4 };
+            let stale = matches!(fault, DkrFault::StaleKey(s) if s == node);
+            assert_eq!(*pin, if stale { NO_KEY_EPOCH } else { 2 }, "session {j} position {p}");
+        }
+    }
+    let mut holders = receivers.clone();
+    if let DkrFault::Offline(i) | DkrFault::StaleKey(i) = fault {
         // Its positions were revealed publicly in the Q_rho sessions.
         for &j in &s.q_rho {
             let (_, acks, revealed) = h.world.vss_state(&s.vss_sessions[j as usize]);
             assert!(!acks[i] && revealed[i] && !acks[4 + i] && revealed[4 + i]);
         }
-        // It comes back after DONE: it recovers a_j(β_i) and b_j(β'_k) from the public reveals,
-        // sends its own masked opening, receives the retried openings and assembles its share
-        // (no digest: the session is already DONE).
+    }
+    if let DkrFault::StaleKey(i) = fault {
+        // It registered its key late (never pinned), withheld its masked opening (its a_j(β_i)
+        // are public) and sat the DKR out as a new holder: no digest, no new share.
+        assert_eq!(latest_label(&h, i).await, Some(2));
+        assert!(s.new_holder_digests[i].is_empty());
+        assert!(h.share(i, &g, 2).await.is_none());
+    }
+    if let DkrFault::Offline(i) = fault {
+        assert!(!s.q_rho.contains(&(i as u64)), "an offline dealer cannot be in Q_rho");
+        // It comes back after DONE: it recovers b_j(β'_k) from the public reveals, withholds its
+        // own masked opening (its a_j(β_i) are public), receives the retried openings and
+        // assembles its share (no digest: the session is already DONE).
         h.offline.remove(&i);
         h.net.set_offline(h.nodes[i].addr, false);
         let mut back = false;
         for _ in 0..5 {
             h.round(&all, &view).await;
-            if h.share(i, &g, 3).await.is_some_and(|(from, _)| from == d) {
+            if h.share(i, &g, 2).await.is_some_and(|(from, _)| from == d) {
                 back = true;
                 break;
             }
@@ -276,7 +435,7 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
 
     let mut new_shares = Vec::new();
     for &k in &holders {
-        let (from, sh) = h.share(k, &g, 3).await.unwrap();
+        let (from, sh) = h.share(k, &g, 2).await.unwrap();
         assert_eq!(from, d);
         assert_eq!(sh.index() as usize, k);
         new_shares.push(sh);
@@ -299,6 +458,11 @@ async fn dkr_4_to_7_one_corrupt_opening_with_restarts_and_forgeries() {
 #[tokio::test]
 async fn dkr_4_to_7_one_offline_old_holder_reveal_path() {
     dkr_4_to_7(DkrFault::Offline(2), 1, false).await;
+}
+
+#[tokio::test]
+async fn dkr_4_to_7_one_old_holder_without_fresh_key() {
+    dkr_4_to_7(DkrFault::StaleKey(1), 5, false).await;
 }
 
 /// Forged masked openings to new holder 4 must be rejected and not stored.

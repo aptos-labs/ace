@@ -6,9 +6,13 @@
 //!
 //! Layers:
 //!
-//! * [`keys`] — per-epoch seed (§8.2): sampled at epoch start, persisted in
-//!   the state store, X-Wing share key `KDF(seed, "xwing-share-dk")`
-//!   registered with `ace::pq_share_key`, per-session dealing seeds
+//! * [`keys`] — one X-Wing key per worker per epoch (§8.2): a fresh seed
+//!   sampled when a transition attempt enters AWAIT_KEYS, persisted in the
+//!   state store, key `KDF(seed, "xwing-epoch-dk")` registered with
+//!   `ace::pq_share_key` under the attempt's label (a monotonic counter kept
+//!   by `ace::network`, not the epoch number). It receives the attempt's
+//!   shares and masked openings and, once the attempt reaches DONE, is the
+//!   epoch's request-envelope key. Per-session dealing seeds
 //!   `KDF(seed, session_addr)`.
 //! * [`chain`] — the [`PqChain`] trait: views and entry functions of
 //!   `pq_share_key`, `pq_vss`, `pq_dkg`, `pq_dkr`, plus [`AptosPqChain`], the

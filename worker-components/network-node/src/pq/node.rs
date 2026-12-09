@@ -25,17 +25,33 @@
 //!
 //! ## State-store layout
 //!
+//! Labels are `pq_share_key` key labels (one per transition attempt, assigned by `network`; not
+//! epoch numbers). A session's *output label* is its `key_epoch` (the attempt that created it);
+//! a DKR's *old label* is the `key_epoch` of its `previous_session`, under which the old share
+//! `s_i` (and the old holder's epoch seed) are stored. A DKR old holder checks that the stored
+//! `s_i` was produced by `previous_session`.
+//!
 //! | Item | Where | Erased |
 //! |---|---|---|
-//! | final share | `share/<keypair_id>` at the output epoch label: `0x01 ‖ producing session (32) ‖ pilvi share` | GC (current + previous epoch kept) |
-//! | verified VSS share at position `p` | scratch `vss/<session>/<p>` at `recipient_key_epochs[p]` | DKG / new segment: once the final share is persisted; old segment (a_j(β_i)): GC, together with `s_i` |
-//! | received masked opening from old slot `i` | scratch `open/<dkr>/<i>` at the recipient's key label | once `s'_k` is persisted |
+//! | final share | `share/<keypair_id>` at the output label: `0x01 ‖ producing session (32) ‖ pilvi share` | GC (current + previous epoch labels kept) |
+//! | verified VSS share, DKG or new segment (`f_j(β_k)`, `b_j(β'_k)`) | scratch `vss/<session>/<p>` at `recipient_key_epochs[p]` | once the final share is persisted |
+//! | verified VSS share, old segment (`a_j(β_i)`) | scratch `vss/<session>/<p>` at the DKR's old label | GC, in the same pass as `s_i` (§6.4: `A(β_i)` never outlives `s_i`) |
+//! | received masked opening from old slot `i` | scratch `open/<dkr>/<i>` at the recipient's opening-key label | once `s'_k` is persisted |
 //! | opening digest | scratch `digest/<dkr>` at the output label | once posted |
 //!
-//! The output epoch label of a session comes from the [`PqView`] (the maintainer uses
-//! `epoch + 1` for sessions of a running epoch change and `epoch` for current secrets). A DKR
-//! old holder reads `s_i` at `label − 1` and checks that it was produced by the DKR's
-//! `previous_session`.
+//! Positions pinned `NO_KEY_EPOCH` (no fresh key at session creation) have no ciphertext and no
+//! scratch: their share is recomputed from the public reveal when needed.
+//!
+//! **Dealing seeds.** A DKG dealer derives its dealing seed from the epoch seed of the session's
+//! label (this attempt's key, even if it registered too late to be pinned). A DKR dealer (an old
+//! holder) derives it from
+//! the epoch seed of the DKR's old label, so its dual polynomials `a_j`, `b_j` become
+//! unrecoverable no later than its old share (§6.4). A dealer without that seed does not deal.
+//!
+//! **Masked openings.** An old holder withholds `y_i` if its position was publicly revealed in
+//! any `Q_ρ` session: then (part of) `ρ_i` is public and `y_i = ρ_i − s_i` could expose `s_i`.
+//! Such a node is already one of the tolerated faults. A new holder whose opening-key pin is
+//! `NO_KEY_EPOCH` receives no openings and sits the DKR out.
 
 use super::chain::*;
 use super::keys::{self, KeyAction};
@@ -150,10 +166,13 @@ pub struct Faults {
 /// What the maintainer wants worked on this tick.
 #[derive(Clone, Debug, Default)]
 pub struct PqView {
-    /// Current network epoch (per-epoch key registration).
-    pub epoch: u64,
-    /// `(pq_dkg or pq_dkr session, epoch label its output share is stored under)`.
-    pub sessions: Vec<(Addr, u64)>,
+    /// The running transition attempt's key label (`network::pq_key_labels().pending`) if this
+    /// node is in its old or new committee: make sure a fresh key is registered under it. `None`:
+    /// only make sure some key exists (bootstrap label 0).
+    pub key_label: Option<u64>,
+    /// `pq_dkg` / `pq_dkr` sessions to work on (the running transition's subsessions and the
+    /// current secrets).
+    pub sessions: Vec<Addr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -182,7 +201,11 @@ pub struct PqNode {
     cfg: PqConfig,
     wake: Arc<Notify>,
     // Caches and markers only (see module docs).
-    key_epoch: Mutex<Option<u64>>,
+    key_target_done: Mutex<Option<Option<u64>>>,
+    /// DKR → its old label (`previous_session.key_epoch`).
+    prev_labels: Mutex<HashMap<Addr, u64>>,
+    /// Dual VSS session → the old label of its DKR (where old-segment scratch lives).
+    vss_old_labels: Mutex<HashMap<Addr, u64>>,
     dealings: Mutex<HashMap<Addr, Arc<CachedDealing>>>,
     masked: Mutex<HashMap<Addr, Arc<Zeroizing<Vec<u8>>>>>,
     opening_msgs: Mutex<HashMap<(Addr, u64), Arc<Vec<u8>>>>,
@@ -222,7 +245,9 @@ impl PqNode {
             sk,
             cfg,
             wake: Arc::new(Notify::new()),
-            key_epoch: Mutex::new(None),
+            key_target_done: Mutex::new(None),
+            prev_labels: Mutex::new(HashMap::new()),
+            vss_old_labels: Mutex::new(HashMap::new()),
             dealings: Mutex::new(HashMap::new()),
             masked: Mutex::new(HashMap::new()),
             opening_msgs: Mutex::new(HashMap::new()),
@@ -252,30 +277,41 @@ impl PqNode {
 
     /// One pass over every session of `view`. Errors are logged per session.
     pub async fn tick(&self, view: &PqView) {
-        let need_key = *self.key_epoch.lock().unwrap() != Some(view.epoch);
-        if need_key {
-            match keys::ensure_epoch_key(self.chain.as_ref(), &self.store, view.epoch).await {
+        if *self.key_target_done.lock().unwrap() != Some(view.key_label) {
+            let r = match view.key_label {
+                Some(label) => keys::ensure_attempt_key(self.chain.as_ref(), &self.store, label).await.map(Some),
+                None => keys::ensure_bootstrap_key(self.chain.as_ref(), &self.store).await,
+            };
+            match r {
                 Ok(action) => {
-                    if let KeyAction::Registered { label, fresh_seed } = action {
-                        wlog!(
-                            "pq: registered X-Wing share key label={} (epoch {}, fresh_seed={})",
-                            label, view.epoch, fresh_seed
-                        );
+                    match action {
+                        Some(KeyAction::Registered { label, fresh_seed }) => {
+                            wlog!("pq: registered X-Wing epoch key label={} (fresh_seed={})", label, fresh_seed)
+                        }
+                        Some(KeyAction::Unusable { label }) => wlog!(
+                            "pq: WARNING: registered key label={} has no epoch seed in the store (lost?); \
+                             this node cannot receive shares in this transition",
+                            label
+                        ),
+                        _ => {}
                     }
-                    *self.key_epoch.lock().unwrap() = Some(view.epoch);
+                    *self.key_target_done.lock().unwrap() = Some(view.key_label);
                 }
-                Err(e) => wlog!("pq: share key for epoch {}: {:#}", view.epoch, e),
+                // Retried every tick; logged once per target (e.g. pq_share_key not deployed).
+                Err(e) => self.warn_once(format!("key/{:?}", view.key_label), || {
+                    format!("pq: epoch key (target label {:?}): {:#} (retrying)", view.key_label, e)
+                }),
             }
         }
-        for (session, label) in &view.sessions {
+        for session in &view.sessions {
             let r = match self.chain.session_kind(session).await {
-                Ok(SessionKind::PqDkg) => self.dkg_step(session, *label).await,
-                Ok(SessionKind::PqDkr) => self.dkr_step(session, *label).await,
+                Ok(SessionKind::PqDkg) => self.dkg_step(session).await,
+                Ok(SessionKind::PqDkr) => self.dkr_step(session).await,
                 Ok(SessionKind::Other) => Ok(()),
                 Err(e) => Err(e),
             };
             if let Err(e) = r {
-                wlog!("pq: session {} (label {}): {:#}", addr_hex(session), label, e);
+                wlog!("pq: session {}: {:#}", addr_hex(session), e);
             }
         }
     }
@@ -332,17 +368,39 @@ impl PqNode {
         }
     }
 
-    /// The verified share this node holds at `position` of `v`: from the state store, or, if
-    /// the dealer revealed it publicly, from chain (then stored).
-    async fn received_share(&self, v: &PqVssSession, position: usize) -> Result<Option<pilvi::Share>> {
-        let label = *v
+    /// The label under which this node keeps its verified share at `position` of `v` (module
+    /// docs): `None` for a `NO_KEY_EPOCH` position (nothing is stored); the DKR's old label for
+    /// an old-segment position; the pinned label otherwise. Errors while the parent DKR of a dual
+    /// session has not been seen yet.
+    fn vss_scratch_label(&self, v: &PqVssSession, position: usize) -> Result<Option<u64>> {
+        let pin = *v
             .s
             .recipient_key_epochs
             .get(position)
             .ok_or_else(|| anyhow!("position {position} out of range"))?;
+        if pin == NO_KEY_EPOCH {
+            return Ok(None);
+        }
+        if let VssLayout::Dual { n_old, .. } = v.layout {
+            if position < n_old {
+                let old = self.vss_old_labels.lock().unwrap().get(&v.addr).copied();
+                return old
+                    .map(Some)
+                    .ok_or_else(|| anyhow!("parent DKR of dual session {} not seen yet", short(&v.addr)));
+            }
+        }
+        Ok(Some(pin))
+    }
+
+    /// The verified share this node holds at `position` of `v`: from the state store, or, if
+    /// the dealer revealed it publicly, from chain (then stored, unless the position has no key).
+    async fn received_share(&self, v: &PqVssSession, position: usize) -> Result<Option<pilvi::Share>> {
+        let label = self.vss_scratch_label(v, position)?;
         let name = vss_name(&v.addr, position);
-        if let Some(b) = self.store.get_scratch(label, &name).await? {
-            return Ok(Some(pilvi::deserialize_share(&b).map_err(|e| anyhow!("stored VSS share: pilvi: {e}"))?));
+        if let Some(l) = label {
+            if let Some(b) = self.store.get_scratch(l, &name).await? {
+                return Ok(Some(pilvi::deserialize_share(&b).map_err(|e| anyhow!("stored VSS share: pilvi: {e}"))?));
+            }
         }
         if v.s.state_code == VSS_STATE_SUCCESS && v.s.reveal_verified.get(position).copied().unwrap_or(false) {
             let reveal = self.chain.vss_revealed_opening(&v.addr, position as u64).await?;
@@ -351,8 +409,12 @@ impl PqNode {
             let z_hash = v.z_hash32()?;
             let view = CommitView { commitments: &commitments, z_hash: &z_hash };
             let share = self.vss.share_from_reveal(&Self::params(v), position, &reveal, &z, &view)?;
-            self.store.put_scratch(label, &name, &pilvi::serialize_share(&share)).await?;
-            wlog!("pq: [vss {}] position {} recovered from the public reveal", short(&v.addr), position);
+            if let Some(l) = label {
+                self.store.put_scratch(l, &name, &pilvi::serialize_share(&share)).await?;
+            }
+            self.warn_once(format!("revealed/{}/{}", hex::encode(v.addr), position), || {
+                format!("pq: [vss {}] position {} recovered from the public reveal", short(&v.addr), position)
+            });
             return Ok(Some(share));
         }
         Ok(None)
@@ -360,11 +422,12 @@ impl PqNode {
 
     // ── DKG ─────────────────────────────────────────────────────────────────
 
-    async fn dkg_step(&self, g_addr: &Addr, label: u64) -> Result<()> {
+    async fn dkg_step(&self, g_addr: &Addr) -> Result<()> {
         if self.is_done(g_addr, Role::Dkg) {
             return Ok(());
         }
         let mut g = self.chain.pq_dkg(g_addr).await?;
+        let label = g.key_epoch;
         let me = self.me();
         let Some(my_idx) = g.workers.iter().position(|w| *w == me) else {
             self.mark_done(g_addr, Role::Dkg);
@@ -389,9 +452,12 @@ impl PqNode {
             }
         }
         if active(g.state) {
+            // Dealing seed: this attempt's epoch seed (label = the session's key_epoch; module
+            // docs). Also used when our own position was pinned NO_KEY (key registered late).
+            let seed_label = self.store.get_epoch_seed(label).await?.map(|_| label);
             for v_addr in &g.vss_sessions {
                 let v = self.chain.pq_vss(v_addr).await?;
-                if let Err(e) = self.vss_step(&v).await {
+                if let Err(e) = self.vss_step(&v, seed_label).await {
                     wlog!("pq: [vss {}] {:#}", short(v_addr), e);
                 }
             }
@@ -431,7 +497,7 @@ impl PqNode {
             .await
             .context("persist DKG share")?;
         wlog!(
-            "pq: [dkg {}] share persisted (epoch label {}, {} qualified dealers)",
+            "pq: [dkg {}] share persisted (label {}, {} qualified dealers)",
             short(g_addr),
             label,
             g.qualified.iter().filter(|q| **q).count()
@@ -446,8 +512,8 @@ impl PqNode {
         for v_addr in &g.vss_sessions {
             match self.chain.pq_vss(v_addr).await {
                 Ok(v) => {
-                    if let Some(label) = v.s.recipient_key_epochs.get(my_idx) {
-                        if let Err(e) = self.store.delete_scratch(*label, &vss_name(v_addr, my_idx)).await {
+                    if let Ok(Some(label)) = self.vss_scratch_label(&v, my_idx) {
+                        if let Err(e) = self.store.delete_scratch(label, &vss_name(v_addr, my_idx)).await {
                             wlog!("pq: [vss {}] erase contribution: {:#}", short(v_addr), e);
                         }
                     }
@@ -468,8 +534,9 @@ impl PqNode {
 
     // ── pq_vss: recipient ACKs and dealer ───────────────────────────────────
 
-    /// Called only while the parent session still needs this VSS session.
-    async fn vss_step(&self, v: &PqVssSession) -> Result<()> {
+    /// Called only while the parent session still needs this VSS session. `seed_label`: the
+    /// epoch seed this node deals from if it is the dealer (module docs); `None` = do not deal.
+    async fn vss_step(&self, v: &PqVssSession, seed_label: Option<u64>) -> Result<()> {
         if v.is_terminal() {
             self.forget_vss(&[v.addr]);
             return Ok(());
@@ -480,8 +547,9 @@ impl PqNode {
                 if v.s.share_holder_acks[p] {
                     continue;
                 }
-                // A real read, not the manifest: an ACK must mean "stored".
-                let label = v.s.recipient_key_epochs[p];
+                // A real read, not the manifest: an ACK must mean "stored". A NO_KEY position
+                // never ACKs.
+                let Some(label) = self.vss_scratch_label(v, p)? else { continue };
                 if self.store.get_scratch(label, &vss_name(&v.addr, p)).await?.is_some() {
                     let position = match v.layout {
                         VssLayout::Single { .. } => None,
@@ -494,15 +562,20 @@ impl PqNode {
             }
         }
         if v.s.dealer == me {
-            self.dealer_step(v).await?;
+            match seed_label {
+                Some(l) => self.dealer_step(v, l).await?,
+                None => self.warn_once(format!("no-deal/{}", hex::encode(v.addr)), || {
+                    format!("pq: [vss {}] not dealing: no epoch seed to deal from", short(&v.addr))
+                }),
+            }
         }
         Ok(())
     }
 
-    async fn dealer_step(&self, v: &PqVssSession) -> Result<()> {
+    async fn dealer_step(&self, v: &PqVssSession, seed_label: u64) -> Result<()> {
         match v.s.state_code {
             VSS_STATE_DEALER_COMMIT => {
-                let d = self.dealing(v).await?;
+                let d = self.dealing(v, seed_label).await?;
                 self.chain
                     .vss_commit(&v.addr, &d.dealing.commitments, &d.digests, &d.dealing.z_hash)
                     .await?;
@@ -514,13 +587,14 @@ impl PqNode {
                 );
             }
             VSS_STATE_RECIPIENT_ACK => {
-                let d = self.dealing(v).await?;
+                let d = self.dealing(v, seed_label).await?;
                 if v.commitments32()? != d.dealing.commitments {
                     bail!("on-chain commitments differ from the regenerated dealing (epoch seed lost or replaced?)");
                 }
                 let acks = &v.s.share_holder_acks;
                 for p in 0..acks.len() {
-                    if acks[p] || !self.backoff.due(MsgKind::Dealing, &v.addr, p as u64) {
+                    let no_key = v.s.recipient_key_epochs[p] == NO_KEY_EPOCH;
+                    if acks[p] || no_key || !self.backoff.due(MsgKind::Dealing, &v.addr, p as u64) {
                         continue;
                     }
                     let msg = DealingMsg {
@@ -545,7 +619,7 @@ impl PqNode {
                 }
             }
             VSS_STATE_DEALER_REVEAL => {
-                let d = self.dealing(v).await?;
+                let d = self.dealing(v, seed_label).await?;
                 self.reveal_path(v, &d).await?;
             }
             _ => {}
@@ -596,23 +670,18 @@ impl PqNode {
         Ok(())
     }
 
-    /// The dealing for `v` (regenerated from the epoch seed pinned at the dealer's own position)
-    /// with its ciphertexts.
-    async fn dealing(&self, v: &PqVssSession) -> Result<Arc<CachedDealing>> {
+    /// The dealing for `v`, regenerated from the epoch seed of `seed_label` (module docs), with
+    /// its ciphertexts. A `NO_KEY_EPOCH` position gets no ciphertext and a zero digest (the chain
+    /// ignores it; the position can only be served by the reveal path).
+    async fn dealing(&self, v: &PqVssSession, seed_label: u64) -> Result<Arc<CachedDealing>> {
         if let Some(d) = self.dealings.lock().unwrap().get(&v.addr) {
             return Ok(d.clone());
         }
-        let me = self.me();
-        let my_pos = *v
-            .positions_of(&me)
-            .first()
-            .ok_or_else(|| anyhow!("dealer is not a share holder of its own session"))?;
-        let label = v.s.recipient_key_epochs[my_pos];
         let seed = self
             .store
-            .get_epoch_seed(label)
+            .get_epoch_seed(seed_label)
             .await?
-            .ok_or_else(|| anyhow!("no epoch seed for key label {label}: cannot (re)generate the dealing"))?;
+            .ok_or_else(|| anyhow!("no epoch seed for key label {seed_label}: cannot (re)generate the dealing"))?;
         let ds = keys::dealing_seed(&seed, &v.addr);
         let dealing = self.vss.deal(&Self::params(v), &ds)?;
         let n = v.s.share_holders.len();
@@ -624,6 +693,11 @@ impl PqNode {
         for p in 0..n {
             let holder = &v.s.share_holders[p];
             let key_label = v.s.recipient_key_epochs[p];
+            if key_label == NO_KEY_EPOCH {
+                digests.push([0u8; 32]);
+                cts.push(Vec::new());
+                continue;
+            }
             let ek = self
                 .chain
                 .share_key(holder, key_label)
@@ -646,11 +720,27 @@ impl PqNode {
 
     // ── DKR ─────────────────────────────────────────────────────────────────
 
-    async fn dkr_step(&self, d_addr: &Addr, label: u64) -> Result<()> {
+    /// The DKR's old label: `key_epoch` of its `previous_session` (cached).
+    async fn prev_label(&self, d_addr: &Addr, d: &PqDkrSession) -> Result<u64> {
+        if let Some(l) = self.prev_labels.lock().unwrap().get(d_addr) {
+            return Ok(*l);
+        }
+        let prev = &d.previous_session;
+        let l = match self.chain.session_kind(prev).await? {
+            SessionKind::PqDkg => self.chain.pq_dkg(prev).await?.key_epoch,
+            SessionKind::PqDkr => self.chain.pq_dkr(prev).await?.key_epoch,
+            SessionKind::Other => bail!("previous session {} is not a PQ session", addr_hex(prev)),
+        };
+        self.prev_labels.lock().unwrap().insert(*d_addr, l);
+        Ok(l)
+    }
+
+    async fn dkr_step(&self, d_addr: &Addr) -> Result<()> {
         if self.is_done(d_addr, Role::OldHolder) && self.is_done(d_addr, Role::NewHolder) {
             return Ok(());
         }
         let mut d = self.chain.pq_dkr(d_addr).await?;
+        let label = d.key_epoch;
         let me = self.me();
         let old_i = d.current_nodes.iter().position(|a| *a == me);
         let new_k = d.new_nodes.iter().position(|a| *a == me);
@@ -663,6 +753,16 @@ impl PqNode {
         if old_i.is_none() && new_k.is_none() {
             return Ok(());
         }
+        let old_label = self.prev_label(d_addr, &d).await?;
+        // Old-segment scratch of every dual session of this DKR lives under the old label; new
+        // sessions appear one per touch, so refresh after touching too.
+        let note_old_labels = |d: &PqDkrSession| {
+            let mut m = self.vss_old_labels.lock().unwrap();
+            for v in &d.vss_sessions {
+                m.insert(*v, old_label);
+            }
+        };
+        note_old_labels(&d);
         if d.state_code == DKR_STATE_FAIL {
             wlog!("pq: [dkr {}] session failed", short(d_addr));
             self.mark_done(d_addr, Role::OldHolder);
@@ -679,9 +779,15 @@ impl PqNode {
             }
         }
         if active(d.state_code) {
+            note_old_labels(&d);
+            // A dealer (old holder) deals from its old-label epoch seed (module docs).
+            let seed_label = match old_i {
+                Some(_) if self.store.get_epoch_seed(old_label).await?.is_some() => Some(old_label),
+                _ => None,
+            };
             for v_addr in &d.vss_sessions {
                 let v = self.chain.pq_vss(v_addr).await?;
-                if let Err(e) = self.vss_step(&v).await {
+                if let Err(e) = self.vss_step(&v, seed_label).await {
                     wlog!("pq: [vss {}] {:#}", short(v_addr), e);
                 }
             }
@@ -696,7 +802,7 @@ impl PqNode {
         }
         if let Some(i) = old_i {
             if !self.is_done(d_addr, Role::OldHolder) {
-                if let Err(e) = self.old_holder_step(d_addr, &d, i, label).await {
+                if let Err(e) = self.old_holder_step(d_addr, &d, i, old_label).await {
                     wlog!("pq: [dkr {}] old holder {}: {:#}", short(d_addr), i, e);
                 }
             }
@@ -718,7 +824,9 @@ impl PqNode {
             }
             if let Ok(v) = self.chain.pq_vss(v_addr).await {
                 for p in v.positions_of(&me) {
-                    let _ = self.store.delete_scratch(v.s.recipient_key_epochs[p], &vss_name(v_addr, p)).await;
+                    if let Ok(Some(l)) = self.vss_scratch_label(&v, p) {
+                        let _ = self.store.delete_scratch(l, &vss_name(v_addr, p)).await;
+                    }
                 }
             }
         }
@@ -737,11 +845,32 @@ impl PqNode {
             .ok_or_else(|| anyhow!("new holder {k} out of range"))
     }
 
-    async fn old_holder_step(&self, d_addr: &Addr, d: &PqDkrSession, i: usize, label: u64) -> Result<()> {
+    /// `old_label`: where `s_i` is stored (the DKR's old label).
+    async fn old_holder_step(&self, d_addr: &Addr, d: &PqDkrSession, i: usize, old_label: u64) -> Result<()> {
+        // Withhold y_i if our position was revealed in any Q_ρ session (module docs).
+        for &j in &d.q_rho {
+            let v = self.chain.pq_vss(&d.vss_sessions[j as usize]).await?;
+            if v.s.reveal_verified.get(i).copied().unwrap_or(false) {
+                wlog!(
+                    "pq: [dkr {}] old holder {}: a_{}(β_{}) was revealed publicly; withholding the masked opening",
+                    short(d_addr),
+                    i,
+                    j,
+                    i
+                );
+                self.mark_done(d_addr, Role::OldHolder);
+                return Ok(());
+            }
+        }
+        let j0 = *d.q_rho.first().ok_or_else(|| anyhow!("Q_rho is empty"))? as usize;
+        let v0 = self.chain.pq_vss(&d.vss_sessions[j0]).await?;
+        let n_old = d.current_nodes.len();
         let pending: Vec<usize> = (0..d.new_nodes.len())
             .filter(|&k| {
                 d.new_holder_digests.get(k).is_none_or(|x| x.is_empty())
                     && !self.backoff.delivered(MsgKind::Opening, d_addr, k as u64)
+                    // A new holder without an opening key receives nothing.
+                    && v0.s.recipient_key_epochs.get(n_old + k).is_some_and(|l| *l != NO_KEY_EPOCH)
             })
             .collect();
         if pending.is_empty() {
@@ -761,7 +890,7 @@ impl PqNode {
         if due.is_empty() {
             return Ok(());
         }
-        let Some(y) = self.masked_opening(d_addr, d, i, label).await? else {
+        let Some(y) = self.masked_opening(d_addr, d, i, old_label).await? else {
             return Ok(());
         };
         for k in due {
@@ -781,19 +910,20 @@ impl PqNode {
     }
 
     /// y_i = ρ_i − s_i with ρ_i = Σ_{j∈Q_ρ} a_j(β_i), serialized (pilvi kind 0x03). ρ_i and
-    /// s_i only live in this function; `None` while a Q_ρ contribution is still missing.
+    /// s_i only live in this function; `None` while a Q_ρ contribution is still missing. `s_i` is
+    /// read at `old_label`.
     async fn masked_opening(
         &self,
         d_addr: &Addr,
         d: &PqDkrSession,
         i: usize,
-        label: u64,
+        old_label: u64,
     ) -> Result<Option<Arc<Zeroizing<Vec<u8>>>>> {
         if let Some(y) = self.masked.lock().unwrap().get(d_addr) {
             return Ok(Some(y.clone()));
         }
         let kid = addr_hex(&d.original_session);
-        let prev = label.checked_sub(1).ok_or_else(|| anyhow!("epoch label 0 has no previous share"))?;
+        let prev = old_label;
         let raw = self
             .store
             .get_share(&kid, prev)
@@ -901,6 +1031,18 @@ impl PqNode {
         let f = t.saturating_sub(1);
         let pos = n_old + k;
 
+        let open_label = self.opening_key_label(d, k).await?;
+        if open_label == NO_KEY_EPOCH {
+            wlog!(
+                "pq: [dkr {}] new holder {} had no fresh key when Q_rho's first session was created: \
+                 it receives no masked openings and sits this DKR out",
+                short(d_addr),
+                k
+            );
+            self.mark_done(d_addr, Role::NewHolder);
+            return Ok(());
+        }
+
         // b_j(β'_k) for j ∈ Q_ρ.
         let mut b = Vec::with_capacity(d.q_rho.len());
         let mut b_names = Vec::with_capacity(d.q_rho.len());
@@ -909,7 +1051,9 @@ impl PqNode {
             match self.received_share(&v, pos).await? {
                 Some(s) => {
                     b.push(s);
-                    b_names.push((v.s.recipient_key_epochs[pos], vss_name(&v.addr, pos)));
+                    if let Some(l) = self.vss_scratch_label(&v, pos)? {
+                        b_names.push((l, vss_name(&v.addr, pos)));
+                    }
                 }
                 None => {
                     self.warn_once(format!("dkr-b/{}/{}", hex::encode(d_addr), j), || {
@@ -921,7 +1065,6 @@ impl PqNode {
         }
 
         // The masked openings received so far.
-        let open_label = self.opening_key_label(d, k).await?;
         let names = self.store.scratch_names(open_label, &opening_prefix(d_addr)).await;
         let mut ys = Vec::with_capacity(names.len());
         for name in &names {
@@ -1007,7 +1150,14 @@ impl PqNode {
             VSS_STATE_RECIPIENT_ACK | VSS_STATE_DEALER_REVEAL | VSS_STATE_SUCCESS => {}
             _ => return Err(rejected("session failed or was cancelled")),
         }
-        let label = v.s.recipient_key_epochs[p];
+        let pin = v.s.recipient_key_epochs[p];
+        if pin == NO_KEY_EPOCH {
+            return Err(rejected("this position has no pinned key and receives no dealing"));
+        }
+        let label = self
+            .vss_scratch_label(&v, p)
+            .map_err(|e| not_ready(format!("{e:#}")))?
+            .ok_or_else(|| rejected("no scratch label"))?;
         let name = vss_name(&v.addr, p);
         if self.store.get_scratch(label, &name).await.map_err(internal)?.is_some() {
             return Ok(()); // idempotent
@@ -1019,10 +1169,10 @@ impl PqNode {
             Ok(pke::Ciphertext::XWing(c)) => c,
             _ => return Err(rejected("not a BCS X-Wing ciphertext")),
         };
-        let dk = keys::share_dk_for_label(&self.store, label)
+        let dk = keys::share_dk_for_label(&self.store, pin)
             .await
             .map_err(internal)?
-            .ok_or_else(|| rejected(format!("no epoch seed for key label {label}")))?;
+            .ok_or_else(|| rejected(format!("no epoch seed for key label {pin}")))?;
         let pt = Zeroizing::new(
             pke_xwing::decrypt(&dk, &ct, &keys::dealing_ad(&v.addr, m.position))
                 .map_err(|e| rejected(format!("decryption: {e:#}")))?,
@@ -1073,6 +1223,9 @@ impl PqNode {
             .map_err(|e| not_ready(format!("sender account: {e:#}")))?;
         m.verify_signature(&auth).map_err(|e| rejected(format!("{e:#}")))?;
         let open_label = self.opening_key_label(&d, k).await.map_err(|e| not_ready(format!("{e:#}")))?;
+        if open_label == NO_KEY_EPOCH {
+            return Err(rejected("this new holder has no opening key in this DKR"));
+        }
         if m.recipient_key_epoch != open_label {
             return Err(rejected(format!(
                 "opening encrypted to key label {} but the pinned label is {}",

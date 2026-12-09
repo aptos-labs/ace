@@ -84,7 +84,7 @@ module ace::epoch_change {
 
     #[lint::allow_unsafe_randomness]
     /// Legacy constructor without a key label. Aborts if the transition involves a PQ secret
-    /// (PQ subsessions need the new epoch to pin fresh share keys); use
+    /// (PQ subsessions need the attempt's key label to pin fresh share keys); use
     /// `new_session_with_key_epoch` instead.
     public fun new_session(
         caller: &signer,

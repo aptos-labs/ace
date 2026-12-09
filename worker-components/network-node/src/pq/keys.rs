@@ -3,47 +3,57 @@
 
 //! Per-epoch secrets (proposal §8.2).
 //!
-//! At the start of each epoch the maintainer samples a fresh 32-byte `epoch_seed`, persists it
-//! in the state store, and registers the X-Wing share key derived from it with
-//! `ace::pq_share_key::register` (a transaction signed by the account key). Everything else is
+//! **One X-Wing key per worker per epoch.** When a transition attempt that involves a PQ secret
+//! starts (`epoch_change` state AWAIT_KEYS), the maintainer of every node in the old or the new
+//! committee samples a fresh 32-byte `epoch_seed`, persists it in the state store, and registers
+//! the X-Wing key derived from it with `ace::pq_share_key::register` (a transaction signed by
+//! the account key) under the attempt's label. That one key receives every share dealt in the
+//! transition and the DKR masked openings; if the attempt reaches DONE it is the worker's
+//! request-envelope key for the whole epoch (`network::pq_key_labels().current` names it, and
+//! the handlers get its decryption key through the `/secrets` snapshot). Everything else is
 //! derived on demand and never stored:
 //!
 //! | Derived | KDF |
 //! |---|---|
-//! | X-Wing share decryption key | `KDF(epoch_seed, "xwing-share-dk")` |
+//! | the epoch's X-Wing decryption key | `KDF(epoch_seed, "xwing-epoch-dk")` |
 //! | dealing seed of VSS session `s` | `KDF(epoch_seed, s)` (32 raw address bytes) |
 //!
 //! `KDF` is `vss_common::crypto::kdf` (SHA3-256 blocks over BCS(seed) ‖ BCS(dst) ‖ len ‖ idx).
 //! Everything inside a dealing (polynomials, mask, salts, and the X-Wing `eseed` per position)
-//! is derived from the dealing seed by the VSS backend (pilvi SPEC.md §11.3).
+//! is derived from the dealing seed by the VSS backend (pilvi SPEC.md §11.3). There is no
+//! separate request key.
 //!
-//! **Labels.** A seed is stored under its `pq_share_key` *key epoch* label. Normally the label is
-//! the network epoch it was generated for. The contract requires labels to strictly increase, so
-//! a node that lost its seed mid-epoch registers `latest + 1` instead (§8.3 loss table: "generate
-//! a new one and re-register keys"). VSS sessions pin each recipient's label at creation, so a
-//! recipient always knows which seed decrypts a dealing, and a dealer derives its dealing seed
-//! from the seed of the label pinned at its own position.
+//! **Labels.** A seed is stored under its `pq_share_key` label (`key_epoch`): the transition
+//! attempt's label, a monotonic counter kept by `ace::network` (unique per attempt, so a retry
+//! after an abandoned attempt gets new keys; it is not the epoch number). Labels must strictly
+//! increase per worker and the next label belongs to the next attempt, so a node that loses its
+//! seed after registering cannot re-register within the attempt: its key is unusable for this
+//! transition (it does not ACK and its positions are revealed, which `n ≥ t + 2f` tolerates; §8.3
+//! loss table). A node with no key at all registers a bootstrap key under label 0 (attempt labels
+//! start at 1) so it passes `network`'s proposal check; that key is never pinned.
 //!
 //! **Erasure.** Seeds are deleted by `PqState::gc` once their label falls out of the current +
-//! previous epoch window, in the same pass as the old shares (seeds sort before shares in the
-//! manifest, so a dealer's seed is never kept longer than its old share).
+//! previous epoch window (labels of `network::pq_key_labels`), in the same pass as the old
+//! shares stored under the same label.
 
 use super::chain::PqChain;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use ace_state_store::PqState;
 use rand::RngCore;
 use vss_common::crypto::kdf;
 use vss_common::pke_xwing;
 use zeroize::Zeroizing;
 
-/// KDF label of the per-epoch X-Wing share decryption key.
-pub const SHARE_DK_LABEL: &[u8] = b"xwing-share-dk";
+/// KDF label of the epoch's X-Wing decryption key (proposal §8.2).
+pub const EPOCH_DK_LABEL: &[u8] = b"xwing-epoch-dk";
 /// X-Wing associated-data prefix of a dealing ciphertext.
 pub const DEALING_AD_DST: &[u8] = b"ACE-PQVSS-v1/dealing-ct";
+/// Label of a node's bootstrap key (attempt labels start at 1).
+pub const BOOTSTRAP_LABEL: u64 = 0;
 
-/// The X-Wing share key pair derived from an epoch seed.
+/// The X-Wing key pair derived from an epoch seed.
 pub fn share_keypair(epoch_seed: &[u8; 32]) -> (pke_xwing::EncryptionKey, pke_xwing::DecryptionKey) {
-    let dk_seed = Zeroizing::new(kdf(epoch_seed, SHARE_DK_LABEL, pke_xwing::DECAPSULATION_KEY_BYTES));
+    let dk_seed = Zeroizing::new(kdf(epoch_seed, EPOCH_DK_LABEL, pke_xwing::DECAPSULATION_KEY_BYTES));
     let mut s = Zeroizing::new([0u8; pke_xwing::DECAPSULATION_KEY_BYTES]);
     s.copy_from_slice(&dk_seed);
     pke_xwing::keygen_from_seed(&s)
@@ -67,69 +77,71 @@ pub fn dealing_ad(session: &[u8; 32], position: u64) -> Vec<u8> {
     ad
 }
 
-/// Load the share decryption key for `label` from the store.
+/// Load the X-Wing decryption key for `label` from the store.
 pub async fn share_dk_for_label(store: &PqState, label: u64) -> Result<Option<pke_xwing::DecryptionKey>> {
     Ok(store.get_epoch_seed(label).await?.map(|seed| share_keypair(&seed).1))
 }
 
-/// Outcome of [`ensure_epoch_key`].
+/// Outcome of [`ensure_attempt_key`] / [`ensure_bootstrap_key`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
-    /// A matching seed for the latest registered label already existed.
+    /// The latest registered key (label >= the target) is backed by a seed we hold.
     Existing { label: u64 },
-    /// A seed was (re)registered on chain under `label`.
+    /// A key was registered on chain under `label` (`fresh_seed = false`: a seed persisted
+    /// before a crash was re-registered).
     Registered { label: u64, fresh_seed: bool },
+    /// The latest registered key (label >= the target) is not backed by a seed we hold (lost
+    /// store). It cannot be replaced within this attempt; the node sits the transition out as a
+    /// recipient.
+    Unusable { label: u64 },
 }
 
 impl KeyAction {
     pub fn label(&self) -> u64 {
         match *self {
-            KeyAction::Existing { label } | KeyAction::Registered { label, .. } => label,
+            KeyAction::Existing { label } | KeyAction::Registered { label, .. } | KeyAction::Unusable { label } => label,
         }
     }
 }
 
-/// Make sure this node has a persisted epoch seed whose share key is the latest one registered
-/// on chain, and that the latest label is at least `epoch`.
+/// Make sure this node has a registered key labelled >= `label` (the running attempt's label)
+/// that is backed by a persisted seed.
 ///
 /// Order is "store before chain": the seed is persisted before the registration transaction, so
 /// a crash in between re-registers the same seed on restart instead of losing it.
-pub async fn ensure_epoch_key(chain: &dyn PqChain, store: &PqState, epoch: u64) -> Result<KeyAction> {
+pub async fn ensure_attempt_key(chain: &dyn PqChain, store: &PqState, label: u64) -> Result<KeyAction> {
     let me = chain.me();
     let registered = chain.share_keys(&me).await.context("read pq_share_key")?;
-    let latest = registered.last().cloned();
-
-    if let Some((label, ek)) = &latest {
-        if *label >= epoch {
-            if let Some(seed) = store.get_epoch_seed(*label).await? {
+    if let Some((latest, ek)) = registered.last() {
+        if *latest >= label {
+            if let Some(seed) = store.get_epoch_seed(*latest).await? {
                 if share_keypair(&seed).0 == *ek {
-                    return Ok(KeyAction::Existing { label: *label });
+                    return Ok(KeyAction::Existing { label: *latest });
                 }
             }
-            // The latest registered key is not backed by a seed we hold (lost store, or a key
-            // registered by a different deployment of this account). Labels must increase.
-            let label = label
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("pq_share_key label overflow"))?;
-            return register_fresh(chain, store, label).await;
+            return Ok(KeyAction::Unusable { label: *latest });
         }
     }
+    register_label(chain, store, label).await
+}
 
-    // Need a key for this epoch. A seed may already be persisted if we crashed between storing
-    // it and registering it.
-    let label = match &latest {
-        Some((l, _)) => epoch.max(l + 1),
-        None => epoch,
-    };
+/// Register a bootstrap key (label 0) if this node has no `pq_share_key` at all. `None` if it
+/// already has one.
+pub async fn ensure_bootstrap_key(chain: &dyn PqChain, store: &PqState) -> Result<Option<KeyAction>> {
+    let me = chain.me();
+    if !chain.share_keys(&me).await.context("read pq_share_key")?.is_empty() {
+        return Ok(None);
+    }
+    register_label(chain, store, BOOTSTRAP_LABEL).await.map(Some)
+}
+
+async fn register_label(chain: &dyn PqChain, store: &PqState, label: u64) -> Result<KeyAction> {
+    // A seed may already be persisted if we crashed between storing it and registering it.
     if let Some(seed) = store.get_epoch_seed(label).await? {
         let (ek, _) = share_keypair(&seed);
         chain.register_share_key(label, &ek).await?;
         return Ok(KeyAction::Registered { label, fresh_seed: false });
     }
-    register_fresh(chain, store, label).await
-}
-
-async fn register_fresh(chain: &dyn PqChain, store: &PqState, label: u64) -> Result<KeyAction> {
     let mut seed = Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng.fill_bytes(seed.as_mut());
     store.put_epoch_seed(label, &seed).await.context("persist epoch seed")?;

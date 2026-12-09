@@ -11,8 +11,9 @@
 ///    `new_nodes`): a fresh uniform mask rho_j, shared with the old code (a_j, degree <= t-1) and
 ///    the new code (b_j, degree <= t'-1), a_j(0) = b_j(0). The joint-code Π_LA enforces the shared
 ///    constant. `touch` creates one session per call. Every dual session pins, per holder in
-///    either committee, only a `pq_share_key` with key_epoch >= `key_epoch` (the epoch being
-///    entered; `ace::epoch_change` waits for those keys before creating this session). A holder
+///    either committee, only a `pq_share_key` with key_epoch >= `key_epoch` (the transition
+///    attempt's label, a monotonic counter kept by `ace::network`, not the epoch number;
+///    `ace::epoch_change` waits for those keys before creating this session). A holder
 ///    without one gets no ciphertext, cannot ACK, and is served by the reveal path, counting
 ///    toward that segment's reveal cap. A stale key is never pinned.
 /// 2. Freeze Q_rho. The first `touch` that sees at least t completed dual sessions freezes Q_rho:
@@ -96,7 +97,7 @@ module ace::pq_dkr {
         new_holder_digests: vector<vector<u8>>,
         /// The digest posted by t' + f' new holders. Empty until DONE.
         agreed_digest: vector<u8>,
-        /// Minimum `pq_share_key` key_epoch the dual sessions pin (the epoch being entered).
+        /// Minimum `pq_share_key` key_epoch the dual sessions pin (the transition attempt's label).
         key_epoch: u64,
     }
 

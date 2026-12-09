@@ -38,6 +38,10 @@ pub const DKR_STATE_DONE: u8 = 2;
 pub const DKR_STATE_FAIL: u8 = 3;
 pub const DKR_STATE_AWAIT_DIGESTS: u8 = 4;
 
+/// `pq_vss::no_key_epoch()`: the `recipient_key_epochs` entry of a position that has no fresh key
+/// (no ciphertext, no ACK; served by the reveal path).
+pub const NO_KEY_EPOCH: u64 = u64::MAX;
+
 /// `pq_vss::ACK_WINDOW_MICROS`.
 pub const ACK_WINDOW_MICROS: u64 = 10_000_000;
 /// `pq_vss::MAX_ELEMENTS_PER_TX`.
@@ -110,6 +114,9 @@ pub struct PqDkgSession {
     pub state: u8,
     pub vss_sessions: Vec<Addr>,
     pub qualified: Vec<bool>,
+    /// The transition attempt's key label: VSS sessions pin only keys labelled >= it, and the
+    /// output share is stored under it.
+    pub key_epoch: u64,
 }
 
 /// BCS of `pq_dkr::Session` (wire-formats §11.6).
@@ -129,6 +136,8 @@ pub struct PqDkrSession {
     pub q_rho: Vec<u64>,
     pub new_holder_digests: Vec<Vec<u8>>,
     pub agreed_digest: Vec<u8>,
+    /// The transition attempt's key label (as for [`PqDkgSession::key_epoch`]).
+    pub key_epoch: u64,
 }
 
 impl PqDkrSession {

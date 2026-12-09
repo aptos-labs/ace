@@ -14,9 +14,10 @@
 ///   check are excluded.
 ///
 /// Recipient keys: every VSS session pins, per worker, only a `pq_share_key` with key_epoch >=
-/// `key_epoch` (the epoch the secret is created for; `ace::epoch_change` waits for those keys
-/// before creating the DKG). A worker without one gets no ciphertext and is served by the reveal
-/// path (`pq_vss::new_session_fresh_keys`).
+/// `key_epoch` (the label of the transition attempt that creates the secret, a monotonic counter
+/// kept by `ace::network`, not the epoch number; `ace::epoch_change` waits for those keys before
+/// creating the DKG). A worker without one gets no ciphertext and is served by the reveal path
+/// (`pq_vss::new_session_fresh_keys`). The share is stored under the same label.
 ///
 /// Client guide: as for `ace::dkg`. Touch the session; for each `vss_sessions[i]`, worker i is
 /// the dealer and everyone else (including worker i) is a recipient. Once DONE, sum the shares
@@ -55,7 +56,7 @@ module ace::pq_dkg {
         vss_sessions: vector<address>,
         /// qualified[i]: vss_sessions[i] is in Q. Empty until DONE.
         qualified: vector<bool>,
-        /// Minimum `pq_share_key` key_epoch the VSS sessions pin (the epoch being entered).
+        /// Minimum `pq_share_key` key_epoch the VSS sessions pin (the transition attempt's label).
         key_epoch: u64,
     }
 

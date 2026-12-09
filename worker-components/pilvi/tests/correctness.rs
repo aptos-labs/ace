@@ -105,10 +105,9 @@ fn rec_matches_direct_n20_t7() {
     rec_matches_direct(20, 2, 150, false);
 }
 
-/// All C(20,7) = 77,520 subsets for one input. Slow in debug builds:
-///   cargo test -p pilvi --release -- --ignored exhaustive
+/// All C(20,7) = 77,520 subsets for one input (about 2 s; the workspace builds this crate with
+/// opt-level 3 in dev).
 #[test]
-#[ignore]
 fn rec_matches_direct_n20_t7_exhaustive() {
     rec_matches_direct(20, 1, 0, true);
 }

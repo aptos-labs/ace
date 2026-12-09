@@ -335,3 +335,181 @@ fn regenerate_kat_fixture() {
     let s = serde_json::to_string_pretty(&build()).unwrap() + "\n";
     std::fs::write(FIXTURE_PATH, s).unwrap();
 }
+
+// ---------------------------------------------------------------------------------------------
+// DKR Option C (SPEC.md §10): test-fixtures/pilvi-dkr-c-kat-v1.json
+//   regenerate: cargo test -p pilvi regenerate_dkr_kat_fixture -- --ignored
+// ---------------------------------------------------------------------------------------------
+
+const DKR_FIXTURE: &str = include_str!("../../../test-fixtures/pilvi-dkr-c-kat-v1.json");
+const DKR_FIXTURE_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test-fixtures/pilvi-dkr-c-kat-v1.json"
+);
+const DKR_JUNK_DST: &[u8] = b"ACE-PQPRF-v1/KAT-DKR-JUNK";
+
+/// Junk opening for old slot i: NTT-domain canonical values sampled (§2.3) from
+/// SHAKE256("ACE-PQPRF-v1/KAT-DKR-JUNK" ‖ i).
+fn dkr_junk(i: u8) -> Share {
+    let mut s = crate::hash::UniformSampler::new(DKR_JUNK_DST, &[i]);
+    Share {
+        idx: i,
+        s: crate::sharing::sample_polys(RANK, &mut || s.next()),
+    }
+}
+
+fn pq_rq_digest(coeff: &[Vec<u64>], ring_elems: &[usize]) -> String {
+    let mut b = Vec::new();
+    for &k in ring_elems {
+        for l in &coeff[k] {
+            b.extend_from_slice(&l.to_le_bytes());
+        }
+    }
+    sha3(&b)
+}
+
+struct DkrCase<'a> {
+    old_seed: &'a [u8],
+    n: usize,
+    n_new: usize,
+    dealer_prefix: &'a [u8],
+    junk: &'a [u8],
+    missing: &'a [u8],
+    prf_input: &'a [u8],
+}
+
+fn dkr_case(c: DkrCase<'_>, session: [u8; 32]) -> Value {
+    let (n, n_new) = (c.n, c.n_new);
+    let th = Threshold::for_committee(n).unwrap();
+    let th_new = Threshold::for_committee(n_new).unwrap();
+    let (key, old_shares) = deal_from_seed(c.old_seed, n, th.t).unwrap();
+    let mut dealers_json = Vec::new();
+    let mut dealt = Vec::new();
+    for j in 0..th.t as u8 {
+        let mut seed = c.dealer_prefix.to_vec();
+        seed.push(j);
+        let d = DualPolynomial::from_seed(&seed, th.t, th_new.t).unwrap();
+        let (a, b) = d.deal(n, n_new).unwrap();
+        let co = d.coefficients_pq_rq();
+        let body = |s: &Share| sha3(&crate::serialize::module_body(&s.s));
+        dealers_json.push(json!({
+            "seed_hex": hex::encode(&seed),
+            "coeff_pq_rq_ring0_ring48_sha3": co.iter().map(|c| pq_rq_digest(c, &[0, 48])).collect::<Vec<_>>(),
+            "old_eval_body_sha3": a.iter().map(body).collect::<Vec<_>>(),
+            "new_eval_body_sha3": b.iter().map(body).collect::<Vec<_>>(),
+        }));
+        dealt.push((a, b));
+    }
+    let y: Vec<Share> = (0..n)
+        .map(|i| {
+            let parts: Vec<&Share> = dealt.iter().map(|(a, _)| &a[i]).collect();
+            masked_opening(&aggregate(&parts).unwrap(), &old_shares[i]).unwrap()
+        })
+        .collect();
+    let received: Vec<Share> = y
+        .iter()
+        .filter(|s| !c.missing.contains(&s.idx))
+        .map(|s| {
+            if c.junk.contains(&s.idx) {
+                dkr_junk(s.idx)
+            } else {
+                s.clone()
+            }
+        })
+        .collect();
+    let out = decode_masked_openings(&received, n, th.t, th.f, &[0x5a; 32]).unwrap();
+    assert_eq!(out.disagreeing, c.junk.to_vec());
+    let xb = out.x.to_bytes();
+    let new_shares: Vec<Share> = (0..n_new)
+        .map(|k| {
+            let parts: Vec<&Share> = dealt.iter().map(|(_, b)| &b[k]).collect();
+            assemble_new_share(&aggregate(&parts).unwrap(), &out.x)
+        })
+        .collect();
+    let yin = hash_input(c.prf_input);
+    let parts: Vec<(u8, Partial)> = new_shares
+        .iter()
+        .map(|s| (s.index(), par_eval(s, &yin)))
+        .collect();
+    let v = robust_decode(&parts, n_new, th_new.t, th_new.f).unwrap();
+    assert_eq!(v, prf_direct(&key, &yin));
+    let openings: Vec<Value> = y
+        .iter()
+        .map(|s| {
+            let w = serialize_masked_opening(s);
+            json!({"i": s.idx, "wire_sha3": sha3(&w), "wire_first64_hex": hex::encode(&w[..64])})
+        })
+        .collect();
+    json!({
+        "old": {"seed_hex": hex::encode(c.old_seed), "n": n, "t": th.t, "f": th.f},
+        "new": {"n": n_new, "t": th_new.t, "f": th_new.f},
+        "dealers_q_rho": dealers_json,
+        "masked_openings": openings,
+        "received": {"junk_slots": c.junk, "missing_slots": c.missing},
+        "expected": {
+            "disagreeing": out.disagreeing,
+            "x_body_sha3": sha3(&xb),
+            "x_body_first64_hex": hex::encode(&xb[..64]),
+            "session_hex": hex::encode(session),
+            "digest_hex": hex::encode(opening_digest(&session, &out.x)),
+        },
+        "new_share_wire_sha3": new_shares.iter().map(|s| sha3(&serialize_share(s))).collect::<Vec<_>>(),
+        "prf_check": {"x_hex": hex::encode(c.prf_input), "prf_value_hex": hex::encode(v.as_bytes())},
+    })
+}
+
+fn build_dkr() -> Value {
+    let session: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let case_a = DkrCase {
+        old_seed: b"kat-seed-n4",
+        n: 4,
+        n_new: 7,
+        dealer_prefix: b"kat-dkr-dealer-a",
+        junk: &[1],
+        missing: &[],
+        prf_input: b"ACE-PQPRF-v1 KAT input #1",
+    };
+    let case_b = DkrCase {
+        old_seed: b"kat-seed-n10",
+        n: 10,
+        n_new: 13,
+        dealer_prefix: b"kat-dkr-dealer-b",
+        junk: &[0, 7],
+        missing: &[4],
+        prf_input: b"ACE-PQPRF-v1 KAT input #2",
+    };
+    json!({
+        "description": "Known-answer vectors for ACE-PQPRF-v1 DKR Option C (mask-and-open). See worker-components/pilvi/SPEC.md §10. Junk opening for old slot i = module element whose NTT-domain canonical values are sampled (SPEC §2.3) from SHAKE256(\"ACE-PQPRF-v1/KAT-DKR-JUNK\" || [i]). Dealer j of Q_rho uses DualPolynomial seed = dealer seed prefix || [j]. sha3 = SHA3-256 hex.",
+        "version": "ACE-PQPRF-v1",
+        "params": {
+            "dual_deal_dst": String::from_utf8(DKR_DUAL_DEAL_DST.to_vec()).unwrap(),
+            "digest_dst": String::from_utf8(DKR_DIGEST_DST.to_vec()).unwrap(),
+            "kind_masked_opening": KIND_MASKED_OPENING,
+            "module_body_len": MODULE_BODY_LEN,
+        },
+        "cases": [dkr_case(case_a, session), dkr_case(case_b, session)],
+    })
+}
+
+#[test]
+fn dkr_kat_fixture_matches() {
+    let expected: Value = serde_json::from_str(DKR_FIXTURE).expect("fixture parses");
+    assert!(
+        build_dkr() == expected,
+        "DKR KAT mismatch: a frozen convention changed (see SPEC.md §10)."
+    );
+    // Cross-link: resharing preserves the PRF values of the base KAT.
+    let base: Value = serde_json::from_str(FIXTURE).unwrap();
+    let cases = expected["cases"].as_array().unwrap();
+    for (case, e2e) in cases.iter().zip(base["end_to_end"].as_array().unwrap()) {
+        assert_eq!(case["prf_check"]["x_hex"], e2e["x_hex"]);
+        assert_eq!(case["prf_check"]["prf_value_hex"], e2e["prf_value_hex"]);
+    }
+}
+
+#[test]
+#[ignore]
+fn regenerate_dkr_kat_fixture() {
+    let s = serde_json::to_string_pretty(&build_dkr()).unwrap() + "\n";
+    std::fs::write(DKR_FIXTURE_PATH, s).unwrap();
+}

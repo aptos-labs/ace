@@ -5,7 +5,8 @@
 
 Written from SPEC.md only (big integers, schoolbook transforms, no Montgomery, no fast
 NTT, Lagrange coefficients by exact linear algebra), it re-derives every value in
-test-fixtures/pilvi-dprf-kat-v1.json:
+test-fixtures/pilvi-dprf-kat-v1.json and (if present next to it)
+test-fixtures/pilvi-dkr-c-kat-v1.json (SPEC.md §10):
 
     python3 kat_reference.py [path/to/pilvi-dprf-kat-v1.json]
 
@@ -237,6 +238,156 @@ def robust_decode(responses, n, t, f):
     return None
 
 
+# ---- §10 DKR Option C (mask-and-open) ----------------------------------------------------
+DKR_DEAL_DST = b"ACE-PQPRF-v1/DKR-DUAL-DEAL"
+DKR_DIGEST_DST = b"ACE-PQPRF-v1/DKR-X"
+DKR_JUNK_DST = b"ACE-PQPRF-v1/KAT-DKR-JUNK"
+_PTS = {}
+
+
+def slot_points(i):
+    """beta_i = X^{16 i} in every NTT slot j: psi^{16 i e_j}."""
+    if i not in _PTS:
+        _PTS[i] = [pow(PSI, (16 * i * E[j]) % 512, Q) for j in range(PHI)]
+    return _PTS[i]
+
+
+def eval_sharing(coeffs, i):
+    """F(beta_i) for F = sum_d coeffs[d] Z^d, coeffs[d] in R_q^49 (NTT domain)."""
+    pts = slot_points(i)
+    out = []
+    for k in range(RANK):
+        row = []
+        for j in range(PHI):
+            acc = 0
+            for d in reversed(range(len(coeffs))):
+                acc = (acc * pts[j] + coeffs[d][k][j]) % Q
+            row.append(acc)
+        out.append(row)
+    return out
+
+
+def vsub(a, b):
+    return [[(x - y) % Q for x, y in zip(ra, rb)] for ra, rb in zip(a, b)]
+
+
+def vadd(a, b):
+    return [[(x + y) % Q for x, y in zip(ra, rb)] for ra, rb in zip(a, b)]
+
+
+def body(v):
+    return pack([x for row in v for x in row], 319)
+
+
+def sha3hex(b):
+    return hashlib.sha3_256(b).hexdigest()
+
+
+def lagrange(points, w):
+    out = []
+    for a, za in enumerate(points):
+        num, den = 1, 1
+        for b, zb in enumerate(points):
+            if a != b:
+                num = num * (w - zb) % Q
+                den = den * (za - zb) % Q
+        out.append(num * pow(den, -1, Q) % Q)
+    return out
+
+
+def check_dkr(path):
+    kat = json.load(open(path))
+    pr = kat["params"]
+    assert pr["dual_deal_dst"].encode() == DKR_DEAL_DST and pr["digest_dst"].encode() == DKR_DIGEST_DST
+    base = json.load(open(os.path.join(os.path.dirname(path), "pilvi-dprf-kat-v1.json")))
+    for case in kat["cases"]:
+        n, t, f = case["old"]["n"], case["old"]["t"], case["old"]["f"]
+        n2, t2, f2 = case["new"]["n"], case["new"]["t"], case["new"]["f"]
+        assert f == (n - 1) // 3 and t == f + 1 and f2 == (n2 - 1) // 3 and t2 == f2 + 1
+        smp = Sampler(DEALER_DST, bytes.fromhex(case["old"]["seed_hex"]))
+        old_coeffs = [smp.polys(RANK) for _ in range(t)]
+        old_shares = [eval_sharing(old_coeffs, i) for i in range(n)]
+        # Dual dealings of Q_rho: layout [c0, a_1..a_{t-1}, b_1..b_{t'-1}].
+        rho = [None] * n
+        bsum = [None] * n2
+        for dj in case["dealers_q_rho"]:
+            smp = Sampler(DKR_DEAL_DST, bytes.fromhex(dj["seed_hex"]))
+            co = [smp.polys(RANK) for _ in range(t + t2 - 1)]
+            a = [co[0]] + co[1:t]
+            b = [co[0]] + co[t:]
+            for l, c in enumerate(co):
+                limbs = b""
+                for k in (0, 48):
+                    for v in intt(c[k]):
+                        limbs += v.to_bytes(40, "little")
+                assert sha3hex(limbs) == dj["coeff_pq_rq_ring0_ring48_sha3"][l], "pq_rq export"
+            for i in range(n):
+                ev = eval_sharing(a, i)
+                assert sha3hex(body(ev)) == dj["old_eval_body_sha3"][i]
+                rho[i] = ev if rho[i] is None else vadd(rho[i], ev)
+            for k in range(n2):
+                ev = eval_sharing(b, k)
+                assert sha3hex(body(ev)) == dj["new_eval_body_sha3"][k]
+                bsum[k] = ev if bsum[k] is None else vadd(bsum[k], ev)
+        y = [vsub(rho[i], old_shares[i]) for i in range(n)]
+        for i, mo in enumerate(case["masked_openings"]):
+            w = bytes([1, 3, i]) + body(y[i])
+            assert mo["i"] == i and sha3hex(w) == mo["wire_sha3"] and w[:64].hex() == mo["wire_first64_hex"]
+        # Received values, then check the claimed decoding against the §10.3 rule.
+        junk, missing = case["received"]["junk_slots"], case["received"]["missing_slots"]
+        recv = {}
+        for i in range(n):
+            if i in missing:
+                continue
+            recv[i] = Sampler(DKR_JUNK_DST, bytes([i])).polys(RANK) if i in junk else y[i]
+        exp = case["expected"]
+        bad = exp["disagreeing"]
+        good = sorted(i for i in recv if i not in bad)
+        assert len(good) >= t + f
+        T = good[:t]
+        classes = {}
+        for j in range(PHI):
+            classes.setdefault(E[j] % 32, []).append(j)
+        x = [[0] * PHI for _ in range(RANK)]
+        for r, js in classes.items():
+            zT = [pow(PSI, (16 * i * r) % 512, Q) for i in T]
+            lam0 = lagrange(zT, 0)
+            for j in js:
+                for k in range(RANK):
+                    x[k][j] = sum(l * recv[i][k][j] for l, i in zip(lam0, T)) % Q
+            # Every good sender agrees with the interpolated polynomial in full.
+            for g in good[t:]:
+                lg = lagrange(zT, pow(PSI, (16 * g * r) % 512, Q))
+                ok = all(sum(l * recv[i][k][j] for l, i in zip(lg, T)) % Q == recv[g][k][j] for j in js for k in range(RANK))
+                assert ok, f"good sender {g} disagrees"
+        for g in bad:
+            # A claimed bad sender must disagree somewhere: recompute over all slots.
+            dis = False
+            for r, js in classes.items():
+                zT = [pow(PSI, (16 * i * r) % 512, Q) for i in T]
+                lg = lagrange(zT, pow(PSI, (16 * g * r) % 512, Q))
+                if any(sum(l * recv[i][k][j] for l, i in zip(lg, T)) % Q != recv[g][k][j] for j in js for k in range(RANK)):
+                    dis = True
+                    break
+            assert dis, f"bad sender {g} actually agrees"
+        xb = body(x)
+        assert sha3hex(xb) == exp["x_body_sha3"] and xb[:64].hex() == exp["x_body_first64_hex"]
+        session = bytes.fromhex(exp["session_hex"])
+        assert sha3hex(DKR_DIGEST_DST + session + xb) == exp["digest_hex"]
+        new_shares = [vsub(bsum[k], x) for k in range(n2)]
+        for k in range(n2):
+            assert sha3hex(ser_share(k, new_shares[k])) == case["new_share_wire_sha3"][k], f"new share {k}"
+        # PRF from t' new shares equals the base KAT's value for the same input.
+        xin = bytes.fromhex(case["prf_check"]["x_hex"])
+        yin = Sampler(H_DST, xin).polys(RANK)
+        parts = [(k, [round_q_to_p(v) for v in intt(inner_ntt(new_shares[k], yin))]) for k in range(t2)]
+        v = rec(parts).hex()
+        assert v == case["prf_check"]["prf_value_hex"]
+        assert any(e["x_hex"] == xin.hex() and e["prf_value_hex"] == v for e in base["end_to_end"])
+        print(f"dkr (n={n},t={t}) -> (n'={n2},t'={t2}) ok")
+    print("ALL DKR KAT VECTORS MATCH")
+
+
 # ---- checks -----------------------------------------------------------------------------
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
@@ -316,6 +467,9 @@ def main():
             assert v is not None and v.hex() == exp["prf_value_hex"], case["label"]
         print(f"robust_decode (n={case['n']}): {case['label']} ok")
     print("ALL KAT VECTORS MATCH")
+    dkr_path = os.path.join(os.path.dirname(path), "pilvi-dkr-c-kat-v1.json")
+    if os.path.exists(dkr_path):
+        check_dkr(dkr_path)
 
 
 if __name__ == "__main__":

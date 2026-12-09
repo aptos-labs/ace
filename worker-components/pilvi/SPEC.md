@@ -2,7 +2,8 @@
 
 This document freezes every convention an independent implementation needs to interoperate
 with this crate: the TypeScript and Python SDKs, and any future Rust rewrite. It covers the field, the
-NTT, input hashing, rounding, output encoding, the KDF, wire formats and robust decoding.
+NTT, input hashing, rounding, output encoding, the KDF, wire formats and robust decoding, plus
+the DKR Option C resharing math (§10) and the `pq_vss` Π_LA dealing (§11).
 
 The scheme itself is Pilvi Fig. 7 (Cini–Lai–Woo, ePrint 2025/1691) as profiled in
 `docs/proposals/pq-threshold-prf.md` (§2, §3.3, §4) of the `ace-pq-spec` repo. Where this
@@ -319,7 +320,8 @@ only together with a version bump. Verify it independently with
 `python3 worker-components/pilvi/scripts/kat_reference.py`.
 
 The DKR Option C vectors are in a separate file, `test-fixtures/pilvi-dkr-c-kat-v1.json`
-(§10.6). The same script checks them.
+(§10.6). The same script checks them. The `pq_vss` dealing vectors are in
+`test-fixtures/pq-vss-dealing-kat-v1.json` (§11.7), checked by `scripts/vss_reference.py`.
 
 ---
 
@@ -344,6 +346,8 @@ The DKR Option C vectors are in a separate file, `test-fixtures/pilvi-dkr-c-kat-
   - shares, partials and PRF values;
   - the test root key;
   - DKR dual polynomials and opened values `x`;
+  - `pq_vss` dealings (dealing seed and all openings), openings, reveal-call arguments, and the
+    secret coefficients and mask while a dealing is computed;
   - intermediate accumulators;
   - serialized-share buffers.
 
@@ -378,7 +382,7 @@ The DKR Option C vectors are in a separate file, `test-fixtures/pilvi-dkr-c-kat-
 in `docs/proposals/pq-dkr-check-options.md` §5 (`ace-pq-spec`).
 
 **Out of scope here:**
-- the joint-code Π_LA proof;
+- the joint-code Π_LA dealing, which is §11;
 - the contracts;
 - worker wiring.
 
@@ -587,3 +591,289 @@ d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x_body)
 
 **Constant time.** The decoder is not constant-time. Its inputs `y_i` and its output `x` are
 public-safe (§10.2), so this is acceptable. `OpenedValue` is still zeroized on drop.
+
+---
+
+## 11. `pq_vss` Π_LA dealing (interop with `ace::pq_vss`)
+
+**Status.** Module `pilvi::vss` implements the dealer and the recipient for the on-chain
+hash-commitment VSS. It covers both modes: single-committee sessions (`pq_dkg`) and dual
+sessions (`pq_dkr`, DKR Option C, §10).
+
+**Normative sources.**
+- **The Move modules `ace::pq_vss` and `ace::pq_rq` are normative** for everything the chain
+  stores or checks. These are `contracts/pq-vss/sources/pq_vss.move` and `pq_rq.move`; the
+  auditor docs are `docs/auditor/wire-formats.md` §11 and `protocols.md` §9.
+- §11.1–§11.2 and §11.6 only restate those modules. If they ever disagree with Move, Move wins,
+  and this crate must be fixed.
+- §11.3 (dealer randomness) and §11.5 (point-to-point plaintext) are off-chain conventions,
+  frozen here.
+
+**Notation.** `‖` is concatenation, `u64` is 8 bytes LE (BCS), addresses are 32 raw bytes
+(BCS), and all hashes are SHA3-256 unless stated otherwise.
+
+### 11.1 Elements, positions and segments
+
+**`pq_rq` element.** One `R_q` element is a `vector<u64>` of 1280 limbs, in the coefficient
+domain (not NTT).
+- Coefficient `j` occupies limbs `[5j, 5j+5)`, little-endian.
+- Every coefficient must be canonical (`< q`).
+- BCS of one element is `80 0a` (ULEB128 of 1280) followed by 10,240 bytes: 10,242 B in total.
+- Converting to pilvi: an element's NTT (§1.2) is its pilvi ring element. A recipient's share
+  `e_0..e_48` becomes a pilvi `Share` (NTT domain, §8) by taking the NTT of each element.
+- `β_i = X^{16 i}` evaluated by signed rotations (`pq_rq::eval_at_root`) equals the NTT-domain
+  evaluation at slot points `ζ_32^{(i·e_j) mod 32}` (§1.3, §6). Tests check this.
+
+**Positions.**
+
+| | Single (`new_session`) | Dual (`new_dual_session`) |
+|---|---|---|
+| Positions `p` | `0..n` | old holder `i` ↦ `p = i`; new holder `k` ↦ `p = n + k` |
+| Evaluation point | `β_p` | `β_i` (old), `β_k` (new): indices restart per segment |
+| Thresholds | `t = ⌊(n−1)/3⌋ + 1`, `4 ≤ n ≤ 20` | `t` from `n`, `t'` from `n'`, both sizes in `[4, 20]` |
+| Coefficient list (`L` elements) | `[c_0, a_1..a_{t−1}]`, `L = t` | `[c_0, a_1..a_{t−1}, b_1..b_{t'−1}]`, `L = t + t' − 1` |
+| Polynomial evaluated at `p` | columns `0..t` | old: columns `0..t`; new: column `0`, then columns `t..t+t'−1` |
+
+- Each "column" is one coefficient of the list: 49 ring elements for the secret, one for the
+  mask `r`.
+- An address that holds two positions (one per segment) verifies and ACKs each position on its
+  own.
+
+### 11.2 What the chain fixes (restated from Move)
+
+**Opening for position `p`.** 50 elements plus a 32-byte salt `γ_p`:
+- `e_m = f^{(m+1)}(β)` for `m < 49`: the secret vector, with `f^{(m+1)}` the ring-element-`m`
+  slice of the coefficient list;
+- `e_49 = r(β)`: the Π_LA mask.
+
+**Leaves and commitments.**
+
+```
+leaf_m = SHA3-256(BCS(e_m))
+c_p    = SHA3-256("ACE-PQVSS-v1/commit" ‖ session ‖ u64 p ‖ γ_p ‖ leaf_0 ‖ … ‖ leaf_49)
+```
+
+`p` is the global position in both modes.
+
+**Challenge.**
+
+```
+single: seed = SHA3-256("ACE-PQVSS-v1/challenge" ‖ session ‖ c_0 ‖ … ‖ c_{n−1})
+dual:   seed = SHA3-256("ACE-PQVSS-v1/dual-challenge" ‖ session ‖ u64 n ‖ u64 n' ‖ u64 t
+                        ‖ u64 t' ‖ c_0 ‖ … ‖ c_{n+n'−1})
+d_m    = SHA3-256(seed ‖ u64 m) read as a little-endian u256, for m < 49;   d_49 = 1
+```
+
+**z and z_hash.**
+
+```
+z_l    = r_l + Σ_{m<49} d_m · f^{(m+1)}_l     coefficient-wise in Z_q, l = 0..L−1
+z_hash = SHA3-256("ACE-PQVSS-v1/z-hash" ‖ session ‖ BCS(z))
+BCS(z) = ULEB128(L) ‖ BCS(z_0) ‖ … ‖ BCS(z_{L−1})
+```
+
+**Relation** (recipient before ACK; chain on reveal):
+
+```
+e_49 + Σ_{m<49} d_m e_m = P_p(β)
+```
+
+`P_p` is position `p`'s polynomial over z (§11.1 table). The shared `z_0` is what enforces
+`a(0) = b(0)`.
+
+### 11.3 Dealer (`Dealing::single`, `Dealing::dual`, `Dealing::deal`)
+
+**Inputs.**
+- A secret 32-byte **dealing seed**;
+- the 32-byte session address;
+- the layout `(n, t)` or `(n, t, n', t')`;
+- optionally a fixed constant term.
+
+The dealing is a deterministic function of these inputs, so a restarted dealer regenerates it
+byte for byte.
+
+**How the dealer chooses its values is not visible to the chain or the recipients.** The
+derivations below are frozen so that the KATs (§11.7) and restarts reproduce. An independent
+dealer may use any uniform randomness.
+
+**Derivations.**
+
+1. **Secret coefficients.**
+   - `poly_seed = SHA3-256("ACE-PQVSS-v1/deal/poly" ‖ seed ‖ session)`, then
+     `DualPolynomial::from_seed(poly_seed, t, t')` (§10.1). Single mode uses `t' = 1`, so the
+     list is `[c_0, a_1..a_{t−1}]`.
+   - A fixed constant replaces `c_0` after sampling, so the stream positions are unchanged.
+   - Each coefficient is converted to the coefficient domain by the INTT (§1.2).
+2. **Mask `r`.** `L` elements whose canonical coefficients are sampled directly in the
+   coefficient domain: §2.3 rejection sampling on
+   `SHAKE256("ACE-PQVSS-v1/deal/mask" ‖ seed ‖ session)`, element `l` outer, coefficient `j`
+   inner.
+3. **Salts.** `γ_p = SHA3-256("ACE-PQVSS-v1/deal/salt" ‖ seed ‖ session ‖ u64 p)`.
+4. **X-Wing `eseed`** (helper for the node, `Dealing::xwing_eseed`):
+   `SHAKE256("ACE-PQVSS-v1/deal/xwing-eseed" ‖ seed ‖ session ‖ u64 p)`, first 64 bytes.
+   - Its own domain keeps it independent of items 1–3.
+   - Every (session, position) gets a distinct `eseed`, as `encrypt_derand` requires.
+
+**Computation.**
+1. Openings, by `eval_at_root` on the coefficient lists (§11.1).
+2. Commitments.
+3. Challenge seed and scalars.
+4. `z`, then `z_hash`.
+
+The secret coefficients and the mask are zeroized after use. The openings and the seed are
+zeroized when the `Dealing` is dropped.
+
+**Erasure.** The dealing seed regenerates the whole polynomial. In DKR it must therefore be
+erased under the same rule as the dual polynomial (§10.2, dealers).
+
+### 11.4 Recipient (`verify_opening`, `verify_plaintext`)
+
+**Inputs.**
+- The session address and layout;
+- the **on-chain** `commitments` and `z_hash`;
+- `z` and the opening, from the plaintext (§11.5) or, on the reveal path, from
+  `get_z_element` / `get_revealed_element` / `get_revealed_salt`;
+- the position being verified.
+
+**Checks.** The recipient ACKs only if all of these pass:
+
+| # | Check | Error on failure |
+|---|---|---|
+| 1 | Layout valid (§11.1); one commitment per position; position in range | `InvalidParameters` / `InvalidIndex` |
+| 2 | `z` has `L` elements, each with 1280 canonical limbs | `Malformed` |
+| 3 | `z` hashes to `z_hash` | `ZHashMismatch` |
+| 4 | The opening has 50 elements, each with 1280 canonical limbs | `Malformed` |
+| 5 | The opening hashes to `commitments[p]` | `CommitmentMismatch` |
+| 6 | The relation (§11.2) holds in `R_q` | `RelationMismatch` |
+
+- Canonicality is enforced exactly as the chain enforces it on reveal. A recipient therefore
+  never ACKs an opening the chain would refuse to verify.
+- Check 6 recomputes the challenge from all commitments, so tampering with any commitment,
+  including another position's, fails it.
+
+**Output.** `ReceivedShare { segment, share }`:
+- `share` is `e_0..e_48` in pilvi form;
+- its index is the index **within the segment's committee**;
+- what it is depends on the segment:
+
+| Segment | `share` is | How it is used |
+|---|---|---|
+| single | `f_j(β_k)` | `s_k = Σ_{j∈Q} f_j(β_k)`, via `aggregate` |
+| old | `a_j(β_i)` | `ρ_i = Σ_{j∈Q_ρ} a_j(β_i)`, via `aggregate`; then `masked_opening` (§10.2) |
+| new | `b_j(β_k)` | `Σ_{j∈Q_ρ} b_j(β_k)`, then `assemble_new_share` (§10.4) |
+
+`verify_plaintext` first decodes the plaintext (§11.5). It requires the embedded session,
+layout and position to equal the expected ones (`InvalidParameters` otherwise).
+
+### 11.5 Point-to-point plaintext, version 1 (`Dealing::plaintext`, `Plaintext`)
+
+These are the bytes a dealer encrypts to the holder of position `p`. The encryption itself
+(X-Wing, `vss-common`) and its associated data belong to the node. The layout is BCS-shaped:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | `version` = `0x01` |
+| 1 | 1 | `mode`: `0x00` single, `0x01` dual |
+| 2 | 32 | `session` address |
+| 34 | 8 | `u64 position` (global `p`) |
+| 42 | 8 | `u64 n` |
+| 50 | 8 | `u64 t` |
+| 58 | 8 | `u64 n'` (`0` in single mode) |
+| 66 | 8 | `u64 t'` (`0` in single mode) |
+| 74 | 32 | salt `γ_p` |
+| 106 | 1 + 50 · 10,242 | `opening`: BCS `vector<vector<u64>>`, `e_0..e_49` |
+| 512,207 | 1 + L · 10,242 | `z`: BCS `vector<vector<u64>>`, `z_0..z_{L−1}` |
+
+**Length.** `108 + (50 + L) · 10,242` bytes: 532,692 B for `(4,2)`, 645,354 B for
+`(20,7)→(20,7)`.
+
+**Properties of the layout.**
+- Each element's bytes are exactly its leaf preimage.
+- The `z` field is exactly the `BCS(z)` of `z_hash`.
+
+**Decoding is strict.**
+- The version must be `0x01` (`UnsupportedVersion` otherwise).
+- The mode must be known, and single mode must have `n' = t' = 0`.
+- The layout must be valid, and the position must be in range.
+- Both ULEB counts must be the exact single bytes `0x32` (50) and `L`.
+- Every element prefix must be `80 0a`.
+- There must be no trailing bytes.
+
+Decoding checks structure only. Canonicality and the hashes are checked by §11.4.
+
+### 11.6 On-chain call arguments (`commit_args`, `z_upload_calls`, `reveal_calls`)
+
+Each list holds the BCS-encoded entry-function arguments after the signer.
+
+| Entry function | Arguments |
+|---|---|
+| `on_dealer_commit` | `[session_addr, commitments: vector<vector<u8>>, ct_digests: vector<vector<u8>>, z_hash: vector<u8>]`. `ct_digests[p]` = SHA3-256(BCS(`pke::Ciphertext`)), supplied by the node. |
+| `on_dealer_upload_z` | `[session_addr, u64 element_start, elements: vector<vector<u64>>]` |
+| `on_dealer_reveal` | `[session_addr, u64 recipient_idx (= global p), u64 element_start, salt: vector<u8>, elements: vector<vector<u64>>]` |
+
+**Chunking.**
+- Elements are sent in order, at most `MAX_ELEMENTS_PER_TX = 5` per call.
+- z needs `⌈L/5⌉` calls; one opening needs 10 calls.
+- The salt is given only on the call with `element_start = 0` (BCS `20 ‖ γ_p`). Later calls
+  pass the empty vector (`00`).
+
+**Ordering, enforced by the chain.**
+- Upload z only after the ACK window, and only with ≤ `f` non-ACKers (per segment in dual mode).
+- Reveal only after all of z is uploaded.
+- Reveal every non-ACKer.
+
+### 11.7 Known-answer vectors
+
+`test-fixtures/pq-vss-dealing-kat-v1.json` has two cases:
+- a single `(4,2)` dealing;
+- a dual `(4,2)→(7,3)` dealing.
+
+Each case records:
+- the session address and the dealing seed, which is `SHA3-256(label)`;
+- all commitments;
+- the challenge seed and `d_0..d_49` (decimal);
+- `z_hash`, and `z` (each element as 10,240 LE bytes);
+- the `on_dealer_upload_z` and `on_dealer_commit` argument lists, using dummy ct digests
+  `SHA3-256(BCS(u64 p))` as in `pq_vss::deal_dummy_for_testing`;
+- per position: segment, index, salt, plaintext length and SHA3-256, the SHA3-256 of the share's
+  pilvi wire bytes (§4), and the X-Wing `eseed`;
+- the complete `on_dealer_reveal` argument lists of one position: `p = 3` (single) and `p = 6`
+  (dual, new holder `k = 2`).
+
+**Size.** The full reveals make the file about 2.3 MB. That is the price of letting a Move unit
+test replay a complete reveal.
+
+**Session addresses.** Each case is rebuilt from its own `session_hex`. A Move unit test cannot
+choose its session address, so the file can be regenerated for the addresses the test produces:
+
+```
+PQ_VSS_KAT_SESSIONS=<hex single>,<hex dual> \
+  cargo test -p pilvi regenerate_vss_kat_fixture -- --ignored
+```
+
+Without the variable, the defaults `0x…5e50` and `0x…5e51` are used. The fixture test passes
+for any addresses.
+
+**Independent check.** `python3 worker-components/pilvi/scripts/vss_reference.py` does three
+things:
+1. It checks its `pq_rq` mirror against the known answers pinned in the Move tests:
+   `eval_at_root`, `eval_at_root_split`, `mul_acc_chunk` and the `z_hash` vector.
+2. It re-derives every case from (seed, session), using its own radix-2 transforms. Shares are
+   computed by NTT-domain Horner evaluation, a different path from the rotations.
+3. It replays the recorded reveal through the chain's chunk, commitment and relation checks.
+
+The Rust unit tests pin the same Move known answers.
+
+### 11.8 Timing (non-normative)
+
+Measured with `cargo bench -p pilvi --bench pilvi -- vss`, release build, one Apple-silicon core.
+
+| Operation (`n = 20`, `t = 7`) | Time |
+|---|---|
+| Single dealing, 20 positions | 45 ms |
+| Dual dealing, `(20,7)→(20,7)`, 40 positions | 85 ms |
+| Verify one plaintext, single mode (decode, `z_hash`, 50 leaves, relation, 49 NTTs) | 2.5 ms |
+| Verify one plaintext, dual new segment (`L = 13`) | 3.3 ms |
+
+A dealing is dominated by hashing the 50 leaves per position (512 KB of SHA3) and by the
+INTT of the secret coefficients. Each evaluation is just additions (signed rotations).

@@ -749,17 +749,34 @@ impl AptosRpc {
         bcs::from_bytes(&bytes).map_err(|e| anyhow!("EncryptionKey BCS decode: {}", e))
     }
 
-    /// Fetch a worker's V2 (X-Wing, PKE scheme 2) encryption key via the
-    /// `get_pke_enc_key_v2_bcs` view function. Errors if the key is absent or not X-Wing.
-    pub async fn get_pke_enc_key_v2_bcs(
+    /// `network::pq_key_labels()`: the `(current, previous, pending)` labels (`pq_share_key`
+    /// key_epoch) of the workers' per-epoch X-Wing keys; 0 = none.
+    pub async fn get_pq_key_labels(&self, ace: &str) -> Result<(u64, u64, u64)> {
+        let result = self
+            .call_view(&format!("{}::network::pq_key_labels", ace), &[])
+            .await?;
+        let get = |i: usize| -> Result<u64> {
+            result
+                .get(i)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("expected u64 string at index {} of pq_key_labels", i))?
+                .parse::<u64>()
+                .map_err(|e| anyhow!("pq_key_labels[{}]: {}", i, e))
+        };
+        Ok((get(0)?, get(1)?, get(2)?))
+    }
+
+    /// A worker's per-epoch X-Wing key registered under `label` (`pq_share_key::get_key_bcs`).
+    pub async fn get_pq_share_key(
         &self,
         ace: &str,
         worker_addr: &str,
+        label: u64,
     ) -> Result<crate::pke_xwing::EncryptionKey> {
         let result = self
             .call_view(
-                &format!("{}::worker_config::get_pke_enc_key_v2_bcs", ace),
-                &[json!(worker_addr)],
+                &format!("{}::pq_share_key::get_key_bcs", ace),
+                &[json!(worker_addr), json!(label.to_string())],
             )
             .await?;
         let hex = result
@@ -774,8 +791,23 @@ impl AptosRpc {
                 ek.validate()?;
                 Ok(ek)
             }
-            _ => Err(anyhow!("V2 worker key is not X-Wing")),
+            _ => Err(anyhow!("pq_share_key entry is not X-Wing")),
         }
+    }
+
+    /// A worker's X-Wing key for the current epoch (its request-envelope key): the key under
+    /// `network::pq_key_labels().current`, not the worker's latest key, which may belong to a
+    /// running transition. Returns `(label, key)`; errors if the epoch has no PQ key label.
+    pub async fn get_pq_current_epoch_key(
+        &self,
+        ace: &str,
+        worker_addr: &str,
+    ) -> Result<(u64, crate::pke_xwing::EncryptionKey)> {
+        let (current, _, _) = self.get_pq_key_labels(ace).await?;
+        if current == 0 {
+            return Err(anyhow!("the current epoch has no PQ key label"));
+        }
+        Ok((current, self.get_pq_share_key(ace, worker_addr, current).await?))
     }
 
     pub async fn wait_for_txn(&self, hash: &str) -> Result<()> {

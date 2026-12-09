@@ -85,31 +85,31 @@ module ace::secret_usage_tests {
     }
 
     #[test]
-    fun test_pilvi_dprf_usage() {
-        assert!(secret_usage::primitive_pilvi_dprf() == 4, 0);
-        assert!(secret_usage::usage_pilvi_dprf() == 16, 1);
+    fun test_pilvi_dprf_12544_q318_usage() {
+        assert!(secret_usage::primitive_pilvi_dprf_12544_q318() == 4, 0);
+        assert!(secret_usage::usage_pilvi_dprf_12544_q318() == 16, 1);
         assert!(secret_usage::supported_usage_mask() == 31, 2);
         assert!(
-            secret_usage::usage_for_primitive(secret_usage::primitive_pilvi_dprf())
-                == secret_usage::usage_pilvi_dprf(),
+            secret_usage::usage_for_primitive(secret_usage::primitive_pilvi_dprf_12544_q318())
+                == secret_usage::usage_pilvi_dprf_12544_q318(),
             3,
         );
         let none = secret_usage::group_scheme_none();
         assert!(!group::scheme_supported(none), 4);
-        assert!(secret_usage::usage_group_scheme(secret_usage::usage_pilvi_dprf()) == none, 5);
-        assert!(secret_usage::primitive_group_scheme(secret_usage::primitive_pilvi_dprf()) == none, 6);
-        assert!(secret_usage::usage_is_pq(secret_usage::usage_pilvi_dprf()), 7);
+        assert!(secret_usage::usage_group_scheme(secret_usage::usage_pilvi_dprf_12544_q318()) == none, 5);
+        assert!(secret_usage::primitive_group_scheme(secret_usage::primitive_pilvi_dprf_12544_q318()) == none, 6);
+        assert!(secret_usage::usage_is_pq(secret_usage::usage_pilvi_dprf_12544_q318()), 7);
         assert!(!secret_usage::usage_is_pq(secret_usage::usage_bls12381_threshold_vrf()), 8);
-        let request = secret_usage::new_request(secret_usage::usage_pilvi_dprf(), string::utf8(b"pq"));
+        let request = secret_usage::new_request(secret_usage::usage_pilvi_dprf_12544_q318(), string::utf8(b"pq"));
         assert!(secret_usage::request_is_pq(&request), 9);
         assert!(secret_usage::validate_request(&request) == none, 10);
     }
 
     #[test]
     #[expected_failure(abort_code = 0x10002, location = ace::secret_usage)]
-    fun test_pilvi_dprf_cannot_share_keypair_with_bls() {
+    fun test_pilvi_dprf_12544_q318_cannot_share_keypair_with_bls() {
         secret_usage::usage_group_scheme(
-            secret_usage::usage_pilvi_dprf() | secret_usage::usage_bls12381_threshold_vrf(),
+            secret_usage::usage_pilvi_dprf_12544_q318() | secret_usage::usage_bls12381_threshold_vrf(),
         );
     }
 

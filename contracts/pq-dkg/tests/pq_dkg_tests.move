@@ -28,7 +28,7 @@ module ace::pq_dkg_tests {
     fun test_dkg_excludes_failing_dealers(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
         let workers = setup(&framework, &ws);
-        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf(), utf8(b"pq"));
+        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b"pq"));
         touch_n(session, 5);
         let vss = pq_dkg::vss_sessions_for_testing(session);
         assert!(vss.length() == 4, 0);
@@ -67,6 +67,6 @@ module ace::pq_dkg_tests {
     fun test_dkg_rejects_committee_above_20(framework: signer) {
         timestamp::set_time_has_started_for_testing(&framework);
         let workers = range(0, 21).map(|i| aptos_std::from_bcs::to_address(std::bcs::to_bytes(&((i as u256) + 0x1000))));
-        pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf(), utf8(b""));
+        pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b""));
     }
 }

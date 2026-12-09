@@ -190,7 +190,7 @@ module ace::epoch_change {
         let four = range(0, 4).map(|i| all[i]);
 
         // Epoch change 1: create a PQ secret on 4 nodes. nxt_threshold = 3 is the BLS value.
-        let request = secret_usage::new_request(secret_usage::usage_pilvi_dprf(), utf8(b"pq"));
+        let request = secret_usage::new_request(secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b"pq"));
         let ec1 = new_session(&ace, four, 3, four, 3, 60_000_000, vector[], vector[request]);
         touch(ec1); // no DKRs
         touch(ec1); // creates the pq_dkg

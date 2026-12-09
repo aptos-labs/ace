@@ -1,62 +1,67 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-/// Post-quantum DKR (resharing) for Pilvi dPRF secrets. See docs/proposals/pq-threshold-prf.md §6.
+/// Post-quantum DKR (resharing) for Pilvi dPRF secrets, by mask-and-open resharing ("Option C"
+/// of docs/proposals/pq-dkr-check-options.md §5). It replaces the constant-term check of
+/// pq-threshold-prf.md §6.2: no old holder deals its own share, so there is no constant to check.
 ///
-/// Every old share holder i deals one `ace::pq_vss` session toward the new committee with the
-/// constraint g_i(0) = s_i and the new derived threshold t' (§3.4; the caller passes no
-/// threshold). The new share is s'_k = sum_{i in Q'} lambda_i g_i(beta_k), computed off-chain,
-/// with lambda_i the Lagrange-at-zero coefficients over the old points of the agreed t-subset Q'.
+/// Flow (t, f: old committee; t', f': new committee; all thresholds derived, f = t - 1):
+/// 1. Double dealing. Old holder j (`current_nodes[j]`) deals one dual `pq_vss` session
+///    (`pq_vss::new_dual_session`, old segment = `current_nodes`, new segment = `new_nodes`): a
+///    fresh uniform mask rho_j, shared with the old code (a_j, degree <= t-1) and the new code
+///    (b_j, degree <= t'-1), a_j(0) = b_j(0). The joint-code Π_LA enforces the shared constant.
+///    `touch` creates one session per call.
+/// 2. Freeze Q_rho. The first `touch` that sees at least t completed dual sessions freezes Q_rho:
+///    the t that completed first, ordered by `pq_vss::success_time_micros` (ties by dealer
+///    index). Every other session that is still open is cancelled in the same transaction, so it
+///    accepts no more z, ACKs or reveals. t = f + 1 dealers include an honest one. No chain
+///    randomness.
+/// 3. Masked opening (off chain). Old holder i computes rho_i = sum_{j in Q_rho} a_j(beta_i) and
+///    sends y_i = rho_i - s_i to every new holder. rho_i must be erased together with s_i.
+/// 4. Decode (off chain). New holder k RS-decodes the degree-(t-1) polynomial Delta through at
+///    least t + f of the y_i, sets x = Delta(0) and s'_k = sum_{j in Q_rho} b_j(beta_k) - x,
+///    persists s'_k, erases x, and calls `on_new_holder_digest` with
+///      d_k = SHA3-256("ACE-PQDKR-v1/opened-mask" || BCS(session_addr) || BCS(x)),
+///    where x is a `vector<vector<u64>>` of MODULE_RANK = 49 R_q elements in the `pq_rq` encoding
+///    (canonical, coefficient form), so BCS(x) = ULEB128(49) || BCS(x_0) || ... || BCS(x_48).
+/// 5. Finalize. DONE once t' + f' distinct new holders posted the same digest, which is recorded
+///    as `agreed_digest`: at least t' honest new holders hold mutually consistent shares. With
+///    n' >= 3f' + 1 the honest new holders alone reach t' + f'.
 ///
-/// What this contract decides:
-/// - Q: the VSS sessions completed at finalization. DKR waits for |Q| >= t + f of the old
-///   committee (§6.3 safety bound for the constant-term check), which liveness allows because
-///   n_old >= t + 2f.
-/// - Q': the first t old holders in Q (`lagrange_set`), used for the new shares.
-/// - `dual_code_seed`: 32 bytes of on-chain randomness, drawn after Q is fixed, from which the
-///   §6.2 dual-code check vector u is derived.
+/// FAIL when DONE becomes impossible: fewer than t dual sessions can still complete (the rest
+/// FAILED), or no digest can reach t' + f' with the new holders that have not posted yet.
 ///
-/// ## §6.2 constant-term check: what is NOT on chain (gap)
-///
-/// v5 binds g_i(0) = s_i per dealer with a Pedersen equality proof. Hash commitments have no
-/// homomorphism, so §6.2 replaces it with a dual-code (SCRAPE-style) check over all of Q:
-/// sum_{i in Q} u_i g_i(0) = 0 for u in the dual of the old RS code, verified by new holders
-/// publishing masked evaluations H(beta_k) + zeta(beta_k) that must interpolate to 0 at 0.
-/// Only the randomness for u is implemented here. Not implemented, because the proposal does not
-/// yet specify it precisely enough to build without inventing protocol:
-/// - the zero-at-0 mask zeta ("jointly dealt"): no dealing/verification sub-protocol is given;
-/// - the size problem: g_i(0) is in R_q^49, so publishing H(beta_k) literally is ~487 KB per new
-///   holder (~10 MB per DKR at n' = 20); a compression (e.g. a random combination over the rank
-///   with chain randomness) must be specified and proven;
-/// - the on-chain interpolation check needs Lagrange coefficients at 0 over the new points
-///   beta_k = X^(16k) in R_q, i.e. dense ring inversions/multiplications, unlike the reveal check
-///   (rotations and scalar products only);
-/// - what happens on failure (who is blamed, whether the DKR restarts with a smaller Q).
-/// Until then a DKR reaching DONE does NOT prove that the reshared secret equals the old one;
-/// a malicious old holder in Q' can shift r. See proposal §10 ("Needs proof").
+/// The chain never sees y_i, x or any share; it only orders the dealings and counts digests.
 module ace::pq_dkr {
     use std::bcs;
     use std::error;
     use std::signer::address_of;
     use std::string::String;
+    use std::vector::range;
     use aptos_framework::event;
     use aptos_framework::object::{Self, ExtendRef};
-    use aptos_framework::randomness;
     use ace::pq_dkg;
     use ace::pq_vss;
     use ace::secret_usage;
 
     const E_SECRET_SRC_NOT_COMPLETED: u64 = 1;
     const E_SESSION_NOT_COMPLETED: u64 = 2;
+    const E_WRONG_STATE: u64 = 3;
+    const E_NOT_A_NEW_HOLDER: u64 = 4;
+    const E_ALREADY_POSTED: u64 = 5;
+    const E_INVALID_DIGEST: u64 = 6;
 
-    /// VSS sessions are being created one per touch().
+    /// Dual VSS sessions are being created, one per touch().
     const STATE__START_VSSS: u8 = 0;
-    /// Waiting for at least t + f of the old holders' VSS sessions to complete.
+    /// Waiting for t dual sessions to complete; then Q_rho is frozen.
     const STATE__VSS_IN_PROGRESS: u8 = 1;
     const STATE__DONE: u8 = 2;
     const STATE__FAIL: u8 = 3;
+    /// Q_rho is frozen; waiting for t' + f' matching new-holder digests. (Numbered after DONE and
+    /// FAIL so those keep the codes they have in dkg / dkr / pq_dkg.)
+    const STATE__AWAIT_DIGESTS: u8 = 4;
 
-    const DUAL_CODE_SEED_BYTES: u64 = 32;
+    const DIGEST_BYTES: u64 = 32;
 
     struct Session has key {
         caller: address,
@@ -72,14 +77,16 @@ module ace::pq_dkr {
         /// Derived from new_nodes.length(); never configured.
         new_threshold: u64,
         state_code: u8,
-        /// vss_sessions[i] is dealt by current_nodes[i] toward new_nodes.
+        /// vss_sessions[j] is the dual pq_vss session dealt by current_nodes[j].
         vss_sessions: vector<address>,
-        /// Q. Empty until DONE.
-        qualified: vector<bool>,
-        /// Q' (first current_threshold members of Q), used for Lagrange interpolation. Empty until DONE.
-        lagrange_set: vector<bool>,
-        /// Randomness for the §6.2 dual-code check vector. Empty until DONE.
-        dual_code_seed: vector<u8>,
+        /// Q_rho: indices into vss_sessions (= into current_nodes), in completion order. Empty
+        /// until frozen, then exactly current_threshold entries.
+        q_rho: vector<u64>,
+        /// new_holder_digests[k]: the 32-byte digest posted by new_nodes[k], empty if none yet.
+        /// Empty until Q_rho is frozen, then new_nodes.length() entries.
+        new_holder_digests: vector<vector<u8>>,
+        /// The digest posted by t' + f' new holders. Empty until DONE.
+        agreed_digest: vector<u8>,
     }
 
     struct SignerStore has key {
@@ -89,6 +96,13 @@ module ace::pq_dkr {
     #[event]
     struct SessionCreated has drop, store {
         session_addr: address,
+    }
+
+    #[event]
+    /// Q_rho was frozen; old holders can now compute and send their masked shares.
+    struct MaskDealersFrozen has drop, store {
+        session_addr: address,
+        q_rho: vector<u64>,
     }
 
     #[event]
@@ -134,17 +148,17 @@ module ace::pq_dkr {
             new_threshold,
             state_code: STATE__START_VSSS,
             vss_sessions: vector[],
-            qualified: vector[],
-            lagrange_set: vector[],
-            dual_code_seed: vector[],
+            q_rho: vector[],
+            new_holder_digests: vector[],
+            agreed_digest: vector[],
         });
         move_to(&object_signer, SignerStore { extend_ref });
         event::emit(SessionCreated { session_addr });
         session_addr
     }
 
-    #[lint::allow_unsafe_randomness]
-    /// Must run inside a `#[randomness]` entry transaction (finalization draws the dual-code seed).
+    /// Advances the session: creates the next dual session, or freezes Q_rho once t dual
+    /// sessions completed (cancelling the others). Anyone may call it.
     public fun touch(session_addr: address) acquires Session, SignerStore {
         let session = &mut Session[session_addr];
         if (session.state_code == STATE__START_VSSS) {
@@ -154,29 +168,94 @@ module ace::pq_dkr {
                 return;
             };
             let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
-            let vss_addr = pq_vss::new_session(&caller, session.current_nodes[idx], session.new_nodes);
+            let vss_addr = pq_vss::new_dual_session(&caller, session.current_nodes[idx], session.current_nodes, session.new_nodes);
             session.vss_sessions.push_back(vss_addr);
         } else if (session.state_code == STATE__VSS_IN_PROGRESS) {
-            let flags = session.vss_sessions.map_ref(|vss| pq_vss::completed(*vss));
-            let num_done = flags.filter(|f| *f).length();
+            let vss = session.vss_sessions;
+            let n = vss.length();
             let t = session.current_threshold;
-            let f = t - 1;
-            if (num_done >= t + f) {
-                let in_lagrange = 0;
-                session.lagrange_set = flags.map_ref(|q| {
-                    let take = *q && in_lagrange < t;
-                    if (take) in_lagrange += 1;
-                    take
+            let done = range(0, n).filter(|j| pq_vss::completed(vss[*j]));
+            if (done.length() >= t) {
+                let q_rho = first_completed(&vss, done, t);
+                let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
+                range(0, n).for_each(|j| {
+                    if (!q_rho.contains(&j)) pq_vss::cancel(&caller, vss[j]);
                 });
-                session.qualified = flags;
-                session.dual_code_seed = randomness::bytes(DUAL_CODE_SEED_BYTES);
-                session.state_code = STATE__DONE;
-                event::emit(SessionCompleted { session_addr });
+                session.q_rho = q_rho;
+                session.new_holder_digests = session.new_nodes.map_ref(|_| vector[]);
+                session.state_code = STATE__AWAIT_DIGESTS;
+                event::emit(MaskDealersFrozen { session_addr, q_rho });
+            } else {
+                let num_failed = vss.filter(|v| pq_vss::failed(*v)).length();
+                if (n - num_failed < t) {
+                    session.state_code = STATE__FAIL;
+                };
             }
         }
     }
 
-    #[randomness]
+    /// The `t` entries of `done` (indices of completed sessions, ascending) that completed first,
+    /// ordered by success time; ties keep index order.
+    fun first_completed(vss: &vector<address>, done: vector<u64>, t: u64): vector<u64> {
+        let times = done.map_ref(|j| pq_vss::success_time_micros(vss[*j]));
+        let taken = done.map_ref(|_| false);
+        let picked = vector[];
+        while (picked.length() < t) {
+            let best = done.length();
+            let i = 0;
+            while (i < done.length()) {
+                if (!taken[i] && (best == done.length() || times[i] < times[best])) best = i;
+                i += 1;
+            };
+            taken[best] = true;
+            picked.push_back(done[best]);
+        };
+        picked
+    }
+
+    /// New holder ACK: "I decoded x, persisted s'_k and erased x". `digest` is
+    /// SHA3-256("ACE-PQDKR-v1/opened-mask" || BCS(session_addr) || BCS(x)) (see module docs). One
+    /// post per new holder. Finalizes the session at t' + f' matching digests.
+    public entry fun on_new_holder_digest(new_holder: &signer, session_addr: address, digest: vector<u8>) acquires Session {
+        let session = &mut Session[session_addr];
+        assert!(session.state_code == STATE__AWAIT_DIGESTS, error::invalid_state(E_WRONG_STATE));
+        assert!(digest.length() == DIGEST_BYTES, error::invalid_argument(E_INVALID_DIGEST));
+        let (found, k) = session.new_nodes.index_of(&address_of(new_holder));
+        assert!(found, error::permission_denied(E_NOT_A_NEW_HOLDER));
+        assert!(session.new_holder_digests[k].is_empty(), error::invalid_state(E_ALREADY_POSTED));
+        session.new_holder_digests[k] = digest;
+        let quorum = 2 * session.new_threshold - 1; // t' + f'
+        if (count_equal(&session.new_holder_digests, &digest) >= quorum) {
+            session.agreed_digest = digest;
+            session.state_code = STATE__DONE;
+            event::emit(SessionCompleted { session_addr });
+        } else if (!quorum_reachable(&session.new_holder_digests, quorum)) {
+            session.state_code = STATE__FAIL;
+        };
+    }
+
+    fun count_equal(digests: &vector<vector<u8>>, d: &vector<u8>): u64 {
+        let c = 0;
+        digests.for_each_ref(|e| if (e == d) c += 1);
+        c
+    }
+
+    /// Whether some digest can still reach `quorum` if every holder that has not posted yet
+    /// posts it.
+    fun quorum_reachable(digests: &vector<vector<u8>>, quorum: u64): bool {
+        let remaining = 0;
+        let best = 0;
+        digests.for_each_ref(|d| {
+            if (d.is_empty()) {
+                remaining += 1;
+            } else {
+                let c = count_equal(digests, d);
+                if (c > best) best = c;
+            }
+        });
+        best + remaining >= quorum
+    }
+
     entry fun touch_entry(session_addr: address) acquires Session, SignerStore {
         touch(session_addr);
     }
@@ -208,11 +287,18 @@ module ace::pq_dkr {
         (s.original_session, s.new_nodes, s.new_threshold)
     }
 
-    /// (vss_sessions, qualified Q, lagrange_set Q', dual_code_seed) of a completed session.
-    public fun result(session_addr: address): (vector<address>, vector<bool>, vector<bool>, vector<u8>) acquires Session {
+    /// (vss_sessions, Q_rho in completion order, agreed digest) of a completed session.
+    public fun result(session_addr: address): (vector<address>, vector<u64>, vector<u8>) acquires Session {
         let s = &Session[session_addr];
         assert!(s.state_code == STATE__DONE, error::invalid_state(E_SESSION_NOT_COMPLETED));
-        (s.vss_sessions, s.qualified, s.lagrange_set, s.dual_code_seed)
+        (s.vss_sessions, s.q_rho, s.agreed_digest)
+    }
+
+    #[view]
+    /// Q_rho (indices into the dual VSS sessions / old nodes, in completion order). Empty until
+    /// frozen. Old holders read it to compute rho_i before the session is DONE.
+    public fun q_rho(session_addr: address): vector<u64> acquires Session {
+        Session[session_addr].q_rho
     }
 
     /// (keypair_id, scheme, usage, note) for `network::StateViewV0` annotations. keypair_id is the
@@ -232,13 +318,27 @@ module ace::pq_dkr {
         bcs::to_bytes(&Session[session_addr])
     }
 
-    #[test_only]
-    public fun lagrange_set_for_testing(session_addr: address): vector<bool> acquires Session {
-        Session[session_addr].lagrange_set
-    }
+    // ── Test-only API ────────────────────────────────────────────────────────
 
     #[test_only]
     public fun vss_sessions_for_testing(session_addr: address): vector<address> acquires Session {
         Session[session_addr].vss_sessions
+    }
+
+    #[test_only]
+    public fun state_code_for_testing(session_addr: address): u8 acquires Session {
+        Session[session_addr].state_code
+    }
+
+    #[test_only]
+    public fun state_await_digests(): u8 { STATE__AWAIT_DIGESTS }
+
+    #[test_only]
+    /// d_k exactly as a new holder computes it (the chain never does).
+    public fun opened_mask_digest_for_testing(session_addr: address, x: &vector<vector<u64>>): vector<u8> {
+        let preimage = b"ACE-PQDKR-v1/opened-mask";
+        preimage.append(bcs::to_bytes(&session_addr));
+        preimage.append(bcs::to_bytes(x));
+        std::hash::sha3_256(preimage)
     }
 }

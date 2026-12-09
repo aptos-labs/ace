@@ -57,6 +57,11 @@ The cost: a small per-transaction gas footprint for every protocol step, and a d
 | `ace::network` | `contracts/network/sources/network.move` | The top-level state: epoch, committee, active secrets, pending proposals. Drives `epoch_change`. |
 | `ace::group` | `contracts/group/sources/group.move` (+ `group_bls12381_g1.move`, `group_bls12381_g2.move`) | Abstract `Element` enum over BLS12-381 G1 / G2; MSM, hash-to-curve, generators. |
 | `ace::pke` | `contracts/pke/sources/pke.move` | Decoders for `EncryptionKey` / `Ciphertext` enums (no on-chain encrypt or decrypt). |
+| `ace::pq_share_key` | `contracts/worker_config/sources/pq_share_key.move` | Per-epoch X-Wing share-receiving keys for post-quantum dealings. |
+| `ace::pq_rq` | `contracts/pq-vss/sources/pq_rq.move` | The $R_q$ arithmetic the PQ reveal check needs (rotations, scalar multiply-accumulate, Barrett). |
+| `ace::pq_vss` | `contracts/pq-vss/sources/pq_vss.move` | Post-quantum VSS session: single-committee mode (DKG) and dual two-committee mode (DKR). §9. |
+| `ace::pq_dkg` | `contracts/pq-dkg/sources/pq_dkg.move` | Post-quantum DKG over `pq_vss`. §9.3. |
+| `ace::pq_dkr` | `contracts/pq-dkr/sources/pq_dkr.move` | Post-quantum resharing by mask-and-open over dual `pq_vss` sessions. §9.4. |
 
 ---
 
@@ -556,3 +561,129 @@ The SDK fans out to all $n$ workers in parallel via `Promise.all` over fetches w
 After collection, the SDK filters out failed/null responses and verifies each remaining share against the on-chain share-PK list (pairing check from [`cryptography/t-ibe.md`](./cryptography/t-ibe.md) §1). If $\geq t$ valid shares remain, it Lagrange-reconstructs the IDK and runs t-IBE decrypt. Otherwise it errors and the client may retry (typically with a fresh ephemeral keypair).
 
 A future optimization (not in this version): switch to a t-of-n short-circuit (`Promise.any` with quorum) so latency tracks the $t$-th-fastest response instead of the slowest.
+
+---
+
+## 9. Post-quantum threshold-PRF secrets (`pq_vss`, `pq_dkg`, `pq_dkr`)
+
+Secrets with a post-quantum usage (`secret_usage::usage_is_pq`, today only the Pilvi dPRF) use separate session modules. These modules have no group elements, no Pedersen commitments and no share PKs. Dealings are bound by SHA3-256 hash commitments and by the Π_LA linear-relation check over $R_q = \mathbb{Z}_q[X]/(X^{256}+1)$ (`pq_rq`). Shares never touch the chain. Thresholds are never configured: a committee of $n$ nodes ($4 \le n \le 20$) has $f = \lfloor (n-1)/3 \rfloor$ and $t = f + 1$. `epoch_change` dispatches PQ secrets to `pq_dkg` / `pq_dkr` and ignores `nxt_threshold` for them. The byte layouts are in [`wire-formats.md`](./wire-formats.md) §11.
+
+### 9.1 `pq_vss` single-dealer session
+
+`contracts/pq-vss/sources/pq_vss.move`. One dealer shares a vector of 49 $R_q$ polynomials of degree $\le t-1$ (plus the Π_LA mask polynomial $r$) to $n$ recipients. Recipient $k$ gets its opening (50 $R_q$ elements and a 32-byte salt) point-to-point, encrypted with X-Wing to its pinned `pq_share_key`.
+
+```
+STATE__DEALER_COMMIT (0)
+   │ on_dealer_commit(commitments c_0..c_{n-1}, ct_digests)   fixes the Π_LA challenge
+   ▼
+STATE__DEALER_POST_Z (1)
+   │ on_dealer_post_z(≤ 5 elements per call) until all of z is posted; ACK window starts
+   ▼
+STATE__RECIPIENT_ACK (2)
+   │ on_share_holder_ack ...   all ACKed ──────────────────────────────▶ STATE__SUCCESS (4)
+   │ on_dealer_reveal (first call): needs ACK_WINDOW elapsed and ≤ f non-ACKers
+   ▼
+STATE__DEALER_REVEAL (3)
+   │ on_dealer_reveal chunks (≤ 5 elements per call, in order)
+   │   last chunk of an opening: check c_p and the R_q relation
+   │     either check fails ───────────────────────────────────────────▶ STATE__FAILED (5)
+   │   every non-ACKer verified ───────────────────────────────────────▶ STATE__SUCCESS (4)
+
+any non-terminal state ── cancel (creator only) ───────────────────────▶ STATE__CANCELLED (6)
+```
+
+- **Reveal cap.** The first reveal is allowed only if at most $f$ recipients did not ACK. Every non-ACKer must then be revealed, so at most $f$ openings ever become public. Non-ACKers count toward the cap whether or not they are faulty.
+- **Relation check.** On the last chunk of opening $p$, the chain recomputes $c_p$ from the revealed elements and salt, and checks $e_{49} + \sum_{m<49} d_m e_m = z(\beta_p)$ in $R_q$. Here $\beta_p = X^{16p}$, so evaluation is signed rotations plus scalar multiply-accumulate; there is no ring multiplication.
+- **Cancellation.** `cancel(caller, session)` succeeds only for the object owner, i.e. the `caller` passed at creation. On a non-terminal session it sets `STATE__CANCELLED`, after which every dealer and recipient entry point aborts with `E_WRONG_STATE`. On a terminal session it is a no-op. `pq_dkg` never cancels; `pq_dkr` cancels the dual sessions left open when it freezes $Q_\rho$ (§9.4).
+
+### 9.2 `pq_vss` dual (two-segment) session
+
+`pq_vss::new_dual_session(caller, dealer, old_holders, new_holders)`, used only by `pq_dkr`. The dealer shares one fresh mask $\rho$ to two committees at once:
+
+- toward the $n$ old holders with polynomials $a^{(m)}$ of degree $\le t-1$, and
+- toward the $n'$ new holders with polynomials $b^{(m)}$ of degree $\le t'-1$,
+- with $a^{(m)}(0) = b^{(m)}(0)$. Here $t$ and $t'$ are derived from $n$ and $n'$ separately.
+
+Together the two sharings form one codeword of a linear code of dimension $t + t' - 1$, and Π_LA runs over that code without change. The differences from single mode are:
+
+| Aspect | Dual session |
+|---|---|
+| Positions | Global: old holder $i$ is position $p = i$, new holder $k$ is $p = n + k$. `share_holders` = `old_holders ++ new_holders`; every per-position vector has $n + n'$ entries, old segment first. |
+| Overlap | An address may appear once in each segment (a node in both committees holds two positions). Duplicates inside one segment are rejected. |
+| Evaluation points | Restart per segment: position $i$ uses $\beta_i$, position $n + k$ uses $\beta_k$. |
+| Threshold fields | `Session.threshold` = $t$. A `DualSegments` resource next to `Session` holds $n$, $t'$ and `success_time_micros`. |
+| Challenge | Own domain `ACE-PQVSS-v1/dual-challenge`, binding $n, n', t, t'$ and all $n + n'$ commitments. |
+| $z$ | $t + t' - 1$ elements laid out $[z_0, z^a_1..z^a_{t-1}, z^b_1..z^b_{t'-1}]$. Position $i$ is checked against $(z_0, z^a_1, ..)(\beta_i)$, position $n + k$ against $(z_0, z^b_1, ..)(\beta_k)$. The shared $z_0$ is what enforces $a(0) = b(0)$. |
+| ACK | `on_share_holder_ack_at(recipient, session, position)`. The address-based `on_share_holder_ack` aborts (`E_POSITION_REQUIRED`) because an address may hold two positions. |
+| Reveal cap | Per segment: the first reveal needs at most $f$ non-ACKers among old positions **and** at most $f'$ among new positions. |
+| Success | Every position of both segments ACKed or verified. `success_time_micros` records the block timestamp of the move to SUCCESS. |
+
+The state codes and transitions are the same as in §9.1. Single-mode sessions have no `DualSegments`, and their struct, hashes and checks are unchanged.
+
+### 9.3 `pq_dkg`
+
+`contracts/pq-dkg/sources/pq_dkg.move`. Same shape as `dkg` (§3): every worker deals one single-mode `pq_vss` toward all workers. `touch` finalizes once at least $t$ sessions completed. $Q$ is the set completed at that moment, and $s_k = \sum_{j \in Q} f_j(\beta_k)$ is computed off chain. No public key is produced.
+
+### 9.4 `pq_dkr`: mask-and-open resharing
+
+`contracts/pq-dkr/sources/pq_dkr.move`. This is Option C of `pq-dkr-check-options.md` §5. It replaces the constant-term check of the PQ proposal §6.2: no old holder reshares its own share, so there is no constant term to check. Instead, the old committee deals a fresh mask $\rho$ to both committees, opens $x = \rho - r$, and each new holder subtracts $x$.
+
+```move
+struct Session {
+    caller, original_session, previous_session, expected_usage, note,  // as in dkr
+    current_nodes: vector<address>, current_threshold: u64,             // old committee (n, t)
+    new_nodes: vector<address>,     new_threshold: u64,                 // new committee (n', t'), derived
+    state_code: u8,
+    vss_sessions: vector<address>,          // [j] = dual pq_vss dealt by current_nodes[j]
+    q_rho: vector<u64>,                     // indices into vss_sessions, completion order; empty until frozen
+    new_holder_digests: vector<vector<u8>>, // [k] = digest posted by new_nodes[k] (empty = not yet)
+    agreed_digest: vector<u8>,              // empty until DONE
+}
+```
+
+```
+   ┌──────────────────────────┐
+   │ STATE__START_VSSS (0)    │ ← new_session(previous_session, new_nodes)
+   └──────┬───────────────────┘
+          │ touch(), one call per old node j:
+          │   pq_vss::new_dual_session(dealer = current_nodes[j],
+          │                            old = current_nodes, new = new_nodes)
+          ▼
+   ┌──────────────────────────┐
+   │ STATE__VSS_IN_PROGRESS(1)│
+   └──────┬───────────────────┘
+          │ touch(): once ≥ t dual sessions completed:
+          │   q_rho := the t that completed first (by success_time_micros, ties by index)
+          │   pq_vss::cancel every other session (no-op on finished ones)
+          │   emit MaskDealersFrozen { q_rho }
+          │ touch(): if fewer than t sessions can still complete (rest FAILED) → FAIL
+          ▼
+   ┌──────────────────────────┐
+   │ STATE__AWAIT_DIGESTS (4) │
+   └──────┬───────────────────┘
+          │ on_new_holder_digest(new_holder, digest): once per new holder, 32 bytes
+          │   t' + f' new holders posted the same digest → agreed_digest := digest
+          │   no digest can reach t' + f' any more        → FAIL
+          ▼
+   ┌──────────────────────────┐        ┌──────────────────────────┐
+   │ STATE__DONE (2)          │        │ STATE__FAIL (3)          │
+   └──────────────────────────┘        └──────────────────────────┘
+```
+
+DONE and FAIL keep the codes they have in `dkg`, `dkr` and `pq_dkg`; AWAIT_DIGESTS is numbered after them. `result()` returns `(vss_sessions, q_rho, agreed_digest)`. `q_rho()` is a view that is readable as soon as $Q_\rho$ is frozen. There is no Lagrange set, no Q' and no chain randomness.
+
+**Worker behavior.**
+
+1. *Old holder $j$, as dealer.* Deal the dual session `vss_sessions[j]`: sample $a_j$, $b_j$ with $a_j(0) = b_j(0) = \rho_j$ uniform, then commit, post $z$ and reveal on complaint as in §9.2.
+2. *Every holder, as recipient.* For each dual session, verify the opening for each position you hold and ACK it with `on_share_holder_ack_at`.
+3. *Old holder $i$, after $Q_\rho$ is frozen.* Compute $\rho_i = \sum_{j \in Q_\rho} a_j(\beta_i)$ and $y_i = \rho_i - s_i$. Send $y_i$ to every new holder off chain (X-Wing encryption recommended). **Erase $\rho_i$ together with $s_i$.**
+4. *New holder $k$.* RS-decode the unique degree-$(t-1)$ polynomial $\Delta$ that agrees with at least $t + f$ of the received $y_i$. Set $x = \Delta(0)$ and $s'_k = \sum_{j \in Q_\rho} b_j(\beta_k) - x$. Persist $s'_k$, erase $x$, then call `on_new_holder_digest` with $d_k$ = SHA3-256(`ACE-PQDKR-v1/opened-mask` ‖ BCS(dkr session) ‖ BCS($x$)).
+5. *Anyone.* `touch` the session.
+
+**What DONE certifies.** At least $t'$ honest new holders decoded the same $x$, so the honest new shares are mutually consistent shares of $\rho - x = r$ on $B = \sum_{j \in Q_\rho} b_j$. $Q_\rho$ has $t = f + 1$ dealers, so it contains an honest one. With $n' \ge 3f' + 1$, the honest new holders alone reach the $t' + f'$ quorum.
+
+**What the chain does not check.** The chain never sees $y_i$, $x$ or any share. Wrong or missing $y_i$ are absorbed by RS decoding: liveness needs at least $t + f$ honest old holders online for one message.
+
+**Open proof obligations.** These come from `pq-dkr-check-options.md` §10:
+- Π_LA soundness over the dual code with 256-bit challenge scalars.
+- Privacy of the fully public $\Delta = A - S$ under mobile corruption, given the erasure rule.

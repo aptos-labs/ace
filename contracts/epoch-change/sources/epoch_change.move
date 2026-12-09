@@ -220,13 +220,19 @@ module ace::epoch_change {
         assert!(pq_dkr::is_session(pq2) && !dkr::completed(pq2), 6);
         range(0, 5).for_each(|_| pq_dkr::touch(pq2));
         let vss2 = pq_dkr::vss_sessions_for_testing(pq2);
+        assert!(pq_vss::is_dual(vss2[0]), 10); // old 4 -> new 5
         pq_vss::deal_and_ack_for_testing(&ws[0], vss2[0], &ws);
-        pq_vss::deal_and_ack_for_testing(&ws[1], vss2[1], &ws);
-        pq_dkr::touch(pq2);
-        touch(ec2);
-        assert!(!completed(ec2), 7); // pq_dkr needs t + f = 3 old dealers
         pq_vss::deal_and_ack_for_testing(&ws[3], vss2[3], &ws);
-        pq_dkr::touch(pq2);
+        pq_dkr::touch(pq2); // Q_rho = [0, 3] (t = 2 of the old committee); 1 and 2 cancelled
+        assert!(pq_dkr::q_rho(pq2) == vector[0, 3], 11);
+        touch(ec2);
+        assert!(!completed(ec2), 7); // waiting for t' + f' = 3 matching new-holder digests
+        let digest = std::hash::sha3_256(b"x");
+        pq_dkr::on_new_holder_digest(&ws[4], pq2, digest);
+        pq_dkr::on_new_holder_digest(&ws[1], pq2, digest);
+        touch(ec2);
+        assert!(!completed(ec2), 12);
+        pq_dkr::on_new_holder_digest(&ws[2], pq2, digest);
         touch(ec2);
         assert!(completed(ec2), 8);
         let (nodes, threshold, secrets2, _) = results(ec2);

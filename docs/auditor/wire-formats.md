@@ -569,5 +569,128 @@ Round-trip / cross-implementation tests that gate wire-format changes:
 | Move `pke_xwing::test_*`, `pke::test_xwing_*`, `worker_config::test_v*` | `contracts/pke/sources/`, `contracts/worker_config/sources/` | Scheme-2 decoder on fixture goldens; V2 key register/rotate/view; v1 rejects scheme 2 |
 | `pnpm vitest` (TS) | `ts-sdk/tests/` | t-IBE schemes 0 and 1 round-trip; AEAD tamper rejection; wire-shape size assertions |
 | Scenarios (`pnpm full-happy-path`, etc.) | `scenarios/` | End-to-end: encrypt → DKG → decrypt across TS / Rust / Move |
+| Move `pq_rq::test_*_known_answers`, `test_eval_at_root_split` | `contracts/pq-vss/sources/pq_rq.move` | $R_q$ multiply-accumulate and evaluation against Python reference values |
+| Move `pq_vss_tests::test_dual_*`, `test_cancel*` | `contracts/pq-vss/tests/` | Dual layout, per-segment caps and evaluation, dual challenge preimage, cancellation |
+| Move `pq_dkr_tests::test_opened_mask_digest_known_answer` | `contracts/pq-dkr/tests/` | §11.6 digest preimage against a Python-computed value |
 
 If you change a wire format and any of the above breaks but the others pass, you have introduced a silent cross-implementation drift. CI runs all four.
+
+---
+
+## 11. Post-quantum session formats (`pq_rq`, `pq_vss`, `pq_dkr`)
+
+These are the formats the Rust side must reproduce byte for byte. All hashes are SHA3-256. `‖` is byte concatenation. `u64` is 8 bytes little-endian (BCS). Addresses are 32 raw bytes (BCS). Domain strings are ASCII without a terminator. The protocols are described in [`protocols.md`](./protocols.md) §9.
+
+### 11.1 $R_q$ element
+
+- An element is a `vector<u64>` of exactly 1280 limbs in coefficient form (not NTT form).
+- Coefficient $j$ ($0 \le j < 256$) occupies limbs $[5j, 5j+5)$, as little-endian 64-bit limbs.
+- Every coefficient must be canonical, i.e. $< q$. The chain aborts on a non-canonical element (`pq_rq::E_BAD_ELEMENT`).
+- $q$ is the ACE-PQPRF-v1 prime ($c \cdot 2^{264} + \texttt{0xf001}$, $c = \texttt{0x4984461aeb99d3}$).
+- BCS(element) = `80 0a` (ULEB128 of 1280) ‖ 10240 bytes, for a total of 10242 bytes.
+- Evaluation point $\beta_i = X^{16i}$ (a 32nd root of unity), with $i$ the 0-based index **within a committee**.
+
+### 11.2 Openings, leaves, commitments
+
+- **Opening for position $p$:** 50 elements $e_0..e_{48}$ (the rank-49 secret vector evaluated at the position's $\beta$), $e_{49}$ (the Π_LA mask $r$ at the same point), and a 32-byte salt $\gamma_p$. The X-Wing plaintext that carries it point-to-point is an off-chain format; the chain fixes only the values below.
+- **Leaf:** $\text{leaf}_m$ = SHA3-256(BCS($e_m$)).
+- **Commitment** (1691-byte preimage, the same in both modes):
+
+```
+c_p = SHA3-256( "ACE-PQVSS-v1/commit"   (19 B)
+              ‖ session_addr            (32 B)
+              ‖ u64 p                   (8 B)    global position, see 11.4
+              ‖ γ_p                     (32 B)
+              ‖ leaf_0 ‖ … ‖ leaf_49   (50 × 32 B) )
+```
+
+- **ct digest:** SHA3-256(BCS(`pke::Ciphertext`)) of the X-Wing ciphertext sent to position $p$.
+
+### 11.3 Fiat–Shamir challenge
+
+The two modes use different domains. Both are computed once, in `on_dealer_commit`.
+
+```
+single:  seed = SHA3-256( "ACE-PQVSS-v1/challenge" (22 B) ‖ session_addr ‖ c_0 ‖ … ‖ c_{n-1} )
+
+dual:    seed = SHA3-256( "ACE-PQVSS-v1/dual-challenge" (27 B) ‖ session_addr
+                        ‖ u64 n ‖ u64 n' ‖ u64 t ‖ u64 t'
+                        ‖ c_0 ‖ … ‖ c_{n+n'-1} )          old segment first
+
+d_m = u256 little-endian of SHA3-256( seed ‖ u64 m )   for m in 0..49;   d_49 = 1
+```
+
+$d_m < 2^{256} < q$, and the same scalar applies in every CRT slot. `challenge_scalars(session)` returns $d_0..d_{49}$. The test `test_dual_challenge_seed_format` pins the dual preimage.
+
+### 11.4 Positions, $z$ layout and the relation check
+
+| | Single (`new_session`) | Dual (`new_dual_session`) |
+|---|---|---|
+| Positions $p$ | $0..n-1$ = `share_holders[p]` | old $i \mapsto p = i$; new $k \mapsto p = n + k$ |
+| Evaluation point of $p$ | $\beta_p$ | $\beta_i$ for old $i$; $\beta_k$ for new $k$ |
+| $z$ length | $t$ | $t + t' - 1$ |
+| $z$ layout | $[z_0, .., z_{t-1}]$ | $[z_0, z^a_1..z^a_{t-1}, z^b_1..z^b_{t'-1}]$ |
+| Polynomial checked at $p$ | $(z_0..z_{t-1})$ | old: $(z_0, z^a_1..z^a_{t-1})$, i.e. `z[0..t)`; new: $(z_0, z^b_1..z^b_{t'-1})$, i.e. `z[0]` then `z[t..t+t'-1)` |
+
+Here $z_l = r_l + \sum_{m<49} d_m f^{(m+1)}_l$, coefficient by coefficient (a scalar times a ring element). In dual mode, $f^{(m+1)}$ is the combined coefficient list $[c_0, a_1.., b_1..]$. On reveal, the chain checks $e_{49} + \sum_{m<49} d_m e_m = P(\beta)$ in $R_q$, where $P$ is the polynomial checked at $p$ in the table above.
+
+`on_dealer_post_z(elements)` takes at most 5 elements per call, in order. `on_dealer_reveal(position, element_start, salt, elements)` takes at most 5 elements per call, in order, with the salt only on the chunk that has `element_start = 0`.
+
+### 11.5 `pq_vss` on-chain state (BCS)
+
+`get_session_bcs(session)` returns BCS of:
+
+```rust
+struct PqVssSession {
+    dealer:               [u8; 32],
+    share_holders:        Vec<[u8; 32]>,   // dual: old ++ new (n + n')
+    threshold:            u64,             // dual: t of the old segment
+    recipient_key_epochs: Vec<u64>,        // pq_share_key epoch pinned per position
+    state_code:           u8,              // 0 COMMIT, 1 POST_Z, 2 ACK, 3 REVEAL, 4 SUCCESS, 5 FAILED, 6 CANCELLED
+    deal_time_micros:     u64,
+    commitments:          Vec<Vec<u8>>,    // c_p, 32 B each
+    ct_digests:           Vec<Vec<u8>>,
+    challenge_seed:       Vec<u8>,         // 32 B once committed
+    num_z_posted:         u64,
+    share_holder_acks:    Vec<bool>,       // per position
+    reveal_verified:      Vec<bool>,       // per position
+}
+```
+
+A dual session also has `DualSegments { old_size: u64, new_threshold: u64, success_time_micros: u64 }`. It is read through the views `is_dual`, `dual_layout` (returns $(n, t, n', t')$) and `success_time_micros`. The `z` elements are read with `get_z_element(session, l)`, and revealed elements with `get_revealed_element(session, p, m)` and `get_revealed_salt(session, p)`. The RevealStore key is $p \cdot 50 + m$.
+
+### 11.6 `pq_dkr` digest and on-chain state
+
+The new-holder digest. The chain stores and compares it; it never computes it:
+
+```
+d_k = SHA3-256( "ACE-PQDKR-v1/opened-mask"   (24 B)
+              ‖ dkr_session_addr             (32 B)
+              ‖ BCS(x) )                     x: vector<vector<u64>>, 49 R_q elements
+BCS(x) = 31 (ULEB128 of 49) ‖ BCS(x_0) ‖ … ‖ BCS(x_48)       (1 + 49 × 10242 B)
+```
+
+- $x = \Delta(0)$ is in canonical coefficient form, and the preimage is 501,915 bytes.
+- `on_new_holder_digest(new_holder, dkr_session, d_k)` requires exactly 32 bytes.
+- Known answer (`test_opened_mask_digest_known_answer`): session `0x…dead`, $x_m$ = `pq_rq::test_element(m + 1)` gives `cdf391c87f2498c1136d8194db677e4c90ac450975e3a2c2bfb94f2a074e03e3`.
+
+`pq_dkr::get_session_bcs(session)` returns BCS of:
+
+```rust
+struct PqDkrSession {
+    caller:             [u8; 32],
+    original_session:   [u8; 32],      // root pq_dkg = keypair_id
+    previous_session:   [u8; 32],
+    expected_usage:     u64,
+    note:               String,
+    current_nodes:      Vec<[u8; 32]>, // old committee = old segment of every dual session
+    current_threshold:  u64,
+    new_nodes:          Vec<[u8; 32]>, // new committee = new segment
+    new_threshold:      u64,
+    state_code:         u8,            // 0 START_VSSS, 1 VSS_IN_PROGRESS, 2 DONE, 3 FAIL, 4 AWAIT_DIGESTS
+    vss_sessions:       Vec<[u8; 32]>, // [j] dealt by current_nodes[j]
+    q_rho:              Vec<u64>,      // completion order; empty until frozen, then t entries
+    new_holder_digests: Vec<Vec<u8>>,  // empty until frozen, then n' entries (empty = not posted)
+    agreed_digest:      Vec<u8>,       // 32 B once DONE
+}
+```

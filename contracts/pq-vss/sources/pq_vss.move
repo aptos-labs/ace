@@ -22,13 +22,14 @@
 /// ## Recipient keys
 ///
 /// A session pins one `pq_share_key` key_epoch per position at creation
-/// (`recipient_key_epochs`). `new_session` and `new_dual_session` pin each holder's latest key.
-/// `new_session_fresh_keys` (used by `pq_dkg`) and `new_dual_session_fresh_keys` (used by
-/// `pq_dkr`), both called with the transition attempt's key label (`ace::epoch_change` waits for
-/// fresh keys first), pin a holder's latest key only if its key_epoch is at least
-/// `min_key_epoch`, and `NO_KEY_EPOCH` otherwise: a stale key is never pinned. A `NO_KEY_EPOCH`
-/// position gets no ciphertext (its ct digest is ignored) and cannot ACK, so its opening goes
-/// through the reveal path and counts toward the reveal cap.
+/// (`recipient_key_epochs`). `new_session` and `new_dual_session` pin each holder's latest key
+/// (direct use and tests). `new_session_with_pins` (used by `pq_dkg`) and
+/// `new_dual_session_with_pins` (used by `pq_dkr`) take the pins from the transition attempt's
+/// key set (`KeySet`, recorded by `ace::epoch_change` when AWAIT_KEYS ends): a holder's pin is the
+/// attempt's label if it registered a key under exactly that label before AWAIT_KEYS ended, and
+/// `NO_KEY_EPOCH` otherwise; later registrations are ignored. A `NO_KEY_EPOCH` position gets no
+/// ciphertext (its ct digest is ignored) and cannot ACK, so its opening goes through the reveal
+/// path and counts toward the reveal cap f (per segment).
 ///
 /// ## Threshold
 ///
@@ -122,6 +123,8 @@ module ace::pq_vss {
     const E_INVALID_Z_CHUNK: u64 = 17;
     /// The position has no fresh key pinned (`NO_KEY_EPOCH`): it received no ciphertext.
     const E_NO_KEY_PINNED: u64 = 18;
+    /// The pin vector does not match the holders (or a key set label is the reserved value).
+    const E_INVALID_PINS: u64 = 19;
 
     // ── Protocol constants ───────────────────────────────────────────────────
 
@@ -234,6 +237,16 @@ module ace::pq_vss {
         session_addr: address,
     }
 
+    /// A transition attempt's key set (proposal §6.6, §8.2 "Pinning"), recorded by
+    /// `ace::epoch_change` when AWAIT_KEYS ends: `key_epochs[i]` is `label` if `nodes[i]` had a
+    /// key registered under exactly `label` at that moment, else `NO_KEY_EPOCH`. Every PQ
+    /// sub-session of the attempt pins from it.
+    struct KeySet has copy, drop, store {
+        label: u64,
+        nodes: vector<address>,
+        key_epochs: vector<u64>,
+    }
+
     // ── Threshold policy ─────────────────────────────────────────────────────
 
     #[view]
@@ -263,27 +276,24 @@ module ace::pq_vss {
     // ── Session creation ─────────────────────────────────────────────────────
 
     /// Create a session where `dealer` shares toward `share_holders`. The threshold is derived
-    /// from `share_holders.length()`. Every share holder needs a registered `pq_share_key`.
+    /// from `share_holders.length()`. Every share holder needs a registered `pq_share_key`; its
+    /// latest key is pinned.
     public fun new_session(caller: &signer, dealer: address, share_holders: vector<address>): address {
-        let threshold = derived_threshold(share_holders.length());
-        assert_no_duplicates(&share_holders);
         let pins = latest_keys(&share_holders);
-        let (session_addr, _) = create_session(caller, dealer, share_holders, threshold, pins);
-        session_addr
+        new_session_with_pins(caller, dealer, share_holders, pins)
     }
 
-    /// `new_session`, but a holder's latest key is pinned only if its key_epoch is at least
-    /// `min_key_epoch`; otherwise the position gets `NO_KEY_EPOCH` (no ciphertext, no ACK, reveal
-    /// path). Never aborts for a missing key. Used by `pq_dkg` with the target epoch.
-    public fun new_session_fresh_keys(
+    /// `new_session` with explicit pins (one per holder, from the attempt's `KeySet`):
+    /// `NO_KEY_EPOCH` means no ciphertext, no ACK, reveal path. Used by `pq_dkg`.
+    public fun new_session_with_pins(
         caller: &signer,
         dealer: address,
         share_holders: vector<address>,
-        min_key_epoch: u64,
+        pins: vector<u64>,
     ): address {
         let threshold = derived_threshold(share_holders.length());
         assert_no_duplicates(&share_holders);
-        let pins = share_holders.map_ref(|h| fresh_key_or_none(*h, min_key_epoch));
+        assert!(pins.length() == share_holders.length(), error::invalid_argument(E_INVALID_PINS));
         let (session_addr, _) = create_session(caller, dealer, share_holders, threshold, pins);
         session_addr
     }
@@ -304,30 +314,57 @@ module ace::pq_vss {
         create_dual(caller, dealer, old_holders, new_holders, pins)
     }
 
-    /// `new_dual_session`, but a holder's latest key is pinned only if its key_epoch is at least
-    /// `min_key_epoch`; otherwise the position gets `NO_KEY_EPOCH` (no ciphertext, no ACK, reveal
-    /// path). Never aborts for a missing key. Used by `pq_dkr` with the target epoch.
-    public fun new_dual_session_fresh_keys(
+    /// `new_dual_session` with explicit pins (old segment first, from the attempt's `KeySet`).
+    /// Used by `pq_dkr`.
+    public fun new_dual_session_with_pins(
         caller: &signer,
         dealer: address,
         old_holders: vector<address>,
         new_holders: vector<address>,
-        min_key_epoch: u64,
+        pins: vector<u64>,
     ): address {
-        let all = old_holders;
-        all.append(new_holders);
-        let pins = all.map_ref(|h| fresh_key_or_none(*h, min_key_epoch));
+        assert!(pins.length() == old_holders.length() + new_holders.length(), error::invalid_argument(E_INVALID_PINS));
         create_dual(caller, dealer, old_holders, new_holders, pins)
     }
 
-    /// The key_epoch a fresh-key session pins for `holder`: its latest key_epoch if that is at
-    /// least `min_key_epoch`, else `NO_KEY_EPOCH`.
-    public fun fresh_key_or_none(holder: address, min_key_epoch: u64): u64 {
-        if (pq_share_key::has_key(holder)) {
-            let latest = pq_share_key::latest_key_epoch(holder);
-            if (latest >= min_key_epoch) return latest;
-        };
-        NO_KEY_EPOCH
+    // ── Key sets ─────────────────────────────────────────────────────────────
+
+    /// Snapshot `key_set_snapshot(label, nodes)`: for each node, `label` if it holds a
+    /// `pq_share_key` registered under exactly `label`, else `NO_KEY_EPOCH`.
+    public fun key_set_snapshot(label: u64, nodes: vector<address>): KeySet {
+        assert!(label != NO_KEY_EPOCH, error::invalid_argument(E_INVALID_PINS));
+        let key_epochs = nodes.map_ref(|n| {
+            if (pq_share_key::has_key_epoch(*n, label)) label else NO_KEY_EPOCH
+        });
+        KeySet { label, nodes, key_epochs }
+    }
+
+    /// An empty key set for `label` (every lookup gives `NO_KEY_EPOCH`).
+    public fun empty_key_set(label: u64): KeySet {
+        KeySet { label, nodes: vector[], key_epochs: vector[] }
+    }
+
+    /// The attempt label of a key set.
+    public fun key_set_label(set: &KeySet): u64 {
+        set.label
+    }
+
+    /// The pin of each of `holders` in `set` (`NO_KEY_EPOCH` if absent or without a key).
+    public fun key_set_pins(set: &KeySet, holders: &vector<address>): vector<u64> {
+        holders.map_ref(|h| {
+            let (found, i) = set.nodes.index_of(h);
+            if (found) set.key_epochs[i] else NO_KEY_EPOCH
+        })
+    }
+
+    /// Number of `nodes` that have a key in `set`.
+    public fun key_set_count(set: &KeySet, nodes: &vector<address>): u64 {
+        key_set_pins(set, nodes).filter(|p| *p != NO_KEY_EPOCH).length()
+    }
+
+    /// (label, nodes, key_epochs) of a key set.
+    public fun key_set_fields(set: &KeySet): (u64, vector<address>, vector<u64>) {
+        (set.label, set.nodes, set.key_epochs)
     }
 
     fun latest_keys(holders: &vector<address>): vector<u64> {
@@ -500,9 +537,11 @@ module ace::pq_vss {
     ///
     /// When the last element arrives the chain checks the uploaded z against z_hash. A mismatch
     /// proves the dealer faulty (it committed to a z it cannot produce) and moves the session to
-    /// FAILED. A dealer that never completes the upload never completes the session. No deadline
-    /// is needed: pq_dkg finalizes at t completed sessions, and pq_dkr freezes Q_rho at t and
-    /// cancels the rest, so a stuck session never blocks.
+    /// FAILED. A dealer that never completes the upload never completes the session. No
+    /// per-session deadline: pq_dkg finalizes at t completed sessions and pq_dkr freezes Q_rho at
+    /// t and cancels the rest, so a stuck session blocks nothing by itself; if too few sessions
+    /// complete, the epoch change's overall deadline moves the transition to FAILED, which
+    /// cancels every open session.
     entry fun on_dealer_upload_z(
         dealer: &signer,
         session_addr: address,

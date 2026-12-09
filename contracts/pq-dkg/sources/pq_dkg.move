@@ -12,12 +12,16 @@
 /// - Q is the set of VSS sessions completed when the DKG finalizes (at least t of them, so Q
 ///   contains an honest dealer). Dealers that never deal, never get enough ACKs, or fail a reveal
 ///   check are excluded.
+/// - FAIL once fewer than t VSS sessions can still complete (the others FAILED or were
+///   cancelled), or when the creator cancels it (`ace::epoch_change` does so when the transition
+///   attempt goes to FAILED).
 ///
-/// Recipient keys: every VSS session pins, per worker, only a `pq_share_key` with key_epoch >=
-/// `key_epoch` (the label of the transition attempt that creates the secret, a monotonic counter
-/// kept by `ace::network`, not the epoch number; `ace::epoch_change` waits for those keys before
-/// creating the DKG). A worker without one gets no ciphertext and is served by the reveal path
-/// (`pq_vss::new_session_fresh_keys`). The share is stored under the same label.
+/// Recipient keys: every VSS session pins, per worker, the key the transition attempt's key set
+/// records for it (`pq_vss::KeySet`, taken by `ace::epoch_change` when AWAIT_KEYS ends; its label
+/// is the attempt's, a monotonic counter kept by `ace::network`, not the epoch number). A worker
+/// without a key in the set gets no ciphertext and is served by the reveal path (counts toward
+/// f). The pins are copied into `worker_key_epochs` at creation. The share is stored under the
+/// attempt's label (`key_epoch`).
 ///
 /// Client guide: as for `ace::dkg`. Touch the session; for each `vss_sessions[i]`, worker i is
 /// the dealer and everyone else (including worker i) is a recipient. Once DONE, sum the shares
@@ -56,8 +60,12 @@ module ace::pq_dkg {
         vss_sessions: vector<address>,
         /// qualified[i]: vss_sessions[i] is in Q. Empty until DONE.
         qualified: vector<bool>,
-        /// Minimum `pq_share_key` key_epoch the VSS sessions pin (the transition attempt's label).
+        /// The transition attempt's key label (the key set's label).
         key_epoch: u64,
+        /// worker_key_epochs[i]: the `pq_share_key` key_epoch every VSS session pins for
+        /// workers[i] (`key_epoch`, or `pq_vss::no_key_epoch()` if the worker has no key in the
+        /// attempt's key set).
+        worker_key_epochs: vector<u64>,
     }
 
     struct SignerStore has key {
@@ -75,16 +83,18 @@ module ace::pq_dkg {
     }
 
     /// Start a PQ DKG among `workers`. `expected_usage` must be a PQ usage
-    /// (`secret_usage::usage_is_pq`). The VSS sessions pin only share keys with key_epoch >=
-    /// `key_epoch` (see module docs).
+    /// (`secret_usage::usage_is_pq`). The VSS sessions pin the keys `key_set` records for the
+    /// workers (see module docs).
     public fun new_session(
         caller: &signer,
         workers: vector<address>,
         expected_usage: u64,
         note: String,
-        key_epoch: u64,
+        key_set: pq_vss::KeySet,
     ): address {
+        let key_epoch = pq_vss::key_set_label(&key_set);
         assert!(key_epoch != pq_vss::no_key_epoch(), error::invalid_argument(E_INVALID_KEY_EPOCH));
+        let worker_key_epochs = pq_vss::key_set_pins(&key_set, &workers);
         secret_usage::validate_metadata(expected_usage, &note);
         assert!(secret_usage::usage_is_pq(expected_usage), error::invalid_argument(E_NOT_PQ_USAGE));
         let threshold = pq_vss::derived_threshold(workers.length());
@@ -104,14 +114,17 @@ module ace::pq_dkg {
             vss_sessions: vector[],
             qualified: vector[],
             key_epoch,
+            worker_key_epochs,
         });
         move_to(&object_signer, SignerStore { extend_ref });
         event::emit(SessionCreated { session_addr });
         session_addr
     }
 
+    /// Standalone DKG (outside an epoch change): snapshots the workers' keys under `key_epoch`
+    /// now.
     entry fun new_session_entry(caller: &signer, workers: vector<address>, expected_usage: u64, note: String, key_epoch: u64) {
-        new_session(caller, workers, expected_usage, note, key_epoch);
+        new_session(caller, workers, expected_usage, note, pq_vss::key_set_snapshot(key_epoch, workers));
     }
 
     public fun touch(session_addr: address) acquires Session, SignerStore {
@@ -123,7 +136,7 @@ module ace::pq_dkg {
                 return;
             };
             let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
-            let vss_addr = pq_vss::new_session_fresh_keys(&caller, session.workers[idx], session.workers, session.key_epoch);
+            let vss_addr = pq_vss::new_session_with_pins(&caller, session.workers[idx], session.workers, session.worker_key_epochs);
             session.vss_sessions.push_back(vss_addr);
         } else if (session.state == STATE__VSS_IN_PROGRESS) {
             let flags = session.vss_sessions.map_ref(|vss| pq_vss::completed(*vss));
@@ -132,6 +145,11 @@ module ace::pq_dkg {
                 session.qualified = flags;
                 session.state = STATE__DONE;
                 event::emit(SessionCompleted { session_addr });
+            } else {
+                let num_dead = session.vss_sessions.filter(|v| pq_vss::failed(*v) || pq_vss::cancelled(*v)).length();
+                if (session.vss_sessions.length() - num_dead < session.threshold) {
+                    session.state = STATE__FAIL;
+                }
             }
         }
     }
@@ -140,10 +158,15 @@ module ace::pq_dkg {
         touch(session_addr);
     }
 
-    public fun cancel(caller: &signer, session_addr: address) acquires Session {
+    /// Creator only. Abandons an unfinished DKG: FAIL, and every VSS session still open is
+    /// cancelled (accepts no more commits, ACKs or reveals). No-op on a DONE session.
+    public fun cancel(caller: &signer, session_addr: address) acquires Session, SignerStore {
         let session = &mut Session[session_addr];
         assert!(session.caller == address_of(caller), error::permission_denied(E_ONLY_CALLER_CAN_DO_THIS));
+        if (session.state == STATE__DONE) return;
         session.state = STATE__FAIL;
+        let signer = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
+        session.vss_sessions.for_each_ref(|v| pq_vss::cancel(&signer, *v));
     }
 
     // ── Read API ─────────────────────────────────────────────────────────────

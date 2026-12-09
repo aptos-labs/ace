@@ -170,7 +170,8 @@ impl Ciphertext {
 // ── KEM layer (draft API) ─────────────────────────────────────────────────────
 
 /// X-Wing `GenerateKeyPairDerand(sk)`: the 32-byte seed *is* the decapsulation key.
-/// ACE derives the seed as `KDF(epoch_seed, label)` (see the PQ threshold-PRF spec, §8.2).
+/// ACE derives the seed of a worker's per-epoch key as `KDF(epoch_seed, "xwing-epoch-dk")` (PQ
+/// threshold-PRF spec §8.2; `network-node` `pq::keys::share_keypair`).
 pub fn keygen_from_seed(seed: &[u8; DECAPSULATION_KEY_BYTES]) -> (EncryptionKey, DecryptionKey) {
     let dk = DecryptionKey { sk: seed.to_vec() };
     let ek = derive_encryption_key(&dk).expect("32-byte seed is always a valid X-Wing sk");

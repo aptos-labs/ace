@@ -216,7 +216,7 @@ Every object starts with a 3-byte header:
 | byte | meaning |
 |---|---|
 | 0 | wire version, `0x01` (= ACE-PQPRF-v1: this q, ψ, NTT order, rank, p) |
-| 1 | kind: `0x01` share, `0x02` partial |
+| 1 | kind: `0x01` share, `0x02` partial, `0x03` DKR masked opening (§10.2) |
 | 2 | committee slot index `i`, `0 ≤ i < 20` |
 
 **Body bit-packing.**
@@ -228,13 +228,17 @@ Every object starts with a 3-byte header:
 |---|---|---|
 | **Share** | 49·256 elements, 319 bits each. Ring element `k` outer, NTT slot `j` inner. Each element is the **canonical** integer `ŝ_{i,k}[j] ∈ [0, q)` (not a Montgomery form). Body 500,192 B | **500,195 B** (488.5 KiB) |
 | **Partial** | 256 coefficients `c_m ∈ [0, 2^95)`, 95 bits each, `m = 0..255`. Body **3040 B** | **3043 B** |
+| **Masked opening** | Same body as a share (the value `y_i ∈ R_q^49`, §10.2). Index = old committee slot | **500,195 B** |
+
+The share body (49·256 canonical NTT-domain elements, 319 bits each, 500,192 B, no header) is
+also called the **module-element body**. §10.5 hashes it on its own.
 
 **Decoders MUST reject:**
 - a wrong total length;
 - an unknown version;
 - a wrong kind;
 - `i ≥ 20`;
-- any share element `≥ q`.
+- any share or masked-opening element `≥ q`.
 
 Every 3040-byte partial body is valid.
 
@@ -314,6 +318,9 @@ Regenerate the fixture with `cargo test -p pilvi regenerate_kat_fixture -- --ign
 only together with a version bump. Verify it independently with
 `python3 worker-components/pilvi/scripts/kat_reference.py`.
 
+The DKR Option C vectors are in a separate file, `test-fixtures/pilvi-dkr-c-kat-v1.json`
+(§10.6). The same script checks them.
+
 ---
 
 ## 8. Implementation notes (non-normative)
@@ -333,8 +340,12 @@ only together with a version bump. Verify it independently with
 
   The rejection sampler branches only on public XOF output. Reconstruction uses
   data-independent `u128` arithmetic, and PRF values compare in constant time.
-- **Zeroization.** Shares, partials, PRF values, the test root key, intermediate
-  accumulators and serialized-share buffers are zeroized on drop or after use.
+- **Zeroization.** These are zeroized on drop or after use:
+  - shares, partials and PRF values;
+  - the test root key;
+  - DKR dual polynomials and opened values `x`;
+  - intermediate accumulators;
+  - serialized-share buffers.
 
 ---
 
@@ -358,3 +369,221 @@ only together with a version bump. Verify it independently with
 6. **Parameter checks.**
    - Decoding requires `1 ≤ t ≤ 7`, `n_c ≤ 20` and `n_c ≥ t + 2f`.
    - Committee slot indices are `< 20`, even though `K = 32` points exist.
+
+---
+
+## 10. DKR Option C: mask-and-open resharing (off-chain math)
+
+**Status.** This section freezes the off-chain math and encodings of the resharing design chosen
+in `docs/proposals/pq-dkr-check-options.md` §5 (`ace-pq-spec`).
+
+**Out of scope here:**
+- the joint-code Π_LA proof;
+- the contracts;
+- worker wiring.
+
+**Notation.**
+- The old committee is `(n, t, f)` and the new one `(n', t', f')`, both derived as in §1 /
+  proposal §3.4.
+- Each committee indexes its slots from 0 on its own, and slot `i` of either committee uses the
+  point `β_i = X^{16 i}` (§1.3).
+- `Q_ρ` is the set of the first `t` completed dual dealings. `t = f + 1`, so `Q_ρ` holds at
+  least one honest dealer. Late dealings are not merged.
+
+### 10.1 Dual dealing
+
+1. Dealer `j` samples `t + t' − 1` uniform elements of `R_q^49`, in the **coefficient layout**
+   `[c_0, a_1, …, a_{t−1}, b_1, …, b_{t'−1}]`.
+2. These define
+   ```
+   a_j(Z) = c_0 + Σ_{d=1}^{t−1} a_d Z^d      (toward the old committee)
+   b_j(Z) = c_0 + Σ_{d=1}^{t'−1} b_d Z^d     (toward the new committee)
+   ```
+   so `a_j(0) = b_j(0) = c_0 = ρ_j`.
+3. Old slot `i` receives `a_j(β_i)` and new slot `k` receives `b_j(β_k)`.
+   - Values are held in the NTT domain.
+   - Per NTT slot `j'`: `F(β_i)^[j'] = Σ_d F̂_d[j'] · ζ_32^{(i·e_{j'}·d) mod 32}` (as in §6).
+4. **Seeded variant** (normative, used by the KATs):
+   - Squeeze `SHAKE256("ACE-PQPRF-v1/DKR-DUAL-DEAL" ‖ seed)` and rejection-sample it as in §2.3.
+   - The resulting stream gives the canonical NTT-domain coefficients in layout order. Within
+     each coefficient: ring element `k` outer, NTT slot `j` inner.
+   - The seed must be secret. It lets a dealer regenerate its dealing byte-identically after a
+     restart.
+   - The CSPRNG variant (`DualPolynomial::random`, non-normative) applies the same rule to
+     random bytes.
+5. **On-chain form.** `DualPolynomial::coefficients_pq_rq()` exports every coefficient in the
+   `pq_rq` wire form:
+   - coefficient domain, i.e. the INTT (§1.2) of the NTT vector;
+   - per ring element, 256 coefficients × 5 little-endian u64 limbs, canonical.
+
+   Evaluating the exported coefficients by `pq_rq::eval_at_root` semantics (signed rotations by
+   `X^{16·i·d}`) reproduces `a_j(β_i)` and `b_j(β_k)`. A unit test checks this.
+
+### 10.2 Masked opening (old holder `i`)
+
+- `ρ_i = Σ_{j∈Q_ρ} a_j(β_i)`, then `y_i = ρ_i − s_i`, both elementwise mod `q` in `R_q^49`.
+- `y_i` is sent to every new holder as a **masked opening**: wire kind `0x03`, header index `i`,
+  and the module-element body of `y_i` (§4). That is 500,195 B.
+- **Erasure rule (normative).**
+  - `y_i` is public-safe, so `ρ_i = y_i + s_i` is exactly as sensitive as `s_i`.
+  - An old holder MUST therefore erase `ρ_i`, and every individual `a_j(β_i)` it received,
+    **together with** `s_i`, and no later than it erases `s_i`.
+  - Erasing them right after `y_i` has been computed is recommended. To serve retransmissions,
+    keep `y_i` (public-safe), not `ρ_i`.
+  - A retained `ρ_i` or full set `{a_j(β_i)}` is as dangerous as a retained `s_i`.
+  - **Dealers.** A dealer MUST erase its dual polynomial, and its seed if it used the seeded
+    variant, no later than it erases its old share. The opened value `x = ρ − r` (§10.3) is
+    public-safe only while `ρ = Σ_{j∈Q_ρ} ρ_j` stays unknown. One honest dealer that erases
+    its `ρ_j` is enough to keep it unknown.
+- On the new side, `Σ_j b_j(β_k) = s'_k + x`, so given `x` it is equivalent to `s'_k`.
+  - A new holder MUST keep only `s'_k`. Once `s'_k` is persisted, it MUST erase
+    `Σ_j b_j(β_k)` and the individual `b_j(β_k)`.
+  - It also erases `x` after computing the §10.5 digest, as the design note requires
+    ("persist `s'_k`, delete `x`").
+- The design note recommends X-Wing encryption of `y_i` in transit as defense in depth. That
+  is a transport concern and does not change the bytes defined here.
+
+### 10.3 Decoding (new holder `k`)
+
+**Rule (normative).**
+- **Input:** received `y_i` from distinct old slots `i < n`. Missing senders are absent. The
+  old parameters must satisfy `1 ≤ t ≤ 7`, `n ≤ 20` and **`n ≥ t + 2f`**.
+- **Output:** `x = Δ(0)`, where `Δ(Z)` has degree `≤ t−1` with coefficients in `R_q^49` and
+  agrees **in full** (all 12,544 coordinates) with at least `t + f` received values. Also
+  output the **disagreeing** slots `{i received : y_i ≠ Δ(β_i)}`, in ascending order.
+- **Errors:** `NotEnoughResponses` if fewer than `t + f` values were received; `NoConsistentSet`
+  if no such `Δ` exists.
+
+**Decoding bound.** Suppose at most `f` of the `n` old holders are faulty, whether they send
+wrong values or nothing.
+- **Liveness.** At least `n − f ≥ t + f` honest values arrive, and they lie on
+  `Δ = A − S` (with `A = Σ_{j∈Q_ρ} a_j`).
+- **Uniqueness.** Any `Δ'` that agrees with `t + f` values agrees with at least `t` honest
+  ones, so `Δ' = Δ`.
+- `n ≥ t + 2f` is exactly the condition that gives both at once. Since uniqueness does not
+  depend on which values a holder received, every honest new holder outputs the same `x`
+  (and the same §10.5 digest). This holds even when faulty senders equivocate, or when
+  different holders miss different senders.
+
+**Beyond the bound** there is no guarantee.
+- **Junk.** With `f + 1` random or junk values at `n = t + 2f`, decoding fails with
+  `NoConsistentSet` (tested).
+- **Coordinated coalition.** `f + 1` colluding senders who know `t − 1` honest openings can
+  place their values on a different `Δ'`. The decoder then accepts `Δ'` and lists honest
+  senders as disagreeing.
+  - Any unique decoder has this limit; it is outside the fault model.
+  - If the coalition sends the same values to everyone, the §10.5 digests agree, so
+    digest-matching ACKs do not detect it.
+  - The unit test `coalition_of_f_plus_one_can_mislead` documents this.
+
+**Reference algorithm (non-normative).** Any algorithm that implements the rule conforms.
+1. **Local projection `Π`.**
+   - Weights: 49·256 uniform weights `τ[k][j]` from
+     `SHAKE256("ACE-PQPRF-v1/DKR-PI" ‖ pi_seed ‖ attempt)`. `pi_seed` is fresh local
+     randomness.
+   - Projection: `Π(v)_c = Σ_{(k,j): e_j ≡ 2c+1 (mod 32)} τ[k][j] · v̂_k[j]` for S-slots
+     `c = 0..15`.
+   - Why it works: the 16 NTT slots with `e_j ≡ 2c+1` all map `β_i` to the same value
+     `ω_c^i`, where `ω_c = ζ_32^{2c+1}`. So `Π` is `S`-linear, and the projected honest values
+     lie on `Π(Δ)`, giving 16 Reed–Solomon codes over `Z_q`.
+   - This is the design note's §2.2 compression with independent weights per NTT slot. That
+     is fine because `Π` is local and never verified on chain.
+2. **Locate.** Run Berlekamp–Welch per S-slot, with error capacity `⌊(m−t)/2⌋` for `m`
+   received values, and a fast path when the projection is already consistent. The union of
+   the error positions is the suspected set.
+   - Projected errors are a subset of real errors, so if Berlekamp–Welch fails, the full
+     decoding would fail too: return `NoConsistentSet`.
+   - A suspected sender disagrees with `Π(Δ)`, hence with `Δ`.
+3. **Interpolate.** Compute `Δ(0)` in full from the `t` lowest-slot unsuspected senders, per NTT
+   slot, with Lagrange coefficients at the S-slot points.
+4. **Verify in full.** Check every other unsuspected sender against `Δ`, coordinate by
+   coordinate.
+   - If one fails, `Π` missed an error. A fixed wrong `y_i` projects to the correct value in
+     all 16 S-slots with probability `≤ 1/q`, so the miss probability is `≤ n/q` per attempt
+     against senders who do not know `pi_seed`.
+   - In that case retry with a fresh `Π` (`attempt + 1`, at most 4 attempts). After that,
+     return `NoConsistentSet`.
+   - The output never depends on `pi_seed`; only the running time does.
+
+### 10.4 New-share assembly
+
+- `s'_k = Σ_{j∈Q_ρ} b_j(β_k) − x`.
+- The new shares lie on `B − x` with `B = Σ_{j∈Q_ρ} b_j` (degree `≤ t'−1`), whose constant is
+  `ρ − (ρ − r) = r`. So every PRF output is unchanged.
+- Tests check this through `robust_decode` on the new committee's partials.
+
+### 10.5 Opening digest (ACK payload)
+
+```
+d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x_body)
+```
+
+- The separator is the 18 ASCII bytes `ACE-PQPRF-v1/DKR-X`.
+- `dkr_session` is exactly **32 bytes**: the account address of the `pq_dkr` session object,
+  as its raw 32 address bytes (the big-endian bytes of the `0x…` hex form, which is also its
+  BCS encoding).
+- `x_body` is the **module-element body** of `x` (§4): 49·256 canonical NTT-domain elements,
+  319 bits each, LE bit-packed. That is 500,192 B with no header.
+- All fields have fixed lengths, so there are no length prefixes.
+- The session binding stops ACKs from being replayed across sessions. The chain only compares
+  digests, finalizing when `t' + f'` ACKs carry the same `d`. It never recomputes `d`.
+
+### 10.6 Known-answer vectors
+
+`test-fixtures/pilvi-dkr-c-kat-v1.json` has two cases:
+- `(4,2) → (7,3)`, with old slot 1 sending junk;
+- `(10,4) → (13,5)`, with old slots 0 and 7 sending junk and slot 4 missing.
+
+**How the cases are built.**
+- The old committees come from the §6 dealer, with the base KAT's seeds.
+- Dealer `j = 0..t−1` of `Q_ρ` uses the §10.1 seeded variant with seed `prefix ‖ [j]`, where
+  `[j]` is one byte. The prefixes are ASCII `kat-dkr-dealer-a` and `kat-dkr-dealer-b`.
+- The junk opening for old slot `i` is the module element whose canonical NTT-domain values
+  are sampled (§2.3) from `SHAKE256("ACE-PQPRF-v1/KAT-DKR-JUNK" ‖ [i])`, with `[i]` one byte.
+  Junk senders send the same junk to every holder.
+
+**What each case records.**
+- For each dealer:
+  - the seed;
+  - for each coefficient in layout order, the SHA3-256 of its `pq_rq` export restricted to
+    ring elements 0 and 48 (2 × 1280 u64 limbs, each little-endian);
+  - the SHA3-256 of every old and new evaluation's module-element body.
+- For every old slot `i`, the SHA3-256 of the honest masked-opening wire for `y_i` and its
+  first 64 bytes. These are recorded before junk is substituted or missing slots are dropped.
+- The disagreeing set.
+- `x`: the SHA3-256 of its body and its first 64 bytes.
+- `d` with `dkr_session = 00 01 … 1f`.
+- The SHA3-256 of every new share's wire bytes.
+- A PRF check: the new committee's value for the base KAT's input equals the base KAT's PRF
+  value.
+
+**Checks.**
+- Regenerate with `cargo test -p pilvi regenerate_dkr_kat_fixture -- --ignored`.
+- `scripts/kat_reference.py` re-derives the dealings, openings, `x`, `d`, the new shares and the
+  PRF check independently. It checks that the claimed decoding satisfies the §10.3 rule.
+
+### 10.7 Timing (non-normative)
+
+**Setup.**
+- Command: `cargo bench -p pilvi --bench pilvi -- dkr`, release profile.
+- Hardware: one core of an Apple-silicon laptop, rustc 1.98.
+- Parameters: `n = n' = 20`, `t = 7`, `f = 6`.
+
+| Operation | Time |
+|---|---|
+| One dual dealing: sample `c_0, a_1..a_6, b_1..b_6`, then 20 old + 20 new evaluations | 59 ms |
+| Decode 20 honest openings: 7 interpolated, 13 verified in full | 29 ms |
+| Decode with `f = 6` junk openings among 20: Berlekamp–Welch locates them, 7 verified in full | 24 ms |
+| Decode with `f = 6` missing (14 received) | 18 ms |
+
+**What the decode cost covers.**
+- Decode time grows with:
+  - the number of received values, since each is projected (12,544 field multiplications per
+    value);
+  - the number of senders verified in full after interpolating from `t`.
+- The Berlekamp–Welch solve on the 16 projected `Z_q` codes runs only when the projection is
+  inconsistent (the junk row). It adds a few milliseconds at most.
+- Every case is small next to receiving 20 × 500 KB of openings.
+
+**Constant time.** The decoder is not constant-time. Its inputs `y_i` and its output `x` are
+public-safe (§10.2), so this is acceptable. `OpenedValue` is still zeroized on drop.

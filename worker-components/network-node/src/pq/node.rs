@@ -1,0 +1,1148 @@
+// Copyright (c) Aptos Labs
+// SPDX-License-Identifier: Apache-2.0
+
+//! [`PqNode`]: the maintainer-side state machine for PQ DKG and DKR (proposal §5–§8,
+//! protocols.md §9).
+//!
+//! Each [`PqNode::tick`] reads the chain and the state store and performs every role this node
+//! has in the sessions of the [`PqView`]:
+//!
+//! | Session | Role | What the tick does |
+//! |---|---|---|
+//! | `pq_dkg` | worker | touch; deal its `pq_vss` session; ACK received dealings; reveal on complaint; once DONE, sum the qualified contributions into its share |
+//! | `pq_dkr` | old holder `i` | deal its dual `pq_vss` session (fresh mask); ACK; reveal; after Q_ρ freezes, send the signed masked opening `y_i = ρ_i − s_i` to every new holder |
+//! | `pq_dkr` | new holder `k` | ACK its new-segment positions; after Q_ρ freezes, RS-decode `x` from the openings, persist `s'_k = Σ b_j(β'_k) − x`, post the opening digest |
+//!
+//! Inbound messages ([`PqInbound`]) are verified and **stored before they are acknowledged**:
+//! an HTTP 200 means "durably stored", and the on-chain ACK (sent by the next tick) means "I
+//! verified and durably stored my share".
+//!
+//! **Nothing authoritative lives in memory.** The in-memory maps are caches (regenerated
+//! dealings, delivery backoff, the masked opening) or "already finished" markers; a restarted
+//! node rebuilds everything from the chain and the state store and resumes. Dealings are
+//! deterministic in the dealing seed, so a restarted dealer reproduces the ciphertexts whose
+//! digests are on chain.
+//!
+//! ## State-store layout
+//!
+//! | Item | Where | Erased |
+//! |---|---|---|
+//! | final share | `share/<keypair_id>` at the output epoch label: `0x01 ‖ producing session (32) ‖ pilvi share` | GC (current + previous epoch kept) |
+//! | verified VSS share at position `p` | scratch `vss/<session>/<p>` at `recipient_key_epochs[p]` | DKG / new segment: once the final share is persisted; old segment (a_j(β_i)): GC, together with `s_i` |
+//! | received masked opening from old slot `i` | scratch `open/<dkr>/<i>` at the recipient's key label | once `s'_k` is persisted |
+//! | opening digest | scratch `digest/<dkr>` at the output label | once posted |
+//!
+//! The output epoch label of a session comes from the [`PqView`] (the maintainer uses
+//! `epoch + 1` for sessions of a running epoch change and `epoch` for current secrets). A DKR
+//! old holder reads `s_i` at `label − 1` and checks that it was produced by the DKR's
+//! `previous_session`.
+
+use super::chain::*;
+use super::keys::{self, KeyAction};
+use super::transport::{Backoff, InboundError, PqInbound, PqTransport, RetryPolicy};
+use super::types::{addr_hex, Addr, VssLayout};
+use super::vss::{CommitView, Dealing, VssBackend, VssParams};
+use super::wire::{self, DealingMsg, MsgKind, OpeningMsg, WIRE_VERSION};
+use crate::wlog;
+use ace_state_store::PqState;
+use anyhow::{anyhow, bail, Context, Result};
+use rand::RngCore;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
+use vss_common::{pke, pke_xwing, should_submit_rotating_touch};
+use zeroize::Zeroizing;
+
+// ── Share records and scratch names ──────────────────────────────────────────
+
+/// Version byte of a stored share record.
+pub const SHARE_RECORD_VERSION: u8 = 1;
+
+/// `0x01 ‖ producing session (32) ‖ pilvi share wire bytes` (kind 0x01).
+pub fn encode_share_record(session: &Addr, share: &pilvi::Share) -> Zeroizing<Vec<u8>> {
+    let body = pilvi::serialize_share(share);
+    let mut out = Zeroizing::new(Vec::with_capacity(33 + body.len()));
+    out.push(SHARE_RECORD_VERSION);
+    out.extend_from_slice(session);
+    out.extend_from_slice(&body);
+    out
+}
+
+pub fn decode_share_record(b: &[u8]) -> Result<(Addr, pilvi::Share)> {
+    let session = share_record_session(b).ok_or_else(|| anyhow!("malformed share record"))?;
+    let share = pilvi::deserialize_share(&b[33..]).map_err(|e| anyhow!("share record: pilvi: {e}"))?;
+    Ok((session, share))
+}
+
+fn share_record_session(b: &[u8]) -> Option<Addr> {
+    if b.len() < 33 || b[0] != SHARE_RECORD_VERSION {
+        return None;
+    }
+    b[1..33].try_into().ok()
+}
+
+fn vss_name(vss: &Addr, position: usize) -> String {
+    format!("vss/{}/{}", hex::encode(vss), position)
+}
+
+fn opening_prefix(dkr: &Addr) -> String {
+    format!("open/{}/", hex::encode(dkr))
+}
+
+fn opening_name(dkr: &Addr, sender_pos: u64) -> String {
+    format!("{}{}", opening_prefix(dkr), sender_pos)
+}
+
+fn digest_name(dkr: &Addr) -> String {
+    format!("digest/{}", hex::encode(dkr))
+}
+
+fn short(a: &Addr) -> String {
+    hex::encode(&a[..4])
+}
+
+// ── Configuration and view ───────────────────────────────────────────────────
+
+/// Who submits `pq_dkg::touch_entry` / `pq_dkr::touch_entry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchPolicy {
+    /// Every participant on every tick (tests, small committees).
+    All,
+    /// Every participant while sessions are being created (each touch creates one); afterwards
+    /// one rotating old-committee member per second, as v5's dkg-worker does.
+    Rotating,
+}
+
+#[derive(Clone, Debug)]
+pub struct PqConfig {
+    pub touch: TouchPolicy,
+    pub retry: RetryPolicy,
+    /// Extra time after `pq_vss`'s ACK window before a dealer takes the public reveal path for
+    /// recipients that did not ACK (each revealed opening becomes public, so give slow
+    /// recipients a chance first).
+    pub reveal_grace_micros: u64,
+    #[cfg(test)]
+    pub faults: Faults,
+}
+
+impl Default for PqConfig {
+    fn default() -> Self {
+        PqConfig {
+            touch: TouchPolicy::Rotating,
+            retry: RetryPolicy::default(),
+            reveal_grace_micros: 20_000_000,
+            #[cfg(test)]
+            faults: Faults::default(),
+        }
+    }
+}
+
+/// Misbehavior for the in-process tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Faults {
+    /// Send a wrong (but correctly signed and encrypted) masked opening.
+    pub corrupt_openings: bool,
+    /// Never send masked openings.
+    pub withhold_openings: bool,
+}
+
+/// What the maintainer wants worked on this tick.
+#[derive(Clone, Debug, Default)]
+pub struct PqView {
+    /// Current network epoch (per-epoch key registration).
+    pub epoch: u64,
+    /// `(pq_dkg or pq_dkr session, epoch label its output share is stored under)`.
+    pub sessions: Vec<(Addr, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Role {
+    Dkg,
+    OldHolder,
+    NewHolder,
+    DkrCleanup,
+}
+
+struct CachedDealing {
+    dealing: Dealing,
+    /// BCS(`pke::Ciphertext`) per global position.
+    cts: Vec<Vec<u8>>,
+    digests: Vec<[u8; 32]>,
+}
+
+// ── The node ─────────────────────────────────────────────────────────────────
+
+pub struct PqNode {
+    chain: Arc<dyn PqChain>,
+    store: Arc<PqState>,
+    vss: Arc<dyn VssBackend>,
+    transport: Arc<dyn PqTransport>,
+    sk: ed25519_dalek::SigningKey,
+    cfg: PqConfig,
+    wake: Arc<Notify>,
+    // Caches and markers only (see module docs).
+    key_epoch: Mutex<Option<u64>>,
+    dealings: Mutex<HashMap<Addr, Arc<CachedDealing>>>,
+    masked: Mutex<HashMap<Addr, Arc<Zeroizing<Vec<u8>>>>>,
+    opening_msgs: Mutex<HashMap<(Addr, u64), Arc<Vec<u8>>>>,
+    backoff: Backoff,
+    done: Mutex<HashSet<(Addr, Role)>>,
+    warned: Mutex<HashSet<String>>,
+}
+
+type InboundResult = std::result::Result<(), InboundError>;
+
+fn rejected(e: impl std::fmt::Display) -> InboundError {
+    InboundError::Rejected(e.to_string())
+}
+
+fn not_ready(e: impl std::fmt::Display) -> InboundError {
+    InboundError::NotReady(e.to_string())
+}
+
+fn internal(e: anyhow::Error) -> InboundError {
+    InboundError::Internal(format!("{e:#}"))
+}
+
+impl PqNode {
+    pub fn new(
+        chain: Arc<dyn PqChain>,
+        store: Arc<PqState>,
+        vss: Arc<dyn VssBackend>,
+        transport: Arc<dyn PqTransport>,
+        sk: ed25519_dalek::SigningKey,
+        cfg: PqConfig,
+    ) -> Self {
+        PqNode {
+            chain,
+            store,
+            vss,
+            transport,
+            sk,
+            cfg,
+            wake: Arc::new(Notify::new()),
+            key_epoch: Mutex::new(None),
+            dealings: Mutex::new(HashMap::new()),
+            masked: Mutex::new(HashMap::new()),
+            opening_msgs: Mutex::new(HashMap::new()),
+            backoff: Backoff::default(),
+            done: Mutex::new(HashSet::new()),
+            warned: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn me(&self) -> Addr {
+        self.chain.me()
+    }
+
+    /// Notified whenever an inbound message was stored, so the maintainer can tick early
+    /// (e.g. to ACK on chain).
+    pub fn wake_handle(&self) -> Arc<Notify> {
+        self.wake.clone()
+    }
+
+    /// The share of `keypair_id` stored under `label`, with the session that produced it.
+    pub async fn load_share(&self, keypair_id: &Addr, label: u64) -> Result<Option<(Addr, pilvi::Share)>> {
+        match self.store.get_share(&addr_hex(keypair_id), label).await? {
+            None => Ok(None),
+            Some(raw) => decode_share_record(&raw).map(Some),
+        }
+    }
+
+    /// One pass over every session of `view`. Errors are logged per session.
+    pub async fn tick(&self, view: &PqView) {
+        let need_key = *self.key_epoch.lock().unwrap() != Some(view.epoch);
+        if need_key {
+            match keys::ensure_epoch_key(self.chain.as_ref(), &self.store, view.epoch).await {
+                Ok(action) => {
+                    if let KeyAction::Registered { label, fresh_seed } = action {
+                        wlog!(
+                            "pq: registered X-Wing share key label={} (epoch {}, fresh_seed={})",
+                            label, view.epoch, fresh_seed
+                        );
+                    }
+                    *self.key_epoch.lock().unwrap() = Some(view.epoch);
+                }
+                Err(e) => wlog!("pq: share key for epoch {}: {:#}", view.epoch, e),
+            }
+        }
+        for (session, label) in &view.sessions {
+            let r = match self.chain.session_kind(session).await {
+                Ok(SessionKind::PqDkg) => self.dkg_step(session, *label).await,
+                Ok(SessionKind::PqDkr) => self.dkr_step(session, *label).await,
+                Ok(SessionKind::Other) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = r {
+                wlog!("pq: session {} (label {}): {:#}", addr_hex(session), label, e);
+            }
+        }
+    }
+
+    // ── helpers ─────────────────────────────────────────────────────────────
+
+    fn is_done(&self, s: &Addr, role: Role) -> bool {
+        self.done.lock().unwrap().contains(&(*s, role))
+    }
+
+    fn mark_done(&self, s: &Addr, role: Role) {
+        self.done.lock().unwrap().insert((*s, role));
+    }
+
+    fn warn_once(&self, key: String, msg: impl FnOnce() -> String) {
+        if self.warned.lock().unwrap().insert(key) {
+            wlog!("{}", msg());
+        }
+    }
+
+    fn should_touch(&self, creating: bool, idx: Option<usize>, n: usize) -> bool {
+        match self.cfg.touch {
+            TouchPolicy::All => true,
+            TouchPolicy::Rotating => creating || idx.is_some_and(|i| should_submit_rotating_touch(i, n)),
+        }
+    }
+
+    async fn has_share_from(&self, keypair_id: &str, label: u64, session: &Addr) -> Result<bool> {
+        Ok(self
+            .store
+            .get_share(keypair_id, label)
+            .await?
+            .and_then(|raw| share_record_session(&raw))
+            .is_some_and(|s| s == *session))
+    }
+
+    fn params(v: &PqVssSession) -> VssParams {
+        VssParams { session: v.addr, layout: v.layout }
+    }
+
+    /// Deliver to `to` (in-process when it is this node). `true` = durably stored there.
+    async fn send(&self, to: &Addr, kind: MsgKind, body: Vec<u8>) -> bool {
+        let r = if *to == self.me() {
+            self.handle_inbound(kind, &body).await.map_err(|e| anyhow!("{e}"))
+        } else {
+            self.transport.deliver(to, kind, body).await
+        };
+        match r {
+            Ok(()) => true,
+            Err(e) => {
+                wlog!("pq: deliver {:?} to {}: {:#}", kind, addr_hex(to), e);
+                false
+            }
+        }
+    }
+
+    /// The verified share this node holds at `position` of `v`: from the state store, or, if
+    /// the dealer revealed it publicly, from chain (then stored).
+    async fn received_share(&self, v: &PqVssSession, position: usize) -> Result<Option<pilvi::Share>> {
+        let label = *v
+            .s
+            .recipient_key_epochs
+            .get(position)
+            .ok_or_else(|| anyhow!("position {position} out of range"))?;
+        let name = vss_name(&v.addr, position);
+        if let Some(b) = self.store.get_scratch(label, &name).await? {
+            return Ok(Some(pilvi::deserialize_share(&b).map_err(|e| anyhow!("stored VSS share: pilvi: {e}"))?));
+        }
+        if v.s.state_code == VSS_STATE_SUCCESS && v.s.reveal_verified.get(position).copied().unwrap_or(false) {
+            let reveal = self.chain.vss_revealed_opening(&v.addr, position as u64).await?;
+            let z = self.chain.vss_z(&v.addr).await?;
+            let commitments = v.commitments32()?;
+            let z_hash = v.z_hash32()?;
+            let view = CommitView { commitments: &commitments, z_hash: &z_hash };
+            let share = self.vss.share_from_reveal(&Self::params(v), position, &reveal, &z, &view)?;
+            self.store.put_scratch(label, &name, &pilvi::serialize_share(&share)).await?;
+            wlog!("pq: [vss {}] position {} recovered from the public reveal", short(&v.addr), position);
+            return Ok(Some(share));
+        }
+        Ok(None)
+    }
+
+    // ── DKG ─────────────────────────────────────────────────────────────────
+
+    async fn dkg_step(&self, g_addr: &Addr, label: u64) -> Result<()> {
+        if self.is_done(g_addr, Role::Dkg) {
+            return Ok(());
+        }
+        let mut g = self.chain.pq_dkg(g_addr).await?;
+        let me = self.me();
+        let Some(my_idx) = g.workers.iter().position(|w| *w == me) else {
+            self.mark_done(g_addr, Role::Dkg);
+            return Ok(());
+        };
+        let kid = addr_hex(g_addr);
+        if self.has_share_from(&kid, label, g_addr).await? {
+            self.dkg_cleanup(&g, my_idx).await;
+            self.mark_done(g_addr, Role::Dkg);
+            return Ok(());
+        }
+        if g.state == DKG_STATE_FAIL {
+            wlog!("pq: [dkg {}] session failed", short(g_addr));
+            self.mark_done(g_addr, Role::Dkg);
+            return Ok(());
+        }
+        let active = |s: u8| s == DKG_STATE_START_VSSS || s == DKG_STATE_VSS_IN_PROGRESS;
+        if active(g.state) && self.should_touch(g.state == DKG_STATE_START_VSSS, Some(my_idx), g.workers.len()) {
+            match self.chain.touch_pq_dkg(g_addr).await {
+                Ok(()) => g = self.chain.pq_dkg(g_addr).await?,
+                Err(e) => wlog!("pq: [dkg {}] touch: {:#}", short(g_addr), e),
+            }
+        }
+        if active(g.state) {
+            for v_addr in &g.vss_sessions {
+                let v = self.chain.pq_vss(v_addr).await?;
+                if let Err(e) = self.vss_step(&v).await {
+                    wlog!("pq: [vss {}] {:#}", short(v_addr), e);
+                }
+            }
+            return Ok(());
+        }
+        if g.state != DKG_STATE_DONE {
+            return Ok(());
+        }
+        self.forget_vss(&g.vss_sessions);
+        let mut parts = Vec::new();
+        for (j, v_addr) in g.vss_sessions.iter().enumerate() {
+            if !g.qualified.get(j).copied().unwrap_or(false) {
+                continue;
+            }
+            let v = self.chain.pq_vss(v_addr).await?;
+            match self.received_share(&v, my_idx).await? {
+                Some(s) => parts.push(s),
+                None => {
+                    self.warn_once(format!("dkg-missing/{kid}/{j}"), || {
+                        format!(
+                            "pq: [dkg {}] no share from qualified dealer {} (ACKed but not in the store?)",
+                            short(g_addr),
+                            j
+                        )
+                    });
+                    return Ok(());
+                }
+            }
+        }
+        let share = pilvi::aggregate(&parts).map_err(|e| anyhow!("pilvi aggregate: {e}"))?;
+        drop(parts);
+        if share.index() as usize != my_idx {
+            bail!("aggregated share has index {} but this node is worker {}", share.index(), my_idx);
+        }
+        self.store
+            .put_share(&kid, label, &encode_share_record(g_addr, &share))
+            .await
+            .context("persist DKG share")?;
+        wlog!(
+            "pq: [dkg {}] share persisted (epoch label {}, {} qualified dealers)",
+            short(g_addr),
+            label,
+            g.qualified.iter().filter(|q| **q).count()
+        );
+        self.dkg_cleanup(&g, my_idx).await;
+        self.mark_done(g_addr, Role::Dkg);
+        Ok(())
+    }
+
+    /// Erase the per-dealer contributions once the DKG share is persisted.
+    async fn dkg_cleanup(&self, g: &PqDkgSession, my_idx: usize) {
+        for v_addr in &g.vss_sessions {
+            match self.chain.pq_vss(v_addr).await {
+                Ok(v) => {
+                    if let Some(label) = v.s.recipient_key_epochs.get(my_idx) {
+                        if let Err(e) = self.store.delete_scratch(*label, &vss_name(v_addr, my_idx)).await {
+                            wlog!("pq: [vss {}] erase contribution: {:#}", short(v_addr), e);
+                        }
+                    }
+                }
+                Err(e) => wlog!("pq: [vss {}] read for cleanup: {:#}", short(v_addr), e),
+            }
+        }
+        self.forget_vss(&g.vss_sessions);
+    }
+
+    fn forget_vss(&self, sessions: &[Addr]) {
+        let mut d = self.dealings.lock().unwrap();
+        for s in sessions {
+            d.remove(s);
+            self.backoff.forget_session(s);
+        }
+    }
+
+    // ── pq_vss: recipient ACKs and dealer ───────────────────────────────────
+
+    /// Called only while the parent session still needs this VSS session.
+    async fn vss_step(&self, v: &PqVssSession) -> Result<()> {
+        if v.is_terminal() {
+            self.forget_vss(&[v.addr]);
+            return Ok(());
+        }
+        let me = self.me();
+        if v.s.state_code == VSS_STATE_RECIPIENT_ACK {
+            for p in v.positions_of(&me) {
+                if v.s.share_holder_acks[p] {
+                    continue;
+                }
+                // A real read, not the manifest: an ACK must mean "stored".
+                let label = v.s.recipient_key_epochs[p];
+                if self.store.get_scratch(label, &vss_name(&v.addr, p)).await?.is_some() {
+                    let position = match v.layout {
+                        VssLayout::Single { .. } => None,
+                        VssLayout::Dual { .. } => Some(p as u64),
+                    };
+                    if let Err(e) = self.chain.vss_ack(&v.addr, position).await {
+                        wlog!("pq: [vss {}] ACK position {}: {:#}", short(&v.addr), p, e);
+                    }
+                }
+            }
+        }
+        if v.s.dealer == me {
+            self.dealer_step(v).await?;
+        }
+        Ok(())
+    }
+
+    async fn dealer_step(&self, v: &PqVssSession) -> Result<()> {
+        match v.s.state_code {
+            VSS_STATE_DEALER_COMMIT => {
+                let d = self.dealing(v).await?;
+                self.chain
+                    .vss_commit(&v.addr, &d.dealing.commitments, &d.digests, &d.dealing.z_hash)
+                    .await?;
+                wlog!(
+                    "pq: [vss {}] committed dealing ({} positions, backend {})",
+                    short(&v.addr),
+                    d.digests.len(),
+                    self.vss.name()
+                );
+            }
+            VSS_STATE_RECIPIENT_ACK => {
+                let d = self.dealing(v).await?;
+                if v.commitments32()? != d.dealing.commitments {
+                    bail!("on-chain commitments differ from the regenerated dealing (epoch seed lost or replaced?)");
+                }
+                let acks = &v.s.share_holder_acks;
+                for p in 0..acks.len() {
+                    if acks[p] || !self.backoff.due(MsgKind::Dealing, &v.addr, p as u64) {
+                        continue;
+                    }
+                    let msg = DealingMsg {
+                        version: WIRE_VERSION,
+                        vss_session: v.addr,
+                        position: p as u64,
+                        ct: d.cts[p].clone(),
+                    };
+                    let ok = self.send(&v.s.share_holders[p], MsgKind::Dealing, wire::encode(&msg)).await;
+                    self.backoff.record(MsgKind::Dealing, &v.addr, p as u64, ok, &self.cfg.retry);
+                }
+                if acks.iter().any(|a| !a) && v.layout.reveal_allowed(acks) {
+                    let now = self.chain.now_micros().await?;
+                    let due = v
+                        .s
+                        .deal_time_micros
+                        .saturating_add(ACK_WINDOW_MICROS)
+                        .saturating_add(self.cfg.reveal_grace_micros);
+                    if now > due {
+                        self.reveal_path(v, &d).await?;
+                    }
+                }
+            }
+            VSS_STATE_DEALER_REVEAL => {
+                let d = self.dealing(v).await?;
+                self.reveal_path(v, &d).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Complaint path: upload z, then reveal every non-ACKer's opening, in chunks; resumes from
+    /// the on-chain progress.
+    async fn reveal_path(&self, v: &PqVssSession, d: &CachedDealing) -> Result<()> {
+        let z_len = v.layout.z_len();
+        let mut up = if v.s.state_code == VSS_STATE_DEALER_REVEAL {
+            self.chain.vss_num_z_uploaded(&v.addr).await? as usize
+        } else {
+            wlog!(
+                "pq: [vss {}] reveal path: {} recipient(s) did not ACK",
+                short(&v.addr),
+                v.s.share_holder_acks.iter().filter(|a| !**a).count()
+            );
+            0
+        };
+        while up < z_len {
+            let end = (up + MAX_ELEMENTS_PER_TX).min(z_len);
+            self.chain
+                .vss_upload_z(&v.addr, up as u64, &d.dealing.z[up..end])
+                .await
+                .context("on_dealer_upload_z")?;
+            up = end;
+        }
+        let params = Self::params(v);
+        for p in 0..v.s.share_holder_acks.len() {
+            if v.s.share_holder_acks[p] || v.s.reveal_verified[p] {
+                continue;
+            }
+            let r = self.vss.reveal(&params, &d.dealing, p)?;
+            let mut m = self.chain.vss_reveal_progress(&v.addr, p as u64).await? as usize;
+            while m < r.elements.len() {
+                let end = (m + MAX_ELEMENTS_PER_TX).min(r.elements.len());
+                let salt: &[u8] = if m == 0 { &r.salt } else { &[] };
+                self.chain
+                    .vss_reveal(&v.addr, p as u64, m as u64, salt, &r.elements[m..end])
+                    .await
+                    .context("on_dealer_reveal")?;
+                m = end;
+            }
+            wlog!("pq: [vss {}] revealed position {}", short(&v.addr), p);
+        }
+        Ok(())
+    }
+
+    /// The dealing for `v` (regenerated from the epoch seed pinned at the dealer's own position)
+    /// with its ciphertexts.
+    async fn dealing(&self, v: &PqVssSession) -> Result<Arc<CachedDealing>> {
+        if let Some(d) = self.dealings.lock().unwrap().get(&v.addr) {
+            return Ok(d.clone());
+        }
+        let me = self.me();
+        let my_pos = *v
+            .positions_of(&me)
+            .first()
+            .ok_or_else(|| anyhow!("dealer is not a share holder of its own session"))?;
+        let label = v.s.recipient_key_epochs[my_pos];
+        let seed = self
+            .store
+            .get_epoch_seed(label)
+            .await?
+            .ok_or_else(|| anyhow!("no epoch seed for key label {label}: cannot (re)generate the dealing"))?;
+        let ds = keys::dealing_seed(&seed, &v.addr);
+        let dealing = self.vss.deal(&Self::params(v), &ds)?;
+        let n = v.s.share_holders.len();
+        if dealing.commitments.len() != n || dealing.plaintexts.len() != n || dealing.eseeds.len() != n {
+            bail!("VSS backend produced a dealing for the wrong number of positions");
+        }
+        let mut cts = Vec::with_capacity(n);
+        let mut digests = Vec::with_capacity(n);
+        for p in 0..n {
+            let holder = &v.s.share_holders[p];
+            let key_label = v.s.recipient_key_epochs[p];
+            let ek = self
+                .chain
+                .share_key(holder, key_label)
+                .await
+                .with_context(|| format!("share key of {} label {}", addr_hex(holder), key_label))?;
+            let ct = pke_xwing::encrypt_derand(
+                &ek,
+                &dealing.plaintexts[p],
+                &keys::dealing_ad(&v.addr, p as u64),
+                &dealing.eseeds[p],
+            )?;
+            let bytes = bcs::to_bytes(&pke::Ciphertext::XWing(ct))?;
+            digests.push(wire::sha3(&bytes));
+            cts.push(bytes);
+        }
+        let d = Arc::new(CachedDealing { dealing, cts, digests });
+        self.dealings.lock().unwrap().insert(v.addr, d.clone());
+        Ok(d)
+    }
+
+    // ── DKR ─────────────────────────────────────────────────────────────────
+
+    async fn dkr_step(&self, d_addr: &Addr, label: u64) -> Result<()> {
+        if self.is_done(d_addr, Role::OldHolder) && self.is_done(d_addr, Role::NewHolder) {
+            return Ok(());
+        }
+        let mut d = self.chain.pq_dkr(d_addr).await?;
+        let me = self.me();
+        let old_i = d.current_nodes.iter().position(|a| *a == me);
+        let new_k = d.new_nodes.iter().position(|a| *a == me);
+        if old_i.is_none() {
+            self.mark_done(d_addr, Role::OldHolder);
+        }
+        if new_k.is_none() {
+            self.mark_done(d_addr, Role::NewHolder);
+        }
+        if old_i.is_none() && new_k.is_none() {
+            return Ok(());
+        }
+        if d.state_code == DKR_STATE_FAIL {
+            wlog!("pq: [dkr {}] session failed", short(d_addr));
+            self.mark_done(d_addr, Role::OldHolder);
+            self.mark_done(d_addr, Role::NewHolder);
+            return Ok(());
+        }
+        let active = |s: u8| s == DKR_STATE_START_VSSS || s == DKR_STATE_VSS_IN_PROGRESS;
+        if active(d.state_code)
+            && self.should_touch(d.state_code == DKR_STATE_START_VSSS, old_i, d.current_nodes.len())
+        {
+            match self.chain.touch_pq_dkr(d_addr).await {
+                Ok(()) => d = self.chain.pq_dkr(d_addr).await?,
+                Err(e) => wlog!("pq: [dkr {}] touch: {:#}", short(d_addr), e),
+            }
+        }
+        if active(d.state_code) {
+            for v_addr in &d.vss_sessions {
+                let v = self.chain.pq_vss(v_addr).await?;
+                if let Err(e) = self.vss_step(&v).await {
+                    wlog!("pq: [vss {}] {:#}", short(v_addr), e);
+                }
+            }
+            return Ok(());
+        }
+        if !d.frozen() {
+            return Ok(());
+        }
+        if !self.is_done(d_addr, Role::DkrCleanup) {
+            self.dkr_cleanup_unused(&d).await;
+            self.mark_done(d_addr, Role::DkrCleanup);
+        }
+        if let Some(i) = old_i {
+            if !self.is_done(d_addr, Role::OldHolder) {
+                if let Err(e) = self.old_holder_step(d_addr, &d, i, label).await {
+                    wlog!("pq: [dkr {}] old holder {}: {:#}", short(d_addr), i, e);
+                }
+            }
+        }
+        if let Some(k) = new_k {
+            if !self.is_done(d_addr, Role::NewHolder) {
+                self.new_holder_step(d_addr, &d, k, label).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// After Q_ρ froze: erase what we received in dual sessions outside Q_ρ (cancelled masks).
+    async fn dkr_cleanup_unused(&self, d: &PqDkrSession) {
+        let me = self.me();
+        for (j, v_addr) in d.vss_sessions.iter().enumerate() {
+            if d.q_rho.contains(&(j as u64)) {
+                continue;
+            }
+            if let Ok(v) = self.chain.pq_vss(v_addr).await {
+                for p in v.positions_of(&me) {
+                    let _ = self.store.delete_scratch(v.s.recipient_key_epochs[p], &vss_name(v_addr, p)).await;
+                }
+            }
+        }
+        self.forget_vss(&d.vss_sessions);
+    }
+
+    /// The key label new holder `k` receives masked openings under: its pin in the first Q_ρ
+    /// session (sender and receiver both read it from chain).
+    async fn opening_key_label(&self, d: &PqDkrSession, k: usize) -> Result<u64> {
+        let j = *d.q_rho.first().ok_or_else(|| anyhow!("Q_rho is empty"))? as usize;
+        let v0 = self.chain.pq_vss(&d.vss_sessions[j]).await?;
+        v0.s
+            .recipient_key_epochs
+            .get(d.current_nodes.len() + k)
+            .copied()
+            .ok_or_else(|| anyhow!("new holder {k} out of range"))
+    }
+
+    async fn old_holder_step(&self, d_addr: &Addr, d: &PqDkrSession, i: usize, label: u64) -> Result<()> {
+        let pending: Vec<usize> = (0..d.new_nodes.len())
+            .filter(|&k| {
+                d.new_holder_digests.get(k).is_none_or(|x| x.is_empty())
+                    && !self.backoff.delivered(MsgKind::Opening, d_addr, k as u64)
+            })
+            .collect();
+        if pending.is_empty() {
+            self.masked.lock().unwrap().remove(d_addr);
+            self.opening_msgs.lock().unwrap().retain(|(s, _), _| s != d_addr);
+            self.mark_done(d_addr, Role::OldHolder);
+            return Ok(());
+        }
+        #[cfg(test)]
+        if self.cfg.faults.withhold_openings {
+            return Ok(());
+        }
+        let due: Vec<usize> = pending
+            .into_iter()
+            .filter(|&k| self.backoff.due(MsgKind::Opening, d_addr, k as u64))
+            .collect();
+        if due.is_empty() {
+            return Ok(());
+        }
+        let Some(y) = self.masked_opening(d_addr, d, i, label).await? else {
+            return Ok(());
+        };
+        for k in due {
+            let to = d.new_nodes[k];
+            let body = match self.opening_msg(d_addr, d, &y, i, k).await {
+                Ok(b) => b,
+                Err(e) => {
+                    wlog!("pq: [dkr {}] opening for new holder {}: {:#}", short(d_addr), k, e);
+                    self.backoff.record(MsgKind::Opening, d_addr, k as u64, false, &self.cfg.retry);
+                    continue;
+                }
+            };
+            let ok = self.send(&to, MsgKind::Opening, body.to_vec()).await;
+            self.backoff.record(MsgKind::Opening, d_addr, k as u64, ok, &self.cfg.retry);
+        }
+        Ok(())
+    }
+
+    /// y_i = ρ_i − s_i with ρ_i = Σ_{j∈Q_ρ} a_j(β_i), serialized (pilvi kind 0x03). ρ_i and
+    /// s_i only live in this function; `None` while a Q_ρ contribution is still missing.
+    async fn masked_opening(
+        &self,
+        d_addr: &Addr,
+        d: &PqDkrSession,
+        i: usize,
+        label: u64,
+    ) -> Result<Option<Arc<Zeroizing<Vec<u8>>>>> {
+        if let Some(y) = self.masked.lock().unwrap().get(d_addr) {
+            return Ok(Some(y.clone()));
+        }
+        let kid = addr_hex(&d.original_session);
+        let prev = label.checked_sub(1).ok_or_else(|| anyhow!("epoch label 0 has no previous share"))?;
+        let raw = self
+            .store
+            .get_share(&kid, prev)
+            .await?
+            .ok_or_else(|| anyhow!("no share of {kid} at epoch label {prev}"))?;
+        let (from, s_i) = decode_share_record(&raw)?;
+        drop(raw);
+        if from != d.previous_session {
+            bail!(
+                "stored share of {kid} at label {prev} was produced by {}, but this DKR reshares {}",
+                addr_hex(&from),
+                addr_hex(&d.previous_session)
+            );
+        }
+        if s_i.index() as usize != i {
+            bail!("stored share has index {} but this node is old holder {}", s_i.index(), i);
+        }
+        let mut a = Vec::with_capacity(d.q_rho.len());
+        for &j in &d.q_rho {
+            let v = self.chain.pq_vss(&d.vss_sessions[j as usize]).await?;
+            match self.received_share(&v, i).await? {
+                Some(s) => a.push(s),
+                None => {
+                    self.warn_once(format!("dkr-a/{}/{}", hex::encode(d_addr), j), || {
+                        format!("pq: [dkr {}] waiting for a_{}(β_{}) (not stored, not revealed)", short(d_addr), j, i)
+                    });
+                    return Ok(None);
+                }
+            }
+        }
+        let rho = pilvi::aggregate(&a).map_err(|e| anyhow!("pilvi aggregate: {e}"))?;
+        drop(a);
+        let y = pilvi::masked_opening(&rho, &s_i).map_err(|e| anyhow!("pilvi masked_opening: {e}"))?;
+        drop(rho);
+        drop(s_i);
+        #[cfg(test)]
+        let y = if self.cfg.faults.corrupt_openings {
+            pilvi::aggregate(&[y.clone(), y]).map_err(|e| anyhow!("{e}"))?
+        } else {
+            y
+        };
+        let bytes = Arc::new(Zeroizing::new(pilvi::serialize_masked_opening(&y)));
+        self.masked.lock().unwrap().insert(*d_addr, bytes.clone());
+        Ok(Some(bytes))
+    }
+
+    /// The signed, X-Wing-encrypted opening message to new holder `k` (cached per recipient).
+    async fn opening_msg(&self, d_addr: &Addr, d: &PqDkrSession, y: &[u8], i: usize, k: usize) -> Result<Arc<Vec<u8>>> {
+        if let Some(b) = self.opening_msgs.lock().unwrap().get(&(*d_addr, k as u64)) {
+            return Ok(b.clone());
+        }
+        let to = d.new_nodes[k];
+        let key_label = self.opening_key_label(d, k).await?;
+        let ek = self.chain.share_key(&to, key_label).await?;
+        let ct = pke_xwing::encrypt(&ek, y, &wire::opening_ad(d_addr, i as u64, k as u64))?;
+        let ct_bytes = bcs::to_bytes(&pke::Ciphertext::XWing(ct))?;
+        let msg = OpeningMsg::signed(&self.sk, *d_addr, self.me(), i as u64, to, k as u64, key_label, ct_bytes);
+        let body = Arc::new(wire::encode(&msg));
+        self.opening_msgs.lock().unwrap().insert((*d_addr, k as u64), body.clone());
+        Ok(body)
+    }
+
+    async fn new_holder_step(&self, d_addr: &Addr, d: &PqDkrSession, k: usize, label: u64) -> Result<()> {
+        let kid = addr_hex(&d.original_session);
+        let posted = d.new_holder_digests.get(k).is_some_and(|x| !x.is_empty());
+        let dname = digest_name(d_addr);
+
+        if self.has_share_from(&kid, label, d_addr).await? {
+            if !posted && d.state_code == DKR_STATE_AWAIT_DIGESTS {
+                let dg = self
+                    .store
+                    .get_scratch(label, &dname)
+                    .await?
+                    .ok_or_else(|| anyhow!("new share persisted but its opening digest is missing"))?;
+                let dg: [u8; 32] = dg.as_slice().try_into().map_err(|_| anyhow!("stored digest is not 32 bytes"))?;
+                self.chain.dkr_post_digest(d_addr, &dg).await?;
+                return Ok(());
+            }
+            if d.state_code == DKR_STATE_DONE {
+                if let Some(dg) = self.store.get_scratch(label, &dname).await? {
+                    if dg.as_slice() != d.agreed_digest.as_slice() {
+                        wlog!(
+                            "pq: [dkr {}] WARNING: our opening digest differs from the agreed one; this node's new share is inconsistent",
+                            short(d_addr)
+                        );
+                    }
+                }
+            }
+            if let Err(e) = self.store.delete_scratch(label, &dname).await {
+                wlog!("pq: [dkr {}] erase digest: {:#}", short(d_addr), e);
+            }
+            self.mark_done(d_addr, Role::NewHolder);
+            return Ok(());
+        }
+        if posted {
+            self.warn_once(format!("dkr-lost/{}", hex::encode(d_addr)), || {
+                format!("pq: [dkr {}] digest posted but no new share in the store (store lost?)", short(d_addr))
+            });
+            self.mark_done(d_addr, Role::NewHolder);
+            return Ok(());
+        }
+
+        let n_old = d.current_nodes.len();
+        let t = d.current_threshold as usize;
+        let f = t.saturating_sub(1);
+        let pos = n_old + k;
+
+        // b_j(β'_k) for j ∈ Q_ρ.
+        let mut b = Vec::with_capacity(d.q_rho.len());
+        let mut b_names = Vec::with_capacity(d.q_rho.len());
+        for &j in &d.q_rho {
+            let v = self.chain.pq_vss(&d.vss_sessions[j as usize]).await?;
+            match self.received_share(&v, pos).await? {
+                Some(s) => {
+                    b.push(s);
+                    b_names.push((v.s.recipient_key_epochs[pos], vss_name(&v.addr, pos)));
+                }
+                None => {
+                    self.warn_once(format!("dkr-b/{}/{}", hex::encode(d_addr), j), || {
+                        format!("pq: [dkr {}] waiting for b_{}(β'_{}) (not stored, not revealed)", short(d_addr), j, k)
+                    });
+                    return Ok(());
+                }
+            }
+        }
+
+        // The masked openings received so far.
+        let open_label = self.opening_key_label(d, k).await?;
+        let names = self.store.scratch_names(open_label, &opening_prefix(d_addr)).await;
+        let mut ys = Vec::with_capacity(names.len());
+        for name in &names {
+            if let Some(bytes) = self.store.get_scratch(open_label, name).await? {
+                ys.push(pilvi::deserialize_masked_opening(&bytes).map_err(|e| anyhow!("stored opening: pilvi: {e}"))?);
+            }
+        }
+        if ys.len() < t + f {
+            return Ok(());
+        }
+        let mut pi_seed = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(pi_seed.as_mut());
+        let dec = match pilvi::decode_masked_openings(&ys, n_old, t, f, &pi_seed) {
+            Ok(x) => x,
+            Err(e) if ys.len() < n_old => {
+                self.warn_once(format!("dkr-decode/{}/{}", hex::encode(d_addr), ys.len()), || {
+                    format!("pq: [dkr {}] {} openings do not decode yet ({e}); waiting for more", short(d_addr), ys.len())
+                });
+                return Ok(());
+            }
+            Err(e) => bail!("masked openings from all {} old holders do not decode: {e}", ys.len()),
+        };
+        drop(ys);
+        if !dec.disagreeing.is_empty() {
+            wlog!(
+                "pq: [dkr {}] masked openings from old slots {:?} disagree and were discarded",
+                short(d_addr),
+                dec.disagreeing
+            );
+        }
+        let b_sum = pilvi::aggregate(&b).map_err(|e| anyhow!("pilvi aggregate: {e}"))?;
+        drop(b);
+        let s_new = pilvi::assemble_new_share(&b_sum, &dec.x);
+        let digest = pilvi::opening_digest(d_addr, &dec.x);
+        drop(dec);
+        drop(b_sum);
+        if s_new.index() as usize != k {
+            bail!("assembled share has index {} but this node is new holder {}", s_new.index(), k);
+        }
+        // Digest first: if we crash after persisting the share, the digest is still there.
+        self.store.put_scratch(label, &dname, &digest).await?;
+        self.store
+            .put_share(&kid, label, &encode_share_record(d_addr, &s_new))
+            .await
+            .context("persist new share")?;
+        wlog!(
+            "pq: [dkr {}] new share persisted (epoch label {}, {} openings, Q_rho {:?})",
+            short(d_addr),
+            label,
+            names.len(),
+            d.q_rho
+        );
+        // Erase b_j(β'_k) and the received openings now that s'_k is persisted (x is gone).
+        for (l, n) in &b_names {
+            if let Err(e) = self.store.delete_scratch(*l, n).await {
+                wlog!("pq: [dkr {}] erase {}: {:#}", short(d_addr), n, e);
+            }
+        }
+        if let Err(e) = self.store.delete_scratch_many(open_label, &names).await {
+            wlog!("pq: [dkr {}] erase openings: {:#}", short(d_addr), e);
+        }
+        if d.state_code == DKR_STATE_AWAIT_DIGESTS {
+            self.chain.dkr_post_digest(d_addr, &digest).await?;
+        }
+        Ok(())
+    }
+
+    // ── Inbound ─────────────────────────────────────────────────────────────
+
+    async fn inbound_dealing(&self, body: &[u8]) -> InboundResult {
+        let m = wire::decode_dealing(body).map_err(|e| rejected(format!("{e:#}")))?;
+        let v = self
+            .chain
+            .pq_vss(&m.vss_session)
+            .await
+            .map_err(|e| not_ready(format!("pq_vss session not readable: {e:#}")))?;
+        let p = usize::try_from(m.position).map_err(rejected)?;
+        if v.s.share_holders.get(p) != Some(&self.me()) {
+            return Err(rejected("this node is not the holder of that position"));
+        }
+        match v.s.state_code {
+            VSS_STATE_DEALER_COMMIT => return Err(not_ready("dealer commit not visible yet")),
+            VSS_STATE_RECIPIENT_ACK | VSS_STATE_DEALER_REVEAL | VSS_STATE_SUCCESS => {}
+            _ => return Err(rejected("session failed or was cancelled")),
+        }
+        let label = v.s.recipient_key_epochs[p];
+        let name = vss_name(&v.addr, p);
+        if self.store.get_scratch(label, &name).await.map_err(internal)?.is_some() {
+            return Ok(()); // idempotent
+        }
+        if v.s.ct_digests.get(p).map(|d| d.as_slice()) != Some(&wire::sha3(&m.ct)[..]) {
+            return Err(rejected("ciphertext digest does not match the on-chain ct_digest"));
+        }
+        let ct = match bcs::from_bytes::<pke::Ciphertext>(&m.ct) {
+            Ok(pke::Ciphertext::XWing(c)) => c,
+            _ => return Err(rejected("not a BCS X-Wing ciphertext")),
+        };
+        let dk = keys::share_dk_for_label(&self.store, label)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| rejected(format!("no epoch seed for key label {label}")))?;
+        let pt = Zeroizing::new(
+            pke_xwing::decrypt(&dk, &ct, &keys::dealing_ad(&v.addr, m.position))
+                .map_err(|e| rejected(format!("decryption: {e:#}")))?,
+        );
+        let commitments = v.commitments32().map_err(rejected)?;
+        let z_hash = v.z_hash32().map_err(rejected)?;
+        let view = CommitView { commitments: &commitments, z_hash: &z_hash };
+        let share = self
+            .vss
+            .verify(&Self::params(&v), p, &pt, &view)
+            .map_err(|e| rejected(format!("VSS verification failed: {e:#}")))?;
+        self.store
+            .put_scratch(label, &name, &pilvi::serialize_share(&share))
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn inbound_opening(&self, body: &[u8]) -> InboundResult {
+        let m = wire::decode_opening(body).map_err(|e| rejected(format!("{e:#}")))?;
+        let me = self.me();
+        if m.recipient != me {
+            return Err(rejected("not addressed to this node"));
+        }
+        let d = self
+            .chain
+            .pq_dkr(&m.dkr_session)
+            .await
+            .map_err(|e| not_ready(format!("pq_dkr session not readable: {e:#}")))?;
+        if d.state_code == DKR_STATE_FAIL {
+            return Err(rejected("DKR session failed"));
+        }
+        if !d.frozen() {
+            return Err(not_ready("Q_rho not frozen yet"));
+        }
+        let i = usize::try_from(m.sender_pos).map_err(rejected)?;
+        let k = usize::try_from(m.recipient_pos).map_err(rejected)?;
+        if d.current_nodes.get(i) != Some(&m.sender) {
+            return Err(rejected("sender is not the old holder at sender_pos"));
+        }
+        if d.new_nodes.get(k) != Some(&me) {
+            return Err(rejected("recipient_pos is not this node's new-committee index"));
+        }
+        let auth = self
+            .chain
+            .auth_key(&m.sender)
+            .await
+            .map_err(|e| not_ready(format!("sender account: {e:#}")))?;
+        m.verify_signature(&auth).map_err(|e| rejected(format!("{e:#}")))?;
+        let open_label = self.opening_key_label(&d, k).await.map_err(|e| not_ready(format!("{e:#}")))?;
+        if m.recipient_key_epoch != open_label {
+            return Err(rejected(format!(
+                "opening encrypted to key label {} but the pinned label is {}",
+                m.recipient_key_epoch, open_label
+            )));
+        }
+        let name = opening_name(&m.dkr_session, m.sender_pos);
+        if self.store.get_scratch(open_label, &name).await.map_err(internal)?.is_some() {
+            return Ok(()); // idempotent; the first stored opening from a sender wins
+        }
+        let ct = match bcs::from_bytes::<pke::Ciphertext>(&m.ct) {
+            Ok(pke::Ciphertext::XWing(c)) => c,
+            _ => return Err(rejected("not a BCS X-Wing ciphertext")),
+        };
+        let dk = keys::share_dk_for_label(&self.store, open_label)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| rejected(format!("no epoch seed for key label {open_label}")))?;
+        let pt = Zeroizing::new(
+            pke_xwing::decrypt(&dk, &ct, &wire::opening_ad(&m.dkr_session, m.sender_pos, m.recipient_pos))
+                .map_err(|e| rejected(format!("decryption: {e:#}")))?,
+        );
+        let y = pilvi::deserialize_masked_opening(&pt).map_err(|e| rejected(format!("masked opening: {e}")))?;
+        if y.index() as usize != i {
+            return Err(rejected("masked opening index does not match sender_pos"));
+        }
+        self.store.put_scratch(open_label, &name, &pt).await.map_err(internal)?;
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl PqInbound for PqNode {
+    async fn handle_inbound(&self, kind: MsgKind, body: &[u8]) -> InboundResult {
+        let r = match kind {
+            MsgKind::Dealing => self.inbound_dealing(body).await,
+            MsgKind::Opening => self.inbound_opening(body).await,
+        };
+        if r.is_ok() {
+            self.wake.notify_one();
+        }
+        r
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn share_record_round_trip() {
+        let poly = pilvi::DualPolynomial::from_seed(&[1u8; 32], 2, 1).unwrap();
+        let s = poly.eval_old(3).unwrap();
+        let rec = encode_share_record(&[7u8; 32], &s);
+        assert_eq!(share_record_session(&rec), Some([7u8; 32]));
+        let (sess, back) = decode_share_record(&rec).unwrap();
+        assert_eq!(sess, [7u8; 32]);
+        assert!(back.ct_eq(&s));
+        assert!(decode_share_record(&rec[..20]).is_err());
+        let mut bad = rec.to_vec();
+        bad[0] = 9;
+        assert!(decode_share_record(&bad).is_err());
+    }
+
+    #[test]
+    fn scratch_names_are_valid_store_keys() {
+        let a = [0xabu8; 32];
+        for n in [vss_name(&a, 39), opening_name(&a, 19), digest_name(&a)] {
+            ace_state_store::validate_key(&format!("v1/e/{:020}/x/{}", u64::MAX, n)).unwrap();
+        }
+        assert!(opening_name(&a, 3).starts_with(&opening_prefix(&a)));
+    }
+}

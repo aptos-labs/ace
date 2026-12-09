@@ -30,6 +30,7 @@
 
 pub mod crypto;
 mod http_server;
+pub mod pq;
 mod secret_usage;
 pub mod secrets;
 pub mod verify;

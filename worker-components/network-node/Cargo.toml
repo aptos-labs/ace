@@ -30,6 +30,9 @@ state-store-all = ["ace-state-store/all-backends"]
 
 [dependencies]
 ace-state-store = { path = "../state-store" }
+pilvi = { path = "../pilvi" }
+async-trait = "0.1"
+rand = "0.8"
 ace-anchor-kit = { path = "../../ace-anchor-kit" }
 vss-common = { path = "../vss-common" }
 epoch-change-cur = { path = "../epoch-change-cur" }
@@ -62,3 +65,4 @@ zeroize = "1"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+tempfile = "3"

@@ -72,7 +72,7 @@ module ace::epoch_change {
     /// Not DONE within `TRANSITION_DEADLINE_MICROS`.
     const FAILURE__DEADLINE: u8 = 3;
 
-    /// How long AWAIT_KEYS waits for every node's fresh key before it settles for n - f of each
+    /// How long AWAIT_KEYS waits for every required key before it settles for n - f of each
     /// required committee (or fails). A node registers its key with one transaction as soon as
     /// it sees the transition; 10 minutes covers a node restart or an RPC outage with a wide
     /// margin, and the wait ends early once every key is present.

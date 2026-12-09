@@ -13,10 +13,12 @@ Entries are grouped by **key label**: the label of the epoch-change attempt that
 | Epoch seed | 32 B per label | `v1/e/<label>/seed` |
 | Share | ≈ 500 KB per PQ secret per label | `v1/e/<label>/share/<secret_id>` |
 | Scratch (received dealings, masked openings, digests during a DKG/DKR) | ≈ 0.5 MB per received value, short-lived | `v1/e/<label>/x/<name>` |
+| Attempt scratch kept with an older label: the resharing seed, received old-committee values, and a record of the attempt | 32 B seed, ≈ 0.5 MB per received value | `v1/e/<label>/x/att/<attempt label>/<name>` |
 | Pending dealing metadata | small, opaque | `v1/pending/<key>` |
 | Manifest (key index) | small | `v1/manifest` |
 
-- **Retention.** The maintainer keeps the current label (this epoch's key and shares) and any newer label (a running epoch change). The previous label is kept for a 30-second buffer window after the maintainer first sees the new current label, then deleted together with everything older, including labels of abandoned attempts.
+- **Retention.** The maintainer keeps the current label (this epoch's key and shares) and any newer label (a running epoch change). The previous label is kept for a 30-second buffer window after the maintainer first sees the new current label, then deleted together with everything older.
+- **Failed epoch changes.** When an epoch-change attempt fails (on chain, `epoch_change::failed`), the network stays in the current epoch and later retries with a new label. As soon as the maintainer sees the failure, it deletes everything that belongs to the failed attempt: its label's entries and the `att/<attempt label>/` entries stored under older labels. The current epoch's shares and key are untouched.
 - **Sizing.** Plan for roughly `2 × (number of PQ secrets) × 500 KB`, plus a few MB of scratch per PQ secret during an epoch change.
 - **Encryption at rest.** Every value is encrypted with XChaCha20-Poly1305 under `k_state = HKDF-SHA256(account_sk, "ace-state-v1")`, with the key name as associated data.
   - Someone who can read the backend but doesn't have the account key learns nothing beyond the key names. Epochs and secret ids are public on chain anyway.
@@ -164,7 +166,7 @@ Deleting a key is a real delete in every backend. The worker always writes new s
 | Lost | When | Effect |
 |---|---|---|
 | anything | routine restart | None. The store is persistent. |
-| epoch seed | during an epoch change | This node's own dealings fail and its incoming shares aren't acknowledged. The protocol tolerates both (`n ≥ t + 2f`). Its key can't be replaced within the same attempt. |
+| epoch seed | during an epoch change | This node's own dealings fail and its incoming shares aren't acknowledged. The protocol tolerates both (`n ≥ t + 2f`). Its key can't be replaced within the same attempt, so it sits out until the next one. |
 | epoch seed | otherwise | This epoch's key can't be replaced (clients use the key under the current label), so the node can't open PQ request envelopes until the next epoch change. It generates a fresh seed and registers a new key at the next epoch-change attempt. |
 | share | after resharing | The node **sits out until the next resharing**. It stays in the committee, receives a fresh share at the next epoch change, and counts as one of the `f` tolerated faults until then. Operators may trigger an early epoch change to shorten the gap. |
 | whole store, on more than `n − (t + f)` nodes in the same epoch | — | The PQ secret is lost. (v5 has the same property if every PKE key is lost.) |
@@ -174,3 +176,7 @@ There is no share-recovery protocol by design. Recovering from peers or from on-
 v5 secrets are unaffected: they are still recovered from chain ciphertexts with the PKE key.
 
 If the worker can't decrypt the store at startup, it refuses to start. This happens after an account-key change or if the store was tampered with. To recover, point `--state-store` at an empty location, or wipe the old one, and accept the sit-out above.
+
+## Upgrading an existing network
+
+A network started before failed epoch changes were supported needs one admin transaction before its first proposal that involves a PQ secret: `network::init_pq_label_guard`, signed by the account the ACE contracts are published at (`@ace`, the same account that calls `start_initial_epoch`). It lets the network contract mark which worker keys must not be pruned. Until it runs, such proposals are rejected with `E_PQ_LABEL_GUARD_MISSING`. Networks started with `start_initial_epoch` after this change already have it; running it twice is harmless.

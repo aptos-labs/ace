@@ -7,7 +7,7 @@
 ///
 /// Flow (t, f: old committee; t', f': new committee; all thresholds derived, f = t - 1):
 /// 1. Double dealing. Old holder j (`current_nodes[j]`) deals one dual `pq_vss` session
-///    (`pq_vss::new_dual_session_fresh_keys`, old segment = `current_nodes`, new segment =
+///    (`pq_vss::new_dual_session_with_pins`, old segment = `current_nodes`, new segment =
 ///    `new_nodes`): a fresh uniform mask rho_j, shared with the old code (a_j, degree <= t-1) and
 ///    the new code (b_j, degree <= t'-1), a_j(0) = b_j(0). The joint-code Π_LA enforces the shared
 ///    constant. `touch` creates one session per call. Every dual session pins, per holder in

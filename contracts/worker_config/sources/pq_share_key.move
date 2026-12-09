@@ -45,7 +45,7 @@ module ace::pq_share_key {
     const E_KEY_EPOCH_NOT_INCREASING: u64 = 2;
     /// The worker has no registered key for the requested `key_epoch`.
     const E_KEY_NOT_FOUND: u64 = 3;
-    /// `key_epoch` u64::MAX is reserved (`pq_vss` uses it as the "no fresh key pinned" sentinel).
+    /// `key_epoch` u64::MAX is reserved (`pq_vss` uses it as the "no key pinned" sentinel).
     const E_RESERVED_KEY_EPOCH: u64 = 4;
     /// Only `@ace` may mint a `LabelGuard`.
     const E_NOT_ACE: u64 = 5;

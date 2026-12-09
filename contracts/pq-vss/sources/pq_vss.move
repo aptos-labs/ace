@@ -121,14 +121,15 @@ module ace::pq_vss {
     /// A reveal needs all of z uploaded (and matching z_hash) first.
     const E_Z_NOT_UPLOADED: u64 = 16;
     const E_INVALID_Z_CHUNK: u64 = 17;
-    /// The position has no fresh key pinned (`NO_KEY_EPOCH`): it received no ciphertext.
+    /// The position has no key pinned (`NO_KEY_EPOCH`): it received no ciphertext.
     const E_NO_KEY_PINNED: u64 = 18;
     /// The pin vector does not match the holders (or a key set label is the reserved value).
     const E_INVALID_PINS: u64 = 19;
 
     // ── Protocol constants ───────────────────────────────────────────────────
 
-    /// `recipient_key_epochs` entry of a position without a fresh key (see "Recipient keys").
+    /// `recipient_key_epochs` entry of a position whose holder has no key in the session's key set
+    /// (see "Recipient keys").
     /// `pq_share_key` never registers this key_epoch.
     const NO_KEY_EPOCH: u64 = 0xffffffffffffffff;
 
@@ -174,7 +175,7 @@ module ace::pq_vss {
         threshold: u64,
         /// share_holders[k]'s `pq_share_key` key_epoch pinned at session creation; the dealer
         /// encrypts ct_k to `pq_share_key::get_key(share_holders[k], recipient_key_epochs[k])`.
-        /// `NO_KEY_EPOCH`: no fresh key, no ciphertext, no ACK (see "Recipient keys").
+        /// `NO_KEY_EPOCH`: no key in the key set, no ciphertext, no ACK (see "Recipient keys").
         recipient_key_epochs: vector<u64>,
         state_code: u8,
         /// When the dealer committed (ACK window start).
@@ -806,13 +807,13 @@ module ace::pq_vss {
     }
 
     #[view]
-    /// The `recipient_key_epochs` sentinel of a position without a fresh key (u64::MAX).
+    /// The `recipient_key_epochs` sentinel of a position without a key (u64::MAX).
     public fun no_key_epoch(): u64 {
         NO_KEY_EPOCH
     }
 
     #[view]
-    /// The key_epoch pinned per position (`NO_KEY_EPOCH` where no fresh key was available).
+    /// The key_epoch pinned per position (`NO_KEY_EPOCH` where the holder had no key in the key set).
     public fun recipient_key_epochs(session_addr: address): vector<u64> acquires Session {
         Session[session_addr].recipient_key_epochs
     }

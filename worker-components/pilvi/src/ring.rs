@@ -28,8 +28,7 @@ pub(crate) fn slot_exponent(j: usize) -> usize {
 }
 
 pub(crate) struct Ctx {
-    /// zetas[k] = ψ^{brv8(k)}, Montgomery form.
-    #[allow(dead_code)] // forward NTT: tests now, coefficient-domain inputs (DKG) later
+    /// zetas[k] = ψ^{brv8(k)}, Montgomery form (forward NTT: `pq_rq` inputs from `pq_vss`).
     zetas: [Fq; PHI],
     /// zetas_inv[k] = ψ^{−brv8(k)}, Montgomery form.
     zetas_inv: [Fq; PHI],
@@ -100,7 +99,6 @@ impl Ctx {
 
     /// Forward negacyclic NTT (Cooley–Tukey, natural-order input, bit-reversed output):
     /// output slot j = a(ψ^{2·brv8(j)+1}).
-    #[allow(dead_code)]
     pub(crate) fn ntt(&self, a: &mut Poly) {
         let mut k = 1;
         let mut len = 128;

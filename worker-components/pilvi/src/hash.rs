@@ -17,7 +17,7 @@ pub(crate) const CHUNK: usize = 40;
 
 /// The hashed input y = H(x) ∈ R_q^49, held in the NTT domain.
 ///
-/// Element (k, j) is the canonical integer ŷ_k[j] ∈ [0, q) of NTT slot j of the k-th ring
+/// Element (k, j) is the canonical integer `ŷ_k[j]` ∈ [0, q) of NTT slot j of the k-th ring
 /// element, stored "raw" (not in Montgomery form; see `prf.rs`). `Y` is public: every worker and
 /// the client can recompute it from x.
 #[derive(Clone, PartialEq, Eq)]

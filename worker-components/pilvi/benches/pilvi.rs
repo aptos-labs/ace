@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Criterion benches: worker per-request cost and client decoding.
+//! Criterion benches: worker per-request cost, client decoding, DKR decoding, pq_vss dealing.
 //!
 //!   cargo bench -p pilvi
 
@@ -120,5 +120,41 @@ fn dkr(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, worker, client, dkr);
+fn vss(c: &mut Criterion) {
+    use pilvi::vss::{verify_plaintext, Dealing};
+    let (seed, session) = ([3u8; 32], [4u8; 32]);
+    let single = Dealing::single(&seed, &session, 20, 7, None).unwrap();
+    let dual = Dealing::dual(&seed, &session, 20, 7, 20, 7).unwrap();
+    let mut g = c.benchmark_group("vss_n20_t7");
+    g.sample_size(10);
+    g.bench_function("deal_single_20_positions", |b| {
+        b.iter(|| Dealing::single(black_box(&seed), &session, 20, 7, None).unwrap())
+    });
+    g.bench_function("deal_dual_20_plus_20_positions", |b| {
+        b.iter(|| Dealing::dual(black_box(&seed), &session, 20, 7, 20, 7).unwrap())
+    });
+    for (name, d, pos) in [
+        ("verify_plaintext_single", &single, 13),
+        ("verify_plaintext_dual_new_segment", &dual, 33),
+    ] {
+        let p = d.params();
+        let pt = d.plaintext(pos).unwrap();
+        g.bench_function(name, |b| {
+            b.iter(|| {
+                verify_plaintext(
+                    &session,
+                    &p,
+                    d.commitments(),
+                    d.z_hash(),
+                    pos,
+                    black_box(&pt),
+                )
+                .unwrap()
+            })
+        });
+    }
+    g.finish();
+}
+
+criterion_group!(benches, worker, client, dkr, vss);
 criterion_main!(benches);

@@ -33,7 +33,7 @@ fn be_hex(l: &Limbs) -> String {
     }
 }
 
-fn dec(l: &Limbs) -> String {
+pub(crate) fn dec(l: &Limbs) -> String {
     let mut x = *l;
     let mut digits = Vec::new();
     while x != [0; LIMBS] {

@@ -11,12 +11,24 @@
 ///   32-byte hash of `z` ("z by hash", pq-dkr-check-options.md §8.3). Every recipient checks the
 ///   `z` it received against `z_hash` before ACKing;
 /// - ACKs ("I verified and durably stored my share");
-/// - on complaint (missing ACK): first `z` itself (t R_q elements, ~10 KB each, uploaded once per
-///   session in chunks because of the 64 KB transaction limit), which the chain checks against
+/// - on complaint (missing ACK): first `z` itself (t R_q elements, or t + t' - 1 in a dual
+///   session, ~10 KB each, uploaded once per session in chunks because of the 64 KB transaction
+///   limit), which the chain checks against
 ///   `z_hash`; then a public reveal of each non-ACKer's opening, chunked over many transactions,
 ///   which the chain verifies against `c_k` and `z`.
 /// A dealer that does not complete is simply never `completed()`, so `pq_dkg` / `pq_dkr` leave
 /// it out of the qualified set Q.
+///
+/// ## Recipient keys
+///
+/// A session pins one `pq_share_key` key_epoch per position at creation
+/// (`recipient_key_epochs`). `new_session` and `new_dual_session` pin each holder's latest key.
+/// `new_session_fresh_keys` (used by `pq_dkg`) and `new_dual_session_fresh_keys` (used by
+/// `pq_dkr`), both called with the epoch being transitioned into (`ace::epoch_change` waits for
+/// fresh keys first), pin a holder's latest key only if its key_epoch is at least
+/// `min_key_epoch`, and `NO_KEY_EPOCH` otherwise: a stale key is never pinned. A `NO_KEY_EPOCH`
+/// position gets no ciphertext (its ct digest is ignored) and cannot ACK, so its opening goes
+/// through the reveal path and counts toward the reveal cap.
 ///
 /// ## Threshold
 ///
@@ -108,8 +120,14 @@ module ace::pq_vss {
     /// A reveal needs all of z uploaded (and matching z_hash) first.
     const E_Z_NOT_UPLOADED: u64 = 16;
     const E_INVALID_Z_CHUNK: u64 = 17;
+    /// The position has no fresh key pinned (`NO_KEY_EPOCH`): it received no ciphertext.
+    const E_NO_KEY_PINNED: u64 = 18;
 
     // ── Protocol constants ───────────────────────────────────────────────────
+
+    /// `recipient_key_epochs` entry of a position without a fresh key (see "Recipient keys").
+    /// `pq_share_key` never registers this key_epoch.
+    const NO_KEY_EPOCH: u64 = 0xffffffffffffffff;
 
     const MIN_COMMITTEE_SIZE: u64 = 4;
     /// §3.1: K = 32 evaluation points, of which at most 20 are used.
@@ -153,6 +171,7 @@ module ace::pq_vss {
         threshold: u64,
         /// share_holders[k]'s `pq_share_key` key_epoch pinned at session creation; the dealer
         /// encrypts ct_k to `pq_share_key::get_key(share_holders[k], recipient_key_epochs[k])`.
+        /// `NO_KEY_EPOCH`: no fresh key, no ciphertext, no ACK (see "Recipient keys").
         recipient_key_epochs: vector<u64>,
         state_code: u8,
         /// When the dealer committed (ACK window start).
@@ -169,7 +188,8 @@ module ace::pq_vss {
         reveal_verified: vector<bool>,
     }
 
-    /// The public Π_LA polynomial z (t R_q elements, ~10 KB each) as uploaded on the reveal path.
+    /// The public Π_LA polynomial z (t R_q elements, or t + t' - 1 in a dual session, ~10 KB
+    /// each) as uploaded on the reveal path.
     /// Empty unless a recipient failed to ACK. Kept apart from `Session` so polling `completed()`
     /// does not load it.
     struct PublicPolynomial has key {
@@ -247,18 +267,82 @@ module ace::pq_vss {
     public fun new_session(caller: &signer, dealer: address, share_holders: vector<address>): address {
         let threshold = derived_threshold(share_holders.length());
         assert_no_duplicates(&share_holders);
-        let (session_addr, _) = create_session(caller, dealer, share_holders, threshold);
+        let pins = latest_keys(&share_holders);
+        let (session_addr, _) = create_session(caller, dealer, share_holders, threshold, pins);
+        session_addr
+    }
+
+    /// `new_session`, but a holder's latest key is pinned only if its key_epoch is at least
+    /// `min_key_epoch`; otherwise the position gets `NO_KEY_EPOCH` (no ciphertext, no ACK, reveal
+    /// path). Never aborts for a missing key. Used by `pq_dkg` with the target epoch.
+    public fun new_session_fresh_keys(
+        caller: &signer,
+        dealer: address,
+        share_holders: vector<address>,
+        min_key_epoch: u64,
+    ): address {
+        let threshold = derived_threshold(share_holders.length());
+        assert_no_duplicates(&share_holders);
+        let pins = share_holders.map_ref(|h| fresh_key_or_none(*h, min_key_epoch));
+        let (session_addr, _) = create_session(caller, dealer, share_holders, threshold, pins);
         session_addr
     }
 
     /// Create a dual session (see module docs): `dealer` deals rho to `old_holders` (threshold
     /// t derived from n) and to `new_holders` (threshold t' derived from n') with a shared
     /// constant term. Both committee sizes must be in [4, 20]. An address may be in both lists.
+    /// Pins every holder's latest key (each needs one).
     public fun new_dual_session(
         caller: &signer,
         dealer: address,
         old_holders: vector<address>,
         new_holders: vector<address>,
+    ): address {
+        let all = old_holders;
+        all.append(new_holders);
+        let pins = latest_keys(&all);
+        create_dual(caller, dealer, old_holders, new_holders, pins)
+    }
+
+    /// `new_dual_session`, but a holder's latest key is pinned only if its key_epoch is at least
+    /// `min_key_epoch`; otherwise the position gets `NO_KEY_EPOCH` (no ciphertext, no ACK, reveal
+    /// path). Never aborts for a missing key. Used by `pq_dkr` with the target epoch.
+    public fun new_dual_session_fresh_keys(
+        caller: &signer,
+        dealer: address,
+        old_holders: vector<address>,
+        new_holders: vector<address>,
+        min_key_epoch: u64,
+    ): address {
+        let all = old_holders;
+        all.append(new_holders);
+        let pins = all.map_ref(|h| fresh_key_or_none(*h, min_key_epoch));
+        create_dual(caller, dealer, old_holders, new_holders, pins)
+    }
+
+    /// The key_epoch a fresh-key session pins for `holder`: its latest key_epoch if that is at
+    /// least `min_key_epoch`, else `NO_KEY_EPOCH`.
+    public fun fresh_key_or_none(holder: address, min_key_epoch: u64): u64 {
+        if (pq_share_key::has_key(holder)) {
+            let latest = pq_share_key::latest_key_epoch(holder);
+            if (latest >= min_key_epoch) return latest;
+        };
+        NO_KEY_EPOCH
+    }
+
+    fun latest_keys(holders: &vector<address>): vector<u64> {
+        holders.map_ref(|holder| {
+            assert!(pq_share_key::has_key(*holder), error::invalid_argument(E_RECIPIENT_HAS_NO_SHARE_KEY));
+            pq_share_key::latest_key_epoch(*holder)
+        })
+    }
+
+    fun create_dual(
+        caller: &signer,
+        dealer: address,
+        old_holders: vector<address>,
+        new_holders: vector<address>,
+        pins: vector<u64>,
     ): address {
         let old_size = old_holders.length();
         let threshold = derived_threshold(old_size);
@@ -267,7 +351,7 @@ module ace::pq_vss {
         assert_no_duplicates(&new_holders);
         let share_holders = old_holders;
         share_holders.append(new_holders);
-        let (session_addr, object_signer) = create_session(caller, dealer, share_holders, threshold);
+        let (session_addr, object_signer) = create_session(caller, dealer, share_holders, threshold, pins);
         move_to(&object_signer, DualSegments { old_size, new_threshold, success_time_micros: 0 });
         session_addr
     }
@@ -281,13 +365,14 @@ module ace::pq_vss {
         });
     }
 
-    fun create_session(caller: &signer, dealer: address, share_holders: vector<address>, threshold: u64): (address, signer) {
+    fun create_session(
+        caller: &signer,
+        dealer: address,
+        share_holders: vector<address>,
+        threshold: u64,
+        recipient_key_epochs: vector<u64>,
+    ): (address, signer) {
         let n = share_holders.length();
-        let recipient_key_epochs = share_holders.map_ref(|holder| {
-            assert!(pq_share_key::has_key(*holder), error::invalid_argument(E_RECIPIENT_HAS_NO_SHARE_KEY));
-            pq_share_key::latest_key_epoch(*holder)
-        });
-
         let object_ref = object::create_sticky_object(address_of(caller));
         let object_signer = object_ref.generate_signer();
         let extend_ref = object_ref.generate_extend_ref();
@@ -370,6 +455,7 @@ module ace::pq_vss {
         assert!(session.state_code == STATE__RECIPIENT_ACK, error::invalid_state(E_WRONG_STATE));
         let (found, idx) = session.share_holders.index_of(&address_of(recipient));
         assert!(found, error::permission_denied(E_RECIPIENT_NOT_FOUND));
+        assert!(session.recipient_key_epochs[idx] != NO_KEY_EPOCH, error::invalid_state(E_NO_KEY_PINNED));
         assert!(!session.share_holder_acks[idx], error::invalid_state(E_ALREADY_ACKED));
         session.share_holder_acks[idx] = true;
         if (session.share_holder_acks.all(|ack| *ack)) {
@@ -387,6 +473,7 @@ module ace::pq_vss {
             position < session.share_holders.length() && session.share_holders[position] == address_of(recipient),
             error::permission_denied(E_RECIPIENT_NOT_FOUND),
         );
+        assert!(session.recipient_key_epochs[position] != NO_KEY_EPOCH, error::invalid_state(E_NO_KEY_PINNED));
         assert!(!session.share_holder_acks[position], error::invalid_state(E_ALREADY_ACKED));
         session.share_holder_acks[position] = true;
         if (session.share_holder_acks.all(|ack| *ack)) {
@@ -679,6 +766,18 @@ module ace::pq_vss {
         DualSegments[session_addr].success_time_micros
     }
 
+    #[view]
+    /// The `recipient_key_epochs` sentinel of a position without a fresh key (u64::MAX).
+    public fun no_key_epoch(): u64 {
+        NO_KEY_EPOCH
+    }
+
+    #[view]
+    /// The key_epoch pinned per position (`NO_KEY_EPOCH` where no fresh key was available).
+    public fun recipient_key_epochs(session_addr: address): vector<u64> acquires Session {
+        Session[session_addr].recipient_key_epochs
+    }
+
     /// Per-position ACK flags of a completed session (1 = ACKed, 0 = revealed publicly).
     public fun ack_vec(session_addr: address): vector<u8> acquires Session {
         let session = &Session[session_addr];
@@ -798,17 +897,22 @@ module ace::pq_vss {
     }
 
     #[test_only]
-    /// ACKs from every signer in `ackers` for every position it holds.
+    /// ACKs from every signer in `ackers` for every position it holds (skipping positions with
+    /// no pinned key, which cannot ACK).
     public fun ack_for_testing(session_addr: address, ackers: &vector<signer>) acquires Session, DualSegments {
         let dual = exists<DualSegments>(session_addr);
         ackers.for_each_ref(|a| {
             let holders = Session[session_addr].share_holders;
+            let pins = Session[session_addr].recipient_key_epochs;
             if (dual) {
                 range(0, holders.length()).for_each(|p| {
-                    if (holders[p] == address_of(a)) on_share_holder_ack_at(a, session_addr, p);
+                    if (holders[p] == address_of(a) && pins[p] != NO_KEY_EPOCH) {
+                        on_share_holder_ack_at(a, session_addr, p);
+                    }
                 });
-            } else if (holders.contains(&address_of(a))) {
-                on_share_holder_ack(a, session_addr);
+            } else {
+                let (found, p) = holders.index_of(&address_of(a));
+                if (found && pins[p] != NO_KEY_EPOCH) on_share_holder_ack(a, session_addr);
             }
         });
     }

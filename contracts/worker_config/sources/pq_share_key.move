@@ -1,23 +1,30 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-/// Per-epoch X-Wing share keys for post-quantum (PQ) secrets.
-/// See docs/proposals/pq-threshold-prf.md §8.2.
+/// Per-epoch worker X-Wing keys for post-quantum (PQ) secrets.
+/// See docs/proposals/pq-threshold-prf.md §6.6, §8.2.
 ///
-/// At the start of each epoch a worker samples a fresh `epoch_seed`, derives an X-Wing key pair
-/// from it, and registers the public key here. Dealers of PQ VSS sessions (`ace::pq_vss`)
-/// encrypt recipients' shares (off-chain, point-to-point) to that key. Because the decryption key
-/// is erased once the epoch's DKR completes, recorded ciphertexts stop being decryptable even if
-/// the account key later leaks (forward security).
+/// Each worker has exactly one X-Wing key per epoch. When an epoch-change attempt that involves a
+/// PQ secret starts (`ace::epoch_change` state AWAIT_KEYS), every node of the old and the new
+/// committee samples a fresh `epoch_seed`, derives an X-Wing key pair from it, and registers the
+/// public key here under the attempt's label (`key_epoch`, assigned by `ace::network` from a
+/// monotonic transition counter, unique per attempt; not the epoch number). That one key
+/// receives every PQ share dealt in the transition (`ace::pq_vss` dealers encrypt off chain,
+/// point to point, to the pinned key) and the DKR masked openings; if the attempt reaches DONE it
+/// is also the worker's request-envelope key for the whole epoch (`ace::network::pq_key_labels`
+/// records the active label). Because the decryption key is erased one buffer window after the
+/// epoch ends, recorded ciphertexts stop being decryptable even if the account key later leaks
+/// (forward security).
 ///
 /// Authentication: registration is a transaction signed by the worker's account, so the key is
 /// bound to the account by the transaction signature; no separate signature field is stored.
 ///
-/// Keys are labelled with a caller-chosen `key_epoch` that must strictly increase per worker
-/// (workers should use the network epoch they generated it for). A label is never reused, so a
-/// `(worker, key_epoch)` pair always names one key. A PQ VSS session pins each recipient's latest
-/// `key_epoch` when it is created, so rotating mid-session cannot change the key a dealer must
-/// encrypt to. Only the newest `MAX_RETAINED_KEYS` keys are kept.
+/// Labels must strictly increase per worker, so a `(worker, key_epoch)` pair always names one
+/// key. Attempt labels start at 1; a node that has no key at all may register a bootstrap key
+/// under label 0 (needed only to pass `ace::network`'s proposal check; never pinned). A PQ VSS
+/// session pins one label per recipient at creation (only labels >= the attempt's, see
+/// `pq_vss::new_session_fresh_keys`), so registering later cannot change the key a dealer must
+/// encrypt to. Only the newest `MAX_RETAINED_KEYS` keys are kept. u64::MAX is reserved.
 module ace::pq_share_key {
     use std::bcs;
     use std::error;
@@ -30,10 +37,17 @@ module ace::pq_share_key {
     const E_KEY_EPOCH_NOT_INCREASING: u64 = 2;
     /// The worker has no registered key for the requested `key_epoch`.
     const E_KEY_NOT_FOUND: u64 = 3;
+    /// `key_epoch` u64::MAX is reserved (`pq_vss` uses it as the "no fresh key pinned" sentinel).
+    const E_RESERVED_KEY_EPOCH: u64 = 4;
 
-    /// Keys retained per worker (current epoch, previous epoch during the share-serving buffer
-    /// window, plus slack for a mid-epoch re-registration after losing `epoch_seed`).
+    /// Keys retained per worker: the current epoch's (request-envelope key), the previous
+    /// epoch's (buffer window), the running attempt's, plus one spare. NOTE: once abandoned
+    /// (FAILED) attempts exist, three consecutive failures within one epoch would prune the active
+    /// key; pruning must then skip `network::pq_key_labels` current/previous.
     const MAX_RETAINED_KEYS: u64 = 4;
+
+    /// Never registrable; equals `pq_vss::no_key_epoch()`.
+    const RESERVED_KEY_EPOCH: u64 = 0xffffffffffffffff;
 
     struct ShareKey has copy, drop, store {
         key_epoch: u64,
@@ -50,6 +64,7 @@ module ace::pq_share_key {
     public entry fun register(worker: &signer, key_epoch: u64, ek_bytes: vector<u8>) acquires ShareKeys {
         let ek = pke::enc_key_from_bytes(ek_bytes);
         assert!(pke::get_enc_key_scheme(&ek) == pke::scheme_xwing(), error::invalid_argument(E_REQUIRES_XWING));
+        assert!(key_epoch != RESERVED_KEY_EPOCH, error::invalid_argument(E_RESERVED_KEY_EPOCH));
         let addr = signer::address_of(worker);
         if (!exists<ShareKeys>(addr)) {
             move_to(worker, ShareKeys { keys: vector[] });
@@ -150,6 +165,12 @@ module ace::pq_share_key {
     fun test_key_epoch_must_increase(worker: &signer) acquires ShareKeys {
         register(worker, 3, test_xwing_ek_bytes(1));
         register(worker, 3, test_xwing_ek_bytes(2));
+    }
+
+    #[test(worker = @0x123)]
+    #[expected_failure(abort_code = 0x10004, location = Self)]
+    fun test_reserved_key_epoch(worker: &signer) acquires ShareKeys {
+        register(worker, 0xffffffffffffffff, test_xwing_ek_bytes(1));
     }
 
     #[test(worker = @0x123)]

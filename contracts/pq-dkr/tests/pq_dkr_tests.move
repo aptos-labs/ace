@@ -36,7 +36,7 @@ module ace::pq_dkr_tests {
 
     /// A completed pq_dkg among ws[0..n), every dealer qualified.
     fun completed_dkg(framework: &signer, ws: &vector<signer>, n: u64): address {
-        let dkg = pq_dkg::new_session(framework, addrs(ws, 0, n), secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b"pq"));
+        let dkg = pq_dkg::new_session(framework, addrs(ws, 0, n), secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b"pq"), 1);
         range(0, n + 1).for_each(|_| pq_dkg::touch(dkg));
         let vss = pq_dkg::vss_sessions_for_testing(dkg);
         range(0, n).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], ws));
@@ -48,7 +48,7 @@ module ace::pq_dkr_tests {
     /// pq_dkr from `previous` (whose holders are ws[0..n_old)) to ws[new_from..new_to), with every
     /// dual session created (state VSS_IN_PROGRESS). Returns (dkr, vss_sessions).
     fun started_dkr(framework: &signer, previous: address, ws: &vector<signer>, n_old: u64, new_from: u64, new_to: u64): (address, vector<address>) {
-        let dkr = pq_dkr::new_session(framework, previous, addrs(ws, new_from, new_to));
+        let dkr = pq_dkr::new_session(framework, previous, addrs(ws, new_from, new_to), 1);
         range(0, n_old + 1).for_each(|_| pq_dkr::touch(dkr));
         let vss = pq_dkr::vss_sessions_for_testing(dkr);
         assert!(vss.length() == n_old, 1001);
@@ -142,7 +142,7 @@ module ace::pq_dkr_tests {
         assert!(nodes == addrs(&ws, 5, 9) && t2 == 2, 5);
 
         // Chain: reshare from the 4 holders of `dkr` back to ws[0..4).
-        let dkr2 = pq_dkr::new_session(&framework, dkr, addrs(&ws, 0, 4));
+        let dkr2 = pq_dkr::new_session(&framework, dkr, addrs(&ws, 0, 4), 1);
         range(0, 5).for_each(|_| pq_dkr::touch(dkr2));
         let vss2 = pq_dkr::vss_sessions_for_testing(dkr2);
         assert!(vss2.length() == 4, 6);
@@ -358,8 +358,8 @@ module ace::pq_dkr_tests {
     fun test_dkr_requires_completed_source(framework: signer) {
         let ws = setup(&framework, 4);
         let nodes = addrs(&ws, 0, 4);
-        let dkg = pq_dkg::new_session(&framework, nodes, secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b""));
-        pq_dkr::new_session(&framework, dkg, nodes);
+        let dkg = pq_dkg::new_session(&framework, nodes, secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b""), 1);
+        pq_dkr::new_session(&framework, dkg, nodes, 1);
     }
 
     #[test(framework = @0x1)]
@@ -369,6 +369,6 @@ module ace::pq_dkr_tests {
         let ws = setup(&framework, 4);
         let dkg = completed_dkg(&framework, &ws, 4);
         let nodes = range(0, 21).map(|i| from_bcs::to_address(bcs::to_bytes(&((i as u256) + 0x1000))));
-        pq_dkr::new_session(&framework, dkg, nodes);
+        pq_dkr::new_session(&framework, dkg, nodes, 1);
     }
 }

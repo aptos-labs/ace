@@ -13,6 +13,11 @@
 ///   contains an honest dealer). Dealers that never deal, never get enough ACKs, or fail a reveal
 ///   check are excluded.
 ///
+/// Recipient keys: every VSS session pins, per worker, only a `pq_share_key` with key_epoch >=
+/// `key_epoch` (the epoch the secret is created for; `ace::epoch_change` waits for those keys
+/// before creating the DKG). A worker without one gets no ciphertext and is served by the reveal
+/// path (`pq_vss::new_session_fresh_keys`).
+///
 /// Client guide: as for `ace::dkg`. Touch the session; for each `vss_sessions[i]`, worker i is
 /// the dealer and everyone else (including worker i) is a recipient. Once DONE, sum the shares
 /// of the sessions flagged in `qualified`.
@@ -29,6 +34,8 @@ module ace::pq_dkg {
     const E_ONLY_CALLER_CAN_DO_THIS: u64 = 1;
     const E_SESSION_NOT_COMPLETED: u64 = 2;
     const E_NOT_PQ_USAGE: u64 = 3;
+    /// `key_epoch` is the reserved `pq_vss::no_key_epoch()`.
+    const E_INVALID_KEY_EPOCH: u64 = 4;
 
     /// VSS sessions are being created one per touch().
     const STATE__START_VSSS: u8 = 0;
@@ -48,6 +55,8 @@ module ace::pq_dkg {
         vss_sessions: vector<address>,
         /// qualified[i]: vss_sessions[i] is in Q. Empty until DONE.
         qualified: vector<bool>,
+        /// Minimum `pq_share_key` key_epoch the VSS sessions pin (the epoch being entered).
+        key_epoch: u64,
     }
 
     struct SignerStore has key {
@@ -65,8 +74,16 @@ module ace::pq_dkg {
     }
 
     /// Start a PQ DKG among `workers`. `expected_usage` must be a PQ usage
-    /// (`secret_usage::usage_is_pq`).
-    public fun new_session(caller: &signer, workers: vector<address>, expected_usage: u64, note: String): address {
+    /// (`secret_usage::usage_is_pq`). The VSS sessions pin only share keys with key_epoch >=
+    /// `key_epoch` (see module docs).
+    public fun new_session(
+        caller: &signer,
+        workers: vector<address>,
+        expected_usage: u64,
+        note: String,
+        key_epoch: u64,
+    ): address {
+        assert!(key_epoch != pq_vss::no_key_epoch(), error::invalid_argument(E_INVALID_KEY_EPOCH));
         secret_usage::validate_metadata(expected_usage, &note);
         assert!(secret_usage::usage_is_pq(expected_usage), error::invalid_argument(E_NOT_PQ_USAGE));
         let threshold = pq_vss::derived_threshold(workers.length());
@@ -85,14 +102,15 @@ module ace::pq_dkg {
             state: STATE__START_VSSS,
             vss_sessions: vector[],
             qualified: vector[],
+            key_epoch,
         });
         move_to(&object_signer, SignerStore { extend_ref });
         event::emit(SessionCreated { session_addr });
         session_addr
     }
 
-    entry fun new_session_entry(caller: &signer, workers: vector<address>, expected_usage: u64, note: String) {
-        new_session(caller, workers, expected_usage, note);
+    entry fun new_session_entry(caller: &signer, workers: vector<address>, expected_usage: u64, note: String, key_epoch: u64) {
+        new_session(caller, workers, expected_usage, note, key_epoch);
     }
 
     public fun touch(session_addr: address) acquires Session, SignerStore {
@@ -104,7 +122,7 @@ module ace::pq_dkg {
                 return;
             };
             let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
-            let vss_addr = pq_vss::new_session(&caller, session.workers[idx], session.workers);
+            let vss_addr = pq_vss::new_session_fresh_keys(&caller, session.workers[idx], session.workers, session.key_epoch);
             session.vss_sessions.push_back(vss_addr);
         } else if (session.state == STATE__VSS_IN_PROGRESS) {
             let flags = session.vss_sessions.map_ref(|vss| pq_vss::completed(*vss));

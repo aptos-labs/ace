@@ -56,6 +56,22 @@ module ace::network {
         session_addr: address,
     }
 
+    /// Labels (`pq_share_key` key_epoch) of the workers' per-epoch X-Wing keys. Every epoch-change
+    /// attempt gets the next value of a monotonic counter (unique per attempt, starting at 1; 0
+    /// means "none" and is the nodes' bootstrap label). At DONE the successful attempt's label
+    /// becomes `current`: each worker's key under it is the request-envelope key for the epoch.
+    /// A separate resource (lazily created at the service account) keeps `State`'s layout
+    /// upgrade-compatible.
+    struct PqKeyLabels has key {
+        /// Label of the most recent attempt (0 = none yet).
+        last_assigned: u64,
+        /// Label of the attempt that started the current epoch (0 = none: epoch 0, or the epoch
+        /// was entered without a PQ secret).
+        current: u64,
+        /// `current` of the previous epoch (buffer window).
+        previous: u64,
+    }
+
     struct State has key {
         epoch: u64,
         epoch_start_time_micros: u64,
@@ -336,6 +352,49 @@ module ace::network {
         }
     }
 
+    fun service_account_addr(): address {
+        object::address_from_extend_ref(&SignerStore[@ace].extend_ref)
+    }
+
+    /// The key label of a new epoch-change attempt.
+    fun next_pq_key_label(service_account: &signer): u64 {
+        let addr = service_account.address_of();
+        if (!exists<PqKeyLabels>(addr)) {
+            move_to(service_account, PqKeyLabels { last_assigned: 0, current: 0, previous: 0 });
+        };
+        let labels = &mut PqKeyLabels[addr];
+        labels.last_assigned += 1;
+        labels.last_assigned
+    }
+
+    /// At DONE: the attempt's label (0 for a BLS-only transition) becomes the current one.
+    fun record_pq_key_label(label: u64) {
+        let addr = service_account_addr();
+        if (!exists<PqKeyLabels>(addr)) return; // only for sessions created before PqKeyLabels
+        let labels = &mut PqKeyLabels[addr];
+        labels.previous = labels.current;
+        labels.current = label;
+    }
+
+    #[view]
+    /// (current, previous, pending) PQ key labels (`pq_share_key` key_epoch; 0 = none).
+    /// `current`: each worker's key under this label is its X-Wing key for the current epoch (the
+    /// request-envelope key; do not use the worker's latest key, which may belong to a running
+    /// transition). `previous`: the previous epoch's (buffer window). `pending`: the label of the
+    /// running epoch change, under which every node of both committees must register a fresh key.
+    public fun pq_key_labels(): (u64, u64, u64) {
+        let state = &State[@ace];
+        let pending = if (state.epoch_change_info.is_some()) {
+            epoch_change::pq_key_epoch_of(state.epoch_change_info.borrow().session_addr)
+        } else {
+            0
+        };
+        let addr = service_account_addr();
+        if (!exists<PqKeyLabels>(addr)) return (0, 0, pending);
+        let labels = &PqKeyLabels[addr];
+        (labels.current, labels.previous, pending)
+    }
+
     #[randomness]
     /// Node should call this only after the current epoch is older than the epoch duration.
     entry fun touch() {
@@ -345,6 +404,7 @@ module ace::network {
             let session = state.epoch_change_info.borrow().session_addr;
             if (epoch_change::completed(session)) {
                 let (nodes, threshold, secrets, epoch_duration_micros) = epoch_change::results(session);
+                record_pq_key_label(epoch_change::pq_key_epoch_of(session));
                 state.epoch += 1;
                 state.epoch_start_time_micros = now_micros;
                 state.cur_nodes = nodes;
@@ -381,8 +441,9 @@ module ace::network {
                 // Create a new epoch change session.
                 let signer_store = &SignerStore[@ace];
                 let service_account = signer_store.extend_ref.generate_signer_for_extending();
-                let session = epoch_change::new_session(
+                let session = epoch_change::new_session_with_key_epoch(
                     &service_account,
+                    next_pq_key_label(&service_account),
                     state.cur_nodes,
                     state.cur_threshold,
                     proposed_epoch_config.nodes,
@@ -400,8 +461,9 @@ module ace::network {
             } else if (now_micros - state.epoch_start_time_micros >= state.epoch_duration_micros) {
                 let signer_store = &SignerStore[@ace];
                 let service_account = signer_store.extend_ref.generate_signer_for_extending();
-                let epoch_change_session = epoch_change::new_session(
+                let epoch_change_session = epoch_change::new_session_with_key_epoch(
                     &service_account,
+                    next_pq_key_label(&service_account),
                     state.cur_nodes,
                     state.cur_threshold,
                     state.cur_nodes, // nxt_nodes
@@ -576,7 +638,7 @@ module ace::network {
     /// Retaining an existing PQ secret while growing the committee to 21 is rejected.
     fun test_pq_retained_secret_rejects_21_nodes(framework: signer) {
         let four = many_addrs(4);
-        let pq = pq_dkg::new_session(&framework, four, secret_usage::usage_pilvi_dprf_12544_q318(), string::utf8(b""));
+        let pq = pq_dkg::new_session(&framework, four, secret_usage::usage_pilvi_dprf_12544_q318(), string::utf8(b""), 1);
         check_proposal(test_state(four, vector[pq]), test_proposal(many_addrs(21), vector[pq], vector[]));
     }
 
@@ -623,7 +685,7 @@ module ace::network {
         let ws = vector[a, b, c, d];
         ws.for_each_ref(|w| register_worker(w, true));
         let nodes = ws.map_ref(|w| w.address_of());
-        let pq = pq_dkg::new_session(&framework, nodes, secret_usage::usage_pilvi_dprf_12544_q318(), string::utf8(b"pq"));
+        let pq = pq_dkg::new_session(&framework, nodes, secret_usage::usage_pilvi_dprf_12544_q318(), string::utf8(b"pq"), 1);
         move_to(&ace, test_state(nodes, vector[pq]));
         let view = build_state_view_v0();
         assert!(view.secrets.length() == 1, 0);
@@ -633,5 +695,40 @@ module ace::network {
         assert!(info.expected_usage == secret_usage::usage_pilvi_dprf_12544_q318(), 3);
         // Must not abort on the PQ secret.
         discovery_view_v0_bcs();
+    }
+
+    #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    /// Every epoch-change attempt gets a fresh key label (a retry never reuses one); the running
+    /// attempt's label is `pending`; at DONE the successful attempt's label becomes `current`
+    /// and the old one `previous`.
+    fun test_pq_key_labels_per_attempt(framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer)
+    acquires State, SignerStore, PqKeyLabels {
+        timestamp::set_time_has_started_for_testing(&framework);
+        let ws = vector[a, b, c, d];
+        ws.for_each_ref(|w| register_worker(w, true));
+        let nodes = ws.map_ref(|w| w.address_of());
+        let object_ref = object::create_sticky_object(@ace);
+        move_to(&ace, SignerStore { extend_ref: object_ref.generate_extend_ref() });
+        move_to(&ace, test_state(nodes, vector[]));
+        let (cur, prev, pending) = pq_key_labels();
+        assert!(cur == 0 && prev == 0 && pending == 0, 0);
+
+        let service = SignerStore[@ace].extend_ref.generate_signer_for_extending();
+        assert!(next_pq_key_label(&service) == 1, 1);
+        let label = next_pq_key_label(&service); // an abandoned attempt's retry
+        assert!(label == 2, 2);
+        let ec = epoch_change::new_session_with_key_epoch(&service, label, nodes, 3, nodes, 3, 60_000_000, vector[], vector[pq_request()]);
+        State[@ace].epoch_change_info = option::some(EpochChangeInfo { triggering_proposal_idx: option::none(), session_addr: ec });
+        let (cur, _, pending) = pq_key_labels();
+        assert!(cur == 0 && pending == 2, 3);
+
+        record_pq_key_label(epoch_change::pq_key_epoch_of(ec));
+        State[@ace].epoch_change_info = option::none();
+        let (cur, prev, pending) = pq_key_labels();
+        assert!(cur == 2 && prev == 0 && pending == 0, 4);
+        assert!(next_pq_key_label(&service) == 3, 5);
+        record_pq_key_label(3);
+        let (cur, prev, _) = pq_key_labels();
+        assert!(cur == 3 && prev == 2, 6);
     }
 }

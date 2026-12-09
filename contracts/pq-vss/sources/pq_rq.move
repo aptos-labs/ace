@@ -19,6 +19,9 @@
 /// Only what the reveal check needs, all in coefficient form:
 /// - `eval_at_root(z, i)`: z(beta_i) for beta_i = zeta_32^i = X^(16 i). Multiplying by a power
 ///   of X is a signed rotation in X^256 + 1, so this needs only additions mod q.
+/// - `eval_at_root_split(z, tail_start, num_coeffs, i)`: the same for a polynomial whose constant
+///   term is z[0] and whose higher coefficients are a contiguous run of z starting at
+///   `tail_start` (the two segments of a dual `pq_vss` session share z[0]).
 /// - `mul_acc_chunk(acc, elements, scalars)`: acc += sum_m scalars[m] * elements[m], where every
 ///   scalar is a u256 (< 2^256 < q). Products are accumulated without reduction, then one
 ///   Barrett reduction per coefficient per call.
@@ -117,6 +120,24 @@ module ace::pq_rq {
             let negate_all = shift >= N_COEFFS;
             if (negate_all) shift -= N_COEFFS;
             add_rotated(&mut out, &z[l], shift, negate_all);
+            l += 1;
+        };
+        out
+    }
+
+    /// p(beta_i) for the polynomial p of degree num_coeffs - 1 with coefficients
+    /// (z[0], z[tail_start], z[tail_start + 1], ..., z[tail_start + num_coeffs - 2]).
+    /// `eval_at_root_split(z, 1, z.length(), i) == eval_at_root(z, i)`.
+    /// Every coefficient used must be canonical.
+    public fun eval_at_root_split(z: &vector<vector<u64>>, tail_start: u64, num_coeffs: u64, i: u64): vector<u64> {
+        let out = zero();
+        let l = 0;
+        while (l < num_coeffs) {
+            let src = if (l == 0) 0 else tail_start + l - 1;
+            let shift = (ROOT_STEP * i * l) % TWO_N;
+            let negate_all = shift >= N_COEFFS;
+            if (negate_all) shift -= N_COEFFS;
+            add_rotated(&mut out, &z[src], shift, negate_all);
             l += 1;
         };
         out
@@ -522,5 +543,17 @@ module ace::pq_rq {
         let s = zero();
         mul_acc_chunk(&mut s, &z, &vector[1, 1, 1]);
         assert!(e0 == s, 9);
+    }
+
+    #[test]
+    /// The dual-session layout [c0, a1, a2, b1]: the a-part is (c0, a1, a2), the b-part (c0, b1).
+    fun test_eval_at_root_split() {
+        let z = vector[test_element(4), test_element(5), test_element(6), test_element(7)];
+        let a = vector[z[0], z[1], z[2]];
+        let b = vector[z[0], z[3]];
+        assert!(eval_at_root_split(&z, 1, 3, 5) == eval_at_root(&a, 5), 0);
+        assert!(eval_at_root_split(&z, 3, 2, 19) == eval_at_root(&b, 19), 1);
+        assert!(eval_at_root_split(&z, 1, 4, 7) == eval_at_root(&z, 7), 2);
+        assert!(eval_at_root_split(&z, 9, 1, 3) == z[0], 3); // constant only: tail unused
     }
 }

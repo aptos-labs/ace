@@ -13,9 +13,8 @@
 //! * [`chain`] — the [`PqChain`] trait: views and entry functions of
 //!   `pq_share_key`, `pq_vss`, `pq_dkg`, `pq_dkr`, plus [`AptosPqChain`], the
 //!   implementation over the Aptos REST API (same submission path as v5).
-//! * [`vss`] — the [`VssBackend`] trait: Π_LA dealing / verification / reveal
-//!   encoding. The real implementation (`pilvi::vss`) is not merged yet; a
-//!   fake backend exists for tests only.
+//! * [`vss`] — the [`VssBackend`] trait (Π_LA dealing / verification / reveal
+//!   encoding) and [`PilviVss`], its implementation over `pilvi::vss`.
 //! * [`wire`] — point-to-point messages: dealing ciphertexts (authenticated
 //!   by the on-chain `ct_digest`) and DKR masked openings (signed by the
 //!   sender's account key, X-Wing encrypted to the recipient).
@@ -45,4 +44,4 @@ pub use chain::{AptosPqChain, PqChain};
 pub use node::{PqConfig, PqNode, PqView, TouchPolicy};
 pub use transport::{pq_router, HttpTransport, PqInbound, PqInboundTarget, PqTransport};
 pub use types::{Addr, VssLayout};
-pub use vss::VssBackend;
+pub use vss::{PilviVss, VssBackend};

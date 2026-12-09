@@ -13,7 +13,7 @@ use super::fake_chain::{FakeNet, FakeWorld};
 use super::node::{Faults, PqConfig, PqNode, PqView, TouchPolicy};
 use super::transport::{InboundError, PqInbound, RetryPolicy};
 use super::types::Addr;
-use super::vss::{FakeVss, VssBackend};
+use super::vss::{PilviVss, VssBackend};
 use super::wire::{self, DealingMsg, MsgKind, OpeningMsg, WIRE_VERSION};
 use ace_state_store::PqState;
 use ed25519_dalek::SigningKey;
@@ -27,7 +27,7 @@ use vss_common::{pke, pke_xwing};
 const ROUND_MICROS: u64 = 3_000_000;
 
 fn backend() -> Arc<dyn VssBackend> {
-    Arc::new(FakeVss)
+    Arc::new(PilviVss)
 }
 
 struct TNode {

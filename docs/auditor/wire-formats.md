@@ -571,7 +571,7 @@ Round-trip / cross-implementation tests that gate wire-format changes:
 | Scenarios (`pnpm full-happy-path`, etc.) | `scenarios/` | End-to-end: encrypt → DKG → decrypt across TS / Rust / Move |
 | Move `pq_rq::test_*_known_answers`, `test_eval_at_root_split` | `contracts/pq-vss/sources/pq_rq.move` | $R_q$ multiply-accumulate and evaluation against Python reference values |
 | Move `pq_vss_tests::test_dual_*`, `test_cancel*` | `contracts/pq-vss/tests/` | Dual layout, per-segment caps and evaluation, dual challenge preimage, cancellation |
-| Move `pq_dkr_tests::test_opened_mask_digest_known_answer` | `contracts/pq-dkr/tests/` | §11.6 digest preimage against a Python-computed value |
+| pilvi `test-fixtures/pilvi-dkr-c-kat-v1.json` | pilvi crate (normative for §11.6) | DKR opening digest `d_k`; the Move side only compares opaque digests |
 | Move `pq_vss_tests::test_z_hash_known_answer`, `test_*z*` | `contracts/pq-vss/tests/` | §11.2 `z_hash` preimage against a Python-computed value; z upload (chunked, in order, once), mismatch → FAILED |
 
 If you change a wire format and any of the above breaks but the others pass, you have introduced a silent cross-implementation drift. CI runs all four.
@@ -674,18 +674,19 @@ A dual session also has `DualSegments { old_size: u64, new_threshold: u64, succe
 
 ### 11.6 `pq_dkr` digest and on-chain state
 
-The new-holder digest. The chain stores and compares it; it never computes it:
+The new-holder opening digest. **Normative definition: `worker-components/pilvi/SPEC.md` §10.5 (`pilvi::opening_digest`).** Only the Rust workers compute it. The chain treats it as an opaque 32-byte value and only compares digests for equality. It is restated here for convenience:
 
 ```
-d_k = SHA3-256( "ACE-PQDKR-v1/opened-mask"   (24 B)
-              ‖ dkr_session_addr             (32 B)
-              ‖ BCS(x) )                     x: vector<vector<u64>>, 49 R_q elements
-BCS(x) = 31 (ULEB128 of 49) ‖ BCS(x_0) ‖ … ‖ BCS(x_48)       (1 + 49 × 10242 B)
+d_k = SHA3-256( "ACE-PQPRF-v1/DKR-X"   (18 B, ASCII)
+              ‖ dkr_session_addr       (32 B, raw address bytes = its BCS)
+              ‖ x_body )               (500,192 B)
 ```
 
-- $x = \Delta(0)$ is in canonical coefficient form, and the preimage is 501,915 bytes.
+- `x_body` is the pilvi **module-element body** of $x = \Delta(0)$ (SPEC.md §4): 49·256 canonical NTT-domain values, 319 bits each, little-endian bit-packed.
+- `x_body` has no 3-byte wire header, and the preimage has no length prefixes.
+- It is **not** the coefficient-form `pq_rq` encoding of §11.1.
 - `on_new_holder_digest(new_holder, dkr_session, d_k)` requires exactly 32 bytes.
-- Known answer (`test_opened_mask_digest_known_answer`): session `0x…dead`, $x_m$ = `pq_rq::test_element(m + 1)` gives `cdf391c87f2498c1136d8194db677e4c90ac450975e3a2c2bfb94f2a074e03e3`.
+- Known answers live in pilvi's `test-fixtures/pilvi-dkr-c-kat-v1.json` (`cases[*].expected.digest_hex`, with `session_hex` = `00 01 … 1f`). The Move tests use arbitrary opaque digests, because Move does not own this encoding.
 
 `pq_dkr::get_session_bcs(session)` returns BCS of:
 

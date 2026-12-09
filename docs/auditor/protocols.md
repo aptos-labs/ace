@@ -594,7 +594,13 @@ STATE__DEALER_REVEAL (3)
 any non-terminal state ── cancel (creator only) ───────────────────────▶ STATE__CANCELLED (6)
 ```
 
-State code 1 (formerly `DEALER_POST_Z`) is retired, and the other codes keep their values. A dealer that never finishes uploading $z$ never completes the session, so `pq_dkg` / `pq_dkr` leave it out.
+State code 1 (formerly `DEALER_POST_Z`) is retired, and the other codes keep their values.
+
+**Stuck dealers need no deadline.** A dealer that never finishes uploading $z$ or its reveals leaves its session in DEALER_REVEAL forever. It is never moved to FAILED, and it does not need to be, because nothing waits for it:
+- `pq_dkg` finalizes as soon as $t$ sessions completed, and leaves the rest out of $Q$.
+- `pq_dkr` freezes $Q_\rho$ at the first $t$ completed sessions and cancels every other open one.
+
+So a stuck session can never block a DKG, a DKR or the epoch change.
 
 - **Reveal cap.** The reveal phase (the first `on_dealer_upload_z`) may start only if at most $f$ recipients did not ACK. Every non-ACKer must then be revealed, so at most $f$ openings ever become public. Non-ACKers count toward the cap whether or not they are faulty.
 - **Relation check.** On the last chunk of opening $p$, the chain recomputes $c_p$ from the revealed elements and salt, and checks $e_{49} + \sum_{m<49} d_m e_m = z(\beta_p)$ in $R_q$, using the uploaded $z$ that already matched `z_hash`. Here $\beta_p = X^{16p}$, so evaluation is signed rotations plus scalar multiply-accumulate; there is no ring multiplication.
@@ -681,7 +687,7 @@ DONE and FAIL keep the codes they have in `dkg`, `dkr` and `pq_dkg`; AWAIT_DIGES
 1. *Old holder $j$, as dealer.* Deal the dual session `vss_sessions[j]`: sample $a_j$, $b_j$ with $a_j(0) = b_j(0) = \rho_j$ uniform. Commit (commitments, ct digests and `z_hash`), send every position its opening plus $z$, and on complaint upload $z$ and reveal, as in §9.2.
 2. *Every holder, as recipient.* For each dual session, check $z$ against `z_hash`, verify the opening for each position you hold, and ACK each position with `on_share_holder_ack_at`.
 3. *Old holder $i$, after $Q_\rho$ is frozen.* Compute $\rho_i = \sum_{j \in Q_\rho} a_j(\beta_i)$ and $y_i = \rho_i - s_i$. Send $y_i$ to every new holder off chain (X-Wing encryption recommended). **Erase $\rho_i$ together with $s_i$.**
-4. *New holder $k$.* RS-decode the unique degree-$(t-1)$ polynomial $\Delta$ that agrees with at least $t + f$ of the received $y_i$. Set $x = \Delta(0)$ and $s'_k = \sum_{j \in Q_\rho} b_j(\beta_k) - x$. Persist $s'_k$, erase $x$, then call `on_new_holder_digest` with $d_k$ = SHA3-256(`ACE-PQDKR-v1/opened-mask` ‖ BCS(dkr session) ‖ BCS($x$)).
+4. *New holder $k$.* RS-decode the unique degree-$(t-1)$ polynomial $\Delta$ that agrees with at least $t + f$ of the received $y_i$. Set $x = \Delta(0)$ and $s'_k = \sum_{j \in Q_\rho} b_j(\beta_k) - x$. Persist $s'_k$, erase $x$, then call `on_new_holder_digest` with the opening digest $d_k$ = SHA3-256(`ACE-PQPRF-v1/DKR-X` ‖ dkr session as 32 raw bytes ‖ module-element body of $x$). The body is 500,192 bytes of NTT-domain values with no header and no length prefixes. **`worker-components/pilvi/SPEC.md` §10.5 (`pilvi::opening_digest`) is normative.** The chain only compares these opaque 32-byte digests and never computes one (wire-formats §11.6).
 5. *Anyone.* `touch` the session.
 
 **What DONE certifies.** At least $t'$ honest new holders decoded the same $x$, so the honest new shares are mutually consistent shares of $\rho - x = r$ on $B = \sum_{j \in Q_\rho} b_j$. $Q_\rho$ has $t = f + 1$ dealers, so it contains an honest one. With $n' \ge 3f' + 1$, the honest new holders alone reach the $t' + f'$ quorum.

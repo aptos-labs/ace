@@ -413,7 +413,9 @@ module ace::pq_vss {
     ///
     /// When the last element arrives the chain checks the uploaded z against z_hash. A mismatch
     /// proves the dealer faulty (it committed to a z it cannot produce) and moves the session to
-    /// FAILED. A dealer that never completes the upload never completes the session.
+    /// FAILED. A dealer that never completes the upload never completes the session. No deadline
+    /// is needed: pq_dkg finalizes at t completed sessions, and pq_dkr freezes Q_rho at t and
+    /// cancels the rest, so a stuck session never blocks.
     entry fun on_dealer_upload_z(
         dealer: &signer,
         session_addr: address,

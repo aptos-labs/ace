@@ -65,6 +65,8 @@ module ace::pq_dkr_tests {
         holders.for_each(|i| pq_dkr::on_new_holder_digest(&ws[i], dkr, digest));
     }
 
+    // Digests are opaque to the chain (their preimage is pilvi SPEC.md §10.5), so tests use
+    // arbitrary 32-byte values.
     fun digest_a(): vector<u8> { sha3_256(b"x = A") }
 
     fun digest_b(): vector<u8> { sha3_256(b"x = B") }
@@ -347,19 +349,6 @@ module ace::pq_dkr_tests {
         complete_dealing(&ws, &vss, 1);
         pq_dkr::touch(dkr);
         post_digests(dkr, &ws, vector[0], b"short");
-    }
-
-    #[test]
-    /// Known answer for d_k = SHA3-256("ACE-PQDKR-v1/opened-mask" || BCS(session) || BCS(x)) with
-    /// session = @0xdead and x_m = pq_rq::test_element(m + 1), m < 49 (computed independently in
-    /// Python; preimage length 501915 bytes).
-    fun test_opened_mask_digest_known_answer() {
-        let x = range(0, 49).map(|m| pq_rq::test_element(m + 1));
-        assert!(
-            pq_dkr::opened_mask_digest_for_testing(@0xdead, &x)
-                == x"cdf391c87f2498c1136d8194db677e4c90ac450975e3a2c2bfb94f2a074e03e3",
-            0,
-        );
     }
 
     // ── Creation ─────────────────────────────────────────────────────────────

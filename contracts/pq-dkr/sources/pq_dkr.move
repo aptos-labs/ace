@@ -20,10 +20,13 @@
 ///    sends y_i = rho_i - s_i to every new holder. rho_i must be erased together with s_i.
 /// 4. Decode (off chain). New holder k RS-decodes the degree-(t-1) polynomial Delta through at
 ///    least t + f of the y_i, sets x = Delta(0) and s'_k = sum_{j in Q_rho} b_j(beta_k) - x,
-///    persists s'_k, erases x, and calls `on_new_holder_digest` with
-///      d_k = SHA3-256("ACE-PQDKR-v1/opened-mask" || BCS(session_addr) || BCS(x)),
-///    where x is a `vector<vector<u64>>` of MODULE_RANK = 49 R_q elements in the `pq_rq` encoding
-///    (canonical, coefficient form), so BCS(x) = ULEB128(49) || BCS(x_0) || ... || BCS(x_48).
+///    persists s'_k, erases x, and calls `on_new_holder_digest` with the opening digest
+///      d_k = SHA3-256("ACE-PQPRF-v1/DKR-X" || session_addr || x_body),
+///    session_addr as its 32 raw bytes and x_body the 500,192-byte module-element body of x
+///    (49 x 256 canonical NTT-domain values, 319 bits each, LE bit-packed, no header, no length
+///    prefixes). The normative definition is worker-components/pilvi/SPEC.md §10.5
+///    (`pilvi::opening_digest`). The chain treats d_k as an opaque 32-byte value: it only
+///    compares digests and never computes one.
 /// 5. Finalize. DONE once t' + f' distinct new holders posted the same digest, which is recorded
 ///    as `agreed_digest`: at least t' honest new holders hold mutually consistent shares. With
 ///    n' >= 3f' + 1 the honest new holders alone reach t' + f'.
@@ -213,9 +216,9 @@ module ace::pq_dkr {
         picked
     }
 
-    /// New holder ACK: "I decoded x, persisted s'_k and erased x". `digest` is
-    /// SHA3-256("ACE-PQDKR-v1/opened-mask" || BCS(session_addr) || BCS(x)) (see module docs). One
-    /// post per new holder. Finalizes the session at t' + f' matching digests.
+    /// New holder ACK: "I decoded x, persisted s'_k and erased x". `digest` is the opaque 32-byte
+    /// opening digest of pilvi SPEC.md §10.5 (see module docs). One post per new holder.
+    /// Finalizes the session at t' + f' matching digests.
     public entry fun on_new_holder_digest(new_holder: &signer, session_addr: address, digest: vector<u8>) acquires Session {
         let session = &mut Session[session_addr];
         assert!(session.state_code == STATE__AWAIT_DIGESTS, error::invalid_state(E_WRONG_STATE));
@@ -332,13 +335,4 @@ module ace::pq_dkr {
 
     #[test_only]
     public fun state_await_digests(): u8 { STATE__AWAIT_DIGESTS }
-
-    #[test_only]
-    /// d_k exactly as a new holder computes it (the chain never does).
-    public fun opened_mask_digest_for_testing(session_addr: address, x: &vector<vector<u64>>): vector<u8> {
-        let preimage = b"ACE-PQDKR-v1/opened-mask";
-        preimage.append(bcs::to_bytes(&session_addr));
-        preimage.append(bcs::to_bytes(x));
-        std::hash::sha3_256(preimage)
-    }
 }

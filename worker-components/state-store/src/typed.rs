@@ -268,6 +268,32 @@ impl PqState {
             .collect()
     }
 
+    /// `(epoch, name)` of every scratch entry, under any epoch, whose name starts with
+    /// `prefix`, ascending. For items scoped to something other than the key they are stored
+    /// under (e.g. one transition attempt's material kept under an older label).
+    pub async fn scratch_entries(&self, prefix: &str) -> Vec<(u64, String)> {
+        let m = self.manifest.lock().await;
+        m.iter()
+            .filter_map(|k| match parse_key(k) {
+                Parsed::Scratch { epoch, name } if name.starts_with(prefix) => Some((epoch, name.to_string())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Delete the given `(epoch, name)` scratch entries with one manifest update.
+    pub async fn delete_scratch_entries(&self, entries: &[(u64, String)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let keys = entries
+            .iter()
+            .map(|(e, n)| scratch_key(*e, n))
+            .collect::<Result<Vec<_>>>()?;
+        let mut m = self.manifest.lock().await;
+        self.delete_locked(&mut m, &keys).await
+    }
+
     // ── Listing (from the manifest) ─────────────────────────────────────────
 
     /// Epochs that have a seed or at least one share recorded, ascending.
@@ -501,6 +527,28 @@ mod tests {
         assert!(st.get_scratch(6, "vss/0xc/0").await.unwrap().is_some());
         st.delete_scratch(6, "vss/0xc/0").await.unwrap();
         assert!(st.epochs().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scratch_entries_across_epochs() {
+        let (_mem, st) = fresh().await;
+        st.put_scratch(3, "att/00000000000000000007/vss/ab/0", b"a").await.unwrap();
+        st.put_scratch(7, "att/00000000000000000007/ec", b"b").await.unwrap();
+        st.put_scratch(7, "vss/cd/1", b"c").await.unwrap();
+        st.put_scratch(3, "att/00000000000000000008/dkr-seed", b"d").await.unwrap();
+        let e = st.scratch_entries("att/00000000000000000007/").await;
+        assert_eq!(
+            e,
+            vec![
+                (3, "att/00000000000000000007/vss/ab/0".to_string()),
+                (7, "att/00000000000000000007/ec".to_string())
+            ]
+        );
+        st.delete_scratch_entries(&e).await.unwrap();
+        assert!(st.scratch_entries("att/00000000000000000007/").await.is_empty());
+        assert!(st.get_scratch(3, "att/00000000000000000007/vss/ab/0").await.unwrap().is_none());
+        assert!(st.get_scratch(7, "vss/cd/1").await.unwrap().is_some());
+        assert_eq!(st.scratch_entries("att/").await.len(), 1);
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Chain bindings for the PQ flows: `ace::pq_share_key`, `ace::pq_vss`, `ace::pq_dkg`,
-//! `ace::pq_dkr` (contracts on `pq-contracts`; formats in wire-formats §11).
+//! `ace::pq_dkr`, and the `ace::epoch_change` attempt views (formats in wire-formats §11).
 //!
 //! [`PqChain`] is bound to one signer (this node's account). [`AptosPqChain`] implements it over
 //! the Aptos REST API with the same submission path as the v5 workers
@@ -38,8 +38,8 @@ pub const DKR_STATE_DONE: u8 = 2;
 pub const DKR_STATE_FAIL: u8 = 3;
 pub const DKR_STATE_AWAIT_DIGESTS: u8 = 4;
 
-/// `pq_vss::no_key_epoch()`: the `recipient_key_epochs` entry of a position that has no fresh key
-/// (no ciphertext, no ACK; served by the reveal path).
+/// `pq_vss::no_key_epoch()`: the `recipient_key_epochs` entry of a position whose holder has no
+/// key in the attempt's key set (no ciphertext, no ACK; served by the reveal path).
 pub const NO_KEY_EPOCH: u64 = u64::MAX;
 
 /// `pq_vss::ACK_WINDOW_MICROS`.
@@ -114,9 +114,12 @@ pub struct PqDkgSession {
     pub state: u8,
     pub vss_sessions: Vec<Addr>,
     pub qualified: Vec<bool>,
-    /// The transition attempt's key label: VSS sessions pin only keys labelled >= it, and the
-    /// output share is stored under it.
+    /// The transition attempt's key label (the label of its key set); the output share is
+    /// stored under it.
     pub key_epoch: u64,
+    /// `worker_key_epochs[i]`: what every VSS session pins for `workers[i]`: `key_epoch`, or
+    /// [`NO_KEY_EPOCH`] if the worker has no key in the attempt's key set.
+    pub worker_key_epochs: Vec<u64>,
 }
 
 /// BCS of `pq_dkr::Session` (wire-formats §11.6).
@@ -138,6 +141,10 @@ pub struct PqDkrSession {
     pub agreed_digest: Vec<u8>,
     /// The transition attempt's key label (as for [`PqDkgSession::key_epoch`]).
     pub key_epoch: u64,
+    /// Pins of `current_nodes` / `new_nodes` in every dual session (as for
+    /// [`PqDkgSession::worker_key_epochs`]).
+    pub old_key_epochs: Vec<u64>,
+    pub new_key_epochs: Vec<u64>,
 }
 
 impl PqDkrSession {
@@ -178,6 +185,12 @@ pub trait PqChain: Send + Sync {
     async fn session_kind(&self, addr: &Addr) -> Result<SessionKind>;
     /// `epoch_change::Session` → `(dkrs, dkgs)`.
     async fn epoch_change_subsessions(&self, epoch_change: &Addr) -> Result<(Vec<Addr>, Vec<Addr>)>;
+    /// `epoch_change::failed`: the attempt was abandoned (terminal). Reads lag but never show a
+    /// FAILED attempt as running and then FAILED again, so `true` is final.
+    async fn epoch_change_failed(&self, epoch_change: &Addr) -> Result<bool>;
+    /// `epoch_change::pq_needs_key(epoch_change, me)`: this node must register a key under the
+    /// attempt's label (it is in `nxt_nodes`, or in `cur_nodes` and a PQ secret is reshared).
+    async fn epoch_change_needs_key(&self, epoch_change: &Addr) -> Result<bool>;
     async fn pq_dkg(&self, addr: &Addr) -> Result<PqDkgSession>;
     async fn pq_dkr(&self, addr: &Addr) -> Result<PqDkrSession>;
     async fn pq_vss(&self, addr: &Addr) -> Result<PqVssSession>;
@@ -380,6 +393,14 @@ impl PqChain for AptosPqChain {
         Ok((json_addrs(&data, "dkrs")?, json_addrs(&data, "dkgs")?))
     }
 
+    async fn epoch_change_failed(&self, epoch_change: &Addr) -> Result<bool> {
+        self.view_bool("epoch_change::failed", &[a(epoch_change)]).await
+    }
+
+    async fn epoch_change_needs_key(&self, epoch_change: &Addr) -> Result<bool> {
+        self.view_bool("epoch_change::pq_needs_key", &[a(epoch_change), a(&self.me)]).await
+    }
+
     async fn pq_dkg(&self, addr: &Addr) -> Result<PqDkgSession> {
         let b = self.view_bytes("pq_dkg::get_session_bcs", &[a(addr)]).await?;
         bcs::from_bytes(&b).map_err(|e| anyhow!("pq_dkg::Session BCS: {e}"))
@@ -537,6 +558,81 @@ mod tests {
         assert_eq!(s.recipient_key_epochs, vec![5, 6]);
         assert_eq!(s.deal_time_micros, 77);
         assert_eq!(s.share_holder_acks, vec![true, false]);
+    }
+
+    #[test]
+    fn pq_dkg_and_dkr_session_bcs_layout() {
+        // Field order of `pq_dkg::Session` / `pq_dkr::Session`.
+        #[derive(serde::Serialize)]
+        struct Dkg {
+            caller: Addr,
+            workers: Vec<Addr>,
+            threshold: u64,
+            expected_usage: u64,
+            note: String,
+            state: u8,
+            vss_sessions: Vec<Addr>,
+            qualified: Vec<bool>,
+            key_epoch: u64,
+            worker_key_epochs: Vec<u64>,
+        }
+        let g = Dkg {
+            caller: [1; 32],
+            workers: vec![[2; 32]; 4],
+            threshold: 2,
+            expected_usage: 16,
+            note: "n".into(),
+            state: 1,
+            vss_sessions: vec![[3; 32]],
+            qualified: vec![],
+            key_epoch: 9,
+            worker_key_epochs: vec![9, 9, 9, NO_KEY_EPOCH],
+        };
+        let back: PqDkgSession = bcs::from_bytes(&bcs::to_bytes(&g).unwrap()).unwrap();
+        assert_eq!((back.key_epoch, back.worker_key_epochs), (9, vec![9, 9, 9, NO_KEY_EPOCH]));
+
+        #[derive(serde::Serialize)]
+        struct Dkr {
+            caller: Addr,
+            original_session: Addr,
+            previous_session: Addr,
+            expected_usage: u64,
+            note: String,
+            current_nodes: Vec<Addr>,
+            current_threshold: u64,
+            new_nodes: Vec<Addr>,
+            new_threshold: u64,
+            state_code: u8,
+            vss_sessions: Vec<Addr>,
+            q_rho: Vec<u64>,
+            new_holder_digests: Vec<Vec<u8>>,
+            agreed_digest: Vec<u8>,
+            key_epoch: u64,
+            old_key_epochs: Vec<u64>,
+            new_key_epochs: Vec<u64>,
+        }
+        let d = Dkr {
+            caller: [1; 32],
+            original_session: [2; 32],
+            previous_session: [3; 32],
+            expected_usage: 16,
+            note: String::new(),
+            current_nodes: vec![[4; 32]; 4],
+            current_threshold: 2,
+            new_nodes: vec![[5; 32]; 4],
+            new_threshold: 2,
+            state_code: 4,
+            vss_sessions: vec![],
+            q_rho: vec![0, 3],
+            new_holder_digests: vec![vec![]; 4],
+            agreed_digest: vec![],
+            key_epoch: 5,
+            old_key_epochs: vec![5, NO_KEY_EPOCH, 5, 5],
+            new_key_epochs: vec![5; 4],
+        };
+        let back: PqDkrSession = bcs::from_bytes(&bcs::to_bytes(&d).unwrap()).unwrap();
+        assert_eq!(back.old_key_epochs, vec![5, NO_KEY_EPOCH, 5, 5]);
+        assert_eq!(back.new_key_epochs, vec![5; 4]);
     }
 
     #[test]

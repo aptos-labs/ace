@@ -8,16 +8,16 @@
 //!   the view changes);
 //! * derives the [`PqView`] from the network state each maintainer iteration
 //!   ([`PqMaintainer::on_state`]): the running attempt's key label
-//!   (`network::pq_key_labels().pending`) if this node is in `cur_nodes ∪ nxt_nodes`, and the
-//!   sessions to work on (the running epoch change's subsessions plus the current PQ secrets, so
-//!   a late node can still finish);
+//!   (`network::pq_key_labels().pending`) if `epoch_change::pq_needs_key` says this node must
+//!   register a key for it, and the sessions to work on (the running epoch change's subsessions
+//!   plus the current PQ secrets, so a late node can still finish);
+//! * erases the material of FAILED attempts right away ([`attempt_abandoned`],
+//!   `PqNode::erase_attempt`; proposal §6.6);
 //! * collects the state store by key label ([`label_retained`]);
 //! * publishes this node's epoch decryption keys (current label, and previous label while it
 //!   is retained) to the `/secrets` snapshot, for the handlers' request-envelope path.
 //!
-//! Not here (out of scope for this step): the FAILED exit of an epoch change and the node-side
-//! erasure of an abandoned attempt (its label is collected once a later attempt reaches DONE),
-//! and the PQ request path.
+//! Not here: the PQ request path.
 
 use super::chain::{AptosPqChain, PqChain};
 use super::keys::share_keypair;
@@ -46,7 +46,8 @@ pub const BUFFER_WINDOW: Duration = Duration::from_secs(30);
 /// `network::pq_key_labels()`; `buffer_passed`: [`BUFFER_WINDOW`] has passed since this node
 /// first saw them.
 ///
-/// - Labels above `current` belong to a running (or abandoned) attempt: kept.
+/// - Labels above `current` belong to a running attempt: kept (a FAILED attempt's label is
+///   erased separately, see [`attempt_abandoned`]).
 /// - `current` (this epoch's key and shares): kept.
 /// - `previous`: kept until the buffer window has passed.
 /// - Anything else below `current` (older epochs, abandoned attempts, the bootstrap label 0):
@@ -61,6 +62,24 @@ pub fn label_retained(label: u64, current: u64, previous: u64, buffer_passed: bo
     }
     let floor = if current != 0 { current } else { previous + 1 };
     label >= floor || (label == previous && !buffer_passed)
+}
+
+/// Whether attempt `label` is abandoned (FAILED), so that its material is erased now (§6.6).
+/// `current` / `previous` / `pending` are `network::pq_key_labels()` (which reports no pending
+/// label for a FAILED attempt); `failed`: `epoch_change::failed` of the attempt's recorded
+/// session (`false` if unknown).
+///
+/// - Labels up to `max(current, previous)` are epochs (or older), handled by [`label_retained`].
+/// - The pending label is running.
+/// - A label below `pending` is dead: attempts run one at a time and labels increase. (A lagging
+///   read can only show an older `pending`, so this never erases a running attempt.)
+/// - Otherwise only an observed FAILED counts: `pending == 0` alone may be a lagging read taken
+///   before the attempt started.
+pub fn attempt_abandoned(label: u64, current: u64, previous: u64, pending: u64, failed: bool) -> bool {
+    if label <= current.max(previous) || label == pending {
+        return false;
+    }
+    label < pending || failed
 }
 
 struct Watermark {
@@ -147,9 +166,24 @@ impl PqMaintainer {
             }
         };
         let me = self.chain.me();
-        let in_change = obs.cur_nodes.contains(&me) || obs.epoch_change.as_ref().is_some_and(|(_, nxt)| nxt.contains(&me));
         let key_label = match (&obs.epoch_change, labels) {
-            (Some(_), Some((_, _, pending))) if pending != 0 && in_change => Some(pending),
+            (Some((ec, nxt)), Some((_, _, pending))) if pending != 0 => {
+                let needs = match self.chain.epoch_change_needs_key(ec).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        // Fall back to committee membership (registering one key too many is
+                        // harmless; missing one would make this node NO_KEY).
+                        wlog!("network-node: [pq] epoch_change::pq_needs_key: {:#}", e);
+                        obs.cur_nodes.contains(&me) || nxt.contains(&me)
+                    }
+                };
+                if needs {
+                    if let Err(e) = self.node.note_attempt(pending, ec).await {
+                        wlog!("network-node: [pq] record attempt {}: {:#}", pending, e);
+                    }
+                }
+                needs.then_some(pending)
+            }
             _ => None,
         };
         let mut sessions = Vec::new();
@@ -171,9 +205,40 @@ impl PqMaintainer {
             changed
         });
 
-        let Some((current, previous, _)) = labels else { return };
+        let Some((current, previous, pending)) = labels else { return };
+        self.erase_abandoned(current, previous, pending).await;
         self.collect(current, previous).await;
         self.publish_epoch_keys(current, previous, epoch_keys).await;
+    }
+
+    /// Erase the material of every FAILED attempt this node holds (§6.6).
+    async fn erase_abandoned(&self, current: u64, previous: u64, pending: u64) {
+        let records = match self.node.attempt_records().await {
+            Ok(r) => r,
+            Err(e) => return wlog!("network-node: [pq] list attempts: {:#}", e),
+        };
+        for (label, ec) in records {
+            if label <= current.max(previous) || label == pending {
+                continue;
+            }
+            let failed = match ec {
+                Some(ec) if label > pending => match self.chain.epoch_change_failed(&ec).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        wlog!("network-node: [pq] epoch_change::failed({}): {:#}", addr_hex(&ec), e);
+                        false
+                    }
+                },
+                _ => false,
+            };
+            if !attempt_abandoned(label, current, previous, pending, failed) {
+                continue;
+            }
+            match self.node.erase_attempt(label).await {
+                Ok(n) => wlog!("network-node: [pq] attempt label {} FAILED: erased its material ({} entries)", label, n),
+                Err(e) => wlog!("network-node: [pq] erase attempt {}: {:#}", label, e),
+            }
+        }
     }
 
     async fn collect(&self, current: u64, previous: u64) {
@@ -221,7 +286,20 @@ impl PqMaintainer {
 
 #[cfg(test)]
 mod tests {
-    use super::label_retained;
+    use super::{attempt_abandoned, label_retained};
+
+    #[test]
+    fn abandoned_attempts() {
+        // current 3, previous 1.
+        assert!(!attempt_abandoned(3, 3, 1, 0, true), "current epoch: never");
+        assert!(!attempt_abandoned(1, 3, 1, 0, true), "previous epoch: never");
+        assert!(!attempt_abandoned(5, 3, 1, 5, true), "pending: running");
+        assert!(!attempt_abandoned(5, 3, 1, 0, false), "no pending, not seen FAILED: maybe a lagging read");
+        assert!(attempt_abandoned(5, 3, 1, 0, true), "seen FAILED");
+        assert!(attempt_abandoned(4, 3, 1, 5, false), "a later attempt is running");
+        assert!(!attempt_abandoned(6, 3, 1, 5, false), "above pending, not seen FAILED");
+        assert!(attempt_abandoned(6, 3, 1, 5, true));
+    }
 
     #[test]
     fn retention_by_label() {

@@ -5,9 +5,11 @@
 //! plus an in-process transport.
 //!
 //! The state machines mirror the Move modules (states, aborts, ACK window, reveal cap, Q_ρ
-//! freeze and cancellation, digest quorum). Reveal verification is delegated to the VSS
-//! backend's `share_from_reveal` (the real backend runs the same commitment and relation
-//! checks as `pq_vss::on_dealer_reveal`).
+//! freeze and cancellation, digest quorum, the attempt's key set, cancel on FAILED, protected
+//! key labels). Reveal verification is delegated to the VSS backend's `share_from_reveal` (the
+//! real backend runs the same commitment and relation checks as `pq_vss::on_dealer_reveal`).
+//! The epoch change itself is not simulated: tests play its part (key set snapshot, creating
+//! sub-sessions, FAILED → cancel).
 
 use super::chain::*;
 use super::transport::{PqInbound, PqTransport};
@@ -28,12 +30,30 @@ struct Vss {
     success_time: u64,
 }
 
+/// `pq_vss::KeySet`: an attempt's label and, per node, the label if it had a key under exactly
+/// that label when the snapshot was taken (AWAIT_KEYS ended), `NO_KEY_EPOCH` otherwise.
+#[derive(Clone, Debug)]
+pub struct KeySet {
+    pub label: u64,
+    pins: HashMap<Addr, u64>,
+}
+
+impl KeySet {
+    fn pins(&self, nodes: &[Addr]) -> Vec<u64> {
+        nodes.iter().map(|n| self.pins.get(n).copied().unwrap_or(NO_KEY_EPOCH)).collect()
+    }
+}
+
 #[derive(Default)]
 struct State {
     now: u64,
     next_addr: u64,
     auth: HashMap<Addr, [u8; 32]>,
     keys: HashMap<Addr, Vec<(u64, pke_xwing::EncryptionKey)>>,
+    /// `pq_share_key::protected_labels` (set by `network`).
+    protected: Vec<u64>,
+    /// Epoch-change session → FAILED.
+    epoch_changes: HashMap<Addr, bool>,
     dkgs: HashMap<Addr, PqDkgSession>,
     dkrs: HashMap<Addr, PqDkrSession>,
     vss: HashMap<Addr, Vss>,
@@ -54,16 +74,9 @@ impl State {
         a
     }
 
-    /// `pq_vss::new_session_fresh_keys` / `new_dual_session_fresh_keys`: pin a holder's latest
-    /// key if its label is at least `min_key_epoch`, `NO_KEY_EPOCH` otherwise.
-    fn create_vss(&mut self, dealer: Addr, holders: Vec<Addr>, layout: VssLayout, min_key_epoch: u64) -> Result<Addr> {
-        let pins: Vec<u64> = holders
-            .iter()
-            .map(|h| {
-                let latest = self.keys.get(h).and_then(|k| k.last()).map(|(e, _)| *e);
-                latest.filter(|l| *l >= min_key_epoch).unwrap_or(NO_KEY_EPOCH)
-            })
-            .collect();
+    /// `pq_vss::new_session_with_pins` / `new_dual_session_with_pins`.
+    fn create_vss(&mut self, dealer: Addr, holders: Vec<Addr>, layout: VssLayout, pins: Vec<u64>) -> Result<Addr> {
+        ensure!(pins.len() == holders.len(), "E_INVALID_PINS");
         let n = holders.len();
         let t = match layout {
             VssLayout::Single { t, .. } => t,
@@ -108,6 +121,23 @@ impl State {
     fn completed(&self, a: &Addr) -> bool {
         self.vss.get(a).is_some_and(|v| v.s.state_code == VSS_STATE_SUCCESS)
     }
+
+    fn dead(&self, a: &Addr) -> bool {
+        self.vss
+            .get(a)
+            .is_some_and(|v| matches!(v.s.state_code, VSS_STATE_FAILED | VSS_STATE_CANCELLED))
+    }
+
+    /// `pq_vss::cancel` of every non-terminal session in `sessions`.
+    fn cancel_vss(&mut self, sessions: &[Addr]) {
+        for a in sessions {
+            if let Some(v) = self.vss.get_mut(a) {
+                if !matches!(v.s.state_code, VSS_STATE_SUCCESS | VSS_STATE_FAILED | VSS_STATE_CANCELLED) {
+                    v.s.state_code = VSS_STATE_CANCELLED;
+                }
+            }
+        }
+    }
 }
 
 impl FakeWorld {
@@ -127,9 +157,58 @@ impl FakeWorld {
         self.st.lock().unwrap().txns
     }
 
-    /// `pq_dkg::new_session` (the epoch change's caller) for transition attempt `key_epoch`.
-    pub fn new_pq_dkg(&self, workers: Vec<Addr>, key_epoch: u64) -> Addr {
+    /// `pq_vss::key_set_snapshot(label, nodes)`: taken by the epoch change when AWAIT_KEYS ends.
+    pub fn key_set_snapshot(&self, label: u64, nodes: &[Addr]) -> KeySet {
+        let st = self.st.lock().unwrap();
+        let pins = nodes
+            .iter()
+            .filter(|n| st.keys.get(*n).is_some_and(|ks| ks.iter().any(|(e, _)| *e == label)))
+            .map(|n| (*n, label))
+            .collect();
+        KeySet { label, pins }
+    }
+
+    /// `pq_share_key::set_protected_labels` (by `network`).
+    pub fn set_protected_labels(&self, labels: Vec<u64>) {
+        self.st.lock().unwrap().protected = labels;
+    }
+
+    /// An epoch-change session of an attempt (only its FAILED flag is simulated).
+    pub fn new_epoch_change(&self) -> Addr {
+        let mut st = self.st.lock().unwrap();
+        let a = st.new_addr(4);
+        st.epoch_changes.insert(a, false);
+        a
+    }
+
+    /// The epoch change goes to FAILED: every unfinished sub-session is cancelled
+    /// (`pq_dkg::cancel` / `pq_dkr::cancel`).
+    pub fn fail_epoch_change(&self, ec: &Addr, dkgs: &[Addr], dkrs: &[Addr]) {
+        let mut st = self.st.lock().unwrap();
+        st.epoch_changes.insert(*ec, true);
+        for g in dkgs {
+            let Some(mut s) = st.dkgs.get(g).cloned() else { continue };
+            if s.state != DKG_STATE_DONE {
+                s.state = DKG_STATE_FAIL;
+                st.cancel_vss(&s.vss_sessions);
+            }
+            st.dkgs.insert(*g, s);
+        }
+        for d in dkrs {
+            let Some(mut s) = st.dkrs.get(d).cloned() else { continue };
+            if s.state_code != DKR_STATE_DONE && s.state_code != DKR_STATE_FAIL {
+                s.state_code = DKR_STATE_FAIL;
+                st.cancel_vss(&s.vss_sessions);
+            }
+            st.dkrs.insert(*d, s);
+        }
+    }
+
+    /// `pq_dkg::new_session` (the epoch change's caller) with the attempt's key set.
+    pub fn new_pq_dkg(&self, workers: Vec<Addr>, key_set: &KeySet) -> Addr {
+        let key_epoch = key_set.label;
         assert!(key_epoch > 0, "E_INVALID_KEY_EPOCH");
+        let worker_key_epochs = key_set.pins(&workers);
         let mut st = self.st.lock().unwrap();
         let addr = st.new_addr(2);
         let t = threshold(workers.len()) as u64;
@@ -145,13 +224,15 @@ impl FakeWorld {
                 vss_sessions: vec![],
                 qualified: vec![],
                 key_epoch,
+                worker_key_epochs,
             },
         );
         addr
     }
 
-    /// `pq_dkr::new_session` for transition attempt `key_epoch`.
-    pub fn new_pq_dkr(&self, previous: Addr, new_nodes: Vec<Addr>, key_epoch: u64) -> Result<Addr> {
+    /// `pq_dkr::new_session` with the attempt's key set.
+    pub fn new_pq_dkr(&self, previous: Addr, new_nodes: Vec<Addr>, key_set: &KeySet) -> Result<Addr> {
+        let key_epoch = key_set.label;
         ensure!(key_epoch > 0, "E_INVALID_KEY_EPOCH");
         let mut st = self.st.lock().unwrap();
         let (original, current, t) = if let Some(g) = st.dkgs.get(&previous) {
@@ -165,6 +246,8 @@ impl FakeWorld {
         };
         let addr = st.new_addr(3);
         let nt = threshold(new_nodes.len()) as u64;
+        let old_key_epochs = key_set.pins(&current);
+        let new_key_epochs = key_set.pins(&new_nodes);
         st.dkrs.insert(
             addr,
             PqDkrSession {
@@ -183,6 +266,8 @@ impl FakeWorld {
                 new_holder_digests: vec![],
                 agreed_digest: vec![],
                 key_epoch,
+                old_key_epochs,
+                new_key_epochs,
             },
         );
         Ok(addr)
@@ -217,7 +302,8 @@ impl FakeWorld {
                 g.state = DKG_STATE_VSS_IN_PROGRESS;
             } else {
                 let n = g.workers.len();
-                let v = st.create_vss(g.workers[idx], g.workers.clone(), VssLayout::Single { n, t: threshold(n) }, g.key_epoch)?;
+                let pins = g.worker_key_epochs.clone();
+                let v = st.create_vss(g.workers[idx], g.workers.clone(), VssLayout::Single { n, t: threshold(n) }, pins)?;
                 g.vss_sessions.push(v);
             }
         } else if g.state == DKG_STATE_VSS_IN_PROGRESS {
@@ -225,6 +311,11 @@ impl FakeWorld {
             if flags.iter().filter(|f| **f).count() as u64 >= g.threshold {
                 g.qualified = flags;
                 g.state = DKG_STATE_DONE;
+            } else {
+                let dead = g.vss_sessions.iter().filter(|v| st.dead(v)).count();
+                if ((g.workers.len() - dead) as u64) < g.threshold {
+                    g.state = DKG_STATE_FAIL;
+                }
             }
         }
         st.dkgs.insert(*a, g);
@@ -248,7 +339,9 @@ impl FakeWorld {
                     n_new: d.new_nodes.len(),
                     t_new: d.new_threshold as usize,
                 };
-                let v = st.create_vss(d.current_nodes[idx], holders, layout, d.key_epoch)?;
+                let mut pins = d.old_key_epochs.clone();
+                pins.extend(d.new_key_epochs.iter().copied());
+                let v = st.create_vss(d.current_nodes[idx], holders, layout, pins)?;
                 d.vss_sessions.push(v);
             }
         } else if d.state_code == DKR_STATE_VSS_IN_PROGRESS {
@@ -270,12 +363,8 @@ impl FakeWorld {
                 d.new_holder_digests = vec![vec![]; d.new_nodes.len()];
                 d.state_code = DKR_STATE_AWAIT_DIGESTS;
             } else {
-                let failed = d
-                    .vss_sessions
-                    .iter()
-                    .filter(|v| st.vss[*v].s.state_code == VSS_STATE_FAILED)
-                    .count();
-                if d.vss_sessions.len() - failed < t {
+                let dead = d.vss_sessions.iter().filter(|v| st.dead(v)).count();
+                if d.vss_sessions.len() - dead < t {
                     d.state_code = DKR_STATE_FAIL;
                 }
             }
@@ -324,13 +413,20 @@ impl PqChain for FakeChain {
     async fn register_share_key(&self, key_epoch: u64, ek: &pke_xwing::EncryptionKey) -> Result<()> {
         let mut st = self.world.st.lock().unwrap();
         st.txns += 1;
+        let protected = st.protected.clone();
         let ks = st.keys.entry(self.me).or_default();
         if let Some((latest, _)) = ks.last() {
             ensure!(key_epoch > *latest, "E_KEY_EPOCH_NOT_INCREASING");
         }
         ks.push((key_epoch, ek.clone()));
-        if ks.len() > 4 {
-            ks.remove(0);
+        // MAX_RETAINED_KEYS = 4: prune the oldest unprotected key, never the one just registered.
+        while ks.len() > 4 {
+            match ks.iter().position(|(e, _)| !protected.contains(e)) {
+                Some(i) if i != ks.len() - 1 => {
+                    ks.remove(i);
+                }
+                _ => break,
+            }
         }
         Ok(())
     }
@@ -347,6 +443,15 @@ impl PqChain for FakeChain {
     }
 
     async fn epoch_change_subsessions(&self, _epoch_change: &Addr) -> Result<(Vec<Addr>, Vec<Addr>)> {
+        bail!("not simulated")
+    }
+
+    async fn epoch_change_failed(&self, epoch_change: &Addr) -> Result<bool> {
+        let st = self.world.st.lock().unwrap();
+        st.epoch_changes.get(epoch_change).copied().ok_or_else(|| anyhow!("no epoch_change"))
+    }
+
+    async fn epoch_change_needs_key(&self, _epoch_change: &Addr) -> Result<bool> {
         bail!("not simulated")
     }
 

@@ -12,6 +12,7 @@
 //! | epoch seed | `v1/e/<epoch:020>/seed` |
 //! | share | `v1/e/<epoch:020>/share/<secret_id>` |
 //! | pending dealing | `v1/pending/<key>` |
+//! | epoch-scoped scratch | `v1/e/<epoch:020>/x/<name>` |
 //!
 //! The raw interface has no `list`, so this layer keeps a **manifest** of the
 //! keys it has written. Ordering keeps the manifest a superset of what exists:
@@ -50,6 +51,12 @@ fn share_key(secret_id: &str, epoch: u64) -> Result<String> {
     Ok(format!("{EPOCH_PREFIX}{epoch:020}/share/{secret_id}"))
 }
 
+fn scratch_key(epoch: u64, name: &str) -> Result<String> {
+    let k = format!("{EPOCH_PREFIX}{epoch:020}/x/{name}");
+    validate_key(&k).with_context(|| format!("invalid scratch name {name:?}"))?;
+    Ok(k)
+}
+
 fn pending_key(key: &str) -> Result<String> {
     let k = format!("{PENDING_PREFIX}{key}");
     validate_key(&k).with_context(|| format!("invalid pending-dealing key {key:?}"))?;
@@ -67,6 +74,7 @@ fn check_segment(what: &str, s: &str) -> Result<()> {
 enum Parsed<'a> {
     Seed { epoch: u64 },
     Share { epoch: u64, secret_id: &'a str },
+    Scratch { epoch: u64, name: &'a str },
     Pending { key: &'a str },
     Unknown,
 }
@@ -82,6 +90,8 @@ fn parse_key(k: &str) -> Parsed<'_> {
         Parsed::Seed { epoch }
     } else if let Some(id) = tail.strip_prefix("share/") {
         Parsed::Share { epoch, secret_id: id }
+    } else if let Some(name) = tail.strip_prefix("x/") {
+        Parsed::Scratch { epoch, name }
     } else {
         Parsed::Unknown
     }
@@ -92,11 +102,15 @@ fn parse_key(k: &str) -> Parsed<'_> {
 pub struct GcReport {
     pub seeds_deleted: Vec<u64>,
     pub shares_deleted: Vec<(String, u64)>,
+    /// `(epoch, name)` of deleted scratch entries.
+    pub scratch_deleted: Vec<(u64, String)>,
 }
 
 impl GcReport {
     pub fn is_empty(&self) -> bool {
-        self.seeds_deleted.is_empty() && self.shares_deleted.is_empty()
+        self.seeds_deleted.is_empty()
+            && self.shares_deleted.is_empty()
+            && self.scratch_deleted.is_empty()
     }
 }
 
@@ -213,6 +227,47 @@ impl PqState {
         self.delete_tracked(&pending_key(key)?).await
     }
 
+    // ── Epoch-scoped scratch (opaque, GC'd with its epoch) ─────────────────
+
+    /// Protocol state that belongs to one epoch (e.g. a verified VSS opening
+    /// before it is summed into a share, or a received DKR masked opening).
+    /// `name` may contain `/`. Deleted by [`PqState::gc`] together with the
+    /// epoch's seed and shares, or earlier by the owner.
+    pub async fn put_scratch(&self, epoch: u64, name: &str, blob: &[u8]) -> Result<()> {
+        self.put_tracked(&scratch_key(epoch, name)?, blob).await
+    }
+
+    pub async fn get_scratch(&self, epoch: u64, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        Ok(self.store.get(&scratch_key(epoch, name)?).await?.map(Zeroizing::new))
+    }
+
+    pub async fn delete_scratch(&self, epoch: u64, name: &str) -> Result<()> {
+        self.delete_tracked(&scratch_key(epoch, name)?).await
+    }
+
+    /// Delete several scratch entries with one manifest update.
+    pub async fn delete_scratch_many(&self, epoch: u64, names: &[String]) -> Result<()> {
+        let keys = names
+            .iter()
+            .map(|n| scratch_key(epoch, n))
+            .collect::<Result<Vec<_>>>()?;
+        let mut m = self.manifest.lock().await;
+        self.delete_locked(&mut m, &keys).await
+    }
+
+    /// Scratch names under `epoch` starting with `prefix`, ascending.
+    pub async fn scratch_names(&self, epoch: u64, prefix: &str) -> Vec<String> {
+        let m = self.manifest.lock().await;
+        m.iter()
+            .filter_map(|k| match parse_key(k) {
+                Parsed::Scratch { epoch: e, name } if e == epoch && name.starts_with(prefix) => {
+                    Some(name.to_string())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     // ── Listing (from the manifest) ─────────────────────────────────────────
 
     /// Epochs that have a seed or at least one share recorded, ascending.
@@ -221,7 +276,9 @@ impl PqState {
         let set: BTreeSet<u64> = m
             .iter()
             .filter_map(|k| match parse_key(k) {
-                Parsed::Seed { epoch } | Parsed::Share { epoch, .. } => Some(epoch),
+                Parsed::Seed { epoch }
+                | Parsed::Share { epoch, .. }
+                | Parsed::Scratch { epoch, .. } => Some(epoch),
                 _ => None,
             })
             .collect();
@@ -271,6 +328,10 @@ impl PqState {
                     report.shares_deleted.push((secret_id.to_string(), epoch));
                     doomed.push(k.clone());
                 }
+                Parsed::Scratch { epoch, name } if epoch < min_keep => {
+                    report.scratch_deleted.push((epoch, name.to_string()));
+                    doomed.push(k.clone());
+                }
                 _ => {}
             }
         }
@@ -301,6 +362,11 @@ mod tests {
         let k = share_key("0xabc", u64::MAX).unwrap();
         assert_eq!(parse_key(&k), Parsed::Share { epoch: u64::MAX, secret_id: "0xabc" });
         assert_eq!(parse_key("v1/pending/x/y"), Parsed::Pending { key: "x/y" });
+        let k = scratch_key(3, "vss/0xab/2").unwrap();
+        assert_eq!(k, "v1/e/00000000000000000003/x/vss/0xab/2");
+        assert_eq!(parse_key(&k), Parsed::Scratch { epoch: 3, name: "vss/0xab/2" });
+        assert!(scratch_key(3, "").is_err());
+        assert!(scratch_key(3, "a//b").is_err());
         assert_eq!(parse_key(MANIFEST_KEY), Parsed::Unknown);
         assert!(share_key("a/b", 1).is_err());
         assert!(share_key("..", 1).is_err());
@@ -387,6 +453,30 @@ mod tests {
         drop(st);
         let st = PqState::open_encrypted(mem, &SK).await.unwrap();
         assert_eq!(st.epochs().await, vec![3, 4, 5, 6]);
+    }
+
+    #[tokio::test]
+    async fn scratch_round_trip_and_gc() {
+        let (_, st) = fresh().await;
+        st.put_scratch(5, "vss/0xa/1", b"one").await.unwrap();
+        st.put_scratch(5, "vss/0xa/2", b"two").await.unwrap();
+        st.put_scratch(5, "dkr/0xb/y", b"y").await.unwrap();
+        st.put_scratch(6, "vss/0xc/0", b"six").await.unwrap();
+        assert_eq!(&**st.get_scratch(5, "vss/0xa/2").await.unwrap().unwrap(), b"two");
+        assert_eq!(
+            st.scratch_names(5, "vss/").await,
+            vec!["vss/0xa/1".to_string(), "vss/0xa/2".to_string()]
+        );
+        assert_eq!(st.scratch_names(5, "").await.len(), 3);
+        assert_eq!(st.epochs().await, vec![5, 6]);
+        st.delete_scratch_many(5, &["vss/0xa/1".into(), "vss/0xa/2".into()]).await.unwrap();
+        assert!(st.get_scratch(5, "vss/0xa/1").await.unwrap().is_none());
+        assert_eq!(st.scratch_names(5, "").await, vec!["dkr/0xb/y".to_string()]);
+        let r = st.gc(7).await.unwrap();
+        assert_eq!(r.scratch_deleted, vec![(5, "dkr/0xb/y".to_string())]);
+        assert!(st.get_scratch(6, "vss/0xc/0").await.unwrap().is_some());
+        st.delete_scratch(6, "vss/0xc/0").await.unwrap();
+        assert!(st.epochs().await.is_empty());
     }
 
     #[tokio::test]

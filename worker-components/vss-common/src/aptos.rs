@@ -275,6 +275,14 @@ pub fn json_move_vec_u8_hex(bytes: &[u8]) -> Value {
     Value::String(format!("0x{}", hex::encode(bytes)))
 }
 
+/// See [`AptosRpc::subsession_kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubsessionKind {
+    V5,
+    Pq,
+    Unknown,
+}
+
 impl AptosRpc {
     pub fn new(base_url: String) -> Self {
         Self::new_with_gas_key(base_url, None, None)
@@ -747,6 +755,20 @@ impl AptosRpc {
             .ok_or_else(|| anyhow!("expected string in view result"))?;
         let bytes = hex::decode(hex.trim_start_matches("0x"))?;
         bcs::from_bytes(&bytes).map_err(|e| anyhow!("EncryptionKey BCS decode: {}", e))
+    }
+
+    /// Which flavor of epoch-change sub-session `addr` holds, for a v5 worker family `module`
+    /// (`"dkg"` or `"dkr"`): a v5 `<module>::Session`, a post-quantum `pq_<module>::Session`
+    /// (which v5 workers must never run on), or neither yet (not indexed, or a transient read
+    /// error: retry).
+    pub async fn subsession_kind(&self, ace: &str, addr: &str, module: &str) -> SubsessionKind {
+        if self.get_resource_data(addr, &format!("{}::{}::Session", ace, module)).await.is_ok() {
+            SubsessionKind::V5
+        } else if self.get_resource_data(addr, &format!("{}::pq_{}::Session", ace, module)).await.is_ok() {
+            SubsessionKind::Pq
+        } else {
+            SubsessionKind::Unknown
+        }
     }
 
     /// `network::pq_key_labels()`: the `(current, previous, pending)` labels (`pq_share_key`

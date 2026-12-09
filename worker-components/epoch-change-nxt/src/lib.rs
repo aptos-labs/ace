@@ -9,10 +9,14 @@
 //! 2. Drives the session (`START_DKRS`, `START_DKGS`, then `AWAIT` → `DONE`), same liveness as
 //!    `epoch-change-cur` for the shared `touch` entry.
 //! 3. If the operator is in the session's `nxt_nodes`, starts
-//!    - one [`dkr_dst::RunConfig`] per address in `dkrs`, and
-//!    - one [`dkg_worker::RunConfig`] per address in `dkgs`.
+//!    - one [`dkr_dst::RunConfig`] per v5 `dkr` in `dkrs`, and
+//!    - one [`dkg_worker::RunConfig`] per v5 `dkg` in `dkgs`.
 //!
-//! When the session reaches `STATE__DONE`, this client exits successfully.
+//!    Post-quantum sub-sessions (`pq_dkr`, `pq_dkg`) are skipped: the PQ node in `network-node`
+//!    runs them.
+//!
+//! When the session reaches `STATE__DONE` or `STATE__FAILED` (the attempt was abandoned; the
+//! network stays in the old epoch), this client exits successfully.
 //! A separate `network::touch` is still required to apply `epoch_change::results` to
 //! global `State`.
 
@@ -23,10 +27,12 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use vss_common::{
     normalize_account_addr, parse_ed25519_signing_key_hex, should_submit_rotating_touch, AptosRpc,
-    TxnArg,
+    SubsessionKind, TxnArg,
 };
 
 const STATE_DONE: u8 = 3;
+/// `ace::epoch_change` STATE__FAILED: terminal, nothing more to do.
+const STATE_FAILED: u8 = 5;
 
 #[derive(Debug, Clone)]
 struct EpochChangeSession {
@@ -125,13 +131,15 @@ pub async fn run(config: RunConfig, mut shutdown_rx: oneshot::Receiver<()>) -> R
     );
 
     let initial = fetch_epoch_change_session(&rpc, &ace, &session_addr).await?;
-    if initial.state_code == STATE_DONE {
-        println!("epoch-change-nxt: session already STATE__DONE; nothing to do.");
+    if initial.state_code == STATE_DONE || initial.state_code == STATE_FAILED {
+        println!("epoch-change-nxt: session already finished (state {}); nothing to do.", initial.state_code);
         return Ok(());
     }
 
     let mut dkr_dst_tasks: HashMap<String, oneshot::Sender<()>> = HashMap::new();
     let mut dkg_tasks: HashMap<String, oneshot::Sender<()>> = HashMap::new();
+    // `pq_dkr` / `pq_dkg` sub-sessions: never handed to the v5 workers.
+    let mut pq_subsessions: HashSet<String> = HashSet::new();
 
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -155,8 +163,8 @@ pub async fn run(config: RunConfig, mut shutdown_rx: oneshot::Receiver<()>) -> R
             }
         };
 
-        if session.state_code == STATE_DONE {
-            println!("epoch-change-nxt: session reached STATE__DONE; exiting.");
+        if session.state_code == STATE_DONE || session.state_code == STATE_FAILED {
+            println!("epoch-change-nxt: session finished (state {}); exiting.", session.state_code);
             stop_tasks(&mut dkr_dst_tasks);
             stop_tasks(&mut dkg_tasks);
             return Ok(());
@@ -210,8 +218,16 @@ pub async fn run(config: RunConfig, mut shutdown_rx: oneshot::Receiver<()>) -> R
         // DKR-dst: one sub-task per DKR session in `dkrs`.
         let active_dkrs: HashSet<String> = session.dkrs.iter().cloned().collect();
         for dkr in &session.dkrs {
-            if dkr_dst_tasks.contains_key(dkr) {
+            if dkr_dst_tasks.contains_key(dkr) || pq_subsessions.contains(dkr) {
                 continue;
+            }
+            match rpc.subsession_kind(&ace, dkr, "dkr").await {
+                SubsessionKind::V5 => {}
+                SubsessionKind::Pq => {
+                    pq_subsessions.insert(dkr.clone());
+                    continue;
+                }
+                SubsessionKind::Unknown => continue, // not readable yet: retry next tick
             }
             let (tx, rx) = oneshot::channel::<()>();
             dkr_dst_tasks.insert(dkr.clone(), tx);
@@ -254,8 +270,16 @@ pub async fn run(config: RunConfig, mut shutdown_rx: oneshot::Receiver<()>) -> R
         // DKG: one sub-task per DKG session in `dkgs`.
         let active_dkgs: HashSet<String> = session.dkgs.iter().cloned().collect();
         for dkg in &session.dkgs {
-            if dkg_tasks.contains_key(dkg) {
+            if dkg_tasks.contains_key(dkg) || pq_subsessions.contains(dkg) {
                 continue;
+            }
+            match rpc.subsession_kind(&ace, dkg, "dkg").await {
+                SubsessionKind::V5 => {}
+                SubsessionKind::Pq => {
+                    pq_subsessions.insert(dkg.clone());
+                    continue;
+                }
+                SubsessionKind::Unknown => continue, // not readable yet: retry next tick
             }
             let (tx, rx) = oneshot::channel::<()>();
             dkg_tasks.insert(dkg.clone(), tx);

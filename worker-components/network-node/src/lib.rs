@@ -333,6 +333,17 @@ fn stop_tasks(tasks: &mut HashMap<String, oneshot::Sender<()>>) {
     }
 }
 
+/// Stop every task except the one keyed `keep`.
+fn stop_tasks_except(tasks: &mut HashMap<String, oneshot::Sender<()>>, keep: &str) {
+    let stale: Vec<String> = tasks.keys().filter(|k| k.as_str() != keep).cloned().collect();
+    for k in stale {
+        if let Some(tx) = tasks.remove(&k) {
+            let _ = tx.send(());
+            wlog!("network-node: stopped epoch-change worker for session={} (no longer running)", k);
+        }
+    }
+}
+
 // ── Dispatch ─────────────────────────────────────────────────────────────────
 
 pub async fn run(mode: Mode, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
@@ -699,6 +710,10 @@ async fn run_with_maintainer(
         match &state.epoch_change_info {
             Some(info) => {
                 let session = addr_bytes_to_string(&info.session_addr);
+                // A FAILED attempt may have been replaced by a new one between two iterations:
+                // stop the workers of any other epoch-change session.
+                stop_tasks_except(&mut epoch_change_cur_tasks, &session);
+                stop_tasks_except(&mut epoch_change_nxt_tasks, &session);
 
                 if in_cur_nodes {
                     if !epoch_change_cur_tasks.contains_key(&session) {

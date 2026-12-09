@@ -17,4 +17,16 @@ members = [
     "worker-components/network-node",
     "worker-components/state-store",
     "worker-components/aptos-keyless-common",
+    "worker-components/pilvi",
 ]
+
+# The Pilvi crate's tests do heavy 318-bit arithmetic; optimize it (and SHAKE) in dev builds.
+# Debug assertions stay on.
+[profile.dev.package.pilvi]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3

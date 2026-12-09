@@ -1,0 +1,33 @@
+# Copyright (c) Aptos Labs
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "pilvi"
+version = "0.1.0"
+edition = "2021"
+description = "Pilvi distributed (weak) PRF over module lattices (ePrint 2025/1691 Fig. 7) with the frozen ACE-PQPRF-v1 conventions."
+publish = false
+
+[features]
+# Test-only helpers: trusted dealer, root key type, direct (non-threshold) PRF evaluation.
+# Never enable in production builds: production shares come from DKG/DKR.
+test-utils = []
+
+[dependencies]
+sha3 = "0.10"
+subtle = "2"
+zeroize = "1"
+rand_core = "0.6"
+
+[dev-dependencies]
+# Self-dependency so integration tests and benches get the `test-utils` feature.
+pilvi = { path = ".", features = ["test-utils"] }
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+hex = "0.4"
+rand = "0.8"
+rand_chacha = "0.3"
+serde_json = "1"
+
+[[bench]]
+name = "pilvi"
+harness = false

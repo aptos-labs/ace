@@ -1,0 +1,24 @@
+[package]
+name = "PqDKR"
+version = "1.0.0"
+authors = []
+
+[addresses]
+ace = "0xcafe"
+
+[dependencies.SecretUsage]
+local = "../secret-usage"
+
+[dependencies.WorkerConfig]
+local = "../worker_config"
+
+[dependencies.PqDKG]
+local = "../pq-dkg"
+
+[dependencies.PqVSS]
+local = "../pq-vss"
+
+[dependencies.AptosFramework]
+git = "https://github.com/aptos-labs/aptos-framework.git"
+rev = "mainnet"
+subdir = "aptos-framework"

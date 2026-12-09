@@ -7,6 +7,10 @@ module ace::network {
     use ace::dkr;
     use std::option::{Option, Self};
     use ace::dkg;
+    use ace::pq_dkg;
+    use ace::pq_dkr;
+    use ace::pq_share_key;
+    use ace::pq_vss;
     use ace::secret_usage;
     use ace::epoch_change;
     use std::bcs;
@@ -37,6 +41,10 @@ module ace::network {
     const E_PROPOSAL_IS_NOT_CURRENT: u64 = 18;
     const E_YOU_ALREADY_PROPOSED_IN_THIS_EPOCH: u64 = 19;
     const E_DESCRIPTION_TOO_LONG: u64 = 20;
+    /// A proposal involving a post-quantum secret has a committee outside [4, 20].
+    const E_PQ_COMMITTEE_SIZE_UNSUPPORTED: u64 = 21;
+    /// A proposal involving a post-quantum secret includes a node with no `pq_share_key`.
+    const E_PQ_NODE_WITHOUT_SHARE_KEY: u64 = 22;
 
     struct ProposalState has store, drop {
         proposal: ProposedEpochConfig,
@@ -173,11 +181,7 @@ module ace::network {
             let result = vector[];
             while (i < n) {
                 let addr = state.secrets[i];
-                let (keypair_id, scheme, expected_usage, note) = if (dkg::is_session(addr)) {
-                    dkg::keypair_id_scheme_usage_and_note(addr)
-                } else {
-                    dkr::keypair_id_scheme_usage_and_note(addr)
-                };
+                let (keypair_id, scheme, expected_usage, note) = secret_keypair_id_scheme_usage_and_note(addr);
                 result.push_back(SecretInfo { current_session: addr, keypair_id, scheme, expected_usage, note });
                 i += 1;
             };
@@ -249,16 +253,17 @@ module ace::network {
         let session_addrs = vector[];
         state.secrets.for_each_ref(|secret_ref| {
             let current_session = *secret_ref;
-            let (keypair_id, _, _, _) = if (dkg::is_session(current_session)) {
-                dkg::keypair_id_scheme_usage_and_note(current_session)
-            } else {
-                dkr::keypair_id_scheme_usage_and_note(current_session)
-            };
-            if (!session_addrs.contains(&current_session)) {
-                session_addrs.push_back(current_session);
-            };
-            if (!session_addrs.contains(&keypair_id)) {
-                session_addrs.push_back(keypair_id);
+            // PQ secrets have no base point / public key / share PKs, so they get no
+            // SessionDiscoveryV0 entry; their SecretInfo (scheme = group scheme none) is in
+            // state_view.
+            if (!epoch_change::is_pq_secret(current_session)) {
+                let (keypair_id, _, _, _) = secret_keypair_id_scheme_usage_and_note(current_session);
+                if (!session_addrs.contains(&current_session)) {
+                    session_addrs.push_back(current_session);
+                };
+                if (!session_addrs.contains(&keypair_id)) {
+                    session_addrs.push_back(keypair_id);
+                };
             };
         });
 
@@ -277,6 +282,20 @@ module ace::network {
             nodes,
             sessions,
         })
+    }
+
+    /// (keypair_id, scheme, expected_usage, note) of a current secret session, dispatched over
+    /// dkg / dkr / pq_dkg / pq_dkr.
+    fun secret_keypair_id_scheme_usage_and_note(addr: address): (address, u8, u64, String) {
+        if (dkg::is_session(addr)) {
+            dkg::keypair_id_scheme_usage_and_note(addr)
+        } else if (pq_dkg::is_session(addr)) {
+            pq_dkg::keypair_id_scheme_usage_and_note(addr)
+        } else if (pq_dkr::is_session(addr)) {
+            pq_dkr::keypair_id_scheme_usage_and_note(addr)
+        } else {
+            dkr::keypair_id_scheme_usage_and_note(addr)
+        }
     }
 
     entry fun start_initial_epoch(ace: &signer, nodes: vector<address>, threshold: u64, resharing_interval_secs: u64) {
@@ -455,8 +474,21 @@ module ace::network {
         let n = proposal.nodes.length();
         let t = proposal.threshold;
         assert!(t >= 2 && 2*t > n && t <= n, error::invalid_argument(E_INVALID_SECRET_SHARING_PARAMETERS));
+
+        // Post-quantum secrets: the threshold is derived from n (pq_dkg / pq_dkr ignore
+        // `proposal.threshold`), the committee must be in [4, 20], and every node needs a
+        // per-epoch share key to receive PQ shares.
+        let involves_pq = proposal.secrets_to_retain.any(|secret| epoch_change::is_pq_secret(*secret))
+            || proposal.new_secrets.any(|request| secret_usage::request_is_pq(request));
+        if (involves_pq) {
+            assert!(pq_vss::committee_size_supported(n), error::invalid_argument(E_PQ_COMMITTEE_SIZE_UNSUPPORTED));
+        };
+
         proposal.nodes.for_each_ref(|node| {
             assert!(worker_config::has_pke_enc_key(*node), error::invalid_argument(E_INVALID_NODE));
+            if (involves_pq) {
+                assert!(pq_share_key::has_key(*node), error::invalid_argument(E_PQ_NODE_WITHOUT_SHARE_KEY));
+            };
         });
 
         // Validate epoch duration.
@@ -471,5 +503,135 @@ module ace::network {
         proposal.secrets_to_retain.for_each_ref(|secret_addr| {
             assert!(state.secrets.contains(secret_addr), error::invalid_argument(E_CAN_ONLY_RETAIN_ACTIVE_SECRET));
         });
+    }
+
+    // ── Tests ────────────────────────────────────────────────────────────────
+
+    #[test_only]
+    fun test_state(nodes: vector<address>, secrets: vector<address>): State {
+        let n = nodes.length();
+        State {
+            epoch: 0,
+            epoch_start_time_micros: 0,
+            epoch_duration_micros: 60_000_000,
+            cur_threshold: n / 2 + 1,
+            cur_nodes: nodes,
+            secrets,
+            proposals: range(0, n + 1).map(|_| option::none()),
+            epoch_change_info: option::none(),
+        }
+    }
+
+    #[test_only]
+    fun test_proposal(nodes: vector<address>, retain: vector<address>, new_secrets: vector<secret_usage::SecretRequest>): ProposedEpochConfig {
+        let n = nodes.length();
+        ProposedEpochConfig {
+            nodes,
+            threshold: n / 2 + 1,
+            epoch_duration_micros: 60_000_000,
+            secrets_to_retain: retain,
+            new_secrets,
+            description: string::utf8(b""),
+            target_epoch: 0,
+        }
+    }
+
+    #[test_only]
+    fun check_proposal(state: State, proposal: ProposedEpochConfig) {
+        validate_proposal(&state, &proposal);
+        let State {
+            epoch: _, epoch_start_time_micros: _, epoch_duration_micros: _, cur_nodes: _,
+            cur_threshold: _, secrets: _, proposals: _, epoch_change_info: _,
+        } = state;
+    }
+
+    #[test_only]
+    fun many_addrs(n: u64): vector<address> {
+        range(0, n).map(|i| aptos_std::from_bcs::to_address(bcs::to_bytes(&((i as u256) + 0x1000))))
+    }
+
+    #[test_only]
+    fun pq_request(): secret_usage::SecretRequest {
+        secret_usage::new_request(secret_usage::usage_pilvi_dprf(), string::utf8(b"pq"))
+    }
+
+    #[test_only]
+    fun register_worker(w: &signer, pq: bool) {
+        let ek = vector[1u8, 32u8];
+        range(0, 32).for_each(|_| ek.push_back(7));
+        worker_config::register_pke_enc_key(w, ek);
+        if (pq) pq_share_key::register(w, 1, pq_share_key::test_xwing_ek_bytes(1));
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 0x10015, location = Self)]
+    /// A new PQ secret on a 21-node committee is rejected.
+    fun test_pq_new_secret_rejects_21_nodes() {
+        let nodes = many_addrs(21);
+        check_proposal(test_state(nodes, vector[]), test_proposal(nodes, vector[], vector[pq_request()]));
+    }
+
+    #[test(framework = @0x1)]
+    #[expected_failure(abort_code = 0x10015, location = Self)]
+    /// Retaining an existing PQ secret while growing the committee to 21 is rejected.
+    fun test_pq_retained_secret_rejects_21_nodes(framework: signer) {
+        let four = many_addrs(4);
+        let pq = pq_dkg::new_session(&framework, four, secret_usage::usage_pilvi_dprf(), string::utf8(b""));
+        check_proposal(test_state(four, vector[pq]), test_proposal(many_addrs(21), vector[pq], vector[]));
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 0x10002, location = Self)]
+    /// Without PQ secrets the 20-node limit does not apply: 21 nodes pass the PQ check and fail
+    /// later only because these test nodes have no PKE key.
+    fun test_bls_only_has_no_20_node_limit() {
+        let nodes = many_addrs(21);
+        check_proposal(test_state(nodes, vector[]), test_proposal(nodes, vector[], vector[]));
+    }
+
+    #[test(a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    fun test_pq_proposal_accepted(a: signer, b: signer, c: signer, d: signer) {
+        let ws = vector[a, b, c, d];
+        ws.for_each_ref(|w| register_worker(w, true));
+        let nodes = ws.map_ref(|w| w.address_of());
+        check_proposal(test_state(nodes, vector[]), test_proposal(nodes, vector[], vector[pq_request()]));
+    }
+
+    #[test(a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    #[expected_failure(abort_code = 0x10016, location = Self)]
+    fun test_pq_proposal_requires_share_keys(a: signer, b: signer, c: signer, d: signer) {
+        let ws = vector[a, b, c, d];
+        ws.for_each_ref(|w| register_worker(w, false));
+        let nodes = ws.map_ref(|w| w.address_of());
+        check_proposal(test_state(nodes, vector[]), test_proposal(nodes, vector[], vector[pq_request()]));
+    }
+
+    #[test(a = @0xa1, b = @0xa2, c = @0xa3)]
+    #[expected_failure(abort_code = 0x10015, location = Self)]
+    fun test_pq_proposal_rejects_3_nodes(a: signer, b: signer, c: signer) {
+        let ws = vector[a, b, c];
+        ws.for_each_ref(|w| register_worker(w, true));
+        let nodes = ws.map_ref(|w| w.address_of());
+        check_proposal(test_state(nodes, vector[]), test_proposal(nodes, vector[], vector[pq_request()]));
+    }
+
+    #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    /// State and discovery views dispatch over PQ sessions: SecretInfo carries the pseudo
+    /// scheme, and PQ secrets get no SessionDiscoveryV0 entry.
+    fun test_views_cover_pq_secrets(framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer) acquires State {
+        aptos_framework::timestamp::set_time_has_started_for_testing(&framework);
+        let ws = vector[a, b, c, d];
+        ws.for_each_ref(|w| register_worker(w, true));
+        let nodes = ws.map_ref(|w| w.address_of());
+        let pq = pq_dkg::new_session(&framework, nodes, secret_usage::usage_pilvi_dprf(), string::utf8(b"pq"));
+        move_to(&ace, test_state(nodes, vector[pq]));
+        let view = build_state_view_v0();
+        assert!(view.secrets.length() == 1, 0);
+        let info = &view.secrets[0];
+        assert!(info.current_session == pq && info.keypair_id == pq, 1);
+        assert!(info.scheme == secret_usage::group_scheme_none(), 2);
+        assert!(info.expected_usage == secret_usage::usage_pilvi_dprf(), 3);
+        // Must not abort on the PQ secret.
+        discovery_view_v0_bcs();
     }
 }

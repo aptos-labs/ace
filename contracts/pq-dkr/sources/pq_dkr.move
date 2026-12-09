@@ -1,0 +1,338 @@
+// Copyright (c) Aptos Labs
+// SPDX-License-Identifier: Apache-2.0
+
+/// Post-quantum DKR (resharing) for Pilvi dPRF secrets, by mask-and-open resharing ("Option C"
+/// of docs/proposals/pq-dkr-check-options.md §5). It replaces the constant-term check of
+/// pq-threshold-prf.md §6.2: no old holder deals its own share, so there is no constant to check.
+///
+/// Flow (t, f: old committee; t', f': new committee; all thresholds derived, f = t - 1):
+/// 1. Double dealing. Old holder j (`current_nodes[j]`) deals one dual `pq_vss` session
+///    (`pq_vss::new_dual_session`, old segment = `current_nodes`, new segment = `new_nodes`): a
+///    fresh uniform mask rho_j, shared with the old code (a_j, degree <= t-1) and the new code
+///    (b_j, degree <= t'-1), a_j(0) = b_j(0). The joint-code Π_LA enforces the shared constant.
+///    `touch` creates one session per call.
+/// 2. Freeze Q_rho. The first `touch` that sees at least t completed dual sessions freezes Q_rho:
+///    the t that completed first, ordered by `pq_vss::success_time_micros` (ties by dealer
+///    index). Every other session that is still open is cancelled in the same transaction, so it
+///    accepts no more commits, ACKs, z uploads or reveals. t = f + 1 dealers include an honest one. No chain
+///    randomness.
+/// 3. Masked opening (off chain). Old holder i computes rho_i = sum_{j in Q_rho} a_j(beta_i) and
+///    sends y_i = rho_i - s_i to every new holder. rho_i must be erased together with s_i.
+/// 4. Decode (off chain). New holder k RS-decodes the degree-(t-1) polynomial Delta through at
+///    least t + f of the y_i, sets x = Delta(0) and s'_k = sum_{j in Q_rho} b_j(beta_k) - x,
+///    persists s'_k, erases x, and calls `on_new_holder_digest` with the opening digest
+///      d_k = SHA3-256("ACE-PQPRF-v1/DKR-X" || session_addr || x_body),
+///    session_addr as its 32 raw bytes and x_body the 500,192-byte module-element body of x
+///    (49 x 256 canonical NTT-domain values, 319 bits each, LE bit-packed, no header, no length
+///    prefixes). The normative definition is worker-components/pilvi/SPEC.md §10.5
+///    (`pilvi::opening_digest`). The chain treats d_k as an opaque 32-byte value: it only
+///    compares digests and never computes one.
+/// 5. Finalize. DONE once t' + f' distinct new holders posted the same digest, which is recorded
+///    as `agreed_digest`: at least t' honest new holders hold mutually consistent shares. With
+///    n' >= 3f' + 1 the honest new holders alone reach t' + f'.
+///
+/// FAIL when DONE becomes impossible: fewer than t dual sessions can still complete (the rest
+/// FAILED), or no digest can reach t' + f' with the new holders that have not posted yet.
+///
+/// The chain never sees y_i, x or any share; it only orders the dealings and counts digests.
+module ace::pq_dkr {
+    use std::bcs;
+    use std::error;
+    use std::signer::address_of;
+    use std::string::String;
+    use std::vector::range;
+    use aptos_framework::event;
+    use aptos_framework::object::{Self, ExtendRef};
+    use ace::pq_dkg;
+    use ace::pq_vss;
+    use ace::secret_usage;
+
+    const E_SECRET_SRC_NOT_COMPLETED: u64 = 1;
+    const E_SESSION_NOT_COMPLETED: u64 = 2;
+    const E_WRONG_STATE: u64 = 3;
+    const E_NOT_A_NEW_HOLDER: u64 = 4;
+    const E_ALREADY_POSTED: u64 = 5;
+    const E_INVALID_DIGEST: u64 = 6;
+
+    /// Dual VSS sessions are being created, one per touch().
+    const STATE__START_VSSS: u8 = 0;
+    /// Waiting for t dual sessions to complete; then Q_rho is frozen.
+    const STATE__VSS_IN_PROGRESS: u8 = 1;
+    const STATE__DONE: u8 = 2;
+    const STATE__FAIL: u8 = 3;
+    /// Q_rho is frozen; waiting for t' + f' matching new-holder digests. (Numbered after DONE and
+    /// FAIL so those keep the codes they have in dkg / dkr / pq_dkg.)
+    const STATE__AWAIT_DIGESTS: u8 = 4;
+
+    const DIGEST_BYTES: u64 = 32;
+
+    struct Session has key {
+        caller: address,
+        /// The pq_dkg session that created this secret lineage (its keypair_id).
+        original_session: address,
+        /// A completed pq_dkg or pq_dkr session.
+        previous_session: address,
+        expected_usage: u64,
+        note: String,
+        current_nodes: vector<address>,
+        current_threshold: u64,
+        new_nodes: vector<address>,
+        /// Derived from new_nodes.length(); never configured.
+        new_threshold: u64,
+        state_code: u8,
+        /// vss_sessions[j] is the dual pq_vss session dealt by current_nodes[j].
+        vss_sessions: vector<address>,
+        /// Q_rho: indices into vss_sessions (= into current_nodes), in completion order. Empty
+        /// until frozen, then exactly current_threshold entries.
+        q_rho: vector<u64>,
+        /// new_holder_digests[k]: the 32-byte digest posted by new_nodes[k], empty if none yet.
+        /// Empty until Q_rho is frozen, then new_nodes.length() entries.
+        new_holder_digests: vector<vector<u8>>,
+        /// The digest posted by t' + f' new holders. Empty until DONE.
+        agreed_digest: vector<u8>,
+    }
+
+    struct SignerStore has key {
+        extend_ref: ExtendRef,
+    }
+
+    #[event]
+    struct SessionCreated has drop, store {
+        session_addr: address,
+    }
+
+    #[event]
+    /// Q_rho was frozen; old holders can now compute and send their masked shares.
+    struct MaskDealersFrozen has drop, store {
+        session_addr: address,
+        q_rho: vector<u64>,
+    }
+
+    #[event]
+    struct SessionCompleted has drop, store {
+        session_addr: address,
+    }
+
+    /// Reshare the secret held after `previous_session` (a completed `pq_dkg` or `pq_dkr`
+    /// session) to `new_nodes`. The new threshold is derived from `new_nodes.length()`.
+    public fun new_session(caller: &signer, previous_session: address, new_nodes: vector<address>): address acquires Session {
+        let is_dkg = pq_dkg::completed(previous_session);
+        let is_dkr = completed(previous_session);
+        assert!(is_dkg || is_dkr, error::invalid_argument(E_SECRET_SRC_NOT_COMPLETED));
+        let new_threshold = pq_vss::derived_threshold(new_nodes.length());
+        let (original_session, current_nodes, current_threshold) = if (is_dkr) {
+            let prev = &Session[previous_session];
+            (prev.original_session, prev.new_nodes, prev.new_threshold)
+        } else {
+            let (nodes, threshold) = pq_dkg::params_for_resharing(previous_session);
+            (previous_session, nodes, threshold)
+        };
+        let (expected_usage, note) = if (is_dkr) {
+            usage_and_note(previous_session)
+        } else {
+            pq_dkg::usage_and_note(previous_session)
+        };
+        secret_usage::validate_metadata(expected_usage, &note);
+
+        let caller_addr = address_of(caller);
+        let object_ref = object::create_sticky_object(caller_addr);
+        let object_signer = object_ref.generate_signer();
+        let extend_ref = object_ref.generate_extend_ref();
+        let session_addr = object_ref.address_from_constructor_ref();
+        move_to(&object_signer, Session {
+            caller: caller_addr,
+            original_session,
+            previous_session,
+            expected_usage,
+            note,
+            current_nodes,
+            current_threshold,
+            new_nodes,
+            new_threshold,
+            state_code: STATE__START_VSSS,
+            vss_sessions: vector[],
+            q_rho: vector[],
+            new_holder_digests: vector[],
+            agreed_digest: vector[],
+        });
+        move_to(&object_signer, SignerStore { extend_ref });
+        event::emit(SessionCreated { session_addr });
+        session_addr
+    }
+
+    /// Advances the session: creates the next dual session, or freezes Q_rho once t dual
+    /// sessions completed (cancelling the others). Anyone may call it.
+    public fun touch(session_addr: address) acquires Session, SignerStore {
+        let session = &mut Session[session_addr];
+        if (session.state_code == STATE__START_VSSS) {
+            let idx = session.vss_sessions.length();
+            if (idx >= session.current_nodes.length()) {
+                session.state_code = STATE__VSS_IN_PROGRESS;
+                return;
+            };
+            let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
+            let vss_addr = pq_vss::new_dual_session(&caller, session.current_nodes[idx], session.current_nodes, session.new_nodes);
+            session.vss_sessions.push_back(vss_addr);
+        } else if (session.state_code == STATE__VSS_IN_PROGRESS) {
+            let vss = session.vss_sessions;
+            let n = vss.length();
+            let t = session.current_threshold;
+            let done = range(0, n).filter(|j| pq_vss::completed(vss[*j]));
+            if (done.length() >= t) {
+                let q_rho = first_completed(&vss, done, t);
+                let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
+                range(0, n).for_each(|j| {
+                    if (!q_rho.contains(&j)) pq_vss::cancel(&caller, vss[j]);
+                });
+                session.q_rho = q_rho;
+                session.new_holder_digests = session.new_nodes.map_ref(|_| vector[]);
+                session.state_code = STATE__AWAIT_DIGESTS;
+                event::emit(MaskDealersFrozen { session_addr, q_rho });
+            } else {
+                let num_failed = vss.filter(|v| pq_vss::failed(*v)).length();
+                if (n - num_failed < t) {
+                    session.state_code = STATE__FAIL;
+                };
+            }
+        }
+    }
+
+    /// The `t` entries of `done` (indices of completed sessions, ascending) that completed first,
+    /// ordered by success time; ties keep index order.
+    fun first_completed(vss: &vector<address>, done: vector<u64>, t: u64): vector<u64> {
+        let times = done.map_ref(|j| pq_vss::success_time_micros(vss[*j]));
+        let taken = done.map_ref(|_| false);
+        let picked = vector[];
+        while (picked.length() < t) {
+            let best = done.length();
+            let i = 0;
+            while (i < done.length()) {
+                if (!taken[i] && (best == done.length() || times[i] < times[best])) best = i;
+                i += 1;
+            };
+            taken[best] = true;
+            picked.push_back(done[best]);
+        };
+        picked
+    }
+
+    /// New holder ACK: "I decoded x, persisted s'_k and erased x". `digest` is the opaque 32-byte
+    /// opening digest of pilvi SPEC.md §10.5 (see module docs). One post per new holder.
+    /// Finalizes the session at t' + f' matching digests.
+    public entry fun on_new_holder_digest(new_holder: &signer, session_addr: address, digest: vector<u8>) acquires Session {
+        let session = &mut Session[session_addr];
+        assert!(session.state_code == STATE__AWAIT_DIGESTS, error::invalid_state(E_WRONG_STATE));
+        assert!(digest.length() == DIGEST_BYTES, error::invalid_argument(E_INVALID_DIGEST));
+        let (found, k) = session.new_nodes.index_of(&address_of(new_holder));
+        assert!(found, error::permission_denied(E_NOT_A_NEW_HOLDER));
+        assert!(session.new_holder_digests[k].is_empty(), error::invalid_state(E_ALREADY_POSTED));
+        session.new_holder_digests[k] = digest;
+        let quorum = 2 * session.new_threshold - 1; // t' + f'
+        if (count_equal(&session.new_holder_digests, &digest) >= quorum) {
+            session.agreed_digest = digest;
+            session.state_code = STATE__DONE;
+            event::emit(SessionCompleted { session_addr });
+        } else if (!quorum_reachable(&session.new_holder_digests, quorum)) {
+            session.state_code = STATE__FAIL;
+        };
+    }
+
+    fun count_equal(digests: &vector<vector<u8>>, d: &vector<u8>): u64 {
+        let c = 0;
+        digests.for_each_ref(|e| if (e == d) c += 1);
+        c
+    }
+
+    /// Whether some digest can still reach `quorum` if every holder that has not posted yet
+    /// posts it.
+    fun quorum_reachable(digests: &vector<vector<u8>>, quorum: u64): bool {
+        let remaining = 0;
+        let best = 0;
+        digests.for_each_ref(|d| {
+            if (d.is_empty()) {
+                remaining += 1;
+            } else {
+                let c = count_equal(digests, d);
+                if (c > best) best = c;
+            }
+        });
+        best + remaining >= quorum
+    }
+
+    entry fun touch_entry(session_addr: address) acquires Session, SignerStore {
+        touch(session_addr);
+    }
+
+    entry fun new_session_entry(caller: &signer, previous_session: address, new_nodes: vector<address>) acquires Session {
+        new_session(caller, previous_session, new_nodes);
+    }
+
+    // ── Read API ─────────────────────────────────────────────────────────────
+
+    public fun is_session(addr: address): bool {
+        exists<Session>(addr)
+    }
+
+    public fun completed(session_addr: address): bool acquires Session {
+        if (!exists<Session>(session_addr)) return false;
+        Session[session_addr].state_code == STATE__DONE
+    }
+
+    public fun failed(session_addr: address): bool acquires Session {
+        if (!exists<Session>(session_addr)) return false;
+        Session[session_addr].state_code == STATE__FAIL
+    }
+
+    /// (original_session, new_nodes, new_threshold) of a completed session.
+    public fun params_for_resharing(session_addr: address): (address, vector<address>, u64) acquires Session {
+        let s = &Session[session_addr];
+        assert!(s.state_code == STATE__DONE, error::invalid_state(E_SESSION_NOT_COMPLETED));
+        (s.original_session, s.new_nodes, s.new_threshold)
+    }
+
+    /// (vss_sessions, Q_rho in completion order, agreed digest) of a completed session.
+    public fun result(session_addr: address): (vector<address>, vector<u64>, vector<u8>) acquires Session {
+        let s = &Session[session_addr];
+        assert!(s.state_code == STATE__DONE, error::invalid_state(E_SESSION_NOT_COMPLETED));
+        (s.vss_sessions, s.q_rho, s.agreed_digest)
+    }
+
+    #[view]
+    /// Q_rho (indices into the dual VSS sessions / old nodes, in completion order). Empty until
+    /// frozen. Old holders read it to compute rho_i before the session is DONE.
+    public fun q_rho(session_addr: address): vector<u64> acquires Session {
+        Session[session_addr].q_rho
+    }
+
+    /// (keypair_id, scheme, usage, note) for `network::StateViewV0` annotations. keypair_id is the
+    /// original pq_dkg session; scheme is `secret_usage::group_scheme_none()`.
+    public fun keypair_id_scheme_usage_and_note(addr: address): (address, u8, u64, String) acquires Session {
+        let s = &Session[addr];
+        (s.original_session, secret_usage::group_scheme_none(), s.expected_usage, s.note)
+    }
+
+    public fun usage_and_note(addr: address): (u64, String) acquires Session {
+        let s = &Session[addr];
+        (s.expected_usage, s.note)
+    }
+
+    #[view]
+    public fun get_session_bcs(session_addr: address): vector<u8> acquires Session {
+        bcs::to_bytes(&Session[session_addr])
+    }
+
+    // ── Test-only API ────────────────────────────────────────────────────────
+
+    #[test_only]
+    public fun vss_sessions_for_testing(session_addr: address): vector<address> acquires Session {
+        Session[session_addr].vss_sessions
+    }
+
+    #[test_only]
+    public fun state_code_for_testing(session_addr: address): u8 acquires Session {
+        Session[session_addr].state_code
+    }
+
+    #[test_only]
+    public fun state_await_digests(): u8 { STATE__AWAIT_DIGESTS }
+}

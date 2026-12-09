@@ -24,6 +24,15 @@ local = '../dkg'
 [dependencies.DKR]
 local = '../dkr'
 
+[dependencies.PqVSS]
+local = '../pq-vss'
+
+[dependencies.PqDKG]
+local = '../pq-dkg'
+
+[dependencies.PqDKR]
+local = '../pq-dkr'
+
 [dependencies.AptosFramework]
 git = "https://github.com/aptos-labs/aptos-framework.git"
 rev = "mainnet"

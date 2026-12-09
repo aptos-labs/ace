@@ -38,7 +38,7 @@ import { buildRustWorkspace, spawnNetworkNodeMaybeSplit } from './network-client
  *  duplicated inline. */
 export const ACE_CONTRACTS: readonly string[] = [
     'pke', 'worker_config', 'group', 'secret-usage', 'fiat-shamir-transform', 'sigma-dlog-linear', 'pedersen-polynomial-commitment',
-    'vss', 'dkg', 'dkr', 'epoch-change', 'voting', 'network',
+    'vss', 'dkg', 'dkr', 'pq-vss', 'pq-dkg', 'pq-dkr', 'epoch-change', 'voting', 'network',
 ];
 
 export interface AceNetworkOptions {

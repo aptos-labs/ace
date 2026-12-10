@@ -667,8 +667,14 @@ async fn run_with_maintainer(
                     .filter(|s| s.scheme == secret_usage::GROUP_SCHEME_NONE)
                     .map(|s| s.current_session)
                     .collect(),
+                pq_secrets: state
+                    .secrets
+                    .iter()
+                    .filter(|s| s.scheme == secret_usage::GROUP_SCHEME_NONE)
+                    .map(|s| (s.keypair_id, s.expected_usage))
+                    .collect(),
             };
-            pq.on_state(&obs, &local.pq_epoch_keys).await;
+            pq.on_state(&obs, &local).await;
         }
 
         let cur_node_idx = state

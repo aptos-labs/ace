@@ -24,11 +24,13 @@
 //!   - `ibe_solana_basic_flow`
 //!   - `ibe_solana_custom_flow`
 //!   - `vrf_aptos`
+//!   - `pq_prf_aptos` (post-quantum threshold PRF; same checks as `vrf_aptos`)
 
 mod ibe_aptos_basic_flow;
 mod ibe_aptos_custom_flow;
 mod ibe_solana_basic_flow;
 mod ibe_solana_custom_flow;
+mod pq_prf_aptos;
 mod shared;
 mod vrf_aptos;
 
@@ -57,12 +59,17 @@ pub use ibe_solana_basic_flow::SolanaProofOfPermission;
 ///   1 = DecryptionCustomFlow
 ///   2 = ThresholdVrf
 ///   3 = Reconstruction  (disaster-recovery; see [`ReconstructionRequest`])
+///   4 = PqPrf           (post-quantum threshold PRF; see [`PqPrfRequest`]). Only valid inside
+///       the PQ envelope (X-Wing to the worker's per-epoch key, `docs/auditor/wire-formats.md`
+///       §2.1, §2.9); tags 0–3 only inside the v1 envelope.
 #[derive(Serialize, Deserialize)]
 pub enum WorkerRequest {
     DecryptionBasicFlow(DecryptionBasicFlowRequest),
     DecryptionCustomFlow(DecryptionCustomFlowRequest),
     ThresholdVrf(ThresholdVrfRequest),
     Reconstruction(ReconstructionRequest),
+    /// Tag 4. Appended; never reorder variants (BCS tag = declaration index).
+    PqPrf(PqPrfRequest),
 }
 
 /// The 5 fields the wallet signs over for a basic-flow request. Mirrors the
@@ -131,6 +138,78 @@ pub type AptosAccountSignatureProof = AptosProofOfPermission;
 pub struct ThresholdVrfRequest {
     pub payload: ThresholdVrfRequestPayload,
     pub auth_proof: AptosAccountSignatureProof,
+}
+
+/// Fields of a post-quantum threshold-PRF request (`WorkerRequest::PqPrf`) that the account
+/// signs over. Same shapes as [`ThresholdVrfRequestPayload`], except that `key_label` (the
+/// `pq_share_key` label of the epoch, `network::pq_key_labels().current`) takes the place of
+/// `epoch`: PQ shares and the request-envelope key are indexed by label. `response_enc_key` must
+/// be X-Wing. Wire format: `docs/auditor/wire-formats.md` §2.9.
+#[derive(Serialize, Deserialize)]
+pub struct PqPrfRequestPayload {
+    pub keypair_id: [u8; 32],
+    pub key_label: u64,
+    pub contract_id: ContractId,
+    pub label: Vec<u8>,
+    pub account_address: [u8; 32],
+    pub response_enc_key: EncryptionKey,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PqPrfRequest {
+    pub payload: PqPrfRequestPayload,
+    pub auth_proof: AptosAccountSignatureProof,
+}
+
+/// Domain prefix of the PQ request envelope's X-Wing associated data (`‖ u64 LE key label`).
+pub const PQ_PRF_REQUEST_AD_DST: &[u8] = b"ACE-PQPRF-v1/request";
+/// Domain prefix of the PQ response's X-Wing associated data (`‖ SHA3-256(BCS(payload))`).
+pub const PQ_PRF_RESPONSE_AD_DST: &[u8] = b"ACE-PQPRF-v1/response";
+/// Separator at the front of the derivation input `x`. Shared with the tVRF input on purpose
+/// (PQ proposal §4.1: `x` is "the same as the current VRF input").
+pub const DERIVATION_INPUT_DST: &str = "ace.threshold-vrf.input.v1";
+
+/// X-Wing associated data of a PQ request envelope encrypted to the worker's key under `key_label`.
+pub fn pq_prf_request_ad(key_label: u64) -> Vec<u8> {
+    let mut ad = PQ_PRF_REQUEST_AD_DST.to_vec();
+    ad.extend_from_slice(&key_label.to_le_bytes());
+    ad
+}
+
+impl PqPrfRequestPayload {
+    /// 32-byte WebAuthn challenge:
+    ///   `SHA3-256( SHA3-256(b"ACE::PqPrfRequestPayload") || BCS(self) )`
+    pub fn to_webauthn_challenge(&self) -> Result<[u8; 32]> {
+        use sha3::{Digest, Sha3_256};
+        let seed: [u8; 32] = Sha3_256::digest(b"ACE::PqPrfRequestPayload").into();
+        let body = bcs::to_bytes(self)
+            .map_err(|e| anyhow!("PqPrfRequestPayload::to_webauthn_challenge: BCS encode: {}", e))?;
+        let mut h = Sha3_256::new();
+        h.update(seed);
+        h.update(&body);
+        Ok(h.finalize().into())
+    }
+
+    /// The derivation input `x` (wire-formats.md §2.9):
+    /// `BCS("ace.threshold-vrf.input.v1") ‖ keypair_id ‖ BCS(contract_id) ‖ account_address ‖ BCS(label)`.
+    /// Recomputed by the worker from the signed payload; never taken from the client.
+    pub fn derivation_input(&self) -> Vec<u8> {
+        let mut x = bcs::to_bytes(DERIVATION_INPUT_DST).expect("BCS");
+        x.extend_from_slice(&self.keypair_id);
+        x.extend(bcs::to_bytes(&self.contract_id).expect("BCS"));
+        x.extend_from_slice(&self.account_address);
+        x.extend(bcs::to_bytes(&self.label).expect("BCS"));
+        x
+    }
+
+    /// X-Wing associated data of the response: `"ACE-PQPRF-v1/response" ‖ SHA3-256(BCS(self))`.
+    pub fn response_ad(&self) -> Vec<u8> {
+        use sha3::{Digest, Sha3_256};
+        let digest: [u8; 32] = Sha3_256::digest(bcs::to_bytes(self).expect("BCS")).into();
+        let mut ad = PQ_PRF_RESPONSE_AD_DST.to_vec();
+        ad.extend_from_slice(&digest);
+        ad
+    }
 }
 
 /// Disaster-recovery reconstruction request. Unlike a decryption request, the
@@ -341,6 +420,12 @@ pub async fn verify_threshold_vrf(
     chain_rpc: &ChainRpcConfig,
 ) -> Result<()> {
     vrf_aptos::verify(req, chain_rpc).await
+}
+
+/// Verify a PQ threshold-PRF request: the same checks as [`verify_threshold_vrf`] (account
+/// proof over the payload, on-chain auth key, the app's `on_ace_vrf_request` hook).
+pub async fn verify_pq_prf(req: &PqPrfRequest, chain_rpc: &ChainRpcConfig) -> Result<()> {
+    pq_prf_aptos::verify(req, chain_rpc).await
 }
 
 #[cfg(test)]

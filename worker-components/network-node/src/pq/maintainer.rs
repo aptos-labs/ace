@@ -14,17 +14,17 @@
 //! * erases the material of FAILED attempts right away ([`attempt_abandoned`],
 //!   `PqNode::erase_attempt`; proposal §6.6);
 //! * collects the state store by key label ([`label_retained`]);
-//! * publishes this node's epoch decryption keys (current label, and previous label while it
-//!   is retained) to the `/secrets` snapshot, for the handlers' request-envelope path.
-//!
-//! Not here: the PQ request path.
+//! * publishes this node's epoch decryption keys and PQ shares (current label, and previous label
+//!   while it is retained) to the `/secrets` snapshot, for the request path
+//!   (`http_server::flows::pq_prf`).
 
 use super::chain::{AptosPqChain, PqChain};
 use super::keys::share_keypair;
 use super::node::{PqConfig, PqNode, PqView};
 use super::transport::{HttpTransport, PqServeTarget};
-use super::types::{addr_hex, Addr};
+use super::types::{addr_hex, parse_addr, Addr};
 use super::vss::PilviVss;
+use crate::secrets::{LocalSecrets, PqShareEntry, PqShareKey};
 use crate::wlog;
 use ace_state_store::PqState;
 use anyhow::Result;
@@ -95,6 +95,8 @@ pub struct NetworkObservation {
     pub epoch_change: Option<(Addr, Vec<Addr>)>,
     /// `current_session` of every current secret with `scheme == GROUP_SCHEME_NONE`.
     pub pq_secret_sessions: Vec<Addr>,
+    /// `(keypair_id, expected_usage)` of every current secret with `scheme == GROUP_SCHEME_NONE`.
+    pub pq_secrets: Vec<(Addr, u64)>,
 }
 
 pub struct PqMaintainer {
@@ -154,8 +156,8 @@ impl PqMaintainer {
     }
 
     /// One maintainer iteration: update the node's view, collect the store, publish the epoch
-    /// decryption keys into `epoch_keys` (the `/secrets` snapshot).
-    pub async fn on_state(&self, obs: &NetworkObservation, epoch_keys: &RwLock<HashMap<u64, pke_xwing::DecryptionKey>>) {
+    /// decryption keys and PQ shares into `local` (the `/secrets` snapshot).
+    pub async fn on_state(&self, obs: &NetworkObservation, local: &LocalSecrets) {
         let labels = match self.rpc.get_pq_key_labels(&self.ace).await {
             Ok(l) => Some(l),
             Err(e) => {
@@ -206,7 +208,8 @@ impl PqMaintainer {
         let Some((current, previous, pending)) = labels else { return };
         self.erase_abandoned(current, previous, pending).await;
         self.collect(current, previous).await;
-        self.publish_epoch_keys(current, previous, epoch_keys).await;
+        self.publish_epoch_keys(current, previous, &local.pq_epoch_keys).await;
+        self.publish_shares(current, previous, &obs.pq_secrets, &local.pq_shares).await;
     }
 
     /// Erase the material of every FAILED attempt this node holds (§6.6).
@@ -279,6 +282,46 @@ impl PqMaintainer {
             }
         }
         *out.write().await = keys;
+    }
+
+    /// Publish this node's PQ shares under `current` and `previous` (the request path serves
+    /// them). A share never changes under its `(keypair_id, label)`, so shares already published
+    /// are kept as they are; only new ones are read from the store.
+    async fn publish_shares(
+        &self,
+        current: u64,
+        previous: u64,
+        secrets: &[(Addr, u64)],
+        out: &RwLock<HashMap<PqShareKey, PqShareEntry>>,
+    ) {
+        let usage: HashMap<String, u64> = secrets.iter().map(|(k, u)| (addr_hex(k), *u)).collect();
+        let published = out.read().await.clone();
+        let mut next = HashMap::new();
+        for label in [current, previous] {
+            if label == 0 {
+                continue;
+            }
+            for kid in self.store.share_ids(label).await {
+                let key = (kid.clone(), label);
+                if let Some(e) = published.get(&key) {
+                    next.insert(key, e.clone());
+                    continue;
+                }
+                // Serve only secrets the chain lists as PQ secrets, under their on-chain usage.
+                let Some(expected_usage) = usage.get(&kid).copied() else { continue };
+                let Ok(addr) = parse_addr(&kid) else { continue };
+                match self.node.load_share(&addr, label).await {
+                    Ok(Some((_, share))) => {
+                        let e = PqShareEntry::new(share, expected_usage);
+                        wlog!("network-node: [pq] serving share of {} (label {}, slot {})", kid, label, e.slot());
+                        next.insert(key, e);
+                    }
+                    Ok(None) => {}
+                    Err(e) => wlog!("network-node: [pq] load share {} label {}: {:#}", kid, label, e),
+                }
+            }
+        }
+        *out.write().await = next;
     }
 }
 

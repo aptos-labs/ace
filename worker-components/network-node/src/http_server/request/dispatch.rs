@@ -7,7 +7,7 @@ use crate::verify::{
 };
 
 use super::super::flows;
-use super::super::outcome::{Outcome, RequestContext};
+use super::super::outcome::{Outcome, Reason, RequestContext};
 use super::super::state::AppState;
 use super::metadata;
 
@@ -37,6 +37,16 @@ pub(crate) async fn dispatch_request(
         WorkerRequest::Reconstruction(req) => {
             metadata::record_reconstruction(ctx, &req);
             flows::handle_reconstruction(state, snapshot, req, ctx).await
+        }
+        WorkerRequest::PqPrf(req) => {
+            metadata::record_pq_prf(ctx, &req);
+            Outcome::Rejected {
+                reason: Reason::BadRequest,
+                detail: Some(
+                    "WorkerRequest::PqPrf must come in the PQ envelope (X-Wing to pq_share_key)"
+                        .to_string(),
+                ),
+            }
         }
     }
 }

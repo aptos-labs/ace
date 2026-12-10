@@ -3,7 +3,7 @@
 
 use anyhow::{anyhow, Result};
 
-use crate::verify::{DecryptionRequestPayload, ThresholdVrfRequestPayload};
+use crate::verify::{DecryptionRequestPayload, PqPrfRequestPayload, ThresholdVrfRequestPayload};
 
 pub(crate) trait AptosPayloadBinding: serde::Serialize {
     fn to_webauthn_challenge(&self) -> Result<[u8; 32]>;
@@ -29,5 +29,11 @@ impl AptosPayloadBinding for DecryptionRequestPayload {
 impl AptosPayloadBinding for ThresholdVrfRequestPayload {
     fn to_webauthn_challenge(&self) -> Result<[u8; 32]> {
         ThresholdVrfRequestPayload::to_webauthn_challenge(self)
+    }
+}
+
+impl AptosPayloadBinding for PqPrfRequestPayload {
+    fn to_webauthn_challenge(&self) -> Result<[u8; 32]> {
+        PqPrfRequestPayload::to_webauthn_challenge(self)
     }
 }

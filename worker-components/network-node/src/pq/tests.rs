@@ -146,6 +146,38 @@ fn prf(shares: &[&pilvi::Share], x: &[u8]) -> [u8; 32] {
     *pilvi::reconstruct(&parts).unwrap().as_bytes()
 }
 
+/// The worker's PQ derive path over the `shares` of a committee of `n` (wire-formats §2.9): every
+/// holder answers with its partial's wire bytes (`http_server` PqPrf flow), the client parses them
+/// and robust-decodes with the committee's derived (t, f); returns `SHA3-256(KDF ‖ V ‖ x)`.
+fn derive_via_worker(shares: &[pilvi::Share], n: usize, label: &[u8]) -> [u8; 32] {
+    use crate::secrets::PqShareEntry;
+    use crate::verify::{AptosContractId, ContractId, PqPrfRequestPayload};
+    let th = pilvi::Threshold::for_committee(n).unwrap();
+    let payload = PqPrfRequestPayload {
+        keypair_id: [0x5a; 32],
+        key_label: 1,
+        contract_id: ContractId::Aptos(AptosContractId {
+            chain_id: 4,
+            module_addr: [0x0c; 32],
+            module_name: "app".to_string(),
+        }),
+        label: label.to_vec(),
+        account_address: [0x0a; 32],
+        response_enc_key: pke::EncryptionKey::XWing(pke_xwing::keygen().0),
+    };
+    let mut responses = Vec::new();
+    for s in shares {
+        let share = pilvi::deserialize_share(&pilvi::serialize_share(s)).unwrap();
+        let entry = PqShareEntry::new(share, crate::secret_usage::USAGE_PILVI_DPRF_12544_Q318);
+        let wire = crate::http_server::pq_prf_partial_bytes(&payload, &entry);
+        let (slot, partial) = pilvi::deserialize_partial(&wire).unwrap();
+        assert_eq!(slot, s.index());
+        responses.push((slot, partial));
+    }
+    let v = pilvi::robust_decode(&responses, n, th.t, th.f).unwrap();
+    pilvi::derive_output(&v, &payload.derivation_input())
+}
+
 /// Every `t`-subset of consecutive shares (cyclically) gives the same PRF value; returns it.
 fn consistent_prf(shares: &[pilvi::Share], t: usize) -> [u8; 32] {
     let x = b"ace-pq-node-test";
@@ -402,6 +434,8 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
         old_shares.push(h.share(i, &g, 1).await.unwrap().1);
     }
     let value = consistent_prf(&old_shares, 2);
+    let derived = derive_via_worker(&old_shares, 4, b"derive-x");
+    assert_ne!(derive_via_worker(&old_shares, 4, b"derive-x'"), derived, "another x, another output");
 
     // AWAIT_KEYS of attempt 2: every node in cur ∪ nxt registers its key under label 2 (a stale
     // node misses it; the deadline path lets the attempt proceed without it).
@@ -507,6 +541,8 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
     }
     // t' = 3 for n' = 7; the new shares give the same PRF value as the old ones.
     assert_eq!(consistent_prf(&new_shares, 3), value);
+    // The derive path gives the same output from the 7 new holders as from the 4 old ones.
+    assert_eq!(derive_via_worker(&new_shares, 7, b"derive-x"), derived);
     eprintln!(
         "DKG+DKR {fault:?} ({}): {} simulated txns, {} remote pulls served",
         h.vss.name(),

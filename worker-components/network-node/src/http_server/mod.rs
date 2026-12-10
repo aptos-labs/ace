@@ -9,6 +9,11 @@
 //! plaintext is a BCS `tibe.IdentityDecryptionKeyShare` for decryption flows,
 //! or a BCS `ThresholdVrfShare` for tVRF.
 //!
+//! Post-quantum threshold PRF (`WorkerRequest::PqPrf`, wire-formats §2.9): the body is instead an
+//! X-Wing ciphertext to this node's per-epoch `pq_share_key` (with associated data binding the key
+//! label), and the response is the pilvi partial (`01 02 i ‖ 3040 B`) X-Wing-encrypted to the
+//! client's key. A node without an epoch key or a share answers 503 / 404 with a text body.
+//!
 //! Every request emits one JSON-formatted log line tagged with
 //! `message=ACE_REQUEST_HANDLING_SUMMARY` and
 //! `event_name=ACE_REQUEST_HANDLING_SUMMARY`.
@@ -24,7 +29,13 @@ mod status;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_pq_prf;
+#[cfg(test)]
 mod tests_support;
+
+/// The worker's PQ PRF partial for a payload (for the PQ node tests, `pq::tests`).
+#[cfg(test)]
+pub(crate) use self::flows::pq_prf::partial_bytes as pq_prf_partial_bytes;
 
 pub use self::serve::{
     run_secrets_admin_server, run_secrets_server, run_user_admin_server, run_user_server,

@@ -9,19 +9,25 @@
 //!
 //! | Session | Role | What the tick does |
 //! |---|---|---|
-//! | `pq_dkg` | worker | touch; deal its `pq_vss` session; ACK received dealings; reveal on complaint; once DONE, sum the qualified contributions into its share |
-//! | `pq_dkr` | old holder `i` | deal its dual `pq_vss` session (fresh mask); ACK; reveal; after Q_ρ freezes, send the signed masked opening `y_i = ρ_i − s_i` to every new holder |
-//! | `pq_dkr` | new holder `k` | ACK its new-segment positions; after Q_ρ freezes, RS-decode `x` from the openings, persist `s'_k = Σ b_j(β'_k) − x`, post the opening digest |
+//! | `pq_dkg` | worker | touch; commit its `pq_vss` dealing (and serve it); pull, verify, store and ACK the dealings to it; reveal on complaint; once DONE, sum the qualified contributions into its share |
+//! | `pq_dkr` | old holder `i` | commit its dual `pq_vss` dealing (fresh mask; serve it); pull, store, ACK; reveal; after Q_ρ freezes, serve the signed masked opening `y_i = ρ_i − s_i` to every new holder |
+//! | `pq_dkr` | new holder `k` | pull, store, ACK its new-segment positions; after Q_ρ freezes, pull the masked openings from every old holder, RS-decode `x`, persist `s'_k = Σ b_j(β'_k) − x`, post the opening digest |
 //!
-//! Inbound messages ([`PqInbound`]) are verified and **stored before they are acknowledged**:
-//! an HTTP 200 means "durably stored", and the on-chain ACK (sent by the next tick) means "I
-//! verified and durably stored my share".
+//! **Recipients pull** (proposal §5.1 step 6, §6.1 step 3; [`super::wire`]). A recipient asks the
+//! dealer for its ciphertext once the dealer's commitment is on chain, and keeps asking with
+//! backoff until it has it or the session leaves RECIPIENT_ACK. It stores what it fetched
+//! before it ACKs, so the on-chain ACK means "I verified and durably stored my share". A new
+//! holder asks every old holder for its masked opening once Q_ρ is frozen, until its new share
+//! is assembled. The serving side ([`PqServe`], [`PqNode::serve`]) answers only signed requests
+//! from the holder of the position asked about, rate-limited per requester. A dealer serves
+//! while its session is in RECIPIENT_ACK or DEALER_REVEAL; an old holder serves while it still
+//! has its old share (it stops when the share is erased).
 //!
 //! **Nothing authoritative lives in memory.** The in-memory maps are caches (regenerated
-//! dealings, delivery backoff, the masked opening) or "already finished" markers; a restarted
-//! node rebuilds everything from the chain and the state store and resumes. Dealings are
-//! deterministic in the dealing seed, so a restarted dealer reproduces the ciphertexts whose
-//! digests are on chain.
+//! dealings, pull backoff, the masked opening) or "already finished" markers; a restarted node
+//! rebuilds everything from the chain and the state store and resumes. Dealings are
+//! deterministic in the dealing seed (derandomized X-Wing encapsulation), so a restarted dealer
+//! serves byte-identical ciphertexts, whose digests are on chain, without storing them.
 //!
 //! ## State-store layout
 //!
@@ -64,17 +70,18 @@
 
 use super::chain::*;
 use super::keys::{self, KeyAction};
-use super::transport::{Backoff, InboundError, PqInbound, PqTransport, RetryPolicy};
+use super::transport::{Backoff, FetchError, PqServe, PqTransport, RateLimit, RateLimiter, RetryPolicy, ServeError};
 use super::types::{addr_hex, Addr, VssLayout};
 use super::vss::{CommitView, Dealing, VssBackend, VssParams};
-use super::wire::{self, DealingMsg, MsgKind, OpeningMsg, WIRE_VERSION};
+use super::wire::{self, DealingMsg, MsgKind, OpeningMsg, PullRequest, SignedPullRequest, WIRE_VERSION};
 use crate::wlog;
 use ace_state_store::PqState;
 use anyhow::{anyhow, bail, Context, Result};
 use rand::RngCore;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use vss_common::{pke, pke_xwing, should_submit_rotating_touch};
 use zeroize::Zeroizing;
 
@@ -150,7 +157,12 @@ pub enum TouchPolicy {
 #[derive(Clone, Debug)]
 pub struct PqConfig {
     pub touch: TouchPolicy,
+    /// Backoff between pulls of the same item (a dealing position, or one old holder's opening).
     pub retry: RetryPolicy,
+    /// Per-requester limit on the pulls this node serves.
+    pub serve_rate: RateLimit,
+    /// Pulls served concurrently; more are answered 503 (retry).
+    pub max_concurrent_serves: usize,
     /// Extra time after `pq_vss`'s ACK window before a dealer takes the public reveal path for
     /// recipients that did not ACK (each revealed opening becomes public, so give slow
     /// recipients a chance first).
@@ -164,6 +176,8 @@ impl Default for PqConfig {
         PqConfig {
             touch: TouchPolicy::Rotating,
             retry: RetryPolicy::default(),
+            serve_rate: RateLimit::default(),
+            max_concurrent_serves: 8,
             reveal_grace_micros: 20_000_000,
             #[cfg(test)]
             faults: Faults::default(),
@@ -175,9 +189,9 @@ impl Default for PqConfig {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Faults {
-    /// Send a wrong (but correctly signed and encrypted) masked opening.
+    /// Serve a wrong (but correctly signed and encrypted) masked opening.
     pub corrupt_openings: bool,
-    /// Never send masked openings.
+    /// Never serve masked openings (answer "not ready").
     pub withhold_openings: bool,
 }
 
@@ -220,6 +234,10 @@ struct CachedDealing {
 
 // ── The node ─────────────────────────────────────────────────────────────────
 
+/// How long a requester's on-chain authentication key is cached by the serving side.
+const AUTH_KEY_CACHE_TTL: Duration = Duration::from_secs(60);
+const AUTH_KEY_CACHE_MAX: usize = 4096;
+
 pub struct PqNode {
     chain: Arc<dyn PqChain>,
     store: Arc<PqState>,
@@ -227,8 +245,13 @@ pub struct PqNode {
     transport: Arc<dyn PqTransport>,
     sk: ed25519_dalek::SigningKey,
     cfg: PqConfig,
-    wake: Arc<Notify>,
+    limiter: RateLimiter,
+    serve_slots: Semaphore,
     // Caches and markers only (see module docs).
+    /// VSS session this node deals → where its dealing seed comes from (set by the dealer's
+    /// tick; until then pulls are answered "not ready").
+    serve_src: Mutex<HashMap<Addr, SeedSource>>,
+    auth_keys: Mutex<HashMap<Addr, ([u8; 32], Instant)>>,
     key_target_done: Mutex<Option<Option<u64>>>,
     /// DKR → its old label (`previous_session.key_epoch`).
     prev_labels: Mutex<HashMap<Addr, u64>>,
@@ -240,24 +263,34 @@ pub struct PqNode {
     abandoned: Mutex<HashSet<u64>>,
     dealings: Mutex<HashMap<Addr, Arc<CachedDealing>>>,
     masked: Mutex<HashMap<Addr, Arc<Zeroizing<Vec<u8>>>>>,
+    /// DKR with a cached `y_i` → (old label, keypair id): the old share the cache depends on.
+    masked_src: Mutex<HashMap<Addr, (u64, String)>>,
     opening_msgs: Mutex<HashMap<(Addr, u64), Arc<Vec<u8>>>>,
     backoff: Backoff,
     done: Mutex<HashSet<(Addr, Role)>>,
     warned: Mutex<HashSet<String>>,
 }
 
-type InboundResult = std::result::Result<(), InboundError>;
+type ServeResult = std::result::Result<Vec<u8>, ServeError>;
 
-fn rejected(e: impl std::fmt::Display) -> InboundError {
-    InboundError::Rejected(e.to_string())
+fn rejected(e: impl std::fmt::Display) -> ServeError {
+    ServeError::Rejected(e.to_string())
 }
 
-fn not_ready(e: impl std::fmt::Display) -> InboundError {
-    InboundError::NotReady(e.to_string())
+fn forbidden(e: impl std::fmt::Display) -> ServeError {
+    ServeError::Forbidden(e.to_string())
 }
 
-fn internal(e: anyhow::Error) -> InboundError {
-    InboundError::Internal(format!("{e:#}"))
+fn not_ready(e: impl std::fmt::Display) -> ServeError {
+    ServeError::NotReady(e.to_string())
+}
+
+fn gone(e: impl std::fmt::Display) -> ServeError {
+    ServeError::Gone(e.to_string())
+}
+
+fn internal(e: anyhow::Error) -> ServeError {
+    ServeError::Internal(format!("{e:#}"))
 }
 
 impl PqNode {
@@ -275,8 +308,11 @@ impl PqNode {
             vss,
             transport,
             sk,
+            limiter: RateLimiter::new(cfg.serve_rate),
+            serve_slots: Semaphore::new(cfg.max_concurrent_serves.max(1)),
             cfg,
-            wake: Arc::new(Notify::new()),
+            serve_src: Mutex::new(HashMap::new()),
+            auth_keys: Mutex::new(HashMap::new()),
             key_target_done: Mutex::new(None),
             prev_labels: Mutex::new(HashMap::new()),
             vss_old_labels: Mutex::new(HashMap::new()),
@@ -284,6 +320,7 @@ impl PqNode {
             abandoned: Mutex::new(HashSet::new()),
             dealings: Mutex::new(HashMap::new()),
             masked: Mutex::new(HashMap::new()),
+            masked_src: Mutex::new(HashMap::new()),
             opening_msgs: Mutex::new(HashMap::new()),
             backoff: Backoff::default(),
             done: Mutex::new(HashSet::new()),
@@ -298,12 +335,6 @@ impl PqNode {
     #[cfg(test)]
     pub fn store_for_testing(&self) -> &PqState {
         &self.store
-    }
-
-    /// Notified whenever an inbound message was stored, so the maintainer can tick early
-    /// (e.g. to ACK on chain).
-    pub fn wake_handle(&self) -> Arc<Notify> {
-        self.wake.clone()
     }
 
     /// The share of `keypair_id` stored under `label`, with the session that produced it.
@@ -367,15 +398,35 @@ impl PqNode {
             s
         };
         self.forget_vss(&sessions);
-        let mut masked = self.masked.lock().unwrap();
-        let mut msgs = self.opening_msgs.lock().unwrap();
+        for s in &sessions {
+            self.drop_opening_caches(s);
+        }
+        let mut src = self.serve_src.lock().unwrap();
         let mut old = self.vss_old_labels.lock().unwrap();
         let mut prev = self.prev_labels.lock().unwrap();
         for s in &sessions {
-            masked.remove(s);
-            msgs.retain(|(d, _), _| d != s);
+            src.remove(s);
             old.remove(s);
             prev.remove(s);
+        }
+    }
+
+    /// Drop the cached masked opening of DKR `d` and the messages built from it.
+    fn drop_opening_caches(&self, d: &Addr) {
+        self.masked.lock().unwrap().remove(d);
+        self.masked_src.lock().unwrap().remove(d);
+        self.opening_msgs.lock().unwrap().retain(|(s, _), _| s != d);
+    }
+
+    /// Drop opening caches whose old share has been erased (by GC): nothing is served from them
+    /// any more.
+    async fn prune_opening_caches(&self) {
+        let entries: Vec<(Addr, u64, String)> =
+            self.masked_src.lock().unwrap().iter().map(|(d, (l, k))| (*d, *l, k.clone())).collect();
+        for (d, label, kid) in entries {
+            if !self.store.share_ids(label).await.contains(&kid) {
+                self.drop_opening_caches(&d);
+            }
         }
     }
 
@@ -392,6 +443,7 @@ impl PqNode {
 
     /// One pass over every session of `view`. Errors are logged per session.
     pub async fn tick(&self, view: &PqView) {
+        self.prune_opening_caches().await;
         if *self.key_target_done.lock().unwrap() != Some(view.key_label) {
             let r = match view.key_label {
                 Some(label) => keys::ensure_attempt_key(self.chain.as_ref(), &self.store, label).await.map(Some),
@@ -467,17 +519,45 @@ impl PqNode {
         VssParams { session: v.addr, layout: v.layout }
     }
 
-    /// Deliver to `to` (in-process when it is this node). `true` = durably stored there.
-    async fn send(&self, to: &Addr, kind: MsgKind, body: Vec<u8>) -> bool {
-        let r = if *to == self.me() {
-            self.handle_inbound(kind, &body).await.map_err(|e| anyhow!("{e}"))
-        } else {
-            self.transport.deliver(to, kind, body).await
+    /// One pull of `kind` for `session` / `requester_pos` from `from` (answered in-process when
+    /// it is this node).
+    async fn fetch_item(&self, from: &Addr, kind: MsgKind, session: &Addr, requester_pos: u64) -> Result<Vec<u8>, FetchError> {
+        let req = SignedPullRequest::signed(&self.sk, kind, *session, self.me(), requester_pos, *from);
+        if *from == self.me() {
+            return self.serve_verified(kind, &req.request).await.map_err(ServeError::into_fetch_error);
+        }
+        self.transport.fetch(from, wire::encode(&req)).await
+    }
+
+    /// Pull item `(kind, session, slot)` from `from` unless it is backing off, check and store it
+    /// with `accept`. `true` = stored now. A "never" answer stops further pulls of the item.
+    async fn pull<F, Fut>(&self, from: &Addr, kind: MsgKind, session: &Addr, slot: u64, requester_pos: u64, accept: F) -> bool
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        if !self.backoff.due(kind, session, slot) {
+            return false;
+        }
+        let r = match self.fetch_item(from, kind, session, requester_pos).await {
+            Ok(body) => accept(body).await.map_err(|e| FetchError::Retry(format!("{e:#}"))),
+            Err(e) => Err(e),
         };
         match r {
-            Ok(()) => true,
-            Err(e) => {
-                wlog!("pq: deliver {:?} to {}: {:#}", kind, addr_hex(to), e);
+            Ok(()) => {
+                self.backoff.record(kind, session, slot, true, &self.cfg.retry);
+                true
+            }
+            Err(FetchError::Gone(m)) => {
+                self.backoff.give_up(kind, session, slot);
+                wlog!("pq: [pull {}] {:?} {} from {}: {} (not asking again)", short(session), kind, slot, short(from), m);
+                false
+            }
+            Err(FetchError::Retry(m)) => {
+                self.backoff.record(kind, session, slot, false, &self.cfg.retry);
+                self.warn_once(format!("pull/{:?}/{}/{}", kind, hex::encode(session), slot), || {
+                    format!("pq: [pull {}] {:?} {} from {}: {} (retrying with backoff)", short(session), kind, slot, short(from), m)
+                });
                 false
             }
         }
@@ -662,15 +742,30 @@ impl PqNode {
             return Ok(());
         }
         let me = self.me();
+        if v.s.dealer == me {
+            if let Some(src) = seed {
+                self.serve_src.lock().unwrap().insert(v.addr, src);
+            }
+        }
         if v.s.state_code == VSS_STATE_RECIPIENT_ACK {
             for p in v.positions_of(&me) {
                 if v.s.share_holder_acks[p] {
                     continue;
                 }
                 // A real read, not the manifest: an ACK must mean "stored". A NO_KEY position
-                // never ACKs.
+                // gets no ciphertext and never ACKs.
                 let Some((label, name)) = self.vss_scratch_slot(v, p)? else { continue };
-                if self.store.get_scratch(label, &name).await?.is_some() {
+                let mut stored = self.store.get_scratch(label, &name).await?.is_some();
+                if !stored {
+                    // Pull ct_{j,p} from the dealer, verify, store (proposal §5.2).
+                    stored = self
+                        .pull(&v.s.dealer, MsgKind::Dealing, &v.addr, p as u64, p as u64, |body| async move {
+                            let share = self.verify_dealing(v, p, &body).await?;
+                            self.store.put_scratch(label, &name, &pilvi::serialize_share(&share)).await
+                        })
+                        .await;
+                }
+                if stored {
                     let position = match v.layout {
                         VssLayout::Single { .. } => None,
                         VssLayout::Dual { .. } => Some(p as u64),
@@ -711,21 +806,8 @@ impl PqNode {
                 if v.commitments32()? != d.dealing.commitments {
                     bail!("on-chain commitments differ from the regenerated dealing (seed lost or replaced?)");
                 }
+                // Recipients pull their ciphertexts (serve_dealing); nothing to send.
                 let acks = &v.s.share_holder_acks;
-                for p in 0..acks.len() {
-                    let no_key = v.s.recipient_key_epochs[p] == NO_KEY_EPOCH;
-                    if acks[p] || no_key || !self.backoff.due(MsgKind::Dealing, &v.addr, p as u64) {
-                        continue;
-                    }
-                    let msg = DealingMsg {
-                        version: WIRE_VERSION,
-                        vss_session: v.addr,
-                        position: p as u64,
-                        ct: d.cts[p].clone(),
-                    };
-                    let ok = self.send(&v.s.share_holders[p], MsgKind::Dealing, wire::encode(&msg)).await;
-                    self.backoff.record(MsgKind::Dealing, &v.addr, p as u64, ok, &self.cfg.retry);
-                }
                 if acks.iter().any(|a| !a) && v.layout.reveal_allowed(acks) {
                     let now = self.chain.now_micros().await?;
                     let due = v
@@ -977,68 +1059,38 @@ impl PqNode {
         d.new_key_epochs.get(k).copied().ok_or_else(|| anyhow!("new holder {k} out of range"))
     }
 
+    /// The old holder's tick: once Q_ρ is frozen, prepare `y_i` so pulls are answered quickly
+    /// (and log what is still missing). Serving itself is [`PqNode::serve_opening`].
     /// `old_label`: where `s_i` is stored (the DKR's old label).
     async fn old_holder_step(&self, d_addr: &Addr, d: &PqDkrSession, i: usize, old_label: u64) -> Result<()> {
-        // Withhold y_i if our position was revealed in any Q_ρ session (module docs).
-        for &j in &d.q_rho {
-            let v = self.chain.pq_vss(&d.vss_sessions[j as usize]).await?;
-            if v.s.reveal_verified.get(i).copied().unwrap_or(false) {
-                wlog!(
-                    "pq: [dkr {}] old holder {}: a_{}(β_{}) was revealed publicly; withholding the masked opening",
-                    short(d_addr),
-                    i,
-                    j,
-                    i
-                );
-                self.mark_done(d_addr, Role::OldHolder);
-                return Ok(());
-            }
-        }
-        let j0 = *d.q_rho.first().ok_or_else(|| anyhow!("Q_rho is empty"))? as usize;
-        let v0 = self.chain.pq_vss(&d.vss_sessions[j0]).await?;
-        let n_old = d.current_nodes.len();
-        let pending: Vec<usize> = (0..d.new_nodes.len())
-            .filter(|&k| {
-                d.new_holder_digests.get(k).is_none_or(|x| x.is_empty())
-                    && !self.backoff.delivered(MsgKind::Opening, d_addr, k as u64)
-                    // A new holder without an opening key receives nothing.
-                    && v0.s.recipient_key_epochs.get(n_old + k).is_some_and(|l| *l != NO_KEY_EPOCH)
-            })
-            .collect();
-        if pending.is_empty() {
-            self.masked.lock().unwrap().remove(d_addr);
-            self.opening_msgs.lock().unwrap().retain(|(s, _), _| s != d_addr);
+        if let Some(j) = self.revealed_in_q_rho(d, i).await? {
+            wlog!(
+                "pq: [dkr {}] old holder {}: a_{}(β_{}) was revealed publicly; withholding the masked opening",
+                short(d_addr),
+                i,
+                j,
+                i
+            );
             self.mark_done(d_addr, Role::OldHolder);
             return Ok(());
         }
-        #[cfg(test)]
-        if self.cfg.faults.withhold_openings {
-            return Ok(());
-        }
-        let due: Vec<usize> = pending
-            .into_iter()
-            .filter(|&k| self.backoff.due(MsgKind::Opening, d_addr, k as u64))
-            .collect();
-        if due.is_empty() {
-            return Ok(());
-        }
-        let Some(y) = self.masked_opening(d_addr, d, i, old_label).await? else {
-            return Ok(());
-        };
-        for k in due {
-            let to = d.new_nodes[k];
-            let body = match self.opening_msg(d_addr, d, &y, i, k).await {
-                Ok(b) => b,
-                Err(e) => {
-                    wlog!("pq: [dkr {}] opening for new holder {}: {:#}", short(d_addr), k, e);
-                    self.backoff.record(MsgKind::Opening, d_addr, k as u64, false, &self.cfg.retry);
-                    continue;
-                }
-            };
-            let ok = self.send(&to, MsgKind::Opening, body.to_vec()).await;
-            self.backoff.record(MsgKind::Opening, d_addr, k as u64, ok, &self.cfg.retry);
+        if self.masked_opening(d_addr, d, i, old_label).await?.is_some() {
+            self.mark_done(d_addr, Role::OldHolder);
         }
         Ok(())
+    }
+
+    /// The first Q_ρ session in which old position `i` was revealed publicly, if any: then (part
+    /// of) `ρ_i` is public and `y_i = ρ_i − s_i` could expose `s_i`, so `y_i` is withheld. Such a
+    /// node is already one of the tolerated faults.
+    async fn revealed_in_q_rho(&self, d: &PqDkrSession, i: usize) -> Result<Option<u64>> {
+        for &j in &d.q_rho {
+            let v = self.chain.pq_vss(&d.vss_sessions[j as usize]).await?;
+            if v.s.reveal_verified.get(i).copied().unwrap_or(false) {
+                return Ok(Some(j));
+            }
+        }
+        Ok(None)
     }
 
     /// y_i = ρ_i − s_i with ρ_i = Σ_{j∈Q_ρ} a_j(β_i), serialized (pilvi kind 0x03). ρ_i and
@@ -1099,6 +1151,7 @@ impl PqNode {
         };
         let bytes = Arc::new(Zeroizing::new(pilvi::serialize_masked_opening(&y)));
         self.masked.lock().unwrap().insert(*d_addr, bytes.clone());
+        self.masked_src.lock().unwrap().insert(*d_addr, (old_label, kid));
         Ok(Some(bytes))
     }
 
@@ -1174,6 +1227,9 @@ impl PqNode {
             self.mark_done(d_addr, Role::NewHolder);
             return Ok(());
         }
+
+        // Pull the masked openings still missing, from every old holder (proposal §6.1 step 3).
+        self.pull_openings(d_addr, d, k, open_label).await;
 
         // b_j(β'_k) for j ∈ Q_ρ.
         let mut b = Vec::with_capacity(d.q_rho.len());
@@ -1258,147 +1314,259 @@ impl PqNode {
         if let Err(e) = self.store.delete_scratch_many(open_label, &names).await {
             wlog!("pq: [dkr {}] erase openings: {:#}", short(d_addr), e);
         }
+        self.backoff.forget_session(d_addr);
         if d.state_code == DKR_STATE_AWAIT_DIGESTS {
             self.chain.dkr_post_digest(d_addr, &digest).await?;
         }
         Ok(())
     }
 
-    // ── Inbound ─────────────────────────────────────────────────────────────
+    /// New holder `k`: pull the masked opening of every old holder whose opening is not stored
+    /// yet (stored under `open_label`, the key it was encrypted to).
+    async fn pull_openings(&self, d_addr: &Addr, d: &PqDkrSession, k: usize, open_label: u64) {
+        for (i, old) in d.current_nodes.iter().enumerate() {
+            let name = opening_name(d_addr, i as u64);
+            match self.store.get_scratch(open_label, &name).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => {}
+                Err(e) => {
+                    wlog!("pq: [dkr {}] read stored opening {}: {:#}", short(d_addr), i, e);
+                    continue;
+                }
+            }
+            self.pull(old, MsgKind::Opening, d_addr, i as u64, k as u64, |body| async move {
+                let y = self.verify_opening(d_addr, d, i, k, open_label, &body).await?;
+                self.store.put_scratch(open_label, &name, &y).await
+            })
+            .await;
+        }
+    }
 
-    async fn inbound_dealing(&self, body: &[u8]) -> InboundResult {
-        let m = wire::decode_dealing(body).map_err(|e| rejected(format!("{e:#}")))?;
-        let v = self
-            .chain
-            .pq_vss(&m.vss_session)
-            .await
-            .map_err(|e| not_ready(format!("pq_vss session not readable: {e:#}")))?;
-        let p = usize::try_from(m.position).map_err(rejected)?;
-        if v.s.share_holders.get(p) != Some(&self.me()) {
-            return Err(rejected("this node is not the holder of that position"));
+    // ── Checking pulled items ───────────────────────────────────────────────
+
+    /// Check a pulled dealing for position `p` of `v` and decrypt and verify it: digest against
+    /// the chain, X-Wing under the pinned key, Π_LA against the commitments and `z_hash`.
+    async fn verify_dealing(&self, v: &PqVssSession, p: usize, body: &[u8]) -> Result<pilvi::Share> {
+        let m = wire::decode_dealing(body)?;
+        if m.vss_session != v.addr || m.position != p as u64 {
+            bail!("dealing is for another session or position");
         }
-        match v.s.state_code {
-            VSS_STATE_DEALER_COMMIT => return Err(not_ready("dealer commit not visible yet")),
-            VSS_STATE_RECIPIENT_ACK | VSS_STATE_DEALER_REVEAL | VSS_STATE_SUCCESS => {}
-            _ => return Err(rejected("session failed or was cancelled")),
-        }
-        let pin = v.s.recipient_key_epochs[p];
+        let pin = *v.s.recipient_key_epochs.get(p).ok_or_else(|| anyhow!("position {p} out of range"))?;
         if pin == NO_KEY_EPOCH {
-            return Err(rejected("this position has no pinned key and receives no dealing"));
-        }
-        let (label, name) = self
-            .vss_scratch_slot(&v, p)
-            .map_err(|e| not_ready(format!("{e:#}")))?
-            .ok_or_else(|| rejected("no scratch label"))?;
-        if self.store.get_scratch(label, &name).await.map_err(internal)?.is_some() {
-            return Ok(()); // idempotent
+            bail!("this position has no pinned key and receives no dealing");
         }
         if v.s.ct_digests.get(p).map(|d| d.as_slice()) != Some(&wire::sha3(&m.ct)[..]) {
-            return Err(rejected("ciphertext digest does not match the on-chain ct_digest"));
+            bail!("ciphertext digest does not match the on-chain ct_digest");
         }
         let ct = match bcs::from_bytes::<pke::Ciphertext>(&m.ct) {
             Ok(pke::Ciphertext::XWing(c)) => c,
-            _ => return Err(rejected("not a BCS X-Wing ciphertext")),
+            _ => bail!("not a BCS X-Wing ciphertext"),
         };
         let dk = keys::share_dk_for_label(&self.store, pin)
-            .await
-            .map_err(internal)?
-            .ok_or_else(|| rejected(format!("no epoch seed for key label {pin}")))?;
+            .await?
+            .ok_or_else(|| anyhow!("no epoch seed for key label {pin}"))?;
         let pt = Zeroizing::new(
-            pke_xwing::decrypt(&dk, &ct, &keys::dealing_ad(&v.addr, m.position))
-                .map_err(|e| rejected(format!("decryption: {e:#}")))?,
+            pke_xwing::decrypt(&dk, &ct, &keys::dealing_ad(&v.addr, m.position)).map_err(|e| anyhow!("decryption: {e:#}"))?,
         );
-        let commitments = v.commitments32().map_err(rejected)?;
-        let z_hash = v.z_hash32().map_err(rejected)?;
+        let commitments = v.commitments32()?;
+        let z_hash = v.z_hash32()?;
         let view = CommitView { commitments: &commitments, z_hash: &z_hash };
-        let share = self
-            .vss
-            .verify(&Self::params(&v), p, &pt, &view)
-            .map_err(|e| rejected(format!("VSS verification failed: {e:#}")))?;
-        self.store
-            .put_scratch(label, &name, &pilvi::serialize_share(&share))
-            .await
-            .map_err(internal)?;
-        Ok(())
+        self.vss.verify(&Self::params(v), p, &pt, &view).map_err(|e| anyhow!("VSS verification failed: {e:#}"))
     }
 
-    async fn inbound_opening(&self, body: &[u8]) -> InboundResult {
-        let m = wire::decode_opening(body).map_err(|e| rejected(format!("{e:#}")))?;
+    /// Check a pulled masked opening from old holder `i` to this node (new holder `k`): sender
+    /// signature against its on-chain key, sender and recipient positions, key label, X-Wing
+    /// decryption, opening index. Returns the opening (pilvi kind 0x03 bytes).
+    async fn verify_opening(
+        &self,
+        d_addr: &Addr,
+        d: &PqDkrSession,
+        i: usize,
+        k: usize,
+        open_label: u64,
+        body: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let m = wire::decode_opening(body)?;
         let me = self.me();
-        if m.recipient != me {
-            return Err(rejected("not addressed to this node"));
+        if m.dkr_session != *d_addr || m.sender_pos != i as u64 || m.recipient != me || m.recipient_pos != k as u64 {
+            bail!("opening is for another session, sender slot or recipient");
         }
-        let d = self
-            .chain
-            .pq_dkr(&m.dkr_session)
+        if d.current_nodes.get(i) != Some(&m.sender) {
+            bail!("sender is not the old holder at sender_pos");
+        }
+        if d.new_nodes.get(k) != Some(&me) {
+            bail!("recipient_pos is not this node's new-committee index");
+        }
+        let auth = self.chain.auth_key(&m.sender).await.context("sender account")?;
+        m.verify_signature(&auth)?;
+        if m.recipient_key_epoch != open_label {
+            bail!("opening encrypted to key label {} but the pinned label is {}", m.recipient_key_epoch, open_label);
+        }
+        let ct = match bcs::from_bytes::<pke::Ciphertext>(&m.ct) {
+            Ok(pke::Ciphertext::XWing(c)) => c,
+            _ => bail!("not a BCS X-Wing ciphertext"),
+        };
+        let dk = keys::share_dk_for_label(&self.store, open_label)
+            .await?
+            .ok_or_else(|| anyhow!("no epoch seed for key label {open_label}"))?;
+        let pt = Zeroizing::new(
+            pke_xwing::decrypt(&dk, &ct, &wire::opening_ad(d_addr, m.sender_pos, m.recipient_pos))
+                .map_err(|e| anyhow!("decryption: {e:#}"))?,
+        );
+        let y = pilvi::deserialize_masked_opening(&pt).map_err(|e| anyhow!("masked opening: {e}"))?;
+        if y.index() as usize != i {
+            bail!("masked opening index does not match sender_pos");
+        }
+        Ok(pt)
+    }
+
+    #[cfg(test)]
+    pub async fn verify_dealing_for_testing(&self, vss: &Addr, p: usize, body: &[u8]) -> Result<()> {
+        let v = self.chain.pq_vss(vss).await?;
+        self.verify_dealing(&v, p, body).await.map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub async fn verify_opening_for_testing(&self, d_addr: &Addr, i: usize, k: usize, body: &[u8]) -> Result<()> {
+        let d = self.chain.pq_dkr(d_addr).await?;
+        let label = self.opening_key_label(&d, k).await?;
+        self.verify_opening(d_addr, &d, i, k, label, body).await.map(|_| ())
+    }
+
+    // ── Serving pulls ───────────────────────────────────────────────────────
+
+    /// The requester's on-chain authentication key (cached for [`AUTH_KEY_CACHE_TTL`]).
+    async fn requester_auth_key(&self, who: &Addr) -> Result<[u8; 32]> {
+        if let Some((k, at)) = self.auth_keys.lock().unwrap().get(who) {
+            if at.elapsed() < AUTH_KEY_CACHE_TTL {
+                return Ok(*k);
+            }
+        }
+        let k = self.chain.auth_key(who).await?;
+        let mut m = self.auth_keys.lock().unwrap();
+        if m.len() >= AUTH_KEY_CACHE_MAX {
+            m.clear();
+        }
+        m.insert(*who, (k, Instant::now()));
+        Ok(k)
+    }
+
+    /// Answer a pull request (module docs, wire-formats §11.8): decode, check it is for this node,
+    /// check the requester's signature against its on-chain key, rate-limit per requester, then
+    /// check the requester's position and serve.
+    pub async fn serve(&self, body: &[u8]) -> ServeResult {
+        let (kind, req) = wire::decode_pull_request(body).map_err(|e| rejected(format!("{e:#}")))?;
+        if req.request.responder != self.me() {
+            return Err(rejected("request is addressed to another node"));
+        }
+        let _slot = self.serve_slots.try_acquire().map_err(|_| not_ready("busy"))?;
+        let auth = self
+            .requester_auth_key(&req.request.requester)
             .await
-            .map_err(|e| not_ready(format!("pq_dkr session not readable: {e:#}")))?;
+            .map_err(|e| forbidden(format!("requester account: {e:#}")))?;
+        req.verify_signature(&auth).map_err(|e| forbidden(format!("{e:#}")))?;
+        if !self.limiter.allow(&req.request.requester) {
+            return Err(ServeError::RateLimited);
+        }
+        self.serve_verified(kind, &req.request).await
+    }
+
+    /// [`PqNode::serve`] after the signature (or for this node's own pulls).
+    async fn serve_verified(&self, kind: MsgKind, r: &PullRequest) -> ServeResult {
+        match kind {
+            MsgKind::Dealing => self.serve_dealing(r).await,
+            MsgKind::Opening => self.serve_opening(r).await,
+        }
+    }
+
+    /// `ct_{j,p}` of a session this node deals, to the holder of position `p` only.
+    async fn serve_dealing(&self, r: &PullRequest) -> ServeResult {
+        let v = self.chain.pq_vss(&r.session).await.map_err(|e| not_ready(format!("pq_vss session not readable: {e:#}")))?;
+        if v.s.dealer != self.me() {
+            return Err(rejected("this node is not the dealer of that session"));
+        }
+        let p = usize::try_from(r.requester_pos).map_err(rejected)?;
+        if v.s.share_holders.get(p) != Some(&r.requester) {
+            return Err(forbidden("the requester does not hold that position"));
+        }
+        match v.s.state_code {
+            VSS_STATE_DEALER_COMMIT => return Err(not_ready("dealing not committed yet")),
+            VSS_STATE_RECIPIENT_ACK | VSS_STATE_DEALER_REVEAL => {}
+            _ => return Err(gone("session is over")),
+        }
+        if v.s.recipient_key_epochs[p] == NO_KEY_EPOCH {
+            return Err(gone("this position has no pinned key and receives no dealing"));
+        }
+        let attempt = self.session_attempts.lock().unwrap().get(&v.addr).copied();
+        if attempt.is_some_and(|l| self.is_abandoned(l)) {
+            return Err(gone("the transition attempt FAILED"));
+        }
+        let src = self.serve_src.lock().unwrap().get(&v.addr).copied().ok_or_else(|| not_ready("dealing not loaded yet"))?;
+        let d = self.dealing(&v, src, false).await.map_err(internal)?;
+        if v.commitments32().map_err(rejected)? != d.dealing.commitments {
+            return Err(ServeError::Internal("on-chain commitments differ from the regenerated dealing".into()));
+        }
+        Ok(wire::encode(&DealingMsg { version: WIRE_VERSION, vss_session: v.addr, position: r.requester_pos, ct: d.cts[p].clone() }))
+    }
+
+    /// This node's masked opening (as old holder `i`) for new holder `k = requester_pos`, signed
+    /// and encrypted to `k`'s pinned key. Served while the old share exists.
+    async fn serve_opening(&self, r: &PullRequest) -> ServeResult {
+        let d_addr = r.session;
+        let d = self.chain.pq_dkr(&d_addr).await.map_err(|e| not_ready(format!("pq_dkr session not readable: {e:#}")))?;
+        if self.is_abandoned(d.key_epoch) {
+            return Err(gone("the transition attempt FAILED"));
+        }
+        let me = self.me();
+        let i = d.current_nodes.iter().position(|a| *a == me).ok_or_else(|| rejected("this node is not an old holder"))?;
+        let k = usize::try_from(r.requester_pos).map_err(rejected)?;
+        if d.new_nodes.get(k) != Some(&r.requester) {
+            return Err(forbidden("the requester is not the new holder at that index"));
+        }
         if d.state_code == DKR_STATE_FAIL {
-            return Err(rejected("DKR session failed"));
+            return Err(gone("DKR session failed"));
         }
         if !d.frozen() {
             return Err(not_ready("Q_rho not frozen yet"));
         }
-        let i = usize::try_from(m.sender_pos).map_err(rejected)?;
-        let k = usize::try_from(m.recipient_pos).map_err(rejected)?;
-        if d.current_nodes.get(i) != Some(&m.sender) {
-            return Err(rejected("sender is not the old holder at sender_pos"));
-        }
-        if d.new_nodes.get(k) != Some(&me) {
-            return Err(rejected("recipient_pos is not this node's new-committee index"));
-        }
-        let auth = self
-            .chain
-            .auth_key(&m.sender)
-            .await
-            .map_err(|e| not_ready(format!("sender account: {e:#}")))?;
-        m.verify_signature(&auth).map_err(|e| rejected(format!("{e:#}")))?;
-        let open_label = self.opening_key_label(&d, k).await.map_err(|e| not_ready(format!("{e:#}")))?;
+        let open_label = self.opening_key_label(&d, k).await.map_err(rejected)?;
         if open_label == NO_KEY_EPOCH {
-            return Err(rejected("this new holder has no opening key in this DKR"));
+            return Err(gone("this new holder has no key in the attempt's key set"));
         }
-        if m.recipient_key_epoch != open_label {
-            return Err(rejected(format!(
-                "opening encrypted to key label {} but the pinned label is {}",
-                m.recipient_key_epoch, open_label
-            )));
+        let old_label = self.prev_label(&d_addr, &d).await.map_err(|e| not_ready(format!("{e:#}")))?;
+        {
+            let mut m = self.vss_old_labels.lock().unwrap();
+            for v in &d.vss_sessions {
+                m.insert(*v, (old_label, d.key_epoch));
+            }
         }
-        let name = opening_name(&m.dkr_session, m.sender_pos);
-        if self.store.get_scratch(open_label, &name).await.map_err(internal)?.is_some() {
-            return Ok(()); // idempotent; the first stored opening from a sender wins
+        self.note_sessions(d.key_epoch, std::iter::once(d_addr).chain(d.vss_sessions.iter().copied()));
+        // Serve until the old share is erased (proposal §6.1 step 3); then drop the caches.
+        if !self.store.share_ids(old_label).await.contains(&addr_hex(&d.original_session)) {
+            self.drop_opening_caches(&d_addr);
+            return Err(gone("old share erased"));
         }
-        let ct = match bcs::from_bytes::<pke::Ciphertext>(&m.ct) {
-            Ok(pke::Ciphertext::XWing(c)) => c,
-            _ => return Err(rejected("not a BCS X-Wing ciphertext")),
-        };
-        let dk = keys::share_dk_for_label(&self.store, open_label)
+        if self.revealed_in_q_rho(&d, i).await.map_err(internal)?.is_some() {
+            return Err(gone("masked opening withheld: this old holder's mask share was revealed"));
+        }
+        #[cfg(test)]
+        if self.cfg.faults.withhold_openings {
+            return Err(not_ready("withheld (test fault)"));
+        }
+        let y = self
+            .masked_opening(&d_addr, &d, i, old_label)
             .await
             .map_err(internal)?
-            .ok_or_else(|| rejected(format!("no epoch seed for key label {open_label}")))?;
-        let pt = Zeroizing::new(
-            pke_xwing::decrypt(&dk, &ct, &wire::opening_ad(&m.dkr_session, m.sender_pos, m.recipient_pos))
-                .map_err(|e| rejected(format!("decryption: {e:#}")))?,
-        );
-        let y = pilvi::deserialize_masked_opening(&pt).map_err(|e| rejected(format!("masked opening: {e}")))?;
-        if y.index() as usize != i {
-            return Err(rejected("masked opening index does not match sender_pos"));
-        }
-        self.store.put_scratch(open_label, &name, &pt).await.map_err(internal)?;
-        Ok(())
+            .ok_or_else(|| not_ready("a Q_rho contribution is still missing"))?;
+        let body = self.opening_msg(&d_addr, &d, &y, i, k).await.map_err(internal)?;
+        Ok(body.to_vec())
     }
 }
 
 #[async_trait::async_trait]
-impl PqInbound for PqNode {
-    async fn handle_inbound(&self, kind: MsgKind, body: &[u8]) -> InboundResult {
-        let r = match kind {
-            MsgKind::Dealing => self.inbound_dealing(body).await,
-            MsgKind::Opening => self.inbound_opening(body).await,
-        };
-        if r.is_ok() {
-            self.wake.notify_one();
-        }
-        r
+impl PqServe for PqNode {
+    async fn serve(&self, request: &[u8]) -> ServeResult {
+        PqNode::serve(self, request).await
     }
 }
 

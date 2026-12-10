@@ -4,8 +4,8 @@
 //! Maintainer glue for [`PqNode`] (monolith and maintainer modes, only with `--state-store`).
 //!
 //! * builds the node over the Aptos chain ([`AptosPqChain`]), HTTP transport and `pilvi::vss`,
-//!   and runs its tick loop (every [`TICK_INTERVAL`], on every inbound message, and whenever
-//!   the view changes);
+//!   and runs its tick loop (every [`TICK_INTERVAL`], and whenever the view changes); the tick
+//!   pulls what this node is missing, and the node answers peers' pulls ([`PqMaintainer::serve_target`]);
 //! * derives the [`PqView`] from the network state each maintainer iteration
 //!   ([`PqMaintainer::on_state`]): the running attempt's key label
 //!   (`network::pq_key_labels().pending`) if `epoch_change::pq_needs_key` says this node must
@@ -22,7 +22,7 @@
 use super::chain::{AptosPqChain, PqChain};
 use super::keys::share_keypair;
 use super::node::{PqConfig, PqNode, PqView};
-use super::transport::{HttpTransport, PqInboundTarget};
+use super::transport::{HttpTransport, PqServeTarget};
 use super::types::{addr_hex, Addr};
 use super::vss::PilviVss;
 use crate::wlog;
@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{watch, RwLock};
 use vss_common::{pke_xwing, AptosRpc};
 
-/// Tick period of the PQ node when nothing wakes it earlier.
+/// Tick period of the PQ node (it also ticks when the view changes).
 pub const TICK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How long the previous epoch's key label (its seed, decryption key, old shares and their
@@ -130,7 +130,6 @@ impl PqMaintainer {
         let (view_tx, mut view_rx) = watch::channel(PqView::default());
         {
             let node = node.clone();
-            let wake = node.wake_handle();
             tokio::spawn(async move {
                 if view_rx.changed().await.is_err() {
                     return;
@@ -140,7 +139,6 @@ impl PqMaintainer {
                     node.tick(&view).await;
                     tokio::select! {
                         _ = tokio::time::sleep(TICK_INTERVAL) => {}
-                        _ = wake.notified() => {}
                         r = view_rx.changed() => if r.is_err() { return; },
                     }
                 }
@@ -150,9 +148,9 @@ impl PqMaintainer {
         Ok(Arc::new(PqMaintainer { node, chain, store, rpc, ace, view_tx, watermark: Mutex::new(None) }))
     }
 
-    /// Where this process's PQ HTTP routes deliver (verify and store in-process).
-    pub fn inbound(&self) -> PqInboundTarget {
-        PqInboundTarget::Local(self.node.clone())
+    /// Who answers this process's PQ pull route (in-process).
+    pub fn serve_target(&self) -> PqServeTarget {
+        PqServeTarget::Local(self.node.clone())
     }
 
     /// One maintainer iteration: update the node's view, collect the store, publish the epoch

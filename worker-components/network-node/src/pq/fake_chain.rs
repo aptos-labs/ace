@@ -12,10 +12,10 @@
 //! sub-sessions, FAILED → cancel).
 
 use super::chain::*;
-use super::transport::{PqInbound, PqTransport};
+use super::transport::{FetchError, PqServe, PqTransport, ServeError};
 use super::types::{fault_bound, threshold, Addr, VssLayout};
 use super::vss::{CommitView, Reveal, VssBackend, VssParams, OPENING_ELEMENTS};
-use super::wire::{ed25519_auth_key, MsgKind};
+use super::wire::ed25519_auth_key;
 use anyhow::{anyhow, bail, ensure, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -50,7 +50,7 @@ struct State {
     next_addr: u64,
     auth: HashMap<Addr, [u8; 32]>,
     keys: HashMap<Addr, Vec<(u64, pke_xwing::EncryptionKey)>>,
-    /// `pq_share_key::protected_labels` (set by `network`).
+    /// `pq_share_key::protected_labels` (set by `network`; empty in these tests).
     protected: Vec<u64>,
     /// Epoch-change session → FAILED.
     epoch_changes: HashMap<Addr, bool>,
@@ -166,11 +166,6 @@ impl FakeWorld {
             .map(|n| (*n, label))
             .collect();
         KeySet { label, pins }
-    }
-
-    /// `pq_share_key::set_protected_labels` (by `network`).
-    pub fn set_protected_labels(&self, labels: Vec<u64>) {
-        self.st.lock().unwrap().protected = labels;
     }
 
     /// An epoch-change session of an attempt (only its FAILED flag is simulated).
@@ -652,19 +647,22 @@ impl PqChain for FakeChain {
 
 // ── In-process transport ─────────────────────────────────────────────────────
 
-/// Routes messages to in-process nodes; offline nodes refuse everything.
+/// Answers pulls from in-process nodes; offline nodes refuse everything.
 #[derive(Default)]
 pub struct FakeNet {
-    nodes: Mutex<HashMap<Addr, Arc<dyn PqInbound>>>,
+    nodes: Mutex<HashMap<Addr, Arc<dyn PqServe>>>,
     offline: Mutex<HashSet<Addr>>,
-    delivered: Mutex<u64>,
+    served: Mutex<u64>,
+    /// Every pull request sent (BCS), with its responder.
+    requests: Mutex<Vec<(Addr, Vec<u8>)>>,
 }
 
 impl FakeNet {
-    pub fn attach(&self, a: Addr, inbox: Arc<dyn PqInbound>) {
-        self.nodes.lock().unwrap().insert(a, inbox);
+    pub fn attach(&self, a: Addr, server: Arc<dyn PqServe>) {
+        self.nodes.lock().unwrap().insert(a, server);
     }
 
+    /// An offline node is unreachable (and the harness does not tick it).
     pub fn set_offline(&self, a: Addr, offline: bool) {
         let mut o = self.offline.lock().unwrap();
         if offline {
@@ -674,20 +672,26 @@ impl FakeNet {
         }
     }
 
-    pub fn delivered(&self) -> u64 {
-        *self.delivered.lock().unwrap()
+    /// Pulls answered with an item (remote only; a node's pulls from itself stay in-process).
+    pub fn served(&self) -> u64 {
+        *self.served.lock().unwrap()
+    }
+
+    pub fn requests(&self) -> Vec<(Addr, Vec<u8>)> {
+        self.requests.lock().unwrap().clone()
     }
 }
 
 #[async_trait::async_trait]
 impl PqTransport for FakeNet {
-    async fn deliver(&self, to: &Addr, kind: MsgKind, body: Vec<u8>) -> Result<()> {
-        if self.offline.lock().unwrap().contains(to) {
-            bail!("connection refused");
+    async fn fetch(&self, from: &Addr, request: Vec<u8>) -> std::result::Result<Vec<u8>, FetchError> {
+        self.requests.lock().unwrap().push((*from, request.clone()));
+        if self.offline.lock().unwrap().contains(from) {
+            return Err(FetchError::Retry("connection refused".into()));
         }
-        let inbox = self.nodes.lock().unwrap().get(to).cloned().ok_or_else(|| anyhow!("unknown host"))?;
-        inbox.handle_inbound(kind, &body).await.map_err(|e| anyhow!("{e}"))?;
-        *self.delivered.lock().unwrap() += 1;
-        Ok(())
+        let server = self.nodes.lock().unwrap().get(from).cloned().ok_or_else(|| FetchError::Retry("unknown host".into()))?;
+        let body = server.serve(&request).await.map_err(ServeError::into_fetch_error)?;
+        *self.served.lock().unwrap() += 1;
+        Ok(body)
     }
 }

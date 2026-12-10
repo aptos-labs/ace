@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! In-process multi-node tests: several [`PqNode`]s over the chain simulator, the in-process
-//! transport and one `file://` state store each.
+//! pull transport and one `file://` state store each.
 //!
 //! Correctness is checked through the PRF itself: any t shares of a secret must reconstruct the
 //! same Pilvi PRF value, and after a DKR any t' new shares must give the value the old shares
@@ -13,10 +13,10 @@ use super::fake_chain::{FakeNet, FakeWorld};
 use super::keys::attempt_prefix;
 use super::maintainer::attempt_abandoned;
 use super::node::{Faults, PqConfig, PqNode, PqView, TouchPolicy};
-use super::transport::{InboundError, PqInbound, RetryPolicy};
+use super::transport::{RateLimit, RetryPolicy, ServeError};
 use super::types::Addr;
 use super::vss::{PilviVss, VssBackend};
-use super::wire::{self, DealingMsg, MsgKind, OpeningMsg, WIRE_VERSION};
+use super::wire::{self, DealingMsg, MsgKind, OpeningMsg, SignedPullRequest, WIRE_VERSION};
 use ace_state_store::PqState;
 use ed25519_dalek::SigningKey;
 use std::collections::HashSet;
@@ -37,8 +37,12 @@ struct TNode {
     addr: Addr,
     dir: PathBuf,
     faults: Faults,
+    serve_rate: RateLimit,
     node: Arc<PqNode>,
 }
+
+/// The tests tick far faster than real time; only the rate-limit test uses a real limit.
+const UNLIMITED: RateLimit = RateLimit { burst: 1_000_000, per_sec: 1_000_000 };
 
 struct Harness {
     world: Arc<FakeWorld>,
@@ -65,19 +69,21 @@ impl Harness {
             let addr = vss_common::compute_account_address(&sk.verifying_key());
             h.world.add_account(addr, &sk.verifying_key());
             let dir = h._tmp.path().join(format!("node{i}"));
-            let node = h.open(&sk, addr, &dir, Faults::default()).await;
+            let node = h.open(&sk, addr, &dir, Faults::default(), UNLIMITED).await;
             h.net.attach(addr, node.clone());
-            h.nodes.push(TNode { sk, addr, dir, faults: Faults::default(), node });
+            h.nodes.push(TNode { sk, addr, dir, faults: Faults::default(), serve_rate: UNLIMITED, node });
         }
         h
     }
 
-    async fn open(&self, sk: &SigningKey, addr: Addr, dir: &PathBuf, faults: Faults) -> Arc<PqNode> {
+    async fn open(&self, sk: &SigningKey, addr: Addr, dir: &PathBuf, faults: Faults, serve_rate: RateLimit) -> Arc<PqNode> {
         let raw = ace_state_store::open(&format!("file://{}", dir.display())).await.unwrap();
         let store = Arc::new(PqState::open_encrypted(raw, &sk.to_bytes()).await.unwrap());
         let cfg = PqConfig {
             touch: TouchPolicy::All,
             retry: RetryPolicy { initial: Duration::ZERO, max: Duration::ZERO },
+            serve_rate,
+            max_concurrent_serves: 64,
             reveal_grace_micros: 0,
             faults,
         };
@@ -86,11 +92,11 @@ impl Harness {
 
     /// Drop node `i` (all in-memory state) and reopen it from its state store.
     async fn restart(&mut self, i: usize) {
-        let (sk, addr, dir, faults) = {
+        let (sk, addr, dir, faults, rate) = {
             let n = &self.nodes[i];
-            (n.sk.clone(), n.addr, n.dir.clone(), n.faults)
+            (n.sk.clone(), n.addr, n.dir.clone(), n.faults, n.serve_rate)
         };
-        let node = self.open(&sk, addr, &dir, faults).await;
+        let node = self.open(&sk, addr, &dir, faults, rate).await;
         self.net.attach(addr, node.clone());
         self.nodes[i].node = node;
     }
@@ -98,6 +104,17 @@ impl Harness {
     async fn set_faults(&mut self, i: usize, faults: Faults) {
         self.nodes[i].faults = faults;
         self.restart(i).await;
+    }
+
+    async fn set_serve_rate(&mut self, i: usize, rate: RateLimit) {
+        self.nodes[i].serve_rate = rate;
+        self.restart(i).await;
+    }
+
+    /// A BCS pull request for `requester`, signed with `signer` (an impersonation if that is not
+    /// the requester's key), addressed to node `responder`.
+    fn pull_req(&self, signer: &SigningKey, requester: Addr, kind: MsgKind, session: Addr, pos: u64, responder: usize) -> Vec<u8> {
+        wire::encode(&SignedPullRequest::signed(signer, kind, session, requester, pos, self.nodes[responder].addr))
     }
 
     fn set_offline(&mut self, i: usize) {
@@ -247,19 +264,14 @@ async fn dkg_n4_with_restarts_and_rejected_dealing() {
     let dkg = h.world.dkg(&g);
     assert!(dkg.qualified.iter().filter(|q| **q).count() >= 2);
 
-    // A dealing whose ciphertext does not match the on-chain digest is rejected.
+    // A pulled dealing whose ciphertext does not match the on-chain digest, or that is for
+    // another position, is rejected.
     let v = dkg.vss_sessions[0];
     let bogus = DealingMsg { version: WIRE_VERSION, vss_session: v, position: 2, ct: vec![1, 2, 3] };
-    match h.nodes[2].node.handle_inbound(MsgKind::Dealing, &wire::encode(&bogus)).await {
-        Ok(()) => {} // already stored from the real dealer: idempotent accept is fine
-        Err(InboundError::Rejected(_)) => {}
-        Err(e) => panic!("unexpected {e}"),
-    }
-    let wrong_holder = DealingMsg { version: WIRE_VERSION, vss_session: v, position: 3, ct: vec![1] };
-    assert!(matches!(
-        h.nodes[2].node.handle_inbound(MsgKind::Dealing, &wire::encode(&wrong_holder)).await,
-        Err(InboundError::Rejected(_))
-    ));
+    assert!(h.nodes[2].node.verify_dealing_for_testing(&v, 2, &wire::encode(&bogus)).await.is_err());
+    let wrong_position = DealingMsg { version: WIRE_VERSION, vss_session: v, position: 3, ct: vec![1] };
+    assert!(h.nodes[2].node.verify_dealing_for_testing(&v, 2, &wire::encode(&wrong_position)).await.is_err());
+    assert!(h.nodes[2].node.verify_dealing_for_testing(&v, 2, b"garbage").await.is_err());
 }
 
 /// One epoch key per transition attempt: bootstrap label 0, then exactly the attempt's label;
@@ -367,7 +379,7 @@ async fn dkg_n4_one_node_not_registering_is_revealed() {
 
 #[derive(Clone, Copy, Debug)]
 enum DkrFault {
-    /// Old holder sends a wrong masked opening (correctly signed and encrypted).
+    /// Old holder serves a wrong masked opening (correctly signed and encrypted).
     CorruptOpening(usize),
     /// Node registers its key in AWAIT_KEYS, then is offline for the whole DKR (no dealing, no
     /// ACKs, no openings) and returns after DONE: exercises the public reveal path.
@@ -471,7 +483,7 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
     if let DkrFault::Offline(i) = fault {
         assert!(!s.q_rho.contains(&(i as u64)), "an offline dealer cannot be in Q_rho");
         // It comes back after DONE: it recovers b_j(β'_k) from the public reveals, withholds its
-        // own masked opening (its a_j(β_i) are public), receives the retried openings and
+        // own masked opening (its a_j(β_i) are public), pulls the other openings and
         // assembles its share (no digest: the session is already DONE).
         set_online(&mut h, i);
         let mut back = false;
@@ -496,10 +508,10 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
     // t' = 3 for n' = 7; the new shares give the same PRF value as the old ones.
     assert_eq!(consistent_prf(&new_shares, 3), value);
     eprintln!(
-        "DKG+DKR {fault:?} ({}): {} simulated txns, {} remote deliveries",
+        "DKG+DKR {fault:?} ({}): {} simulated txns, {} remote pulls served",
         h.vss.name(),
         h.world.txns(),
-        h.net.delivered()
+        h.net.served()
     );
 }
 
@@ -518,7 +530,8 @@ async fn dkr_4_to_7_one_old_holder_without_fresh_key() {
     dkr_4_to_7(DkrFault::StaleKey(1), 5, false).await;
 }
 
-/// Forged masked openings to new holder 4 must be rejected and not stored.
+/// Forged masked openings to new holder 4 must be rejected (a malicious or impersonated
+/// responder), whatever a pull returns.
 async fn forged_openings_are_rejected(h: &Harness, d: &Addr) {
     let s = h.world.dkr(d);
     let target = &h.nodes[4];
@@ -556,14 +569,11 @@ async fn forged_openings_are_rejected(h: &Harness, d: &Addr) {
         ("wrong slot", OpeningMsg::signed(&h.nodes[1].sk, *d, h.nodes[1].addr, 0, target.addr, k, label, ct(0))),
     ];
     for (what, m) in cases {
-        let r = target.node.handle_inbound(MsgKind::Opening, &wire::encode(&m)).await;
-        assert!(matches!(r, Err(InboundError::Rejected(_))), "{what}: {r:?}");
+        let r = target.node.verify_opening_for_testing(d, 0, k as usize, &wire::encode(&m)).await;
+        assert!(r.is_err(), "{what}: accepted");
     }
     // Garbage body.
-    assert!(matches!(
-        target.node.handle_inbound(MsgKind::Opening, b"garbage").await,
-        Err(InboundError::Rejected(_))
-    ));
+    assert!(target.node.verify_opening_for_testing(d, 0, k as usize, b"garbage").await.is_err());
 }
 
 /// More than f nodes fail: n = 4 (f = 1), attempt 1's DKG stalls once nodes 2 and 3 crash after
@@ -718,4 +728,235 @@ async fn dkr_4_to_4_failed_attempt_is_erased_then_retry_succeeds() {
         new_shares.push(h.share(i, &g, 3).await.unwrap().1);
     }
     assert_eq!(consistent_prf(&new_shares, 2), value);
+}
+
+/// The VSS session of DKG `g` dealt by node `dealer`, if created yet.
+async fn session_dealt_by(h: &Harness, g: &Addr, dealer: usize) -> Option<Addr> {
+    let c = h.world.client(h.nodes[0].addr);
+    for v in h.world.dkg(g).vss_sessions {
+        if c.pq_vss(&v).await.unwrap().s.dealer == h.nodes[dealer].addr {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Pull requests sent by node `requester` to node `responder` so far.
+fn pulls(h: &Harness, requester: usize, responder: usize) -> usize {
+    h.net
+        .requests()
+        .iter()
+        .filter(|(to, b)| {
+            *to == h.nodes[responder].addr
+                && wire::decode_pull_request(b).is_ok_and(|(_, r)| r.request.requester == h.nodes[requester].addr)
+        })
+        .count()
+}
+
+fn outsider(h: &Harness) -> (SigningKey, Addr) {
+    let sk = signing_key(99);
+    let addr = vss_common::compute_account_address(&sk.verifying_key());
+    h.world.add_account(addr, &sk.verifying_key());
+    (sk, addr)
+}
+
+/// Serving rules (proposal §5.1 step 6): node 0 serves its ciphertext for position 3 only to the
+/// holder of position 3, only on a request signed by that holder's account key and addressed to
+/// node 0, and rate-limits per requester. After a restart it regenerates byte-identical
+/// ciphertexts from its seed (it stores nothing extra).
+#[tokio::test]
+async fn pull_serving_rules_and_dealer_restart_serves_identical_bytes() {
+    let mut h = Harness::new(4).await;
+    let members = [0, 1, 2, 3];
+    let g = start_dkg(&mut h, &members, 1).await;
+    // Node 3 stops ticking: it never pulls or ACKs, so node 0's session stays in RECIPIENT_ACK
+    // for the next rounds (the ACK window is 10 s, a round 3 s).
+    h.set_offline(3);
+    let view = PqView { key_label: Some(1), sessions: vec![g] };
+    let mut v = None;
+    for _ in 0..3 {
+        h.round(&members, &view).await;
+        if let Some(s) = session_dealt_by(&h, &g, 0).await {
+            if h.world.vss_state(&s).0 == VSS_STATE_RECIPIENT_ACK {
+                v = Some(s);
+                break;
+            }
+        }
+    }
+    let v = v.expect("node 0 committed its dealing");
+    let (n1, n3) = (h.nodes[1].addr, h.nodes[3].addr);
+    let (sk1, sk3) = (h.nodes[1].sk.clone(), h.nodes[3].sk.clone());
+    let digest = h.world.client(n3).pq_vss(&v).await.unwrap().s.ct_digests[3].clone();
+
+    let first = h.nodes[0].node.serve(&h.pull_req(&sk3, n3, MsgKind::Dealing, v, 3, 0)).await.unwrap();
+    assert_eq!(wire::sha3(&wire::decode_dealing(&first).unwrap().ct).to_vec(), digest);
+    h.nodes[3].node.verify_dealing_for_testing(&v, 3, &first).await.unwrap();
+
+    let (osk, oaddr) = outsider(&h);
+    let unsigned = {
+        let mut r = SignedPullRequest::signed(&sk3, MsgKind::Dealing, v, n3, 3, h.nodes[0].addr);
+        r.sig = vec![];
+        wire::encode(&r)
+    };
+    let forbidden = [
+        ("unsigned", unsigned),
+        ("impersonation: someone else's key", h.pull_req(&osk, n3, MsgKind::Dealing, v, 3, 0)),
+        ("wrong position: node 1 asks for position 3", h.pull_req(&sk1, n1, MsgKind::Dealing, v, 3, 0)),
+        ("non-member", h.pull_req(&osk, oaddr, MsgKind::Dealing, v, 3, 0)),
+        ("non-member, any position", h.pull_req(&osk, oaddr, MsgKind::Dealing, v, 0, 0)),
+    ];
+    for (what, req) in forbidden {
+        let r = h.nodes[0].node.serve(&req).await;
+        assert!(matches!(r, Err(ServeError::Forbidden(_))), "{what}: {r:?}");
+    }
+    let rejected = [
+        ("addressed to node 1", h.nodes[0].node.clone(), h.pull_req(&sk3, n3, MsgKind::Dealing, v, 3, 1)),
+        ("node 1 is not the dealer", h.nodes[1].node.clone(), h.pull_req(&sk3, n3, MsgKind::Dealing, v, 3, 1)),
+        ("garbage", h.nodes[0].node.clone(), b"garbage".to_vec()),
+    ];
+    for (what, node, req) in rejected {
+        let r = node.serve(&req).await;
+        assert!(matches!(r, Err(ServeError::Rejected(_))), "{what}: {r:?}");
+    }
+
+    // Restart node 0 with a tight per-requester limit (2 at once, no refill).
+    h.set_serve_rate(0, RateLimit { burst: 2, per_sec: 0 }).await;
+    let req3 = h.pull_req(&sk3, n3, MsgKind::Dealing, v, 3, 0);
+    let r = h.nodes[0].node.serve(&req3).await;
+    assert!(matches!(r, Err(ServeError::NotReady(_))), "before its first tick: {r:?}");
+    h.round(&[0], &view).await;
+    assert_eq!(h.world.vss_state(&v).0, VSS_STATE_RECIPIENT_ACK);
+    let again = h.nodes[0].node.serve(&req3).await.unwrap();
+    assert_eq!(again, first, "a restarted dealer serves byte-identical ciphertexts");
+    let r = h.nodes[0].node.serve(&req3).await;
+    assert!(matches!(r, Err(ServeError::RateLimited)), "{r:?}");
+    assert!(h.nodes[0].node.serve(&h.pull_req(&sk1, n1, MsgKind::Dealing, v, 1, 0)).await.is_ok(), "own bucket");
+}
+
+/// A recipient that restarts mid-session (its in-memory pull state is lost) pulls what it is
+/// still missing again and ACKs before the window closes, so nothing of it is revealed; what it
+/// already stored is not pulled again.
+#[tokio::test]
+async fn recipient_restart_repulls_and_acks() {
+    let mut h = Harness::new(4).await;
+    let members = [0, 1, 2, 3];
+    let g = start_dkg(&mut h, &members, 1).await;
+    // Dealers 1 and 3 are unreachable for one round (they still tick): every pull from them fails.
+    h.net.set_offline(h.nodes[1].addr, true);
+    h.net.set_offline(h.nodes[3].addr, true);
+    let view = PqView { key_label: Some(1), sessions: vec![g] };
+    h.round(&members, &view).await;
+    let v0 = session_dealt_by(&h, &g, 0).await.unwrap();
+    assert!(h.world.vss_state(&v0).1[2], "node 2 pulled and ACKed node 0's dealing");
+    assert!(pulls(&h, 2, 1) > 0, "node 2 tried node 1");
+    let v1 = session_dealt_by(&h, &g, 1).await.unwrap();
+    assert!(!h.world.vss_state(&v1).1[2]);
+
+    h.restart(2).await;
+    h.net.set_offline(h.nodes[1].addr, false);
+    h.net.set_offline(h.nodes[3].addr, false);
+    let (to0, to1) = (pulls(&h, 2, 0), pulls(&h, 2, 1));
+    let mut done = false;
+    for _ in 0..30 {
+        h.round(&members, &view).await;
+        let mut all = true;
+        for &i in &members {
+            all &= h.share(i, &g, 1).await.is_some_and(|(s, _)| s == g);
+        }
+        if all {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "DKG did not finish: {:?}", h.world.dkg(&g));
+    assert!(pulls(&h, 2, 1) > to1, "node 2 pulled again after the restart");
+    assert_eq!(pulls(&h, 2, 0), to0, "nothing stored is pulled again");
+    assert!(h.world.vss_state(&v1).1[2], "node 2 re-pulled node 1's dealing and ACKed it");
+    for v in h.world.dkg(&g).vss_sessions {
+        assert!(!h.world.vss_state(&v).2[2], "nothing of node 2 was revealed");
+    }
+    let mut shares = Vec::new();
+    for i in members {
+        shares.push(h.share(i, &g, 1).await.unwrap().1);
+    }
+    consistent_prf(&shares, 2);
+}
+
+/// DKR 4 → 7: new holder 6 registers its key, is offline for the whole DKR, and comes back after
+/// DONE. Its positions were revealed; it pulls the masked openings from the old holders, which
+/// still serve them (their old shares are not erased yet), and assembles a consistent share. An
+/// old holder serves openings only to the new holder asked about, and stops once its old share
+/// is erased.
+#[tokio::test]
+async fn late_new_holder_pulls_openings_until_old_share_is_erased() {
+    let mut h = Harness::new(7).await;
+    let old = [0usize, 1, 2, 3];
+    let all = [0usize, 1, 2, 3, 4, 5, 6];
+    let late = 6usize;
+    let g = run_dkg(&mut h, &old, 1, None).await;
+    let mut old_shares = Vec::new();
+    for i in old {
+        old_shares.push(h.share(i, &g, 1).await.unwrap().1);
+    }
+    let value = consistent_prf(&old_shares, 2);
+
+    await_keys(&h, &all, 2).await;
+    let ks = h.world.key_set_snapshot(2, &h.addrs(&all));
+    let d = h.world.new_pq_dkr(g, h.addrs(&all), &ks).unwrap();
+    h.set_offline(late);
+    let view = PqView { key_label: Some(2), sessions: vec![d] };
+    let mut done = false;
+    for _ in 0..40 {
+        h.round(&all, &view).await;
+        let mut have = true;
+        for i in 0..late {
+            have &= h.share(i, &g, 2).await.is_some_and(|(from, _)| from == d);
+        }
+        if h.world.dkr(&d).state_code == DKR_STATE_DONE && have {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "DKR did not finish: {:?}", h.world.dkr(&d));
+    assert!(h.share(late, &g, 2).await.is_none());
+    assert_eq!(old.iter().map(|&i| pulls(&h, late, i)).sum::<usize>(), 0);
+
+    set_online(&mut h, late);
+    let mut back = false;
+    for _ in 0..5 {
+        h.round(&all, &view).await;
+        if h.share(late, &g, 2).await.is_some_and(|(from, _)| from == d) {
+            back = true;
+            break;
+        }
+    }
+    assert!(back, "the late new holder did not assemble its share");
+    assert!(old.iter().all(|&i| pulls(&h, late, i) > 0), "it pulled from every old holder");
+    let mut new_shares = Vec::new();
+    for k in all {
+        new_shares.push(h.share(k, &g, 2).await.unwrap().1);
+    }
+    assert_eq!(consistent_prf(&new_shares, 3), value);
+
+    // Opening pull rules at old holder 0.
+    let (sk6, n6) = (h.nodes[late].sk.clone(), h.nodes[late].addr);
+    let (sk5, n5) = (h.nodes[5].sk.clone(), h.nodes[5].addr);
+    let (osk, oaddr) = outsider(&h);
+    let ok = h.nodes[0].node.serve(&h.pull_req(&sk6, n6, MsgKind::Opening, d, late as u64, 0)).await.unwrap();
+    h.nodes[late].node.verify_opening_for_testing(&d, 0, late, &ok).await.unwrap();
+    for (what, req) in [
+        ("non-member", h.pull_req(&osk, oaddr, MsgKind::Opening, d, late as u64, 0)),
+        ("another new holder's index", h.pull_req(&sk5, n5, MsgKind::Opening, d, late as u64, 0)),
+        ("impersonation", h.pull_req(&osk, n6, MsgKind::Opening, d, late as u64, 0)),
+    ] {
+        let r = h.nodes[0].node.serve(&req).await;
+        assert!(matches!(r, Err(ServeError::Forbidden(_))), "{what}: {r:?}");
+    }
+    let r = h.nodes[5].node.serve(&h.pull_req(&sk6, n6, MsgKind::Opening, d, late as u64, 5)).await;
+    assert!(matches!(r, Err(ServeError::Rejected(_))), "node 5 is not an old holder: {r:?}");
+
+    // Old holder 0's old share (label 1) is erased: it stops serving.
+    h.nodes[0].node.store_for_testing().gc_where(|l| l != 1).await.unwrap();
+    let r = h.nodes[0].node.serve(&h.pull_req(&sk6, n6, MsgKind::Opening, d, late as u64, 0)).await;
+    assert!(matches!(r, Err(ServeError::Gone(_))), "{r:?}");
 }

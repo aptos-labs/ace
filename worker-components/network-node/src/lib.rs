@@ -27,9 +27,9 @@
 //! cannot be re-read from chain. The maintainer is its only writer; handlers
 //! never open it and keep pulling from `GET /secrets`. With a state store the
 //! maintainer also runs the PQ node ([`pq::PqMaintainer`]): per-epoch X-Wing
-//! keys, PQ DKG/DKR roles, the PQ message routes (`/pq/v1/*`, which handlers
-//! forward to the maintainer), and the epoch decryption keys in the `/secrets`
-//! snapshot. When unset, behavior is exactly as before.
+//! keys, PQ DKG/DKR roles, the PQ pull route (`POST /pq/v1/fetch`, which
+//! handlers forward to the maintainer: peers pull dealings and masked openings
+//! from this node), and the epoch decryption keys in the `/secrets` snapshot. When unset, behavior is exactly as before.
 
 pub mod crypto;
 mod http_server;
@@ -501,7 +501,7 @@ async fn run_with_maintainer(
     let pq_routes = || {
         pq_maintainer
             .as_ref()
-            .map(|m| pq::pq_router(m.inbound()))
+            .map(|m| pq::pq_router(m.serve_target()))
     };
 
     let pke_dk_bytes: Arc<Vec<u8>> = {
@@ -942,9 +942,10 @@ async fn run_handler(
     if let Some(admin_port) = admin_status_port(port) {
         tokio::spawn(http_server::run_user_admin_server(admin_port, state.clone()));
     }
-    // PQ messages arrive at the registered (handler-facing) endpoint and are
-    // forwarded to the maintainer, the only state-store writer.
-    let pq_proxy = pq::pq_router(pq::PqInboundTarget::proxy_from_secrets_url(&maintainer_url_for_pq));
+    // Peers pull PQ dealings and masked openings from the registered
+    // (handler-facing) endpoint; handlers forward to the maintainer, which holds
+    // the seeds and shares.
+    let pq_proxy = pq::pq_router(pq::PqServeTarget::proxy_from_secrets_url(&maintainer_url_for_pq));
     tokio::spawn(http_server::run_user_server(port, state, Some(pq_proxy)));
     let _ = shutdown_rx.await;
     wlog!("network-node: handler shutdown signal received.");

@@ -19,17 +19,20 @@
 //!   implementation over the Aptos REST API (same submission path as v5).
 //! * [`vss`] — the [`VssBackend`] trait (Π_LA dealing / verification / reveal
 //!   encoding) and [`PilviVss`], its implementation over `pilvi::vss`.
-//! * [`wire`] — point-to-point messages: dealing ciphertexts (authenticated
-//!   by the on-chain `ct_digest`) and DKR masked openings (signed by the
-//!   sender's account key, X-Wing encrypted to the recipient).
-//! * [`transport`] — outbound delivery ([`PqTransport`], HTTP implementation)
-//!   and the inbound HTTP routes. Inbound messages are verified and **stored
-//!   before they are acknowledged**; a 200 means "durably stored".
+//! * [`wire`] — point-to-point messages, **pulled by the recipient**: signed
+//!   pull requests, dealing ciphertexts (authenticated by the on-chain
+//!   `ct_digest`) and DKR masked openings (signed by the sender's account key,
+//!   X-Wing encrypted to the recipient).
+//! * [`transport`] — the pull client ([`PqTransport`], HTTP implementation),
+//!   pull backoff, the per-requester rate limiter and the one HTTP route
+//!   (`POST /pq/v1/fetch`). Nodes accept no unsolicited large uploads.
 //! * [`node`] — [`PqNode`]: the maintainer-side state machine. Each
 //!   [`PqNode::tick`] reads the chain and the state store and performs every
 //!   role this node has (DKG dealer / recipient, DKR dual dealer, recipient in
-//!   both committees, masked opening sender, decoder, digest poster). Nothing
-//!   authoritative lives in memory, so a restart resumes from the store.
+//!   both committees, decoder, digest poster), pulling what it is missing;
+//!   [`PqNode::serve`] answers peers' pulls (dealings it dealt, its masked
+//!   opening). Nothing authoritative lives in memory, so a restart resumes
+//!   from the store.
 //! * [`maintainer`] — [`PqMaintainer`]: wires the node into the maintainer
 //!   loop (view from the network state, tick loop, state-store GC by key
 //!   label, epoch decryption keys for the `/secrets` snapshot).
@@ -51,6 +54,6 @@ mod tests;
 pub use chain::{AptosPqChain, PqChain};
 pub use maintainer::{NetworkObservation, PqMaintainer};
 pub use node::{PqConfig, PqNode, PqView, TouchPolicy};
-pub use transport::{pq_router, HttpTransport, PqInbound, PqInboundTarget, PqTransport};
+pub use transport::{pq_router, HttpTransport, PqServe, PqServeTarget, PqTransport};
 pub use types::{Addr, VssLayout};
 pub use vss::{PilviVss, VssBackend};

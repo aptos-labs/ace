@@ -1,18 +1,35 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Point-to-point PQ messages (off chain). Both are BCS-encoded and POSTed as
-//! `application/octet-stream` to `{endpoint}/pq/v1/{dealing,opening}`.
+//! Point-to-point PQ messages (off chain, proposal §5.1 step 6, §6.1 step 3). **Recipients
+//! pull**: the dealer (or DKR old holder) serves, the party that is missing something asks and
+//! retries. Nodes accept no unsolicited large uploads.
 //!
-//! **Dealing** (`pq_vss` dealer → share holder). Authenticated by the chain: the recipient
-//! accepts it only if `SHA3-256(ct) == ct_digests[position]`, which the dealer posted in its
-//! signed `on_dealer_commit` transaction. `ct` is BCS(`pke::Ciphertext::XWing`) under the
-//! recipient's pinned per-epoch share key with AD [`super::keys::dealing_ad`], encrypted with the
-//! dealing's derandomized `eseed`. The plaintext is the VSS backend's point-to-point plaintext
-//! (opening and z, opaque here); the backend checks z against the on-chain `z_hash`.
+//! **Request** ([`SignedPullRequest`], BCS, `POST {responder endpoint}`[`PULL_PATH`], ≤
+//! [`MAX_REQUEST_BYTES`]). Signed with the requester's account key over
 //!
-//! **Masked opening** (DKR old holder `i` → new holder `k`, protocols.md §9.4 step 3). Not on
-//! chain, so it is **signed** with the sender's account key over
+//! ```text
+//! "ACE-PQ-PULL-v1" ‖ session (32) ‖ u64 requester_pos ‖ SHA3-256(BCS(PullRequest))
+//! ```
+//!
+//! The responder checks the signature against the requester's on-chain authentication key, that
+//! the request names it as `responder`, and that the requester holds `requester_pos` in the
+//! session. Responses are useless to anyone else (encrypted, and checked against on-chain
+//! digests or signed), so the signature only limits who can make a node spend bandwidth.
+//!
+//! **Dealing** (response to a [`MsgKind::Dealing`] pull; `pq_vss` dealer → share holder).
+//! Authenticated by the chain: the recipient accepts it only if `SHA3-256(ct) ==
+//! ct_digests[position]`, which the dealer posted in its signed `on_dealer_commit` transaction.
+//! `ct` is BCS(`pke::Ciphertext::XWing`) under the recipient's pinned per-epoch share key with AD
+//! [`super::keys::dealing_ad`], encrypted with the dealing's derandomized `eseed`, so a restarted
+//! dealer regenerates byte-identical ciphertexts. The plaintext is the VSS backend's
+//! point-to-point plaintext (the opening and z, opaque here; pilvi SPEC.md §11.5): z travels
+//! inside `ct`, so serving `ct_{j,k}` only to `k` also serves z only to recipients. The backend
+//! checks z against the on-chain `z_hash`.
+//!
+//! **Masked opening** (response to a [`MsgKind::Opening`] pull; DKR old holder `i` → new holder
+//! `k`, protocols.md §9.4 step 3). Not on chain, so it is **signed** with the sender's account
+//! key over
 //!
 //! ```text
 //! "ACE-PQ-DKR-OPENING-v1" ‖ dkr_session (32) ‖ u64 sender_pos ‖ recipient (32) ‖ SHA3-256(ct)
@@ -30,27 +47,73 @@ use ed25519_dalek::{Signer, Verifier};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 
-/// Current version of both message formats.
+/// Current version of every message format here.
 pub const WIRE_VERSION: u8 = 1;
 /// Signature domain of a masked opening.
 pub const OPENING_SIG_DST: &[u8] = b"ACE-PQ-DKR-OPENING-v1";
 /// X-Wing associated-data prefix of a masked opening.
 pub const OPENING_AD_DST: &[u8] = b"ACE-PQ-DKR-OPENING-v1/ct";
+/// Signature domain of a pull request.
+pub const PULL_SIG_DST: &[u8] = b"ACE-PQ-PULL-v1";
+/// The one PQ route: `POST` a [`SignedPullRequest`], get the item (BCS) back.
+pub const PULL_PATH: &str = "/pq/v1/fetch";
+/// Largest accepted request body (a signed request is ≈ 210 bytes).
+pub const MAX_REQUEST_BYTES: usize = 1024;
+/// Largest accepted response body. A dealing is ≈ 0.5 MB of ciphertext plus z (≈ 70–133 KB at
+/// t = 7); a masked opening ≈ 0.5 MB.
+pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Message kind; also the URL path segment.
+/// What a pull asks for (`PullRequest::kind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MsgKind {
+    /// `ct_{j,k}` (with z inside) of one VSS position, from its dealer. `session` is the
+    /// `pq_vss` session, `requester_pos` the requester's global position in it.
     Dealing,
+    /// The masked opening of the responder (an old holder) for new holder `requester_pos`.
+    /// `session` is the `pq_dkr` session.
     Opening,
 }
 
 impl MsgKind {
-    pub fn path(&self) -> &'static str {
+    pub fn code(self) -> u8 {
         match self {
-            MsgKind::Dealing => "/pq/v1/dealing",
-            MsgKind::Opening => "/pq/v1/opening",
+            MsgKind::Dealing => 0,
+            MsgKind::Opening => 1,
         }
     }
+
+    pub fn from_code(c: u8) -> Option<Self> {
+        match c {
+            0 => Some(MsgKind::Dealing),
+            1 => Some(MsgKind::Opening),
+            _ => None,
+        }
+    }
+}
+
+/// The signed part of a pull.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequest {
+    pub version: u8,
+    /// [`MsgKind::code`].
+    pub kind: u8,
+    /// Dealing: the `pq_vss` session; opening: the `pq_dkr` session.
+    pub session: Addr,
+    pub requester: Addr,
+    /// Dealing: the requester's global position in the VSS session (dual: old segment first);
+    /// opening: its new-committee index `k`.
+    pub requester_pos: u64,
+    /// The node asked (the dealer, or the old holder). Another node rejects the request.
+    pub responder: Addr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedPullRequest {
+    pub request: PullRequest,
+    /// Requester's Ed25519 public key (32 bytes).
+    pub requester_pk: Vec<u8>,
+    /// Ed25519 signature over [`pull_signing_message`] (64 bytes).
+    pub sig: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +160,51 @@ pub fn opening_signing_message(dkr_session: &Addr, sender_pos: u64, recipient: &
     m.extend_from_slice(recipient);
     m.extend_from_slice(&sha3(ct));
     m
+}
+
+/// The bytes a pull requester signs.
+pub fn pull_signing_message(r: &PullRequest) -> Vec<u8> {
+    let mut m = Vec::with_capacity(PULL_SIG_DST.len() + 32 + 8 + 32);
+    m.extend_from_slice(PULL_SIG_DST);
+    m.extend_from_slice(&r.session);
+    m.extend_from_slice(&r.requester_pos.to_le_bytes());
+    m.extend_from_slice(&sha3(&encode(r)));
+    m
+}
+
+/// Check an Ed25519 signature by `pk` over `msg`, and that `pk` is the key behind
+/// `expected_auth_key` (the signer's on-chain authentication key).
+fn verify_ed25519(pk: &[u8], sig: &[u8], msg: &[u8], expected_auth_key: &[u8; 32], what: &str) -> Result<()> {
+    let pk: [u8; 32] = pk.try_into().map_err(|_| anyhow!("{what}: public key must be 32 bytes"))?;
+    if ed25519_auth_key(&pk) != *expected_auth_key {
+        return Err(anyhow!("{what}: public key does not match the signer's on-chain authentication key"));
+    }
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk).map_err(|_| anyhow!("{what}: invalid public key"))?;
+    let sig: [u8; 64] = sig.try_into().map_err(|_| anyhow!("{what}: signature must be 64 bytes"))?;
+    vk.verify(msg, &ed25519_dalek::Signature::from_bytes(&sig))
+        .map_err(|_| anyhow!("{what}: bad signature"))
+}
+
+impl SignedPullRequest {
+    /// Build and sign `PullRequest { version: WIRE_VERSION, .. }`.
+    pub fn signed(
+        sk: &ed25519_dalek::SigningKey,
+        kind: MsgKind,
+        session: Addr,
+        requester: Addr,
+        requester_pos: u64,
+        responder: Addr,
+    ) -> Self {
+        let request = PullRequest { version: WIRE_VERSION, kind: kind.code(), session, requester, requester_pos, responder };
+        let sig = sk.sign(&pull_signing_message(&request));
+        SignedPullRequest { request, requester_pk: sk.verifying_key().to_bytes().to_vec(), sig: sig.to_bytes().to_vec() }
+    }
+
+    /// Check the signature against the requester's on-chain authentication key. Does not check
+    /// the requester's position in the session.
+    pub fn verify_signature(&self, expected_auth_key: &[u8; 32]) -> Result<()> {
+        verify_ed25519(&self.requester_pk, &self.sig, &pull_signing_message(&self.request), expected_auth_key, "pull request")
+    }
 }
 
 /// X-Wing associated data of a masked opening.
@@ -147,27 +255,8 @@ impl OpeningMsg {
     /// Check the signature and that `sender_pk` is the key behind `expected_auth_key` (the
     /// sender's on-chain authentication key). Does not check the sender's committee position.
     pub fn verify_signature(&self, expected_auth_key: &[u8; 32]) -> Result<()> {
-        let pk: [u8; 32] = self
-            .sender_pk
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("sender_pk must be 32 bytes"))?;
-        if ed25519_auth_key(&pk) != *expected_auth_key {
-            return Err(anyhow!("sender_pk does not match the sender's on-chain authentication key"));
-        }
-        let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk)
-            .map_err(|_| anyhow!("invalid sender_pk"))?;
-        let sig_bytes: [u8; 64] = self
-            .sig
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("signature must be 64 bytes"))?;
-        let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-        vk.verify(
-            &opening_signing_message(&self.dkr_session, self.sender_pos, &self.recipient, &self.ct),
-            &sig,
-        )
-        .map_err(|_| anyhow!("bad masked-opening signature"))
+        let msg = opening_signing_message(&self.dkr_session, self.sender_pos, &self.recipient, &self.ct);
+        verify_ed25519(&self.sender_pk, &self.sig, &msg, expected_auth_key, "masked opening")
     }
 }
 
@@ -182,6 +271,19 @@ pub fn decode_dealing(b: &[u8]) -> Result<DealingMsg> {
         return Err(anyhow!("unsupported dealing version {}", m.version));
     }
     Ok(m)
+}
+
+/// Decode a pull request: version and kind checked, strict BCS, at most [`MAX_REQUEST_BYTES`].
+pub fn decode_pull_request(b: &[u8]) -> Result<(MsgKind, SignedPullRequest)> {
+    if b.len() > MAX_REQUEST_BYTES {
+        return Err(anyhow!("pull request larger than {MAX_REQUEST_BYTES} bytes"));
+    }
+    let m: SignedPullRequest = bcs::from_bytes(b).map_err(|e| anyhow!("pull request BCS decode: {e}"))?;
+    if m.request.version != WIRE_VERSION {
+        return Err(anyhow!("unsupported pull request version {}", m.request.version));
+    }
+    let kind = MsgKind::from_code(m.request.kind).ok_or_else(|| anyhow!("unknown pull kind {}", m.request.kind))?;
+    Ok((kind, m))
 }
 
 pub fn decode_opening(b: &[u8]) -> Result<OpeningMsg> {
@@ -242,6 +344,41 @@ mod tests {
         let mut t = m2;
         t.sig = vec![0; 64];
         assert!(t.verify_signature(&auth).is_err());
+    }
+
+    #[test]
+    fn signed_pull_request_round_trip_and_tamper() {
+        let k = sk(4);
+        let auth = ed25519_auth_key(&k.verifying_key().to_bytes());
+        let m = SignedPullRequest::signed(&k, MsgKind::Opening, [9; 32], [4; 32], 3, [1; 32]);
+        let (kind, m2) = decode_pull_request(&encode(&m)).unwrap();
+        assert_eq!((kind, &m2), (MsgKind::Opening, &m));
+        m2.verify_signature(&auth).unwrap();
+        assert!(encode(&m).len() < MAX_REQUEST_BYTES);
+
+        let other = ed25519_auth_key(&sk(5).verifying_key().to_bytes());
+        assert!(m2.verify_signature(&other).is_err(), "someone else's key");
+        let tampered: Vec<SignedPullRequest> = vec![
+            { let mut t = m2.clone(); t.request.requester_pos = 4; t },
+            { let mut t = m2.clone(); t.request.session = [8; 32]; t },
+            { let mut t = m2.clone(); t.request.responder = [2; 32]; t },
+            { let mut t = m2.clone(); t.request.kind = MsgKind::Dealing.code(); t },
+            { let mut t = m2.clone(); t.sig = vec![]; t },
+            { let mut t = m2.clone(); t.sig = vec![0; 64]; t },
+        ];
+        for t in tampered {
+            assert!(t.verify_signature(&auth).is_err(), "{t:?}");
+        }
+        let mut bad = m.clone();
+        bad.request.kind = 7;
+        assert!(decode_pull_request(&encode(&bad)).is_err());
+        let mut bad = m.clone();
+        bad.request.version = 2;
+        assert!(decode_pull_request(&encode(&bad)).is_err());
+        let mut trailing = encode(&m);
+        trailing.push(0);
+        assert!(decode_pull_request(&trailing).is_err());
+        assert!(decode_pull_request(&vec![0u8; MAX_REQUEST_BYTES + 1]).is_err());
     }
 
     #[test]

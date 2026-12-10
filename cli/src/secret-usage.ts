@@ -37,7 +37,33 @@ const PRIMITIVES: PrimitiveInfo[] = [
         groupScheme: 1,
         label: 'BFIBE-BLS12381-ShortSig-AEAD-Stream (streaming + seekable)',
     },
+    {
+        id: aceNetwork.PRIMITIVE_PILVI_DPRF_12544_Q318,
+        usage: aceNetwork.USAGE_PILVI_DPRF_12544_Q318,
+        groupScheme: aceNetwork.GROUP_SCHEME_NONE,
+        label: 'Pilvi dPRF (post-quantum threshold PRF)',
+    },
 ];
+
+/** Committee size bounds while any post-quantum secret exists or is requested (PQ proposal §3.4). */
+export const PQ_MIN_COMMITTEE = 4;
+export const PQ_MAX_COMMITTEE = 20;
+
+/** Whether a usage mask names the post-quantum PRF primitive. */
+export function isPqUsage(expectedUsage: bigint): boolean {
+    return (expectedUsage & aceNetwork.USAGE_PILVI_DPRF_12544_Q318) !== 0n;
+}
+
+/** Whether an on-chain secret is a post-quantum (Pilvi dPRF) secret. */
+export function isPqSecret(secret: aceNetwork.SecretInfo): boolean {
+    return secret.scheme === aceNetwork.GROUP_SCHEME_NONE || isPqUsage(secret.expectedUsage);
+}
+
+/** The derived PQ threshold for a committee of n: t = f + 1, f = floor((n - 1) / 3). */
+export function pqThreshold(n: number): { t: number; f: number } {
+    const f = Math.floor((n - 1) / 3);
+    return { t: f + 1, f };
+}
 
 function primitiveInfo(id: number): PrimitiveInfo | undefined {
     return PRIMITIVES.find(p => p.id === id);
@@ -46,6 +72,7 @@ function primitiveInfo(id: number): PrimitiveInfo | undefined {
 function groupLabel(groupScheme: number): string {
     if (groupScheme === 0) return 'BLS12-381 G1';
     if (groupScheme === 1) return 'BLS12-381 G2';
+    if (groupScheme === aceNetwork.GROUP_SCHEME_NONE) return 'none (post-quantum)';
     return `unknown group ${groupScheme}`;
 }
 

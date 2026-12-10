@@ -117,6 +117,10 @@ export type NetworkNodeSpawnInput = {
     /** Optional disaster-recovery reconstructor public key (hex of BCS `sig::PublicKey`).
      *  When set, the node is launched with `--reconstructor-pk`. */
     reconstructorPk?: string;
+    /** Optional persistent state store URL (e.g. `file:///tmp/ace-pq/worker-0`). When set, the
+     *  maintainer / monolith is launched with `--state-store` and runs the post-quantum node
+     *  agent (per-epoch X-Wing keys, PQ DKG/DKR, PQ shares). Handlers never get it. */
+    stateStore?: string;
 };
 
 /**
@@ -143,6 +147,9 @@ export function spawnNetworkNode(opts: NetworkNodeSpawnInput): ChildProcess {
     ];
     if (opts.reconstructorPk) {
         args.push('--reconstructor-pk', opts.reconstructorPk);
+    }
+    if (opts.stateStore) {
+        args.push('--state-store', opts.stateStore);
     }
     if (opts.port !== undefined) {
         args.push('--port', String(opts.port));
@@ -194,6 +201,7 @@ export function spawnNetworkNodeSplit(opts: NetworkNodeSplitSpawnInput): {
             '--account-sk', `0x${pkHex}`,
             '--pke-dk', pkeDkHex,
             '--port', String(opts.maintainerPort),
+            ...(opts.stateStore ? ['--state-store', opts.stateStore] : []),
         ],
         `ace-node-maintainer-${accountAddr}`,
     );
@@ -255,6 +263,7 @@ export function spawnNetworkNodeMaybeSplit(opts: WorkerSpawnInput): ChildProcess
             port: handlerPort,
             maintainerPort: opts.workerBasePort + offset + opts.index,
             reconstructorPk: opts.reconstructorPk,
+            stateStore: opts.stateStore,
         });
         return [maintainer, handler];
     }
@@ -265,6 +274,7 @@ export function spawnNetworkNodeMaybeSplit(opts: WorkerSpawnInput): ChildProcess
         aceDeploymentApi: opts.aceDeploymentApi,
         port: handlerPort,
         reconstructorPk: opts.reconstructorPk,
+        stateStore: opts.stateStore,
     })];
 }
 

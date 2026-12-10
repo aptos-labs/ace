@@ -15,6 +15,7 @@ import { Account, AccountAddress } from '@aptos-labs/ts-sdk';
 import * as ACE from '@aptos-labs/ace-sdk';
 import { pke } from '@aptos-labs/ace-sdk';
 import { ChildProcess } from 'child_process';
+import * as path from 'path';
 
 import { LOCALNET_URL, WORKER_BASE_PORT } from './config';
 import {
@@ -61,12 +62,17 @@ export interface AceNetworkOptions {
     /** Optional disaster-recovery reconstructor public key (hex of BCS `sig::PublicKey`).
      *  When set, every spawned worker is launched with `--reconstructor-pk`. */
     reconstructorPk?: string;
+    /** Optional root directory for per-worker `file://` state stores. When set, worker `i` runs
+     *  with `--state-store file://<dir>/worker-<i>`, which enables the post-quantum node agent. */
+    stateStoreDir?: string;
 }
 
 export interface AceNetworkState {
     workerAccounts: Account[];
     encKeypairs: Awaited<ReturnType<typeof pke.keygen>>[];
     workers: ChildProcess[];
+    /** `workersByIndex[i]`: the process(es) of worker `i` (maintainer + handler in split mode). */
+    workersByIndex: ChildProcess[][];
     epoch0WorkerAccounts: Account[];
     aceDeployment: ACE.AceDeployment;
     adminAccountAddress: AccountAddress;
@@ -154,9 +160,10 @@ export async function setupAceNetworkAndWorkers(
     // ── Build + spawn worker processes ──────────────────────────────────────
     await buildRustWorkspace();
     const workers: ChildProcess[] = [];
+    const workersByIndex: ChildProcess[][] = [];
     for (let i = 0; i < totalWorkers; i++) {
         const pkeDkHex = `0x${Buffer.from(encKeypairs[i]!.decryptionKey.toBytes()).toString('hex')}`;
-        workers.push(...spawnNetworkNodeMaybeSplit({
+        const procs = spawnNetworkNodeMaybeSplit({
             index: i,
             total: totalWorkers,
             runAs: workerAccounts[i]!,
@@ -165,7 +172,12 @@ export async function setupAceNetworkAndWorkers(
             aceDeploymentApi: LOCALNET_URL,
             workerBasePort: WORKER_BASE_PORT,
             reconstructorPk: opts.reconstructorPk,
-        }));
+            stateStore: opts.stateStoreDir
+                ? `file://${path.resolve(opts.stateStoreDir, `worker-${i}`)}`
+                : undefined,
+        });
+        workers.push(...procs);
+        workersByIndex.push(procs);
     }
     await sleep(2000);
 
@@ -178,6 +190,7 @@ export async function setupAceNetworkAndWorkers(
         workerAccounts,
         encKeypairs,
         workers,
+        workersByIndex,
         epoch0WorkerAccounts: epoch0WorkerIndices.map((i) => workerAccounts[i]!),
         aceDeployment,
         adminAccountAddress,
@@ -224,6 +237,8 @@ export interface SetupAceOnLocalnetOpts {
     reshareIntervalSecs?: number;
     /** Optional disaster-recovery reconstructor public key (hex of BCS `sig::PublicKey`). */
     reconstructorPk?: string;
+    /** Forwarded to [`AceNetworkOptions.stateStoreDir`] (enables the post-quantum node agent). */
+    stateStoreDir?: string;
 }
 
 export interface SetupAceOnLocalnetResult {
@@ -260,6 +275,7 @@ export async function setupAceOnLocalnet(
         fundAccount: opts.fundAccount,
         reshareIntervalSecs: opts.reshareIntervalSecs,
         reconstructorPk: opts.reconstructorPk,
+        stateStoreDir: opts.stateStoreDir,
     });
     const approvers = ace.epoch0WorkerAccounts.slice(0, opts.epoch0Threshold);
     const keypairIds: AccountAddress[] = [];

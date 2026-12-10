@@ -399,9 +399,11 @@ export class DerivationSession {
             tryDecode();
         }
         if (decoded === undefined) {
+            const why = responses.length < need
+                ? `only ${responses.length} valid responses, need ${need}`
+                : `no ${need} of ${responses.length} valid responses agree on every ${t}-subset`;
             throw new Error(
-                `${where}: no ${need} of ${responses.length} valid responses agree on every ${t}-subset ` +
-                `(n=${n}, t=${t}, f=${f}); refusing to output a value` +
+                `${where}: ${why} (n=${n}, t=${t}, f=${f}); refusing to output a value` +
                 (errors.length ? ` (${errors.join("; ")})` : ""),
             );
         }

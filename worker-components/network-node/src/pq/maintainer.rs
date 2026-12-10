@@ -105,13 +105,46 @@ pub struct PqMaintainer {
     store: Arc<PqState>,
     rpc: AptosRpc,
     ace: String,
-    view_tx: watch::Sender<PqView>,
+    view_tx: watch::Sender<Option<PqView>>,
     watermark: Mutex<Option<Watermark>>,
 }
 
+/// Spawn `node`'s tick loop: the first tick runs as soon as the first view is published
+/// (whatever it is, including the empty bootstrap view, which registers the bootstrap key);
+/// then it ticks every `interval` and whenever the view changes. Feed it with [`publish_view`].
+pub(crate) fn spawn_tick_loop(node: Arc<PqNode>, interval: Duration) -> watch::Sender<Option<PqView>> {
+    let (view_tx, mut view_rx) = watch::channel(None::<PqView>);
+    tokio::spawn(async move {
+        if view_rx.wait_for(Option::is_some).await.is_err() {
+            return;
+        }
+        loop {
+            let view = view_rx.borrow_and_update().clone();
+            if let Some(view) = view {
+                node.tick(&view).await;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                r = view_rx.changed() => if r.is_err() { return; },
+            }
+        }
+    });
+    view_tx
+}
+
+/// Publish the maintainer's view to the tick loop. The first view always wakes it; later ones
+/// only when they differ from the previous one (the loop also ticks on its timer).
+pub(crate) fn publish_view(tx: &watch::Sender<Option<PqView>>, view: PqView) {
+    tx.send_if_modified(|v| {
+        let changed = v.as_ref().is_none_or(|old| old.key_label != view.key_label || old.sessions != view.sessions);
+        *v = Some(view);
+        changed
+    });
+}
+
 impl PqMaintainer {
-    /// Build the node and spawn its tick loop. The first tick waits for the first
-    /// [`PqMaintainer::on_state`].
+    /// Build the node and spawn its tick loop. The first tick runs on the first
+    /// [`PqMaintainer::on_state`], even if its view is empty.
     pub fn start(
         rpc: AptosRpc,
         ace: String,
@@ -129,23 +162,7 @@ impl PqMaintainer {
             sk,
             PqConfig::default(),
         ));
-        let (view_tx, mut view_rx) = watch::channel(PqView::default());
-        {
-            let node = node.clone();
-            tokio::spawn(async move {
-                if view_rx.changed().await.is_err() {
-                    return;
-                }
-                loop {
-                    let view = view_rx.borrow_and_update().clone();
-                    node.tick(&view).await;
-                    tokio::select! {
-                        _ = tokio::time::sleep(TICK_INTERVAL) => {}
-                        r = view_rx.changed() => if r.is_err() { return; },
-                    }
-                }
-            });
-        }
+        let view_tx = spawn_tick_loop(node.clone(), TICK_INTERVAL);
         wlog!("network-node: [pq] node started (backend {})", "pilvi::vss");
         Ok(Arc::new(PqMaintainer { node, chain, store, rpc, ace, view_tx, watermark: Mutex::new(None) }))
     }
@@ -198,12 +215,7 @@ impl PqMaintainer {
                 sessions.push(*s);
             }
         }
-        let view = PqView { key_label, sessions };
-        self.view_tx.send_if_modified(|v| {
-            let changed = v.key_label != view.key_label || v.sessions != view.sessions;
-            *v = view;
-            changed
-        });
+        publish_view(&self.view_tx, PqView { key_label, sessions });
 
         let Some((current, previous, pending)) = labels else { return };
         self.erase_abandoned(current, previous, pending).await;

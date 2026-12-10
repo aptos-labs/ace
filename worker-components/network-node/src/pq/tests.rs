@@ -10,8 +10,8 @@
 
 use super::chain::*;
 use super::fake_chain::{FakeNet, FakeWorld};
-use super::keys::attempt_prefix;
-use super::maintainer::attempt_abandoned;
+use super::keys::{attempt_prefix, BOOTSTRAP_LABEL};
+use super::maintainer::{attempt_abandoned, publish_view, spawn_tick_loop};
 use super::node::{Faults, PqConfig, PqNode, PqView, TouchPolicy};
 use super::transport::{RateLimit, RetryPolicy, ServeError};
 use super::types::Addr;
@@ -275,6 +275,27 @@ async fn holds_attempt(h: &Harness, i: usize, label: u64) -> bool {
 fn set_online(h: &mut Harness, i: usize) {
     h.offline.remove(&i);
     h.net.set_offline(h.nodes[i].addr, false);
+}
+
+/// The maintainer's tick loop runs on the first published view even when it is the empty
+/// bootstrap view (no epoch change, no sessions): the node registers its bootstrap key.
+#[tokio::test]
+async fn tick_loop_registers_bootstrap_key_on_first_empty_view() {
+    let h = Harness::new(1).await;
+    let a = h.nodes[0].addr;
+    let tx = spawn_tick_loop(h.nodes[0].node.clone(), Duration::from_secs(3600));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(latest_label(&h, 0).await, None, "no tick before the first view");
+
+    publish_view(&tx, PqView::default());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while latest_label(&h, 0).await.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "bootstrap key not registered");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let keys = h.world.client(a).share_keys(&a).await.unwrap();
+    assert_eq!(keys.iter().map(|(l, _)| *l).collect::<Vec<_>>(), vec![BOOTSTRAP_LABEL]);
+    assert!(h.nodes[0].node.store_for_testing().get_epoch_seed(BOOTSTRAP_LABEL).await.unwrap().is_some());
 }
 
 #[tokio::test]

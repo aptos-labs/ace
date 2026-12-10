@@ -722,14 +722,50 @@ struct PqDkrSession {
 - **Pins.** `pq_vss::KeySet { label, nodes, key_epochs }` is built by `key_set_snapshot(label, nodes)`: `key_epochs[i]` = `label` if `nodes[i]` has a key registered under exactly `label`, else `NO_KEY_EPOCH = u64::MAX` (view `no_key_epoch()`). `key_set_pins(set, holders)` maps holders to pins (`NO_KEY_EPOCH` for holders not in the set). A `NO_KEY_EPOCH` position gets no ciphertext (the dealer commits an all-zero `ct_digest`, which the chain ignores) and cannot ACK (`E_NO_KEY_PINNED`, `0x30012` via `error::invalid_state(18)`); it is served by the reveal path. Wrong pin count: `E_INVALID_PINS` (`0x10013`).
 - **Key derivation** (off chain, PQ proposal §8.2): `epoch_seed` is 32 random bytes persisted in the state store under the label; the X-Wing key pair is `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))`. The dealing seed of VSS session `s` (32 raw address bytes) is `KDF(epoch_seed, s)` for a DKG dealer (seed of the session's `key_epoch`) and `KDF(dkr_seed, s)` for a DKR dealer, where `dkr_seed` is 32 random bytes per attempt, persisted under the DKR's old label (`previous_session.key_epoch`) before the first dual dealing is committed. `KDF` is `vss_common::crypto::kdf`.
 
-### 11.8 Point-to-point PQ messages
+### 11.8 Point-to-point PQ messages (pulled by the recipient)
 
-`POST {worker endpoint}/pq/v1/dealing` and `/pq/v1/opening`, body = BCS, `application/octet-stream`, ≤ 4 MiB. 200 = verified and durably stored; 400 = rejected; 503 = not ready (retry); 500 = local failure (retry). Handlers forward both routes to their maintainer.
+Recipients pull; nothing is pushed (protocols.md §9.6). One route per node: `POST {responder's worker_config endpoint}/pq/v1/fetch`, request body = BCS `SignedPullRequest`, `application/octet-stream`, ≤ 1 KiB (larger bodies get 413). The response body is the BCS item, ≤ 4 MiB (the requester stops reading beyond that). Handlers forward the route to their maintainer.
+
+| Status | Meaning | Requester |
+|---|---|---|
+| 200 | the item (`DealingMsg` or `OpeningMsg`) | verify, store, then ACK |
+| 400 | malformed, wrong version or kind, addressed to another responder, or the responder has no such role (not the dealer / not an old holder) | retry with backoff |
+| 403 | bad signature, unknown account, or the requester does not hold `requester_pos` in the session | retry with backoff |
+| 429 | per-requester rate limit | retry with backoff |
+| 503 | not ready (commit or `Q_ρ` not visible yet, dealing not loaded after a restart, a `Q_ρ` contribution missing) or busy | retry with backoff |
+| 410 | never: the session is over, the position has no key, the attempt FAILED, the opening is withheld, or the old share is erased | stop asking for this item |
+| 500 | local failure | retry with backoff |
 
 ```rust
+struct PullRequest {
+    version: u8,              // 1
+    kind: u8,                 // 0 = dealing, 1 = masked opening
+    session: [u8; 32],        // dealing: the pq_vss session; opening: the pq_dkr session
+    requester: [u8; 32],
+    requester_pos: u64,       // dealing: global position in the VSS session (dual: old segment first);
+                              // opening: new-committee index k
+    responder: [u8; 32],      // the node asked (the dealer, or old holder i); any other node answers 400
+}
+struct SignedPullRequest {
+    request: PullRequest,
+    requester_pk: Vec<u8>,    // 32 B Ed25519
+    sig: Vec<u8>,             // 64 B
+}
+//   sig = Ed25519 by the requester's account key over
+//         "ACE-PQ-PULL-v1" ‖ session ‖ u64 requester_pos ‖ SHA3-256(BCS(request))
+//   served only if SHA3-256(requester_pk ‖ 0x00) is the requester's on-chain authentication key, and
+//     dealing: responder = dealer, share_holders[requester_pos] = requester, state RECIPIENT_ACK or DEALER_REVEAL,
+//              recipient_key_epochs[requester_pos] ≠ NO_KEY_EPOCH;
+//     opening: responder = current_nodes[i], new_nodes[requester_pos] = requester, Q_rho frozen,
+//              new_key_epochs[requester_pos] ≠ NO_KEY_EPOCH, responder still holds its old share,
+//              and position i was not revealed in any Q_rho session
+//   rate-limited per requester (token bucket; default 120 at once, 4 per second)
+
 struct DealingMsg { version: u8 /* 1 */, vss_session: [u8; 32], position: u64, ct: Vec<u8> }
-//   ct = BCS(pke::Ciphertext::XWing) to the position's pinned key, AD = "ACE-PQVSS-v1/dealing-ct" ‖ vss_session ‖ u64 position;
-//   accepted only if SHA3-256(ct) equals the on-chain ct_digests[position]
+//   ct = BCS(pke::Ciphertext::XWing) to the position's pinned key, AD = "ACE-PQVSS-v1/dealing-ct" ‖ vss_session ‖ u64 position,
+//        derandomized with the dealing's eseed (pilvi SPEC.md §11.3), so a restarted dealer serves the same bytes;
+//        the plaintext carries the opening and z (pilvi SPEC.md §11.5)
+//   accepted only if (vss_session, position) is what was asked and SHA3-256(ct) equals the on-chain ct_digests[position]
 
 struct OpeningMsg {
     version: u8 /* 1 */, dkr_session: [u8; 32], sender: [u8; 32], sender_pos: u64,
@@ -741,12 +777,13 @@ struct OpeningMsg {
 //         AD = "ACE-PQ-DKR-OPENING-v1/ct" ‖ dkr_session ‖ u64 sender_pos ‖ u64 recipient_pos
 //   sig = Ed25519 by the sender's account key over
 //         "ACE-PQ-DKR-OPENING-v1" ‖ dkr_session ‖ u64 sender_pos ‖ recipient ‖ SHA3-256(ct)
-//   accepted only if SHA3-256(sender_pk ‖ 0x00) is the sender's on-chain authentication key,
+//   accepted only if (dkr_session, sender_pos, recipient, recipient_pos) is what was asked,
+//   SHA3-256(sender_pk ‖ 0x00) is the sender's on-chain authentication key,
 //   sender = current_nodes[sender_pos], recipient = new_nodes[recipient_pos] = this node,
 //   and recipient_key_epoch equals that pin
 ```
 
-Source: `worker-components/network-node/src/pq/wire.rs` (`opening_signing_message`, `opening_ad`) and `pq/keys.rs` (`dealing_ad`).
+Source: `worker-components/network-node/src/pq/wire.rs` (`pull_signing_message`, `opening_signing_message`, `opening_ad`), `pq/transport.rs` (route, status codes, limits) and `pq/keys.rs` (`dealing_ad`).
 
 ### 11.9 Epoch decryption keys in the maintainer's `/secrets` snapshot
 

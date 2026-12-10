@@ -2,7 +2,7 @@
 
 Post-quantum secrets keep a little worker state that cannot be re-read from chain: a per-epoch seed and one share per PQ secret. The maintainer stores it in a persistent key/value store chosen with `--state-store <url>`.
 
-**Status.** The flag is optional. If you leave it unset, the worker behaves exactly like v5. With it, the maintainer runs the PQ node: it registers the worker's per-epoch X-Wing key (one transaction per epoch-change attempt that involves a PQ secret, plus a one-time bootstrap key), takes part in PQ DKG/DKR, serves `/pq/v1/*`, and hands the epoch decryption key to its handlers over `/secrets`. The PQ contracts (`pq_share_key`, `pq_vss`, `pq_dkg`, `pq_dkr`) must be deployed for that; until they are, the key registration fails and is retried quietly.
+**Status.** The flag is optional. If you leave it unset, the worker behaves exactly like v5. With it, the maintainer runs the PQ node: it registers the worker's per-epoch X-Wing key (one transaction per epoch-change attempt that involves a PQ secret, plus a one-time bootstrap key), takes part in PQ DKG/DKR (see [PQ traffic](#pq-traffic-nodes-serve-recipients-fetch)), and hands the epoch decryption key to its handlers over `/secrets`. The PQ contracts (`pq_share_key`, `pq_vss`, `pq_dkg`, `pq_dkr`) must be deployed for that; until they are, the key registration fails and is retried quietly.
 
 ## What is stored
 
@@ -25,6 +25,16 @@ Entries are grouped by **key label**: the label of the epoch-change attempt that
   - A value that was tampered with or moved to another key fails to decrypt.
 - **Single writer.** Only the process in `maintainer` or `monolith` mode opens the store. `handler` processes never touch it and keep pulling from the maintainer's `GET /secrets`. If `--state-store` is passed to a handler, it is ignored with a warning.
   - **Never let two maintainers share one store.** For example, a Kubernetes rolling update with `maxSurge > 0` briefly runs two. Use the `Recreate` strategy, as the maintainer's `min/max = 1` rule already requires.
+
+## PQ traffic: nodes serve, recipients fetch
+
+During a PQ DKG or resharing, each node fetches what it needs from the others; nothing is pushed to it.
+
+- **What a node serves.** One route, `POST /pq/v1/fetch`, at the endpoint registered in `worker_config` (the same endpoint clients use). It serves the encrypted shares it dealt (about 0.6 MB each) and, during a resharing, its masked opening (about 0.5 MB per new committee member). In handler/maintainer deployments the handlers forward the route to the maintainer.
+- **Who may fetch.** Only committee members of that session, each only its own item: requests are signed with the requester's account key and checked against the chain. Requests are small (≤ 1 KiB); there are no large uploads to the node. Each requester is rate-limited (120 requests at once, 4 per second); a node serves at most 8 requests at a time and answers 503 beyond that.
+- **What a node fetches.** Its own shares from every dealer as soon as their commitments are on chain, and, during a resharing, the masked openings from every old committee member. It retries with backoff (1 s to 30 s) until it has them or the session moves on, and again after a restart.
+- **Reachability.** Every committee member must reach every other member's endpoint, as before. A node that peers cannot reach gets no acknowledgements for its shares (its dealing falls back to the slower public reveal) and its masked opening is missing; both are tolerated up to the fault bound `f`.
+- **Bandwidth.** Per PQ secret and resharing with 20 nodes, an old committee member serves about 36 MB and a new member fetches about 15 MB; a DKG is about 11 MB each way per node.
 
 ## Configuration
 

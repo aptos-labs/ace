@@ -532,6 +532,9 @@ export class WorkerRequest {
     static readonly SCHEME_DECRYPTION_CUSTOM_FLOW = 1;
     static readonly SCHEME_THRESHOLD_VRF = 2;
     static readonly SCHEME_RECONSTRUCTION = 3;
+    /** Post-quantum threshold PRF (wire-formats §2.9). Only valid inside the PQ envelope (an
+     *  X-Wing ciphertext to the worker's per-epoch `pq_share_key`). */
+    static readonly SCHEME_PQ_PRF = 4;
 
     scheme: number;
     /** The scheme-specific request body. `scheme` discriminates which class
@@ -586,6 +589,13 @@ export class WorkerRequest {
     static newReconstruction(request: SerializableWorkerRequest): WorkerRequest {
         return new WorkerRequest(
             WorkerRequest.SCHEME_RECONSTRUCTION,
+            request,
+        );
+    }
+
+    static newPqPrf(request: SerializableWorkerRequest): WorkerRequest {
+        return new WorkerRequest(
+            WorkerRequest.SCHEME_PQ_PRF,
             request,
         );
     }

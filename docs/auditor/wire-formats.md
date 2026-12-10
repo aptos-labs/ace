@@ -652,6 +652,9 @@ Round-trip / cross-implementation tests that gate wire-format changes:
 | Move `pq_vss_tests::test_dual_*`, `test_cancel*` | `contracts/pq-vss/tests/` | Dual layout, per-segment caps and evaluation, dual challenge preimage, cancellation |
 | pilvi `test-fixtures/pilvi-dkr-c-kat-v1.json` | pilvi crate (normative for §11.6) | DKR opening digest `d_k`; the Move side only compares opaque digests |
 | Move `pq_vss_tests::test_z_hash_known_answer`, `test_*z*` | `contracts/pq-vss/tests/` | §11.2 `z_hash` preimage against a Python-computed value; z upload (chunked, in order, once), mismatch → FAILED |
+| `http_server::tests_pq_prf::*` (Rust) | `worker-components/network-node/src/http_server/tests_pq_prf.rs` | §2.9: envelope routing by scheme, label AD, tag/envelope pairing, 503/404 sit-out bodies, response layout (4184 B), robust decoding of all responses; `pq-prf-wire-v1.json` regenerates identically |
+| `tests/pq-prf-aptos.test.ts` (TS) | `ts-sdk/tests/` | §2.9 from the TS side: payload, challenge, `x`, both ADs, tag 4 and the derand envelope byte-identical to Rust; opens the Rust responses; the session against fake workers (≤ f faulty: same output; > f: error) |
+| `tests/pilvi.test.ts` (TS) | `ts-sdk/tests/` | Client reconstruction and robust decoding reproduce `test-fixtures/pilvi-dprf-kat-v1.json` |
 
 If you change a wire format and any of the above breaks but the others pass, you have introduced a silent cross-implementation drift. CI runs all four.
 

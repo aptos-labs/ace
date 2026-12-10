@@ -109,15 +109,26 @@ Defined in `worker-components/network-node/src/verify.rs`, mirrored in `ts-sdk/s
 
 ### 2.1 Outer envelope
 
-The HTTP request body is the **hex string** of `pke_encrypt(worker_enc_key, BCS(WorkerRequest))`. Wire-decoded, the inner is:
+The HTTP request body (`POST /`) is the **hex string** of a BCS `pke::Ciphertext` (§1.2). Wire-decoded, the plaintext is:
 
 ```rust
 enum WorkerRequest {
     DecryptionBasicFlow(DecryptionBasicFlowRequest),    // tag 0
     DecryptionCustomFlow(DecryptionCustomFlowRequest),  // tag 1
     ThresholdVrf(ThresholdVrfRequest),                  // tag 2
+    Reconstruction(ReconstructionRequest),              // tag 3 (disaster recovery)
+    PqPrf(PqPrfRequest),                                // tag 4 (post-quantum threshold PRF, §2.9)
 }
 ```
+
+There are two envelopes. The worker tells them apart by the outer ciphertext's scheme tag:
+
+| Envelope | Outer ciphertext | Key | AD | Allowed plaintext tags |
+|---|---|---|---|---|
+| v1 | scheme 0 or 1 | the worker's long-term `worker_config::PkeEncryptionKey` (never scheme 2, §1.4) | none | 0, 1, 2, 3 |
+| PQ | scheme 2 (`02 e0 08 …`) | the worker's per-epoch X-Wing key `pq_share_key` under label `L` (§11.7) | `"ACE-PQPRF-v1/request" ‖ u64 L` | 4 only |
+
+A tag-4 request inside a v1 envelope, or any other tag inside a PQ envelope, is rejected (400). Tags 0–3 are handled exactly as before; the PQ envelope is only tried for scheme-2 ciphertexts, which no v1 key can open.
 
 Decryption variants carry an explicit `primitive: u8` (on-chain secret primitive id: `0`=shortpk, `1`=shortsig, `3`=shortsig-stream) so the handler serves the correctly-formatted share and enforces the on-chain usage bit, instead of guessing from the share's group. The handler validates `crypto::group_scheme_for_primitive(primitive) == share.group_scheme` and `secret_usage::usage_for_primitive(primitive)` against the share's usage mask, rejecting otherwise. This `u8` replaces the legacy `tibe_scheme` field; it is positionally identical and byte-compatible (block values `0`/`1` are unchanged). Streaming (`3`) returns a share tagged as shortsig (`0x01`), byte-identical to a block-shortsig share.
 
@@ -272,6 +283,74 @@ seg_0 ‖ … ‖ seg_{k-1}        each = ct_i ‖ 16B Poly1305 tag; read to EOF
 Non-final segments are exactly `65536 + 16` bytes; the final one is the remainder; plaintext length
 and segment count are recovered from the total length. The scheme-tagged `MasterPublicKey` /
 `IdentityDecryptionKeyShare` used with streaming are the ordinary shortsig-aead (`0x01`) BCS objects.
+
+### 2.9 `PqPrfRequest` (tag 4): post-quantum threshold PRF derive
+
+Derives a 32-byte value from a PQ secret (usage `USAGE__PILVI_DPRF_12544_Q318 = 16`, `SecretInfo.scheme = 254`) for `(contract, account, label)` (PQ proposal §4). Aptos only. Math and the partial format are frozen in `worker-components/pilvi/SPEC.md` (§2–§5); this section fixes the bytes around them. All strings are ASCII without a terminator, `‖` is concatenation, `u64` is 8 bytes LE.
+
+**Request envelope.** The client sends one request per worker of `cur_nodes`:
+
+```
+L       = network::pq_key_labels().current          // must be ≠ 0
+ek_w    = pq_share_key::get_key_bcs(worker, L)      // BCS pke::EncryptionKey, scheme 2 (1219 B)
+ad_req  = "ACE-PQPRF-v1/request" ‖ u64 L            // 20 + 8 = 28 B
+ct_req  = X-Wing PKE encrypt(ek_w, BCS(WorkerRequest::PqPrf(req)), ad_req)   // randomized (§1.4)
+body    = hex( BCS(pke::Ciphertext::XWing(ct_req)) )
+```
+
+```rust
+struct PqPrfRequestPayload {
+    keypair_id:       [u8; 32],             // the PQ secret (address of its pq_dkg session)
+    key_label:        u64,                  // L (replaces the v1 `epoch`: PQ shares and keys are indexed by label)
+    contract_id:      ContractId,           // must be Aptos (§2.4)
+    label:            Vec<u8>,
+    account_address:  [u8; 32],
+    response_enc_key: pke::EncryptionKey,   // must be scheme 2 (X-Wing); fresh per derivation session
+}
+
+struct PqPrfRequest {                       // tag 4
+    payload:    PqPrfRequestPayload,
+    auth_proof: AptosProofOfPermission,     // §2.5, same verifier as ThresholdVrf
+}
+```
+
+Wire layout: `04 | 32B keypair_id | 8B key_label LE | ContractId | ULEB | label | 32B account_address | 02 c0 09 1216B pk | AptosProofOfPermission`.
+
+- **Signature binding.** As for `ThresholdVrf`: the wallet's `fullMessage` must contain `"0x" ‖ hex(BCS(payload))`; passkeys sign the challenge `SHA3-256( SHA3-256("ACE::PqPrfRequestPayload") ‖ BCS(payload) )`. The payload has the same field shapes as `ThresholdVrfRequestPayload`, but a signature only authorizes the flow its `keypair_id` supports: the worker serves `PqPrf` only for keys with usage bit 16, and `ThresholdVrf` only for keys with bit 4, and no secret has both.
+- **Binding the response key** in the signed payload stops a worker that saw a request from replaying its proof to the others with its own key.
+- **Derivation input `x`** (not a field; both sides compute it from the payload, so the worker never takes `x` or `y` from the client):
+
+  ```
+  x = BCS(String "ace.threshold-vrf.input.v1") ‖ keypair_id ‖ BCS(contract_id) ‖ account_address ‖ BCS(label)
+  ```
+
+  These are the exact bytes of the tVRF input (PQ proposal §4.1: "same as the current VRF input"). Sharing the prefix is safe: `H` and the output KDF carry their own `ACE-PQPRF-v1/…` separators, and `keypair_id` names a PQ secret.
+
+**Worker** (`network-node/src/http_server/flows/pq_prf.rs`):
+
+1. Decrypt the envelope with the epoch key of label `L'` for `L'` in (current, previous while in the buffer window), each with its own `ad_req`. None opens it: **503** (body names the labels it holds; e.g. the node lost its epoch seed and sits out, PQ proposal §8.3). The plaintext must be tag 4 and `payload.key_label = L'` (else 400).
+2. Look up this node's share of `(keypair_id, L')`; none: **404** (body: the node sits out until the next DKR, PQ proposal §7). The secret's usage must allow bit 16 (else 400). `response_enc_key` must be scheme 2 and `contract_id` Aptos (else 400).
+3. Policy: the account proof (as `ThresholdVrf`) and the app's `on_ace_vrf_request(label, account, origin)` view (the tVRF hook). Failure: 403.
+4. `y = H(x)` (SPEC.md §2), `c_i = ParEval(s_i, y)` (SPEC.md §3.1), `P` = the partial's wire bytes (SPEC.md §4: `01 02 i ‖ 3040 B`, 3043 B), `i` = the node's committee slot.
+5. Respond (below).
+
+**Response.**
+
+```
+ad_resp = "ACE-PQPRF-v1/response" ‖ SHA3-256(BCS(payload))   // 21 + 32 = 53 B
+ct_resp = X-Wing PKE encrypt(response_enc_key, P, ad_resp)     // randomized
+body    = hex( BCS(pke::Ciphertext::XWing(ct_resp)) )          // 02 e0 08 | 1120 B | f3 17 | 3059 B: 4184 B, 8368 hex chars
+```
+
+`ad_resp` ties a response to the exact request (label, `x` and response key), so a partial from another request or another epoch cannot be mixed in.
+
+**Client** (`ts-sdk/src/pq-prf-for-aptos`):
+
+- `n = |cur_nodes|` (4 ≤ n ≤ 20), `f = ⌊(n−1)/3⌋`, `t = f+1` (PQ proposal §3.4); not `cur_threshold`, which is the BLS threshold.
+- A response from `cur_nodes[k]` counts only if it decrypts under `ad_resp`, parses as a partial (SPEC.md §4) and its header slot is `k`.
+- Output `V` by robust decoding (SPEC.md §5: some set of ≥ `t+f` responders whose **every** t-subset reconstructs to `V`), then `out = SHA3-256("ACE-PQPRF-v1/KDF" ‖ V ‖ x)` (SPEC.md §3.5). No such set: error, never a value.
+
+Statuses: 400 malformed / wrong tag / label mismatch / wrong key scheme / usage; 403 proof or policy; 404 no share (text body); 503 no epoch key opens the envelope (text body), or `/secrets` unavailable; 429; 500. Fixture: `test-fixtures/pq-prf-wire-v1.json` (a deterministic request and response, checked by Rust and TS).
 
 ---
 
@@ -788,3 +867,5 @@ Source: `worker-components/network-node/src/pq/wire.rs` (`pull_signing_message`,
 ### 11.9 Epoch decryption keys in the maintainer's `/secrets` snapshot
 
 `GET /secrets` (maintainer → handler, private channel) returns `{"schema":"v1","shares":[…]}`. With a state store, a maintainer adds `"pq_epoch_keys":[{"label":<u64>,"xwing_dk_hex":"0x<64 hex>"}]`: the 32-byte X-Wing decapsulation key of this worker's key under `network::pq_key_labels().current`, and under `previous` while the previous label is still retained (buffer window). The field is omitted when empty; handlers read an absent field as "no PQ keys", and older handlers ignore it. Handler-side accessor: `Snapshot::pq_epoch_dk(label)` (`worker-components/network-node/src/secrets.rs`).
+
+**PQ shares.** The same maintainer also lists the PQ shares it holds under those two labels, for the `PqPrf` request path (§2.9), as `"pq_shares":[{"keypair_id":"0x<64 hex>","label":<u64>,"slot":<u8>,"expected_usage":<u64>,"sha3_256":"0x<64 hex>"}]` (omitted when empty). A share is ≈ 488 KiB and never changes under a given `(keypair_id, label)`, so the snapshot carries only its digest. The handler fetches the body once per `(keypair_id, label, sha3_256)` from `GET {maintainer_url}/pq-share/<keypair_id>/<label>` (e.g. `/secrets/pq-share/0x…/7`): `200` with the pilvi share wire bytes (SPEC.md §4, kind `0x01`, 500,195 B, `application/octet-stream`), or `404`. The handler rejects a body whose SHA3-256 or header slot does not match the listing, and caches parsed shares until they leave the listing. `slot` is the share's committee slot (0-based); `expected_usage` is the secret's on-chain usage mask (16 for every PQ secret).

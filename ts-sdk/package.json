@@ -55,7 +55,7 @@
     "@noble/hashes": "^1.7.1"
   },
   "peerDependencies": {
-    "@aptos-labs/ts-sdk": "^7",
+    "@aptos-labs/ts-sdk": "^8.0.2",
     "@solana/web3.js": "^1.95.0"
   },
   "peerDependenciesMeta": {
@@ -64,7 +64,7 @@
     }
   },
   "devDependencies": {
-    "@aptos-labs/ts-sdk": "^7",
+    "@aptos-labs/ts-sdk": "^8.0.2",
     "@solana/web3.js": "^1.95.0",
     "@types/node": "^22.0.0",
     "postcss": "8.5.26",

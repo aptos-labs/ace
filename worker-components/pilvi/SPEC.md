@@ -5,17 +5,16 @@ with this crate: the TypeScript and Python SDKs, and any future Rust rewrite. It
 NTT, input hashing, rounding, output encoding, the KDF, wire formats and robust decoding, plus
 the DKR Option C resharing math (§10) and the `pq_vss` Π_LA dealing (§11).
 
-The scheme itself is Pilvi Fig. 7 (Cini–Lai–Woo, ePrint 2025/1691) as profiled in
-`docs/proposals/pq-threshold-prf.md` (§2, §3.3, §4) of the `ace-pq-spec` repo. Where this
-document and the proposal differ, this document wins for v1; the differences are listed in §9.
+The scheme itself is Pilvi Fig. 7 (Cini–Lai–Woo, ePrint 2025/1691), with the parameters of §1.
+§9 lists where this document interprets or departs from the paper.
 
 - **Version string:** `ACE-PQPRF-v1`. Any change to anything below requires a new version
   string, new domain separators and a new wire version byte.
 - **Revision (Dec 2026, before any deployment).** The prime `q` (§1.1) and with it `ψ` (§1.2)
-  were replaced, because the earlier provisional prime was 0.031 bits below the bound of
-  proposal §3.3. Nothing had been deployed, so the version string, the domain separators and
-  the wire version byte stay `ACE-PQPRF-v1` / `0x01`, and every KAT file was regenerated in
-  place. Everything else is unchanged.
+  were replaced, because the earlier provisional prime was 0.031 bits below the
+  `log2 q ≥ 318.231` bound of §1.1. Nothing had been deployed, so the version string, the
+  domain separators and the wire version byte stay `ACE-PQPRF-v1` / `0x01`, and every KAT file
+  was regenerated in place. Everything else is unchanged.
 - **Known-answer vectors:** `test-fixtures/pilvi-dprf-kat-v1.json` (§7).
 - **Independent reference:** `scripts/kat_reference.py` re-derives every vector from this document
   alone, using plain big integers and no code shared with the Rust crate.
@@ -56,13 +55,13 @@ log2 q = 318.2400…        q − 1 = c · 2^264 with c odd: 2-adicity 264
 ```
 
 **How it was chosen.**
-- **Lower bound.** Proposal §3.3 requires `log2 q ≥ 318.231` for the statistical term
-  (`2^−128` over `Q = 2^48` queries, reproduced in ace-pq-spec
-  `pq-prototype/lattice-estimator/RESULTS-t13.md`). `c ≥ 2^54.24` gives `q > 2^318.24`.
+- **Lower bound.** The statistical term of the security proof (Pilvi Thm 6) must stay at most
+  `2^−128` over `Q = 2^48` queries. That requires `log2 q ≥ 318.231`. `c ≥ 2^54.24` gives
+  `q > 2^318.24`.
   - The earlier provisional prime `0x4984461aeb99d3·2^264 + 0xf001` (`log2 q = 318.2000`) was
     0.031 bits short (statistical term `2^−127.97`). It is replaced.
-  - The lattice estimate moves by about −0.02 bits (RESULTS-t13: about 0.43 bits of security
-    per bit of `log2 q`; 133.7 bits at rank 49).
+  - The lattice estimate moves by about −0.02 bits (about 0.43 bits of security per bit of
+    `log2 q`; 133.7 bits at rank 49).
 - **Upper bound.** `3q < 2^320` (`log2 3q = 319.825`) for the §2.3 sampler, and `q < 2^319`
   so that `2q < 2^320` in the 5-limb arithmetic. So `log2 q < 318.4` holds with room.
 - **2-adicity 264 (`d = 1`, `c` odd).** `Z_q^*` contains roots of unity of every order `2^k`,
@@ -70,8 +69,7 @@ log2 q = 318.2400…        q − 1 = c · 2^264 with c odd: 2-adicity 264
   - The PRF itself only needs `q ≡ 1 (mod 512)`: `Z_q` then contains a primitive 512-th root
     of unity, so the negacyclic NTT over `X^256 + 1` splits completely (§1.2).
   - The large 2-adicity is deliberate: it keeps `F_q` FFT-friendly for future hash-based proofs
-    (FRI, STIR, WHIR) of correct partials, see ace-pq-spec
-    `docs/proposals/pq-verifiable-partials.md` §4.
+    (FRI, STIR, WHIR) of correct partials.
   - Also `q ≡ 2 (mod 3)`, so `gcd(3, q − 1) = 1`.
 - **Sparse.** The three middle 64-bit limbs are zero and the low limb is 1, so
   `−q^{−1} mod 2^64 = 2^64 − 1`. This keeps Montgomery reduction cheap. Special-form moduli have
@@ -111,7 +109,7 @@ log2 q = 318.2400…        q − 1 = c · 2^264 with c odd: 2-adicity 264
 - In NTT slot `j` this point takes the value `ψ^{16·i·e_j} = ζ_32^{(i·e_j) mod 32}`, where
   `ζ_32 = ψ^16`.
 - Shamir over `R_q` is therefore 256 independent Shamir instances over `Z_q`, one per NTT
-  slot (proposal §2.3).
+  slot.
 
 ---
 
@@ -134,7 +132,7 @@ stream = SHAKE256("ACE-PQPRF-v1/H" ‖ x)
 - `ŷ_k` is the NTT (§1.2) of the `k`-th component `y_k` of `y`. Implementations never need
   `y` in the coefficient domain.
 - **Why the NTT domain.** The NTT is a bijection of `Z_q^256`. Uniform `ŷ` is therefore
-  exactly uniform `y`: the distribution required by proposal §2 is unchanged. Sampling
+  exactly uniform `y`, which is the distribution the PRF needs. Sampling
   in the NTT domain saves 49 forward NTTs per request, about half of the worker's cost
   (as in Kyber's matrix `A`).
 
@@ -187,7 +185,7 @@ z = rᵀ y ∈ R_q,  for each coefficient: b_m = floor((2·((8·z_m) mod q) + (q
 
 ### 3.3 Reconstruction `Rec(T, (c_i)_{i∈T}) = ⌊ Σ_{i∈T} ξλ_i(T) · c_i mod p ⌉_u`
 
-This uses the proposal's mod-`p` erratum (proposal §2.2).
+This reduces mod `p`, not mod `q` as Pilvi Fig. 7 writes (§9 item 4).
 
 1. **Lagrange coefficients at 0** for the points `ζ_32^i`, `i ∈ T`:
    `λ_i(T) = Π_{k∈T, k≠i} 1 / (1 − ζ_32^{(i−k) mod 32})`.
@@ -216,14 +214,15 @@ This uses the proposal's mod-`p` erratum (proposal §2.2).
    ```
    So `[0, 2^93) → 0`, `[2^93, 3·2^93) → 1` and `[3·2^93, 2^95) → 0` (the wrap).
 7. **Agreement.** For honest partials, `Rec` equals the direct value of §3.2 for every
-   t-subset `T`, except with probability ≤ `2^−64` (proposal §3.1, Thm 5).
+   t-subset `T`, except with probability ≤ `2^−64` (Pilvi Thm 5; the §1 parameters are chosen
+   for this bound).
 
 ### 3.4 Bit order of the 256-bit PRF value
 
 - Coefficient bit `b_m` (`m = 0..255`) is bit `m mod 8` (LSB = bit 0) of byte `⌊m/8⌋`.
 - So `prf_value[0] = b_0 + 2·b_1 + … + 128·b_7`.
 
-### 3.5 Output KDF (proposal §2)
+### 3.5 Output KDF
 
 ```
 out = SHA3-256("ACE-PQPRF-v1/KDF" ‖ prf_value ‖ x)        (32 bytes)
@@ -277,7 +276,7 @@ Serialized shares are secret material. This crate returns them in a zeroize-on-d
 
 ---
 
-## 5. Robust decoding (proposal §4.3)
+## 5. Robust decoding
 
 **Rule.** Given responses from distinct slots of a committee `(n_c, t, f)` with
 `n_c ≥ t + 2f`, output `V` iff there is a set `S` of at least `t + f` responders such that
@@ -299,7 +298,7 @@ Serialized shares are secret material. This crate returns them in a zeroize-on-d
 - Searching only sets of size exactly `t + f` is complete: any larger valid `S` has valid
   `(t+f)`-subsets.
 
-**Not allowed.** Accepting `V` because "a few" t-subsets agree (the proposal's
+**Not allowed.** Accepting `V` because "a few" t-subsets agree (an
 "optimistic path") does not ensure that an all-honest subset was checked. It is **unsound**
 and is not implemented.
 
@@ -383,23 +382,24 @@ The DKR Option C vectors are in a separate file, `test-fixtures/pilvi-dkr-c-kat-
 
 ---
 
-## 9. Interpretations of, and deviations from, the proposal
+## 9. Interpretations and deviations
 
-1. **Prime.** The proposal (§3.3) requires a sparse 5-limb prime `q ≡ 1 mod 512` with
-   `318.24 ≤ log2 q < 318.4`. v1 fixes the rule-based Proth prime of §1.1, which meets this and
-   additionally has 2-adicity 264 (for future hash-based proofs).
-2. **H in the NTT domain.** Proposal §2 says "uniform per coefficient". v1 samples uniformly
-   per NTT slot. The distribution is identical (§2.2), and this halves the worker's cost.
-3. **§4.3 optimistic path.** It is unsound as written and is dropped (§5). The full rule is
-   implemented with a search over responder sets.
-4. **Rec mod p.** v1 uses the proposal's erratum (mod `p`, not mod `q`).
+1. **Prime.** The parameters need a sparse 5-limb prime `q ≡ 1 mod 512` with
+   `318.24 ≤ log2 q < 318.4` (§1.1). v1 fixes the rule-based Proth prime of §1.1, which meets
+   this and additionally has 2-adicity 264 (for future hash-based proofs).
+2. **H in the NTT domain.** The input hash must give `y` uniform per coefficient. v1 samples
+   uniformly per NTT slot. The distribution is identical (§2.2), and this halves the worker's cost.
+3. **Optimistic decoding path.** Accepting a value once a few t-subsets agree is unsound, so it
+   is dropped (§5). The full rule is implemented with a search over responder sets.
+4. **Rec mod p.** Pilvi Fig. 7 writes `Rec` with "mod `q`", but the partials live in `R_p`.
+   v1 reduces mod `p`.
    - `ξλ_i ∈ Z[X^16]` has 16 nonzero coefficients.
    - Rec needs no `q` arithmetic at all.
    - `ξ = 8` is valid for **every** subset of the 32 points with `|T| ≤ 8`, not only for the
      "first t points".
 5. **Sizes.**
-   - A share serializes to 500,195 B, not "487 KB": element-wise 319-bit packing cannot reach
-     the fractional 318.24 bits.
+   - A share serializes to 500,195 B, not the ≈ 487 KiB that `49·256·log2 q` bits would take:
+     element-wise 319-bit packing cannot reach the fractional 318.24 bits.
    - A partial is a 3040 B body plus a 3 B header.
 6. **Parameter checks.**
    - Decoding requires `1 ≤ t ≤ 7`, `n_c ≤ 20` and `n_c ≥ t + 2f`.
@@ -409,8 +409,8 @@ The DKR Option C vectors are in a separate file, `test-fixtures/pilvi-dkr-c-kat-
 
 ## 10. DKR Option C: mask-and-open resharing (off-chain math)
 
-**Status.** This section freezes the off-chain math and encodings of the resharing design chosen
-in `docs/proposals/pq-dkr-check-options.md` §5 (`ace-pq-spec`).
+**Status.** This section freezes the off-chain math and encodings of mask-and-open resharing,
+the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §9.4).
 
 **Out of scope here:**
 - the joint-code Π_LA dealing, which is §11;
@@ -418,8 +418,7 @@ in `docs/proposals/pq-dkr-check-options.md` §5 (`ace-pq-spec`).
 - worker wiring.
 
 **Notation.**
-- The old committee is `(n, t, f)` and the new one `(n', t', f')`, both derived as in §1 /
-  proposal §3.4.
+- The old committee is `(n, t, f)` and the new one `(n', t', f')`, both derived as in §1.
 - Each committee indexes its slots from 0 on its own, and slot `i` of either committee uses the
   point `β_i = X^{16 i}` (§1.3).
 - `Q_ρ` is the set of the first `t` completed dual dealings. `t = f + 1`, so `Q_ρ` holds at
@@ -473,10 +472,9 @@ in `docs/proposals/pq-dkr-check-options.md` §5 (`ace-pq-spec`).
 - On the new side, `Σ_j b_j(β_k) = s'_k + x`, so given `x` it is equivalent to `s'_k`.
   - A new holder MUST keep only `s'_k`. Once `s'_k` is persisted, it MUST erase
     `Σ_j b_j(β_k)` and the individual `b_j(β_k)`.
-  - It also erases `x` after computing the §10.5 digest, as the design note requires
-    ("persist `s'_k`, delete `x`").
-- The design note recommends X-Wing encryption of `y_i` in transit as defense in depth. That
-  is a transport concern and does not change the bytes defined here.
+  - It also erases `x` after computing the §10.5 digest (persist `s'_k`, then delete `x`).
+- X-Wing encryption of `y_i` in transit is recommended as defense in depth. That is a
+  transport concern and does not change the bytes defined here.
 
 ### 10.3 Decoding (new holder `k`)
 
@@ -521,8 +519,8 @@ wrong values or nothing.
    - Why it works: the 16 NTT slots with `e_j ≡ 2c+1` all map `β_i` to the same value
      `ω_c^i`, where `ω_c = ζ_32^{2c+1}`. So `Π` is `S`-linear, and the projected honest values
      lie on `Π(Δ)`, giving 16 Reed–Solomon codes over `Z_q`.
-   - This is the design note's §2.2 compression with independent weights per NTT slot. That
-     is fine because `Π` is local and never verified on chain.
+   - The weights are independent per NTT slot. That is fine because `Π` is local and never
+     verified on chain.
 2. **Locate.** Run Berlekamp–Welch per S-slot, with error capacity `⌊(m−t)/2⌋` for `m`
    received values, and a fast path when the projection is already consistent. The union of
    the error positions is the suspected set.

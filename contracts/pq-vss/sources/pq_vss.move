@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Post-quantum VSS session: k-batched Π_LA hash-commitment VSS over R_q, run per CRT slot.
-/// See docs/proposals/pq-threshold-prf.md §2.3, §5.1-§5.3. No `group::Element` anywhere.
+/// See docs/auditor/protocols.md §9.1-§9.2. No `group::Element` anywhere.
 ///
 /// Shares never touch the chain. The dealer sends `ct_k = X-Wing.Enc(epk_k, opening_k)` and the
 /// public Π_LA polynomial `z` to recipient k point-to-point. On chain go only:
 /// - the dealer contribution (`DealerContributionPq0`, one transaction): per-recipient hash
 ///   commitments `c_k`, per-recipient ciphertext digests `SHA3-256(ct_k)`, and `z_hash`, a
-///   32-byte hash of `z` ("z by hash", pq-dkr-check-options.md §8.3). Every recipient checks the
+///   32-byte hash of `z` ("z by hash", docs/auditor/protocols.md §9.1). Every recipient checks the
 ///   `z` it received against `z_hash` before ACKing;
 /// - ACKs ("I verified and durably stored my share");
 /// - on complaint (missing ACK): first `z` itself (t R_q elements, or t + t' - 1 in a dual
@@ -33,10 +33,10 @@
 ///
 /// ## Threshold
 ///
-/// Derived from the number of recipients n, never configured: f = floor((n-1)/3), t = f+1
-/// (§3.4). n must be in [MIN_COMMITTEE_SIZE, MAX_COMMITTEE_SIZE] = [4, 20], so t is in [2, 7].
+/// Derived from the number of recipients n, never configured: f = floor((n-1)/3), t = f+1.
+/// n must be in [MIN_COMMITTEE_SIZE, MAX_COMMITTEE_SIZE] = [4, 20], so t is in [2, 7].
 ///
-/// ## Wire formats (proposal §11 item 5; must match the off-chain implementation)
+/// ## Wire formats (docs/auditor/wire-formats.md §11; must match the off-chain implementation)
 ///
 /// - R_q element: see `ace::pq_rq` (1280 little-endian u64 limbs, coefficient form, canonical).
 /// - Opening for recipient k (0-based position in `share_holders`, evaluation point
@@ -134,9 +134,9 @@ module ace::pq_vss {
     const NO_KEY_EPOCH: u64 = 0xffffffffffffffff;
 
     const MIN_COMMITTEE_SIZE: u64 = 4;
-    /// §3.1: K = 32 evaluation points, of which at most 20 are used.
+    /// K = 32 evaluation points, of which at most 20 are used (pilvi SPEC.md §1).
     const MAX_COMMITTEE_SIZE: u64 = 20;
-    /// Module rank n of the PRF key r in R_q^n (§3.3).
+    /// Module rank n of the PRF key r in R_q^n (pilvi SPEC.md §1).
     const MODULE_RANK: u64 = 49;
     /// Elements in one opening: MODULE_RANK secret components + the Π_LA mask r(beta_k).
     const OPENING_ELEMENTS: u64 = 50;
@@ -238,7 +238,7 @@ module ace::pq_vss {
         session_addr: address,
     }
 
-    /// A transition attempt's key set (proposal §6.6, §8.2 "Pinning"), recorded by
+    /// A transition attempt's key set (docs/auditor/protocols.md §9.5, "Key set"), recorded by
     /// `ace::epoch_change` when AWAIT_KEYS ends: `key_epochs[i]` is `label` if `nodes[i]` had a
     /// key registered under exactly `label` at that moment, else `NO_KEY_EPOCH`. Every PQ
     /// sub-session of the attempt pins from it.
@@ -262,7 +262,7 @@ module ace::pq_vss {
     }
 
     #[view]
-    /// Derived threshold t = floor((n-1)/3) + 1 for a PQ committee of n nodes (§3.4).
+    /// Derived threshold t = floor((n-1)/3) + 1 for a PQ committee of n nodes.
     public fun derived_threshold(n: u64): u64 {
         assert!(committee_size_supported(n), error::invalid_argument(E_INVALID_COMMITTEE_SIZE));
         (n - 1) / 3 + 1

@@ -9,13 +9,13 @@ Prime rule:
   c0 = ceil(2^54.24)             (exactly: the least integer with c0^25 >= 2^1356)
   c  = the least odd c >= c0 for which q = c * 2^264 + 1 is prime
   q  = c * 2^264 + 1
-This gives log2 q = 318.2400 (just above the 318.231 bound of the statistical term, proposal
-§3.3), 3q < 2^320 (40-byte sampler) and a 5x64-bit limb layout [1, 0, 0, 0, c << 8]: three zero
+This gives log2 q = 318.2400 (just above the 318.231 bound of the statistical term, ../SPEC.md
+§1.1), 3q < 2^320 (40-byte sampler) and a 5x64-bit limb layout [1, 0, 0, 0, c << 8]: three zero
 middle limbs and a low limb of 1, which keeps Montgomery reduction cheap.
 
 q - 1 = c * 2^264 with c odd, so the 2-adicity of q is exactly 264: Z_q has power-of-two roots
-of unity up to order 2^264 (FFT-friendly for future hash-based proofs over F_q, see ace-pq-spec
-docs/proposals/pq-verifiable-partials.md §4). q = 1 (mod 512) follows.
+of unity up to order 2^264 (FFT-friendly for future hash-based proofs over F_q). q = 1 (mod 512)
+follows.
 
 Primality proof (Proth's theorem): q = c * 2^k + 1 with c odd and c < 2^k is prime iff some a
 has a^((q-1)/2) = -1 (mod q). The script finds such a witness a and checks it; that check is a

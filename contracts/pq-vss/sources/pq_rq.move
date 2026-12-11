@@ -4,7 +4,7 @@
 /// Minimal R_q arithmetic for verifying post-quantum VSS reveals on chain.
 ///
 /// R_q = Z_q[X] / (X^256 + 1) (the 512-th cyclotomic ring, phi = 256), q prime, q = 1 mod 512.
-/// See docs/proposals/pq-threshold-prf.md §2.1.
+/// See worker-components/pilvi/SPEC.md §1.
 ///
 /// ## Wire encoding of one R_q element ("element")
 ///

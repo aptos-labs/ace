@@ -5,7 +5,7 @@
 //!
 //! Holds the post-quantum secret material that cannot be re-derived from the
 //! chain: per-epoch seeds, one share per PQ secret, and pending outbound
-//! dealing metadata (see the PQ threshold-PRF proposal, §7 and §8.3).
+//! dealing metadata (see `docs/operators/state-store.md`).
 //!
 //! Layers, bottom to top:
 //!

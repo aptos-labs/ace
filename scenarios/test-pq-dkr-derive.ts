@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Post-quantum threshold PRF across resharing (PQ proposal §5–§6, wire-formats §2.9).
+ * Post-quantum threshold PRF across resharing (protocols §9.3–§9.4, wire-formats §2.9).
  *
  * 1. 5 workers with PQ node agents; epoch-0 committee = workers 0..3 (n = 4).
  * 2. PQ DKG of one Pilvi dPRF secret; derive x → V.

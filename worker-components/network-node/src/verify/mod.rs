@@ -166,7 +166,7 @@ pub const PQ_PRF_REQUEST_AD_DST: &[u8] = b"ACE-PQPRF-v1/request";
 /// Domain prefix of the PQ response's X-Wing associated data (`‖ SHA3-256(BCS(payload))`).
 pub const PQ_PRF_RESPONSE_AD_DST: &[u8] = b"ACE-PQPRF-v1/response";
 /// Separator at the front of the derivation input `x`. Shared with the tVRF input on purpose
-/// (PQ proposal §4.1: `x` is "the same as the current VRF input").
+/// (wire-formats.md §2.9: `x` is the same bytes as the tVRF input).
 pub const DERIVATION_INPUT_DST: &str = "ace.threshold-vrf.input.v1";
 
 /// X-Wing associated data of a PQ request envelope encrypted to the worker's key under `key_label`.

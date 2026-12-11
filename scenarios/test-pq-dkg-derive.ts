@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Post-quantum threshold PRF: DKG + derive (PQ proposal §4, wire-formats §2.9).
+ * Post-quantum threshold PRF: DKG + derive (protocols §9.3, wire-formats §2.9).
  *
  * 1. Localnet, ACE contracts, 4 workers running the PQ node agent (`--state-store`).
  * 2. Wait for every worker's bootstrap `pq_share_key`, then propose + approve one PQ PRF secret

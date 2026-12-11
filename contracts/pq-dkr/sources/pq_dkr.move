@@ -1,9 +1,9 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-/// Post-quantum DKR (resharing) for Pilvi dPRF secrets, by mask-and-open resharing ("Option C"
-/// of docs/proposals/pq-dkr-check-options.md §5). It replaces the constant-term check of
-/// pq-threshold-prf.md §6.2: no old holder deals its own share, so there is no constant to check.
+/// Post-quantum DKR (resharing) for Pilvi dPRF secrets, by mask-and-open resharing ("Option C";
+/// see docs/auditor/protocols.md §9.4). It replaces the constant-term check of v5's `ace::dkr`:
+/// no old holder deals its own share, so there is no constant to check.
 ///
 /// Flow (t, f: old committee; t', f': new committee; all thresholds derived, f = t - 1):
 /// 1. Double dealing. Old holder j (`current_nodes[j]`) deals one dual `pq_vss` session

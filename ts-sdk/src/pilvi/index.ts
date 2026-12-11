@@ -35,12 +35,12 @@ const LIMB_BITS = 19;
 const LIMBS = 5; // 5 · 19 = 95
 const LIMB = 1 << LIMB_BITS;
 
-/** Fault bound f = ⌊(n−1)/3⌋ (PQ proposal §3.4). */
+/** Fault bound f = ⌊(n−1)/3⌋ (SPEC.md §1). */
 export function faultBound(n: number): number {
     return Math.floor(Math.max(n - 1, 0) / 3);
 }
 
-/** Reconstruction threshold t = f + 1 (PQ proposal §3.4). */
+/** Reconstruction threshold t = f + 1 (SPEC.md §1). */
 export function threshold(n: number): number {
     return faultBound(n) + 1;
 }
@@ -345,7 +345,7 @@ function eqBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 /**
- * Robust decoding of untrusted worker responses (SPEC.md §5; PQ proposal §4.3).
+ * Robust decoding of untrusted worker responses (SPEC.md §5).
  *
  * Output V iff some set S of t+f responders has **every** t-subset reconstructing to V. Sets
  * S are tried in lexicographic order of response position (put the earliest arrivals first),

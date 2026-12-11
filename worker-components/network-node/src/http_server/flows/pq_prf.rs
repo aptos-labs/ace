@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `WorkerRequest::PqPrf`: one partial evaluation of a post-quantum threshold PRF secret
-//! (wire-formats §2.9, PQ proposal §4.2). The envelope was opened with the epoch key of
+//! (wire-formats §2.9). The envelope was opened with the epoch key of
 //! `key_label` (`request::parse`); this flow does steps 2–5.
 
 use std::time::Instant;

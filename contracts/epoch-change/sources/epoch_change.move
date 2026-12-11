@@ -1,5 +1,5 @@
 /// An epoch change: reshares `secrets_to_reshare` and creates `new_secret_requests` for
-/// `nxt_nodes`. See docs/proposals/pq-threshold-prf.md §6.6.
+/// `nxt_nodes`. See docs/auditor/protocols.md §6 and §9.5.
 ///
 /// State machine (`Session.state_code`; codes 0-3 are v5's, 4 and 5 are new):
 ///

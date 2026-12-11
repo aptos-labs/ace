@@ -12,7 +12,7 @@
 //!   register a key for it, and the sessions to work on (the running epoch change's subsessions
 //!   plus the current PQ secrets, so a late node can still finish);
 //! * erases the material of FAILED attempts right away ([`attempt_abandoned`],
-//!   `PqNode::erase_attempt`; proposal §6.6);
+//!   `PqNode::erase_attempt`; protocols.md §9.5);
 //! * collects the state store by key label ([`label_retained`]);
 //! * publishes this node's epoch decryption keys and PQ shares (current label, and previous label
 //!   while it is retained) to the `/secrets` snapshot, for the request path
@@ -42,7 +42,7 @@ pub const TICK_INTERVAL: Duration = Duration::from_secs(2);
 /// buffer window during which previous-epoch shares are still served (the URH eviction delay).
 pub const BUFFER_WINDOW: Duration = Duration::from_secs(30);
 
-/// Whether the state store keeps `label` (proposal §6.4, §8.2). `current` / `previous` are
+/// Whether the state store keeps `label` (protocols.md §9.5). `current` / `previous` are
 /// `network::pq_key_labels()`; `buffer_passed`: [`BUFFER_WINDOW`] has passed since this node
 /// first saw them.
 ///
@@ -64,10 +64,10 @@ pub fn label_retained(label: u64, current: u64, previous: u64, buffer_passed: bo
     label >= floor || (label == previous && !buffer_passed)
 }
 
-/// Whether attempt `label` is abandoned (FAILED), so that its material is erased now (§6.6).
-/// `current` / `previous` / `pending` are `network::pq_key_labels()` (which reports no pending
-/// label for a FAILED attempt); `failed`: `epoch_change::failed` of the attempt's recorded
-/// session (`false` if unknown).
+/// Whether attempt `label` is abandoned (FAILED), so that its material is erased now
+/// (protocols.md §9.5). `current` / `previous` / `pending` are `network::pq_key_labels()` (which
+/// reports no pending label for a FAILED attempt); `failed`: `epoch_change::failed` of the
+/// attempt's recorded session (`false` if unknown).
 ///
 /// - Labels up to `max(current, previous)` are epochs (or older), handled by [`label_retained`].
 /// - The pending label is running.
@@ -224,7 +224,7 @@ impl PqMaintainer {
         self.publish_shares(current, previous, &obs.pq_secrets, &local.pq_shares).await;
     }
 
-    /// Erase the material of every FAILED attempt this node holds (§6.6).
+    /// Erase the material of every FAILED attempt this node holds (protocols.md §9.5).
     async fn erase_abandoned(&self, current: u64, previous: u64, pending: u64) {
         let records = match self.node.attempt_records().await {
             Ok(r) => r,

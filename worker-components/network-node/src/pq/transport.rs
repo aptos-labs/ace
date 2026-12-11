@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Point-to-point transport for PQ messages: **recipients pull** (proposal §5.1 step 6).
+//! Point-to-point transport for PQ messages: **recipients pull** (protocols.md §9.6).
 //!
 //! **Client.** [`PqTransport::fetch`] makes one attempt: it POSTs a signed pull request
 //! ([`super::wire::SignedPullRequest`]) to the responder's registered `worker_config` endpoint

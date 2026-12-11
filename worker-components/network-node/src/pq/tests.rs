@@ -817,7 +817,7 @@ fn outsider(h: &Harness) -> (SigningKey, Addr) {
     (sk, addr)
 }
 
-/// Serving rules (proposal §5.1 step 6): node 0 serves its ciphertext for position 3 only to the
+/// Serving rules (protocols.md §9.6): node 0 serves its ciphertext for position 3 only to the
 /// holder of position 3, only on a request signed by that holder's account key and addressed to
 /// node 0, and rate-limits per requester. After a restart it regenerates byte-identical
 /// ciphertexts from its seed (it stores nothing extra).

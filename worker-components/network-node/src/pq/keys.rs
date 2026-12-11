@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Per-epoch secrets (proposal §8.2).
+//! Per-epoch secrets (docs/auditor/protocols.md §9.5).
 //!
 //! **One X-Wing key per worker per epoch.** When a transition attempt that involves a PQ secret
 //! starts (`epoch_change` state AWAIT_KEYS), the maintainer of every node that must take part
@@ -20,7 +20,7 @@
 //! | dealing seed of DKG VSS session `s` | `KDF(epoch_seed, s)` (32 raw address bytes) |
 //! | dealing seed of DKR dual session `s` | `KDF(dkr_seed, s)` |
 //!
-//! **DKR dealing seed** (proposal §8.2). A DKR dealer's dual polynomials must die no later than
+//! **DKR dealing seed.** A DKR dealer's dual polynomials must die no later than
 //! its old share, but `epoch_seed` lives through the epoch it starts. So each attempt has a
 //! separate random `dkr_seed`, stored as scratch [`dkr_seed_name`] under the DKR's *old* label
 //! (the label of the old share): it is erased with the old share, or with the attempt's other
@@ -38,8 +38,9 @@
 //! that label. Labels must strictly increase per worker and the next label belongs to the next
 //! attempt, so a node that loses its seed after registering cannot re-register within the
 //! attempt: its key is unusable for this transition (it does not ACK and its positions are
-//! revealed, which `n ≥ t + 2f` tolerates; §8.3 loss table). It sits out until the next
-//! attempt, where it registers a key from a new seed. A node with no key at all registers a
+//! revealed, which `n ≥ t + 2f` tolerates; see the state-loss table in
+//! `docs/operators/state-store.md`). It sits out until the next attempt, where it registers a
+//! key from a new seed. A node with no key at all registers a
 //! bootstrap key under label 0 (attempt labels start at 1) so it passes `network`'s proposal
 //! check; that key is never pinned.
 //!
@@ -56,7 +57,7 @@ use vss_common::crypto::kdf;
 use vss_common::pke_xwing;
 use zeroize::Zeroizing;
 
-/// KDF label of the epoch's X-Wing decryption key (proposal §8.2).
+/// KDF label of the epoch's X-Wing decryption key (wire-formats §11.7).
 pub const EPOCH_DK_LABEL: &[u8] = b"xwing-epoch-dk";
 /// X-Wing associated-data prefix of a dealing ciphertext.
 pub const DEALING_AD_DST: &[u8] = b"ACE-PQVSS-v1/dealing-ct";

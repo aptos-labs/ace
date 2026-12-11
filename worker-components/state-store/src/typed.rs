@@ -21,7 +21,7 @@
 //! manifest entry (harmless: `get` returns `None`, GC deletes it again) but
 //! never an unlisted value.
 //!
-//! **Ordering rule for callers (§8.3).** Write the new epoch's seed and shares
+//! **Ordering rule for callers.** Write the new epoch's seed and shares
 //! first, then call [`PqState::gc`] (or the explicit deletes) for old ones.
 //! `gc` never deletes epochs `>= current - 1`, so calling it with the new
 //! epoch after the new state is written is always safe.

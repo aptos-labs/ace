@@ -26,12 +26,12 @@ pub fn parse_addr(s: &str) -> Result<Addr> {
     Ok(out)
 }
 
-/// f = ⌊(n−1)/3⌋ (proposal §3.4).
+/// f = ⌊(n−1)/3⌋ (protocols.md §9).
 pub fn fault_bound(n: usize) -> usize {
     n.saturating_sub(1) / 3
 }
 
-/// t = f + 1 (proposal §3.4).
+/// t = f + 1 (protocols.md §9).
 pub fn threshold(n: usize) -> usize {
     fault_bound(n) + 1
 }

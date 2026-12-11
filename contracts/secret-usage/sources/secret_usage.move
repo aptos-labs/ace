@@ -29,7 +29,7 @@ module ace::secret_usage {
     // separately from "encrypt block".
     const PRIMITIVE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM: u8 = 3;
     // Post-quantum threshold PRF: Pilvi distributed weak PRF over R_q (ePrint 2025/1691 Fig. 7),
-    // DKG/DKR via ace::pq_dkg / ace::pq_dkr. See docs/proposals/pq-threshold-prf.md.
+    // DKG/DKR via ace::pq_dkg / ace::pq_dkr. See docs/auditor/protocols.md §9.
     // The suffix names the parameter set: lattice dimension 49 x 256 = 12544, log2 q ~ 318. A future
     // parameter set gets a new name.
     const PRIMITIVE__PILVI_DPRF_12544_Q318: u8 = 4;

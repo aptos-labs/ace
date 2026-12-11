@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Per-epoch worker X-Wing keys for post-quantum (PQ) secrets.
-/// See docs/proposals/pq-threshold-prf.md §6.6, §8.2.
+/// See docs/auditor/protocols.md §9.5 and docs/auditor/wire-formats.md §11.7.
 ///
 /// Each worker has exactly one X-Wing key per epoch. When an epoch-change attempt that involves a
 /// PQ secret starts (`ace::epoch_change` state AWAIT_KEYS), every node that must take part (the

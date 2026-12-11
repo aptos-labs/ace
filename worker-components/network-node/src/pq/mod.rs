@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Node-side plumbing for post-quantum (Pilvi dPRF) secrets: per-epoch keys,
-//! PQ DKG and mask-and-open DKR (proposal §5–§8, `docs/auditor/protocols.md` §9).
+//! PQ DKG and mask-and-open DKR (`docs/auditor/protocols.md` §9).
 //!
 //! Layers:
 //!
-//! * [`keys`] — one X-Wing key per worker per epoch (§8.2): a fresh seed
+//! * [`keys`] — one X-Wing key per worker per epoch (protocols.md §9.5): a fresh seed
 //!   sampled when a transition attempt enters AWAIT_KEYS, persisted in the
 //!   state store, key `KDF(seed, "xwing-epoch-dk")` registered with
 //!   `ace::pq_share_key` under the attempt's label (a monotonic counter kept

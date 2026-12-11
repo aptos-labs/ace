@@ -1,8 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! [`PqNode`]: the maintainer-side state machine for PQ DKG and DKR (proposal §5–§8,
-//! protocols.md §9).
+//! [`PqNode`]: the maintainer-side state machine for PQ DKG and DKR (protocols.md §9).
 //!
 //! Each [`PqNode::tick`] reads the chain and the state store and performs every role this node
 //! has in the sessions of the [`PqView`]:
@@ -13,7 +12,7 @@
 //! | `pq_dkr` | old holder `i` | commit its dual `pq_vss` dealing (fresh mask; serve it); pull, store, ACK; reveal; after Q_ρ freezes, serve the signed masked opening `y_i = ρ_i − s_i` to every new holder |
 //! | `pq_dkr` | new holder `k` | pull, store, ACK its new-segment positions; after Q_ρ freezes, pull the masked openings from every old holder, RS-decode `x`, persist `s'_k = Σ b_j(β'_k) − x`, post the opening digest |
 //!
-//! **Recipients pull** (proposal §5.1 step 6, §6.1 step 3; [`super::wire`]). A recipient asks the
+//! **Recipients pull** (protocols.md §9.6; [`super::wire`]). A recipient asks the
 //! dealer for its ciphertext once the dealer's commitment is on chain, and keeps asking with
 //! backoff until it has it or the session leaves RECIPIENT_ACK. It stores what it fetched
 //! before it ACKs, so the on-chain ACK means "I verified and durably stored my share". A new
@@ -42,7 +41,7 @@
 //! |---|---|---|
 //! | final share | `share/<keypair_id>` at the attempt label: `0x01 ‖ producing session (32) ‖ pilvi share` | GC (current + previous epoch labels kept) |
 //! | verified VSS share, DKG or new segment (`f_j(β_k)`, `b_j(β'_k)`) | scratch `vss/<session>/<p>` at the attempt label | once the final share is persisted |
-//! | verified VSS share, old segment (`a_j(β_i)`) | scratch `att/<A>/vss/<session>/<p>` at the DKR's old label | GC, in the same pass as `s_i` (§6.4: `A(β_i)` never outlives `s_i`) |
+//! | verified VSS share, old segment (`a_j(β_i)`) | scratch `att/<A>/vss/<session>/<p>` at the DKR's old label | GC, in the same pass as `s_i` (`A(β_i)` never outlives `s_i`) |
 //! | `dkr_seed` | scratch `att/<A>/dkr-seed` at the DKR's old label ([`keys::dkr_seed`]) | as `a_j(β_i)` |
 //! | received masked opening from old slot `i` | scratch `open/<dkr>/<i>` at the attempt label | once `s'_k` is persisted |
 //! | opening digest | scratch `digest/<dkr>` at the attempt label | once posted |
@@ -51,17 +50,17 @@
 //! Positions pinned `NO_KEY_EPOCH` (no key in the attempt's key set) have no ciphertext and no
 //! scratch: their share is recomputed from the public reveal when needed.
 //!
-//! **FAILED attempts** (§6.6). [`PqNode::erase_attempt`] deletes everything of the attempt: the
-//! attempt label (epoch seed, any share assembled in it, its scratch) and every `att/<A>/` entry
-//! under any label (`a_j(β_i)`, `dkr_seed`), plus the in-memory caches of its sessions (regenerated
-//! dealings, the masked opening `y_i`). `ρ_i`, `Δ(0)` and `x` never leave the functions that
-//! compute them. Old shares are untouched (they live under the old label).
+//! **FAILED attempts** (protocols.md §9.5). [`PqNode::erase_attempt`] deletes everything of the
+//! attempt: the attempt label (epoch seed, any share assembled in it, its scratch) and every
+//! `att/<A>/` entry under any label (`a_j(β_i)`, `dkr_seed`), plus the in-memory caches of its
+//! sessions (regenerated dealings, the masked opening `y_i`). `ρ_i`, `Δ(0)` and `x` never leave
+//! the functions that compute them. Old shares are untouched (they live under the old label).
 //!
 //! **Dealing seeds.** A DKG dealer derives its dealing seed from the epoch seed of the attempt
 //! label (this attempt's key, even if it registered too late to be in the key set). A DKR dealer
 //! (an old holder) derives it from the attempt's `dkr_seed` under the old label, so its dual
-//! polynomials `a_j`, `b_j` become unrecoverable no later than its old share (§6.4, §8.2). An old
-//! holder that does not hold its old share (lost store) does not deal and sits the DKR out (§7).
+//! polynomials `a_j`, `b_j` become unrecoverable no later than its old share (protocols.md §9.5).
+//! An old holder that does not hold its old share (lost store) does not deal and sits the DKR out.
 //!
 //! **Masked openings.** An old holder withholds `y_i` if its position was publicly revealed in
 //! any `Q_ρ` session: then (part of) `ρ_i` is public and `y_i = ρ_i − s_i` could expose `s_i`.
@@ -378,8 +377,8 @@ impl PqNode {
         Ok(out)
     }
 
-    /// Erase everything of FAILED attempt `label` (module docs; proposal §6.6) and stop working on
-    /// its sessions. Returns the number of store entries deleted.
+    /// Erase everything of FAILED attempt `label` (module docs) and stop working on its sessions.
+    /// Returns the number of store entries deleted.
     pub async fn erase_attempt(&self, label: u64) -> Result<usize> {
         self.abandoned.lock().unwrap().insert(label);
         self.forget_attempt(label);
@@ -757,7 +756,7 @@ impl PqNode {
                 let Some((label, name)) = self.vss_scratch_slot(v, p)? else { continue };
                 let mut stored = self.store.get_scratch(label, &name).await?.is_some();
                 if !stored {
-                    // Pull ct_{j,p} from the dealer, verify, store (proposal §5.2).
+                    // Pull ct_{j,p} from the dealer, verify, store (protocols.md §9.6).
                     stored = self
                         .pull(&v.s.dealer, MsgKind::Dealing, &v.addr, p as u64, p as u64, |body| async move {
                             let share = self.verify_dealing(v, p, &body).await?;
@@ -1228,7 +1227,7 @@ impl PqNode {
             return Ok(());
         }
 
-        // Pull the masked openings still missing, from every old holder (proposal §6.1 step 3).
+        // Pull the masked openings still missing, from every old holder (protocols.md §9.6).
         self.pull_openings(d_addr, d, k, open_label).await;
 
         // b_j(β'_k) for j ∈ Q_ρ.
@@ -1541,7 +1540,7 @@ impl PqNode {
             }
         }
         self.note_sessions(d.key_epoch, std::iter::once(d_addr).chain(d.vss_sessions.iter().copied()));
-        // Serve until the old share is erased (proposal §6.1 step 3); then drop the caches.
+        // Serve until the old share is erased (protocols.md §9.4 step 3); then drop the caches.
         if !self.store.share_ids(old_label).await.contains(&addr_hex(&d.original_session)) {
             self.drop_opening_caches(&d_addr);
             return Err(gone("old share erased"));

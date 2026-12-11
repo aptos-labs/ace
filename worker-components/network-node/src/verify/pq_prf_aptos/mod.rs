@@ -5,7 +5,7 @@
 //! threshold-VRF derive (`vrf_aptos`), over the PQ payload: the account proof signs the payload,
 //! the proof's account is the payload's account, the key is still that account's on-chain auth
 //! key, and the app's `on_ace_vrf_request(label, account, origin)` view returns `true`
-//! (PQ proposal §4.2 step 1).
+//! (wire-formats.md §2.9, worker step 3).
 
 use anyhow::{anyhow, Result};
 

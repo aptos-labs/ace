@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-/// Post-quantum DKG for Pilvi dPRF secrets. See docs/proposals/pq-threshold-prf.md §5.
+/// Post-quantum DKG for Pilvi dPRF secrets. See docs/auditor/protocols.md §9.3.
 ///
 /// Same structure as `ace::dkg`: every worker deals one `ace::pq_vss` session toward all
 /// workers, and the root secret is r = sum_{j in Q} f_j(0), with share s_k = sum_{j in Q} f_j(beta_k)

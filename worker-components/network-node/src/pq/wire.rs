@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Point-to-point PQ messages (off chain, proposal §5.1 step 6, §6.1 step 3). **Recipients
+//! Point-to-point PQ messages (off chain, protocols.md §9.6). **Recipients
 //! pull**: the dealer (or DKR old holder) serves, the party that is missing something asks and
 //! retries. Nodes accept no unsolicited large uploads.
 //!

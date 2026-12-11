@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Robust client decoding (spec §4.3; SPEC.md §5).
+//! Robust client decoding (SPEC.md §5).
 //!
 //! Rule: output V iff there is a set S of at least t+f responders such that **every** t-subset
 //! of S reconstructs to V.
@@ -60,7 +60,7 @@ pub(crate) fn check_params(n: usize, t: usize, f: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// Robust decoding of untrusted worker responses (spec §4.3).
+/// Robust decoding of untrusted worker responses (SPEC.md §5).
 ///
 /// `responses` are (committee slot, partial) pairs from distinct workers, in any order (put the
 /// earliest arrivals first: the search tries the first t+f responses first). Searches all

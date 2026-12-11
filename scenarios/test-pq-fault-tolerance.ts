@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Post-quantum threshold PRF under faulty workers (robust decoding, PQ proposal §4.3).
+ * Post-quantum threshold PRF under faulty workers (robust decoding, pilvi SPEC.md §5).
  *
  * Committee n = 7, so f = 2 and t = 3; robust decoding needs t + f = 5 consistent responders.
  *

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Post-quantum threshold PRF derive (`WorkerRequest::PqPrf`, docs/auditor/wire-formats.md §2.9;
- * PQ proposal §4). Same request shape and authorization as the threshold VRF (`VRF_Aptos`), but:
+ * Post-quantum threshold PRF derive (`WorkerRequest::PqPrf`, docs/auditor/wire-formats.md §2.9).
+ * Same request shape and authorization as the threshold VRF (`VRF_Aptos`), but:
  *
  * - each request is X-Wing-encrypted to the worker's per-epoch `pq_share_key` under the current
  *   key label, with associated data binding the label;
@@ -52,7 +52,7 @@ export { AptosAccountSignatureProof } from "../vrf-for-aptos";
 
 export const REQUEST_AD_DST = new TextEncoder().encode("ACE-PQPRF-v1/request");
 export const RESPONSE_AD_DST = new TextEncoder().encode("ACE-PQPRF-v1/response");
-/** Same input domain as the threshold VRF (PQ proposal §4.1). */
+/** Same input domain as the threshold VRF (wire-formats.md §2.9). */
 export const DERIVATION_INPUT_DST = "ace.threshold-vrf.input.v1";
 const WEBAUTHN_DST = new TextEncoder().encode("ACE::PqPrfRequestPayload");
 const WORKER_TIMEOUT_MS = 8000;

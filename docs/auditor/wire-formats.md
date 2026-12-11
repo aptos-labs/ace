@@ -286,7 +286,7 @@ and segment count are recovered from the total length. The scheme-tagged `Master
 
 ### 2.9 `PqPrfRequest` (tag 4): post-quantum threshold PRF derive
 
-Derives a 32-byte value from a PQ secret (usage `USAGE__PILVI_DPRF_12544_Q318 = 16`, `SecretInfo.scheme = 254`) for `(contract, account, label)` (PQ proposal §4). Aptos only. Math and the partial format are frozen in `worker-components/pilvi/SPEC.md` (§2–§5); this section fixes the bytes around them. All strings are ASCII without a terminator, `‖` is concatenation, `u64` is 8 bytes LE.
+Derives a 32-byte value from a PQ secret (usage `USAGE__PILVI_DPRF_12544_Q318 = 16`, `SecretInfo.scheme = 254`) for `(contract, account, label)`. Aptos only. Math and the partial format are frozen in `worker-components/pilvi/SPEC.md` (§2–§5); this section fixes the bytes around them. All strings are ASCII without a terminator, `‖` is concatenation, `u64` is 8 bytes LE.
 
 **Request envelope.** The client sends one request per worker of `cur_nodes`:
 
@@ -324,12 +324,12 @@ Wire layout: `04 | 32B keypair_id | 8B key_label LE | ContractId | ULEB | label 
   x = BCS(String "ace.threshold-vrf.input.v1") ‖ keypair_id ‖ BCS(contract_id) ‖ account_address ‖ BCS(label)
   ```
 
-  These are the exact bytes of the tVRF input (PQ proposal §4.1: "same as the current VRF input"). Sharing the prefix is safe: `H` and the output KDF carry their own `ACE-PQPRF-v1/…` separators, and `keypair_id` names a PQ secret.
+  These are the exact bytes of the tVRF input. Sharing the prefix is safe: `H` and the output KDF carry their own `ACE-PQPRF-v1/…` separators, and `keypair_id` names a PQ secret.
 
 **Worker** (`network-node/src/http_server/flows/pq_prf.rs`):
 
-1. Decrypt the envelope with the epoch key of label `L'` for `L'` in (current, previous while in the buffer window), each with its own `ad_req`. None opens it: **503** (body names the labels it holds; e.g. the node lost its epoch seed and sits out, PQ proposal §8.3). The plaintext must be tag 4 and `payload.key_label = L'` (else 400).
-2. Look up this node's share of `(keypair_id, L')`; none: **404** (body: the node sits out until the next DKR, PQ proposal §7). The secret's usage must allow bit 16 (else 400). `response_enc_key` must be scheme 2 and `contract_id` Aptos (else 400).
+1. Decrypt the envelope with the epoch key of label `L'` for `L'` in (current, previous while in the buffer window), each with its own `ad_req`. None opens it: **503** (body names the labels it holds; e.g. the node lost its epoch seed and sits out, see [`operators/state-store.md`](../operators/state-store.md#what-happens-on-state-loss)). The plaintext must be tag 4 and `payload.key_label = L'` (else 400).
+2. Look up this node's share of `(keypair_id, L')`; none: **404** (body: the node sits out until the next DKR, see [`operators/state-store.md`](../operators/state-store.md#what-happens-on-state-loss)). The secret's usage must allow bit 16 (else 400). `response_enc_key` must be scheme 2 and `contract_id` Aptos (else 400).
 3. Policy: the account proof (as `ThresholdVrf`) and the app's `on_ace_vrf_request(label, account, origin)` view (the tVRF hook). Failure: 403.
 4. `y = H(x)` (SPEC.md §2), `c_i = ParEval(s_i, y)` (SPEC.md §3.1), `P` = the partial's wire bytes (SPEC.md §4: `01 02 i ‖ 3040 B`, 3043 B), `i` = the node's committee slot.
 5. Respond (below).
@@ -346,7 +346,7 @@ body    = hex( BCS(pke::Ciphertext::XWing(ct_resp)) )          // 02 e0 08 | 112
 
 **Client** (`ts-sdk/src/pq-prf-for-aptos`):
 
-- `n = |cur_nodes|` (4 ≤ n ≤ 20), `f = ⌊(n−1)/3⌋`, `t = f+1` (PQ proposal §3.4); not `cur_threshold`, which is the BLS threshold.
+- `n = |cur_nodes|` (4 ≤ n ≤ 20), `f = ⌊(n−1)/3⌋`, `t = f+1` ([`protocols.md`](./protocols.md) §9); not `cur_threshold`, which is the BLS threshold.
 - A response from `cur_nodes[k]` counts only if it decrypts under `ad_resp`, parses as a partial (SPEC.md §4) and its header slot is `k`.
 - Output `V` by robust decoding (SPEC.md §5: some set of ≥ `t+f` responders whose **every** t-subset reconstructs to `V`), then `out = SHA3-256("ACE-PQPRF-v1/KDF" ‖ V ‖ x)` (SPEC.md §3.5). No such set: error, never a value.
 
@@ -802,7 +802,7 @@ struct PqDkrSession {
 - **Key label** (`key_epoch`). One per epoch-change attempt, from a monotonic counter in `network` (`PqKeyLabels.last_assigned`, starting at 1, at the service account). It is not the epoch number: a retried transition gets a new label. Label 0 is a node's bootstrap key (never pinned, never protected). `epoch_change` stores the attempt's label in the `Attempt { key_epoch, start_micros, reshares_pq, key_set, failure }` resource next to its `Session` (`key_epoch = 0` for BLS-only transitions). Views: `pq_key_epoch_of(session)` (0 if none), `awaiting_keys(session)`, `pq_needs_key(session, node)` (in `nxt_nodes`, or in `cur_nodes` and a PQ secret is reshared), `key_set_of(session) → (label, nodes, key_epochs)` (empty until AWAIT_KEYS ends), `failed(session)`, `failure_reason(session)` (0 none, 1 keys, 2 sub-session, 3 deadline), `deadlines_micros(session) → (AWAIT_KEYS deadline, overall deadline)`. Epoch-change `state_code`: 0 START_DKRS, 1 START_DKGS, 2 AWAIT_SUBSESSION_COMPLETION, 3 DONE, 4 AWAIT_KEYS, 5 FAILED.
 - **`network::pq_key_labels() → (current, previous, pending)`**. `current` is the label of the attempt that started the current epoch (0 if the epoch was entered without a PQ secret); each worker's key under it is its request-envelope key for the epoch. Clients must look up this label, not the worker's latest key, which may already belong to the next transition. `previous` is the previous epoch's `current`. `pending` is the running epoch change's label (0 if none, BLS-only, or FAILED). A FAILED attempt is rolled back by `network::touch` (event `EpochChangeAbandoned { epoch, session_addr, key_label, triggering_proposal_idx }`); its label is never recorded.
 - **Pins.** `pq_vss::KeySet { label, nodes, key_epochs }` is built by `key_set_snapshot(label, nodes)`: `key_epochs[i]` = `label` if `nodes[i]` has a key registered under exactly `label`, else `NO_KEY_EPOCH = u64::MAX` (view `no_key_epoch()`). `key_set_pins(set, holders)` maps holders to pins (`NO_KEY_EPOCH` for holders not in the set). A `NO_KEY_EPOCH` position gets no ciphertext (the dealer commits an all-zero `ct_digest`, which the chain ignores) and cannot ACK (`E_NO_KEY_PINNED`, `0x30012` via `error::invalid_state(18)`); it is served by the reveal path. Wrong pin count: `E_INVALID_PINS` (`0x10013`).
-- **Key derivation** (off chain, PQ proposal §8.2): `epoch_seed` is 32 random bytes persisted in the state store under the label; the X-Wing key pair is `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))`. The dealing seed of VSS session `s` (32 raw address bytes) is `KDF(epoch_seed, s)` for a DKG dealer (seed of the session's `key_epoch`) and `KDF(dkr_seed, s)` for a DKR dealer, where `dkr_seed` is 32 random bytes per attempt, persisted under the DKR's old label (`previous_session.key_epoch`) before the first dual dealing is committed. `KDF` is `vss_common::crypto::kdf`.
+- **Key derivation** (off chain, [`protocols.md`](./protocols.md) §9.5): `epoch_seed` is 32 random bytes persisted in the state store under the label; the X-Wing key pair is `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))`. The dealing seed of VSS session `s` (32 raw address bytes) is `KDF(epoch_seed, s)` for a DKG dealer (seed of the session's `key_epoch`) and `KDF(dkr_seed, s)` for a DKR dealer, where `dkr_seed` is 32 random bytes per attempt, persisted under the DKR's old label (`previous_session.key_epoch`) before the first dual dealing is committed. `KDF` is `vss_common::crypto::kdf`.
 
 ### 11.8 Point-to-point PQ messages (pulled by the recipient)
 

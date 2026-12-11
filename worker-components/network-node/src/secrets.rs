@@ -16,14 +16,14 @@
 //! material.
 //!
 //! **PQ epoch keys.** With a state store, the snapshot also carries this
-//! worker's per-epoch X-Wing decryption keys (proposal §8.2–§8.3): the key of
+//! worker's per-epoch X-Wing decryption keys (protocols.md §9.5): the key of
 //! the current epoch's label (`network::pq_key_labels().current`), which is the
 //! request-envelope key, and the previous label's key while it is still in the
 //! buffer window. They are per-epoch material like the shares, so this channel
 //! must stay private and authenticated. Old handlers ignore the field; new
 //! handlers read an absent field as "none".
 //!
-//! **PQ shares.** The snapshot also lists the PQ shares (proposal §8.3) this worker holds under
+//! **PQ shares.** The snapshot also lists the PQ shares this worker holds under
 //! those two labels, for the `PqPrf` request path. A share is ≈ 488 KiB and immutable under its
 //! `(keypair_id, label)`, so the JSON carries only its SHA3-256; a handler fetches each body once
 //! from `GET {maintainer_url}/pq-share/<keypair_id>/<label>` and caches it while it stays listed

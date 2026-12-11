@@ -3,7 +3,7 @@
 
 //! Pilvi distributed (weak) PRF (Cini–Lai–Woo, ePrint 2025/1691, Fig. 7) with the frozen
 //! **ACE-PQPRF-v1** conventions. See `SPEC.md` in this crate for every interoperability
-//! convention and `docs/proposals/pq-threshold-prf.md` (ace-pq-spec) for the design.
+//! convention and `docs/auditor/protocols.md` §9 for the DKG and DKR protocols that use it.
 //!
 //! Parameters: `R_q = Z_q[X]/(X^256+1)`, module rank 49, log2 q = 318.24, p = 2^95, u = 2,
 //! K = 32 evaluation points ζ_32^i = X^{16 i}, fixed ξ = 8, committees of n ≤ 20 with
@@ -71,12 +71,12 @@ pub const MAX_T: usize = 7;
 pub const Q_HEX: &str =
     "4b95623e69f937000000000000000000000000000000000000000000000000000000000000000001";
 
-/// Byzantine fault bound f = ⌊(n−1)/3⌋ (spec §3.4).
+/// Byzantine fault bound f = ⌊(n−1)/3⌋ (SPEC.md §1).
 pub const fn fault_bound(n: usize) -> usize {
     n.saturating_sub(1) / 3
 }
 
-/// Reconstruction threshold t = f + 1 (spec §3.4).
+/// Reconstruction threshold t = f + 1 (SPEC.md §1).
 pub const fn threshold(n: usize) -> usize {
     fault_bound(n) + 1
 }

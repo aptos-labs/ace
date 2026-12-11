@@ -212,7 +212,7 @@ async fn label_mismatch_wrong_ad_and_missing_keys_are_rejected() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(text.contains("[7, 6]"), "{text}");
 
-    // A node without any epoch key (seed lost, PQ proposal §8.3): 503, says it sits out.
+    // A node without any epoch key (its seed was lost): 503, says it sits out.
     let (status, text) = post(app_state(&Snapshot::default()).await, body).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(text.contains("holds no post-quantum epoch key"), "{text}");

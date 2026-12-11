@@ -3,7 +3,7 @@
 
 //! Partial evaluation, reconstruction and the output KDF (SPEC.md §3, §4).
 //!
-//! Representation trick (from the prototype): shares are stored in NTT form, Montgomery
+//! Representation trick: shares are stored in NTT form, Montgomery
 //! representation; y is stored raw (canonical integers in the limbs). A Montgomery product
 //! (s·2^320)·y·2^−320 = s·y is therefore the canonical value of s·y, and the INTT (whose
 //! twiddles are Montgomery) preserves this. After ParEval's INTT the limbs hold the canonical
@@ -330,7 +330,7 @@ pub fn reconstruct<P: Borrow<Partial>>(parts: &[(u8, P)]) -> Result<PrfValue, Er
     Ok(rec_unchecked(&refs))
 }
 
-/// out = SHA3-256("ACE-PQPRF-v1/KDF" ‖ prf_value ‖ x) (spec §2; SPEC.md §3.5).
+/// out = SHA3-256("ACE-PQPRF-v1/KDF" ‖ prf_value ‖ x) (SPEC.md §3.5).
 pub fn derive_output(prf_value: &PrfValue, x: &[u8]) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(KDF_DST);

@@ -45,7 +45,7 @@ const PRIMITIVES: PrimitiveInfo[] = [
     },
 ];
 
-/** Committee size bounds while any post-quantum secret exists or is requested (PQ proposal §3.4). */
+/** Committee size bounds while any post-quantum secret exists or is requested (protocols.md §9). */
 export const PQ_MIN_COMMITTEE = 4;
 export const PQ_MAX_COMMITTEE = 20;
 

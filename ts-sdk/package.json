@@ -68,10 +68,11 @@
     "@aptos-labs/ts-sdk": "^7",
     "@solana/web3.js": "^1.95.0",
     "@types/node": "^22.0.0",
-    "postcss": "8.5.26",
+    "postcss": "8.5.33",
     "tsup": "^8.5.0",
     "typescript": "^5.8.3",
-    "vitest": "^3.2.6"
+    "vite": "^7.3.8",
+    "vitest": "^4.1.12"
   },
   "engines": {
     "node": ">=22"

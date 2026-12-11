@@ -43,7 +43,7 @@
   },
   "dependencies": {
     "@aptos-labs/ace-sdk": "workspace:*",
-    "@aptos-labs/ts-sdk": "^7",
+    "@aptos-labs/ts-sdk": "^8.0.1",
     "@noble/curves": "^1.8.1",
     "@noble/hashes": "^1.7.1",
     "tsx": "^4.6.0"

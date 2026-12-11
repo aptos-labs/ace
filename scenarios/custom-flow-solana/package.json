@@ -13,7 +13,7 @@
   "dependencies": {
     "@coral-xyz/anchor": "^0.32.1",
     "@aptos-labs/ace-sdk": "workspace:*",
-    "@aptos-labs/ts-sdk": "^7"
+    "@aptos-labs/ts-sdk": "^8.0.1"
   },
   "devDependencies": {
     "@solana/web3.js": "^1.95.0",

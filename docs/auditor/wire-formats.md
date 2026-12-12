@@ -286,7 +286,7 @@ and segment count are recovered from the total length. The scheme-tagged `Master
 
 ### 2.9 `PqPrfRequest` (tag 4): post-quantum threshold PRF derive
 
-Derives a 32-byte value from a PQ secret (usage `USAGE__PILVI_DPRF_12544_Q318 = 16`, `SecretInfo.scheme = 254`) for `(contract, account, label)`. Aptos only. Math and the partial format are frozen in `worker-components/pilvi/SPEC.md` (§2–§5); this section fixes the bytes around them. All strings are ASCII without a terminator, `‖` is concatenation, `u64` is 8 bytes LE.
+Derives a 32-byte value from a PQ secret (usage `USAGE__PILVI_DPRF_13824_Q318 = 16`, `SecretInfo.scheme = 254`) for `(contract, account, label)`. Aptos only. Math and the partial format are frozen in `worker-components/pilvi/SPEC.md` (§2–§5); this section fixes the bytes around them. All strings are ASCII without a terminator, `‖` is concatenation, `u64` is 8 bytes LE.
 
 **Request envelope.** The client sends one request per worker of `cur_nodes`:
 
@@ -675,16 +675,16 @@ These are the formats the Rust side must reproduce byte for byte. All hashes are
 
 ### 11.2 Openings, leaves, commitments
 
-- **Opening for position $p$:** 50 elements $e_0..e_{48}$ (the rank-49 secret vector evaluated at the position's $\beta$), $e_{49}$ (the Π_LA mask $r$ at the same point), and a 32-byte salt $\gamma_p$. The chain fixes only the values below. The X-Wing plaintext that carries the opening (and $z$) point-to-point is specified in `worker-components/pilvi/SPEC.md` §11.5 (plaintext version 1), and the dealer's derivations (polynomials, mask, salts and the per-position X-Wing `eseed`, all from one dealing seed) in SPEC.md §11.3. The point-to-point message framing is §11.8 below.
+- **Opening for position $p$:** 55 elements $e_0..e_{53}$ (the rank-54 secret vector evaluated at the position's $\beta$), $e_{54}$ (the Π_LA mask $r$ at the same point), and a 32-byte salt $\gamma_p$. The chain fixes only the values below. The X-Wing plaintext that carries the opening (and $z$) point-to-point is specified in `worker-components/pilvi/SPEC.md` §11.5 (plaintext version 1), and the dealer's derivations (polynomials, mask, salts and the per-position X-Wing `eseed`, all from one dealing seed) in SPEC.md §11.3. The point-to-point message framing is §11.8 below.
 - **Leaf:** $\text{leaf}_m$ = SHA3-256(BCS($e_m$)).
-- **Commitment** (1691-byte preimage, the same in both modes):
+- **Commitment** (1851-byte preimage, the same in both modes):
 
 ```
 c_p = SHA3-256( "ACE-PQVSS-v1/commit"   (19 B)
               ‖ session_addr            (32 B)
               ‖ u64 p                   (8 B)    global position, see 11.4
               ‖ γ_p                     (32 B)
-              ‖ leaf_0 ‖ … ‖ leaf_49   (50 × 32 B) )
+              ‖ leaf_0 ‖ … ‖ leaf_54   (55 × 32 B) )
 ```
 
 - **ct digest:** SHA3-256(BCS(`pke::Ciphertext`)) of the X-Wing ciphertext sent to position $p$.
@@ -710,10 +710,10 @@ dual:    seed = SHA3-256( "ACE-PQVSS-v1/dual-challenge" (27 B) ‖ session_addr
                         ‖ u64 n ‖ u64 n' ‖ u64 t ‖ u64 t'
                         ‖ c_0 ‖ … ‖ c_{n+n'-1} )          old segment first
 
-d_m = u256 little-endian of SHA3-256( seed ‖ u64 m )   for m in 0..49;   d_49 = 1
+d_m = u256 little-endian of SHA3-256( seed ‖ u64 m )   for m in 0..54;   d_54 = 1
 ```
 
-$d_m < 2^{256} < q$, and the same scalar applies in every CRT slot. `challenge_scalars(session)` returns $d_0..d_{49}$. The test `test_dual_challenge_seed_format` pins the dual preimage.
+$d_m < 2^{256} < q$, and the same scalar applies in every CRT slot. `challenge_scalars(session)` returns $d_0..d_{54}$. The test `test_dual_challenge_seed_format` pins the dual preimage.
 
 ### 11.4 Positions, $z$ layout and the relation check
 
@@ -725,11 +725,11 @@ $d_m < 2^{256} < q$, and the same scalar applies in every CRT slot. `challenge_s
 | $z$ layout | $[z_0, .., z_{t-1}]$ | $[z_0, z^a_1..z^a_{t-1}, z^b_1..z^b_{t'-1}]$ |
 | Polynomial checked at $p$ | $(z_0..z_{t-1})$ | old: $(z_0, z^a_1..z^a_{t-1})$, i.e. `z[0..t)`; new: $(z_0, z^b_1..z^b_{t'-1})$, i.e. `z[0]` then `z[t..t+t'-1)` |
 
-Here $z_l = r_l + \sum_{m<49} d_m f^{(m+1)}_l$, coefficient by coefficient (a scalar times a ring element). In dual mode, $f^{(m+1)}$ is the combined coefficient list $[c_0, a_1.., b_1..]$. On reveal, the chain checks $e_{49} + \sum_{m<49} d_m e_m = P(\beta)$ in $R_q$, where $P$ is the polynomial checked at $p$ in the table above.
+Here $z_l = r_l + \sum_{m<54} d_m f^{(m+1)}_l$, coefficient by coefficient (a scalar times a ring element). In dual mode, $f^{(m+1)}$ is the combined coefficient list $[c_0, a_1.., b_1..]$. On reveal, the chain checks $e_{54} + \sum_{m<54} d_m e_m = P(\beta)$ in $R_q$, where $P$ is the polynomial checked at $p$ in the table above.
 
 Both reveal-path entry points take at most 5 elements per call:
 - `on_dealer_upload_z(element_start, elements)` uploads $z$ in order, once per session. After the last element the chain recomputes `z_hash` and moves the session to FAILED on a mismatch.
-- `on_dealer_reveal(position, element_start, salt, elements)` reveals one opening in order, with the salt only on the chunk that has `element_start = 0`. It requires all of $z$ to be uploaded first (`E_Z_NOT_UPLOADED`).
+- `on_dealer_reveal(position, element_start, salt, elements)` reveals one opening in order (55 elements, so 11 calls of at most 51,210 B of elements each), with the salt only on the chunk that has `element_start = 0`. It requires all of $z$ to be uploaded first (`E_Z_NOT_UPLOADED`).
 
 ### 11.5 `pq_vss` on-chain state (BCS)
 
@@ -761,10 +761,10 @@ The new-holder opening digest. **Normative definition: `worker-components/pilvi/
 ```
 d_k = SHA3-256( "ACE-PQPRF-v1/DKR-X"   (18 B, ASCII)
               ‖ dkr_session_addr       (32 B, raw address bytes = its BCS)
-              ‖ x_body )               (500,192 B)
+              ‖ x_body )               (551,232 B)
 ```
 
-- `x_body` is the pilvi **module-element body** of $x = \Delta(0)$ (SPEC.md §4): 49·256 canonical NTT-domain values, 319 bits each, little-endian bit-packed.
+- `x_body` is the pilvi **module-element body** of $x = \Delta(0)$ (SPEC.md §4): 54·256 canonical NTT-domain values, 319 bits each, little-endian bit-packed.
 - `x_body` has no 3-byte wire header, and the preimage has no length prefixes.
 - It is **not** the coefficient-form `pq_rq` encoding of §11.1.
 - `on_new_holder_digest(new_holder, dkr_session, d_k)` requires exactly 32 bytes.
@@ -871,4 +871,4 @@ Source: `worker-components/network-node/src/pq/wire.rs` (`pull_signing_message`,
 
 `GET /secrets` (maintainer → handler, private channel) returns `{"schema":"v1","shares":[…]}`. With a state store, a maintainer adds `"pq_epoch_keys":[{"label":<u64>,"xwing_dk_hex":"0x<64 hex>"}]`: the 32-byte X-Wing decapsulation key of this worker's key under `network::pq_key_labels().current`, and under `previous` while the previous label is still retained (buffer window). The field is omitted when empty; handlers read an absent field as "no PQ keys", and older handlers ignore it. Handler-side accessor: `Snapshot::pq_epoch_dk(label)` (`worker-components/network-node/src/secrets.rs`).
 
-**PQ shares.** The same maintainer also lists the PQ shares it holds under those two labels, for the `PqPrf` request path (§2.9), as `"pq_shares":[{"keypair_id":"0x<64 hex>","label":<u64>,"slot":<u8>,"expected_usage":<u64>,"sha3_256":"0x<64 hex>"}]` (omitted when empty). A share is ≈ 488 KiB and never changes under a given `(keypair_id, label)`, so the snapshot carries only its digest. The handler fetches the body once per `(keypair_id, label, sha3_256)` from `GET {maintainer_url}/pq-share/<keypair_id>/<label>` (e.g. `/secrets/pq-share/0x…/7`): `200` with the pilvi share wire bytes (SPEC.md §4, kind `0x01`, 500,195 B, `application/octet-stream`), or `404`. The handler rejects a body whose SHA3-256 or header slot does not match the listing, and caches parsed shares until they leave the listing. `slot` is the share's committee slot (0-based); `expected_usage` is the secret's on-chain usage mask (16 for every PQ secret).
+**PQ shares.** The same maintainer also lists the PQ shares it holds under those two labels, for the `PqPrf` request path (§2.9), as `"pq_shares":[{"keypair_id":"0x<64 hex>","label":<u64>,"slot":<u8>,"expected_usage":<u64>,"sha3_256":"0x<64 hex>"}]` (omitted when empty). A share is ≈ 538 KiB and never changes under a given `(keypair_id, label)`, so the snapshot carries only its digest. The handler fetches the body once per `(keypair_id, label, sha3_256)` from `GET {maintainer_url}/pq-share/<keypair_id>/<label>` (e.g. `/secrets/pq-share/0x…/7`): `200` with the pilvi share wire bytes (SPEC.md §4, kind `0x01`, 551,235 B, `application/octet-stream`), or `404`. The handler rejects a body whose SHA3-256 or header slot does not match the listing, and caches parsed shares until they leave the listing. `slot` is the share's committee slot (0-based); `expected_usage` is the secret's on-chain usage mask (16 for every PQ secret).

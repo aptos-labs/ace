@@ -11,15 +11,15 @@ Entries are grouped by **key label**: the label of the epoch-change attempt that
 | Item | Size | Key |
 |---|---|---|
 | Epoch seed | 32 B per label | `v1/e/<label>/seed` |
-| Share | ≈ 500 KB per PQ secret per label | `v1/e/<label>/share/<secret_id>` |
-| Scratch (received dealings, masked openings, digests during a DKG/DKR) | ≈ 0.5 MB per received value, short-lived | `v1/e/<label>/x/<name>` |
-| Attempt scratch kept with an older label: the resharing seed, received old-committee values, and a record of the attempt | 32 B seed, ≈ 0.5 MB per received value | `v1/e/<label>/x/att/<attempt label>/<name>` |
+| Share | ≈ 550 KB per PQ secret per label | `v1/e/<label>/share/<secret_id>` |
+| Scratch (received dealings, masked openings, digests during a DKG/DKR) | ≈ 0.55–0.7 MB per received value, short-lived | `v1/e/<label>/x/<name>` |
+| Attempt scratch kept with an older label: the resharing seed, received old-committee values, and a record of the attempt | 32 B seed, ≈ 0.55–0.7 MB per received value | `v1/e/<label>/x/att/<attempt label>/<name>` |
 | Pending dealing metadata | small, opaque | `v1/pending/<key>` |
 | Manifest (key index) | small | `v1/manifest` |
 
 - **Retention.** The maintainer keeps the current label (this epoch's key and shares) and any newer label (a running epoch change). The previous label is kept for a 30-second buffer window after the maintainer first sees the new current label, then deleted together with everything older.
 - **Failed epoch changes.** When an epoch-change attempt fails (on chain, `epoch_change::failed`), the network stays in the current epoch and later retries with a new label. As soon as the maintainer sees the failure, it deletes everything that belongs to the failed attempt: its label's entries and the `att/<attempt label>/` entries stored under older labels. The current epoch's shares and key are untouched.
-- **Sizing.** Plan for roughly `2 × (number of PQ secrets) × 500 KB`, plus a few MB of scratch per PQ secret during an epoch change.
+- **Sizing.** Plan for roughly `2 × (number of PQ secrets) × 550 KB`, plus a few MB of scratch per PQ secret during an epoch change.
 - **Encryption at rest.** Every value is encrypted with XChaCha20-Poly1305 under `k_state = HKDF-SHA256(account_sk, "ace-state-v1")`, with the key name as associated data.
   - Someone who can read the backend but doesn't have the account key learns nothing beyond the key names. Epochs and secret ids are public on chain anyway.
   - A value that was tampered with or moved to another key fails to decrypt.
@@ -30,11 +30,11 @@ Entries are grouped by **key label**: the label of the epoch-change attempt that
 
 During a PQ DKG or resharing, each node fetches what it needs from the others; nothing is pushed to it.
 
-- **What a node serves.** One route, `POST /pq/v1/fetch`, at the endpoint registered in `worker_config` (the same endpoint clients use). It serves the encrypted shares it dealt (about 0.6 MB each) and, during a resharing, its masked opening (about 0.5 MB per new committee member). In handler/maintainer deployments the handlers forward the route to the maintainer.
+- **What a node serves.** One route, `POST /pq/v1/fetch`, at the endpoint registered in `worker_config` (the same endpoint clients use). It serves the encrypted shares it dealt (about 0.6–0.7 MB each) and, during a resharing, its masked opening (about 0.55 MB per new committee member). In handler/maintainer deployments the handlers forward the route to the maintainer.
 - **Who may fetch.** Only committee members of that session, each only its own item: requests are signed with the requester's account key and checked against the chain. Requests are small (≤ 1 KiB); there are no large uploads to the node. Each requester is rate-limited (120 requests at once, 4 per second); a node serves at most 8 requests at a time and answers 503 beyond that.
 - **What a node fetches.** Its own shares from every dealer as soon as their commitments are on chain, and, during a resharing, the masked openings from every old committee member. It retries with backoff (1 s to 30 s) until it has them or the session moves on, and again after a restart.
 - **Reachability.** Every committee member must reach every other member's endpoint, as before. A node that peers cannot reach gets no acknowledgements for its shares (its dealing falls back to the slower public reveal) and its masked opening is missing; both are tolerated up to the fault bound `f`.
-- **Bandwidth.** Per PQ secret and resharing with 20 nodes, an old committee member serves about 36 MB and a new member fetches about 15 MB; a DKG is about 11 MB each way per node.
+- **Bandwidth.** Per PQ secret and resharing with 20 nodes, an old committee member serves about 39 MB (40 encrypted shares of its dual dealing and 20 masked openings) and a new member fetches about 16 MB (its encrypted share from t = 7 dual dealings and 20 masked openings; up to 25 MB if it fetches all 20 dealings); a DKG is about 13 MB each way per node.
 
 ## Configuration
 

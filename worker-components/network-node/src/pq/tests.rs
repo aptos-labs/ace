@@ -25,8 +25,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use vss_common::{pke, pke_xwing};
 
-/// Simulated chain time per round (the `pq_vss` ACK window is 10 s).
+/// Simulated chain time per round (the `pq_vss` ACK window is 10 s, the dealing phase 300 s).
 const ROUND_MICROS: u64 = 3_000_000;
+
+/// Rounds that cover a whole dealing phase (`DEALING_PHASE_MICROS`) plus the rest of a DKR.
+const PHASE_ROUNDS: usize = (DEALING_PHASE_MICROS / ROUND_MICROS) as usize + 40;
 
 fn backend() -> Arc<dyn VssBackend> {
     Arc::new(PilviVss)
@@ -38,6 +41,8 @@ struct TNode {
     dir: PathBuf,
     faults: Faults,
     serve_rate: RateLimit,
+    /// `PqConfig::reveal_grace_micros` (0 unless a test sets it).
+    grace: u64,
     node: Arc<PqNode>,
 }
 
@@ -69,14 +74,14 @@ impl Harness {
             let addr = vss_common::compute_account_address(&sk.verifying_key());
             h.world.add_account(addr, &sk.verifying_key());
             let dir = h._tmp.path().join(format!("node{i}"));
-            let node = h.open(&sk, addr, &dir, Faults::default(), UNLIMITED).await;
+            let node = h.open(&sk, addr, &dir, Faults::default(), UNLIMITED, 0).await;
             h.net.attach(addr, node.clone());
-            h.nodes.push(TNode { sk, addr, dir, faults: Faults::default(), serve_rate: UNLIMITED, node });
+            h.nodes.push(TNode { sk, addr, dir, faults: Faults::default(), serve_rate: UNLIMITED, grace: 0, node });
         }
         h
     }
 
-    async fn open(&self, sk: &SigningKey, addr: Addr, dir: &PathBuf, faults: Faults, serve_rate: RateLimit) -> Arc<PqNode> {
+    async fn open(&self, sk: &SigningKey, addr: Addr, dir: &PathBuf, faults: Faults, serve_rate: RateLimit, grace: u64) -> Arc<PqNode> {
         let raw = ace_state_store::open(&format!("file://{}", dir.display())).await.unwrap();
         let store = Arc::new(PqState::open_encrypted(raw, &sk.to_bytes()).await.unwrap());
         let cfg = PqConfig {
@@ -84,7 +89,7 @@ impl Harness {
             retry: RetryPolicy { initial: Duration::ZERO, max: Duration::ZERO },
             serve_rate,
             max_concurrent_serves: 64,
-            reveal_grace_micros: 0,
+            reveal_grace_micros: grace,
             faults,
         };
         Arc::new(PqNode::new(self.world.client(addr), store, self.vss.clone(), self.net.clone(), sk.clone(), cfg))
@@ -92,11 +97,11 @@ impl Harness {
 
     /// Drop node `i` (all in-memory state) and reopen it from its state store.
     async fn restart(&mut self, i: usize) {
-        let (sk, addr, dir, faults, rate) = {
+        let (sk, addr, dir, faults, rate, grace) = {
             let n = &self.nodes[i];
-            (n.sk.clone(), n.addr, n.dir.clone(), n.faults, n.serve_rate)
+            (n.sk.clone(), n.addr, n.dir.clone(), n.faults, n.serve_rate, n.grace)
         };
-        let node = self.open(&sk, addr, &dir, faults, rate).await;
+        let node = self.open(&sk, addr, &dir, faults, rate, grace).await;
         self.net.attach(addr, node.clone());
         self.nodes[i].node = node;
     }
@@ -108,6 +113,11 @@ impl Harness {
 
     async fn set_serve_rate(&mut self, i: usize, rate: RateLimit) {
         self.nodes[i].serve_rate = rate;
+        self.restart(i).await;
+    }
+
+    async fn set_reveal_grace(&mut self, i: usize, micros: u64) {
+        self.nodes[i].grace = micros;
         self.restart(i).await;
     }
 
@@ -435,7 +445,8 @@ enum DkrFault {
     /// Old holder serves a wrong masked opening (correctly signed and encrypted).
     CorruptOpening(usize),
     /// Node registers its key in AWAIT_KEYS, then is offline for the whole DKR (no dealing, no
-    /// ACKs, no openings) and returns after DONE: exercises the public reveal path.
+    /// ACKs, no openings) and returns after DONE: exercises the public reveal path, and Q_ρ
+    /// freezing at the dealing phase's deadline (its own session stays open until then).
     Offline(usize),
     /// Node misses AWAIT_KEYS (its key is registered only after the key set snapshot), so every
     /// position of it is pinned `NO_KEY_EPOCH`: it deals but cannot ACK, its positions are
@@ -490,7 +501,7 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
         .collect();
     let mut forged = false;
     let mut done = false;
-    for _ in 0..40 {
+    for _ in 0..PHASE_ROUNDS {
         h.restart(restart).await;
         h.round(&all, &view).await;
         let s = h.world.dkr(&d);
@@ -509,7 +520,16 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
     }
     let s = h.world.dkr(&d);
     assert!(done, "DKR did not finish: state {} q_rho {:?} digests {:?}", s.state_code, s.q_rho, s.new_holder_digests);
-    assert_eq!(s.q_rho.len(), 2);
+    // Q_ρ = every session that succeeded (at least n − f = 3), by dealer index.
+    match fault {
+        DkrFault::Offline(i) => {
+            let want: Vec<u64> = (0..4u64).filter(|j| *j != i as u64).collect();
+            assert_eq!(s.q_rho, want, "frozen at the deadline without the offline dealer");
+            let (state, _, _) = h.world.vss_state(&s.vss_sessions[i]);
+            assert_eq!(state, VSS_STATE_CANCELLED, "the offline dealer's session was cancelled");
+        }
+        _ => assert_eq!(s.q_rho, vec![0, 1, 2, 3]),
+    }
     assert!(!forge_checks || forged);
     // Every Q_rho session pinned exactly this attempt's label, except a stale node's positions.
     for &j in &s.q_rho {
@@ -577,9 +597,13 @@ async fn dkr_4_to_7_one_corrupt_opening_with_restarts_and_forgeries() {
     dkr_4_to_7(DkrFault::CorruptOpening(3), 5, true).await;
 }
 
+/// Old holder 0 restarts before every round. It must be node 0, which ticks first: with node 2
+/// offline, Q_rho needs every other dealer's session (n − f = 3), and a dealer serves its
+/// dealing only after its first tick since the restart. A later node restarted every round would
+/// be unreachable to the nodes that pull before it ticks, a second fault (f = 1).
 #[tokio::test]
 async fn dkr_4_to_7_one_offline_old_holder_reveal_path() {
-    dkr_4_to_7(DkrFault::Offline(2), 1, false).await;
+    dkr_4_to_7(DkrFault::Offline(2), 0, false).await;
 }
 
 #[tokio::test]
@@ -634,8 +658,8 @@ async fn forged_openings_are_rejected(h: &Harness, d: &Addr) {
 }
 
 /// More than f nodes fail: n = 4 (f = 1), attempt 1's DKG stalls once nodes 2 and 3 crash after
-/// AWAIT_KEYS (no dealer can reach the n - f ACKs needed to reveal). The epoch change goes to
-/// FAILED (overall deadline) and cancels the DKG. Every node erases the attempt's material (its
+/// AWAIT_KEYS (no dealer can reach the n - f ACKs needed to reveal; within its dealing phase it
+/// just waits). The epoch change goes to FAILED and cancels the DKG. Every node erases the attempt's material (its
 /// epoch seed and the dealings it received), and stops working on it. Attempt 2 (a new label)
 /// with every node back reaches DONE.
 #[tokio::test]
@@ -783,6 +807,83 @@ async fn dkr_4_to_4_failed_attempt_is_erased_then_retry_succeeds() {
     let mut new_shares = Vec::new();
     for i in nodes {
         new_shares.push(h.share(i, &g, 3).await.unwrap().1);
+    }
+    assert_eq!(consistent_prf(&new_shares, 2), value);
+}
+
+/// Regression for the Q_ρ race (protocols.md §9.4). DKR 4 → 4 (f = 1) with one malicious old
+/// holder M = 3:
+/// - M does not serve its dealing to honest old holder H = 0, so H cannot ACK M's session, and
+///   M reveals H's old-segment position as soon as the ACK window allows (no grace);
+/// - M withholds its ACKs from the honest dealers, which therefore take the reveal path, after
+///   their 20 s grace, and finish after M;
+/// - M withholds its own masked opening.
+///
+/// Under the old rule (Q_ρ = the first t = 2 sessions to complete) M's session was always in
+/// Q_ρ, H withheld its opening because its position was revealed in a Q_ρ session, and only
+/// 2 < t + f = 3 openings remained: the DKR stalled, on every retry. Now Q_ρ is every session
+/// that succeeded, and H serves because it ACKed at least f + 1 of them.
+#[tokio::test]
+async fn dkr_malicious_dealer_revealing_an_honest_holder_cannot_stall() {
+    let mut h = Harness::new(4).await;
+    let nodes = [0usize, 1, 2, 3];
+    let honest = [0usize, 1, 2];
+    let (m, victim) = (3usize, 0usize);
+    let g = run_dkg(&mut h, &nodes, 1, None).await;
+    let mut old_shares = Vec::new();
+    for i in nodes {
+        old_shares.push(h.share(i, &g, 1).await.unwrap().1);
+    }
+    let value = consistent_prf(&old_shares, 2);
+
+    for i in honest {
+        h.set_reveal_grace(i, 20_000_000).await;
+    }
+    h.set_faults(
+        m,
+        Faults {
+            withhold_dealing_to: Some(victim),
+            withhold_acks_from_others: true,
+            withhold_openings: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    await_keys(&h, &nodes, 2).await;
+    let ks = h.world.key_set_snapshot(2, &h.addrs(&nodes));
+    let d = h.world.new_pq_dkr(g, h.addrs(&nodes), &ks).unwrap();
+    let view = PqView { key_label: Some(2), sessions: vec![d] };
+    let mut done = false;
+    for _ in 0..PHASE_ROUNDS {
+        h.round(&nodes, &view).await;
+        let mut have = true;
+        for &i in &honest {
+            have &= h.share(i, &g, 2).await.is_some_and(|(from, _)| from == d);
+        }
+        if h.world.dkr(&d).state_code == DKR_STATE_DONE && have {
+            done = true;
+            break;
+        }
+    }
+    let s = h.world.dkr(&d);
+    assert!(done, "DKR did not finish: state {} q_rho {:?} digests {:?}", s.state_code, s.q_rho, s.new_holder_digests);
+    // Every session succeeded, M's included, and Q_ρ holds them all, by dealer index. It froze
+    // as soon as no session was open, long before the dealing phase's deadline.
+    assert_eq!(s.q_rho, vec![0, 1, 2, 3]);
+    let now = h.world.client(h.nodes[0].addr).now_micros().await.unwrap();
+    assert!(now < s.vss_start_micros + DEALING_PHASE_MICROS, "finished within the dealing phase");
+    let (_, acks, revealed) = h.world.vss_state(&s.vss_sessions[m]);
+    assert!(!acks[victim] && revealed[victim], "M revealed the victim's old position");
+    for j in honest {
+        let (_, acks, revealed) = h.world.vss_state(&s.vss_sessions[j]);
+        assert!(!acks[m] && revealed[m] && !acks[4 + m] && revealed[4 + m], "session {j} revealed M's positions");
+        assert!(acks[victim], "the victim ACKed honest session {j}");
+    }
+    // M withheld its opening, so decoding (t + f = 3 openings) used the victim's: it served
+    // although its position was revealed in a Q_ρ session.
+    let mut new_shares = Vec::new();
+    for k in honest {
+        new_shares.push(h.share(k, &g, 2).await.unwrap().1);
     }
     assert_eq!(consistent_prf(&new_shares, 2), value);
 }

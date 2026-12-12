@@ -8,9 +8,9 @@
 //!
 //! | Session | Role | What the tick does |
 //! |---|---|---|
-//! | `pq_dkg` | worker | touch; commit its `pq_vss` dealing (and serve it); pull, verify, store and ACK the dealings to it; reveal on complaint; once DONE, sum the qualified contributions into its share |
-//! | `pq_dkr` | old holder `i` | commit its dual `pq_vss` dealing (fresh mask; serve it); pull, store, ACK; reveal; after Q_ρ freezes, serve the signed masked opening `y_i = s_i + ρ_i` to every new holder |
-//! | `pq_dkr` | new holder `k` | pull, store, ACK its new-segment positions; after Q_ρ freezes, pull the masked openings from every old holder, RS-decode `x = r + ρ`, persist `s'_k = x − Σ b_j(β'_k)`, post the opening digest |
+//! | `pq_dkg` | worker | touch (also once the dealing phase's deadline has passed); commit its `pq_vss` dealing (and serve it); pull, verify, store and ACK the dealings to it; reveal on complaint; once DONE, sum the contributions of every qualified dealer (at least n − f) into its share |
+//! | `pq_dkr` | old holder `i` | touch (as for `pq_dkg`); commit its dual `pq_vss` dealing (fresh mask; serve it); pull, store, ACK; reveal; after Q_ρ freezes, serve the signed masked opening `y_i = s_i + ρ_i`, `ρ_i` summed over all of Q_ρ, to every new holder |
+//! | `pq_dkr` | new holder `k` | pull, store, ACK its new-segment positions; after Q_ρ freezes, pull the masked openings from every old holder, RS-decode `x = r + ρ`, persist `s'_k = x − Σ_{j∈Q_ρ} b_j(β'_k)`, post the opening digest |
 //!
 //! **Recipients pull** (protocols.md §9.6; [`super::wire`]). A recipient asks the
 //! dealer for its ciphertext once the dealer's commitment is on chain, and keeps asking with
@@ -62,9 +62,15 @@
 //! polynomials `a_j`, `b_j` become unrecoverable no later than its old share (protocols.md §9.5).
 //! An old holder that does not hold its old share (lost store) does not deal and sits the DKR out.
 //!
-//! **Masked openings.** An old holder withholds `y_i` if its position was publicly revealed in
-//! any `Q_ρ` session: then (part of) `ρ_i` is public and `y_i = s_i + ρ_i` could expose `s_i`.
-//! Such a node is already one of the tolerated faults. A new holder whose opening-key pin is
+//! **Masked openings.** An old holder serves `y_i` only if it ACKed (was not publicly revealed
+//! in) at least f + 1 of the `Q_ρ` sessions ([`may_serve_masked_opening`]): at most f `Q_ρ`
+//! dealers are malicious, so one of those sessions has an honest dealer whose `a_j(β_i)` stays
+//! hidden, and `y_i = s_i + ρ_i` hides `s_i`. Revealed positions elsewhere in `Q_ρ` do not
+//! matter: a malicious dealer can get any honest recipient revealed, and revealing an honest
+//! node's share of a malicious dealer's polynomial leaks nothing the dealer did not know. An
+//! honest node that was online ACKed every honest dealing (at least n − f ≥ f + 1), so it always
+//! serves. A node below the bound (it missed the ACK window, or had no key in the attempt's key
+//! set) withholds `y_i`; it counts toward f. A new holder whose opening-key pin is
 //! `NO_KEY_EPOCH` receives no openings and sits the DKR out.
 
 use super::chain::*;
@@ -88,6 +94,15 @@ use zeroize::Zeroizing;
 
 /// Version byte of a stored share record.
 pub const SHARE_RECORD_VERSION: u8 = 1;
+
+/// The withholding rule for masked openings (protocols.md §9.4 step 3): old holder `i` serves
+/// `y_i = s_i + ρ_i`, `ρ_i = Σ_{j∈Q_ρ} a_j(β_i)`, only if it ACKed at least f + 1 of the Q_ρ
+/// sessions (`acked_in_q_rho`; f of the old committee). At most f Q_ρ dealers are malicious, so
+/// one ACKed session has an honest dealer whose `a_j(β_i)` was never revealed, and `ρ_i` hides
+/// `s_i`. Positions revealed in other Q_ρ sessions do not matter.
+pub fn may_serve_masked_opening(acked_in_q_rho: usize, f: usize) -> bool {
+    acked_in_q_rho > f
+}
 
 /// `0x01 ‖ producing session (32) ‖ pilvi share wire bytes` (kind 0x01).
 pub fn encode_share_record(session: &Addr, share: &pilvi::Share) -> Zeroizing<Vec<u8>> {
@@ -192,6 +207,12 @@ pub struct Faults {
     pub corrupt_openings: bool,
     /// Never serve masked openings (answer "not ready").
     pub withhold_openings: bool,
+    /// As a dealer, never serve the ciphertext of this global position (answer "not ready"), so
+    /// its holder cannot ACK and the position goes to the public reveal path.
+    pub withhold_dealing_to: Option<usize>,
+    /// Never pull or ACK dealings of sessions dealt by other nodes (its own session is handled
+    /// normally), so the other dealers must reveal this node's positions.
+    pub withhold_acks_from_others: bool,
 }
 
 /// What the maintainer wants worked on this tick.
@@ -505,6 +526,22 @@ impl PqNode {
         }
     }
 
+    /// Whether a running dealing phase (`in_progress`) has passed its deadline (`expired(now)`):
+    /// then every participant touches, whatever its rotating slot, so the phase closes promptly
+    /// (the chain closes it only on a `touch`).
+    async fn phase_expired(&self, in_progress: bool, expired: impl FnOnce(u64) -> bool) -> bool {
+        if !in_progress {
+            return false;
+        }
+        match self.chain.now_micros().await {
+            Ok(now) => expired(now),
+            Err(e) => {
+                wlog!("pq: read ledger time: {:#}", e);
+                false
+            }
+        }
+    }
+
     async fn has_share_from(&self, keypair_id: &str, label: u64, session: &Addr) -> Result<bool> {
         Ok(self
             .store
@@ -643,7 +680,10 @@ impl PqNode {
             return Ok(());
         }
         let active = |s: u8| s == DKG_STATE_START_VSSS || s == DKG_STATE_VSS_IN_PROGRESS;
-        if active(g.state) && self.should_touch(g.state == DKG_STATE_START_VSSS, Some(my_idx), g.workers.len()) {
+        let touch = active(g.state)
+            && (self.should_touch(g.state == DKG_STATE_START_VSSS, Some(my_idx), g.workers.len())
+                || self.phase_expired(g.state == DKG_STATE_VSS_IN_PROGRESS, |now| g.dealing_phase_expired(now)).await);
+        if touch {
             match self.chain.touch_pq_dkg(g_addr).await {
                 Ok(()) => g = self.chain.pq_dkg(g_addr).await?,
                 Err(e) => wlog!("pq: [dkg {}] touch: {:#}", short(g_addr), e),
@@ -746,7 +786,11 @@ impl PqNode {
                 self.serve_src.lock().unwrap().insert(v.addr, src);
             }
         }
-        if v.s.state_code == VSS_STATE_RECIPIENT_ACK {
+        #[cfg(test)]
+        let skip_acks = self.cfg.faults.withhold_acks_from_others && v.s.dealer != me;
+        #[cfg(not(test))]
+        let skip_acks = false;
+        if v.s.state_code == VSS_STATE_RECIPIENT_ACK && !skip_acks {
             for p in v.positions_of(&me) {
                 if v.s.share_holder_acks[p] {
                     continue;
@@ -985,9 +1029,13 @@ impl PqNode {
             return Ok(());
         }
         let active = |s: u8| s == DKR_STATE_START_VSSS || s == DKR_STATE_VSS_IN_PROGRESS;
-        if active(d.state_code)
-            && self.should_touch(d.state_code == DKR_STATE_START_VSSS, old_i, d.current_nodes.len())
-        {
+        let touch = active(d.state_code)
+            && (self.should_touch(d.state_code == DKR_STATE_START_VSSS, old_i, d.current_nodes.len())
+                || (old_i.is_some()
+                    && self
+                        .phase_expired(d.state_code == DKR_STATE_VSS_IN_PROGRESS, |now| d.dealing_phase_expired(now))
+                        .await));
+        if touch {
             match self.chain.touch_pq_dkr(d_addr).await {
                 Ok(()) => d = self.chain.pq_dkr(d_addr).await?,
                 Err(e) => wlog!("pq: [dkr {}] touch: {:#}", short(d_addr), e),
@@ -1062,12 +1110,19 @@ impl PqNode {
     /// (and log what is still missing). Serving itself is [`PqNode::serve_opening`].
     /// `old_label`: where `s_i` is stored (the DKR's old label).
     async fn old_holder_step(&self, d_addr: &Addr, d: &PqDkrSession, i: usize, old_label: u64) -> Result<()> {
-        if let Some(j) = self.revealed_in_q_rho(d, i).await? {
+        let acked = self.q_rho_acks(d, i).await?;
+        let f = Self::old_fault_bound(d);
+        if !may_serve_masked_opening(acked, f) {
             wlog!(
-                "pq: [dkr {}] old holder {}: a_{}(β_{}) was revealed publicly; withholding the masked opening",
+                "pq: [dkr {}] old holder {}: ACKed only {} of the {} Q_ρ sessions (needs f + 1 = {}), the others \
+                 revealed a_j(β_{}) publicly, so y_{} could expose s_{}; withholding the masked opening",
                 short(d_addr),
                 i,
-                j,
+                acked,
+                d.q_rho.len(),
+                f + 1,
+                i,
+                i,
                 i
             );
             self.mark_done(d_addr, Role::OldHolder);
@@ -1079,17 +1134,22 @@ impl PqNode {
         Ok(())
     }
 
-    /// The first Q_ρ session in which old position `i` was revealed publicly, if any: then (part
-    /// of) `ρ_i` is public and `y_i = s_i + ρ_i` could expose `s_i`, so `y_i` is withheld. Such a
-    /// node is already one of the tolerated faults.
-    async fn revealed_in_q_rho(&self, d: &PqDkrSession, i: usize) -> Result<Option<u64>> {
+    /// f of the DKR's old committee.
+    fn old_fault_bound(d: &PqDkrSession) -> usize {
+        (d.current_threshold as usize).saturating_sub(1)
+    }
+
+    /// In how many Q_ρ sessions old position `i` ACKed. Every Q_ρ session succeeded, so each
+    /// other one revealed position `i` publicly (reveals are only for non-ACKers).
+    async fn q_rho_acks(&self, d: &PqDkrSession, i: usize) -> Result<usize> {
+        let mut acked = 0;
         for &j in &d.q_rho {
             let v = self.chain.pq_vss(&d.vss_sessions[j as usize]).await?;
-            if v.s.reveal_verified.get(i).copied().unwrap_or(false) {
-                return Ok(Some(j));
+            if v.s.share_holder_acks.get(i).copied().unwrap_or(false) {
+                acked += 1;
             }
         }
-        Ok(None)
+        Ok(acked)
     }
 
     /// y_i = s_i + ρ_i with ρ_i = Σ_{j∈Q_ρ} a_j(β_i), serialized (pilvi kind 0x03). ρ_i and
@@ -1496,6 +1556,10 @@ impl PqNode {
         if v.s.recipient_key_epochs[p] == NO_KEY_EPOCH {
             return Err(gone("this position has no pinned key and receives no dealing"));
         }
+        #[cfg(test)]
+        if self.cfg.faults.withhold_dealing_to == Some(p) {
+            return Err(not_ready("withheld (test fault)"));
+        }
         let attempt = self.session_attempts.lock().unwrap().get(&v.addr).copied();
         if attempt.is_some_and(|l| self.is_abandoned(l)) {
             return Err(gone("the transition attempt FAILED"));
@@ -1545,8 +1609,14 @@ impl PqNode {
             self.drop_opening_caches(&d_addr);
             return Err(gone("old share erased"));
         }
-        if self.revealed_in_q_rho(&d, i).await.map_err(internal)?.is_some() {
-            return Err(gone("masked opening withheld: this old holder's mask share was revealed"));
+        let acked = self.q_rho_acks(&d, i).await.map_err(internal)?;
+        let f = Self::old_fault_bound(&d);
+        if !may_serve_masked_opening(acked, f) {
+            return Err(gone(format!(
+                "masked opening withheld: this old holder ACKed only {acked} of the {} Q_rho sessions (needs f + 1 = {})",
+                d.q_rho.len(),
+                f + 1
+            )));
         }
         #[cfg(test)]
         if self.cfg.faults.withhold_openings {
@@ -1586,6 +1656,20 @@ mod unit_tests {
         let mut bad = rec.to_vec();
         bad[0] = 9;
         assert!(decode_share_record(&bad).is_err());
+    }
+
+    #[test]
+    fn masked_opening_needs_f_plus_one_acked_q_rho_sessions() {
+        // n = 4, f = 1: Q_ρ has 3 or 4 sessions. The attack case: revealed in the malicious
+        // dealer's session only, ACKed the 3 honest ones: serves.
+        assert!(may_serve_masked_opening(3, 1));
+        assert!(may_serve_masked_opening(2, 1));
+        assert!(!may_serve_masked_opening(1, 1)); // could be the one malicious dealer
+        assert!(!may_serve_masked_opening(0, 1)); // NO_KEY / offline: revealed everywhere
+        // n = 20, f = 6: an online honest node ACKs at least n − f = 14 honest dealings.
+        assert!(may_serve_masked_opening(14, 6));
+        assert!(may_serve_masked_opening(7, 6));
+        assert!(!may_serve_masked_opening(6, 6));
     }
 
     #[test]

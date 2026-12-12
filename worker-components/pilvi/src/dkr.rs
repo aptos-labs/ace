@@ -7,7 +7,8 @@
 //! 1. Each dealer j samples a [`DualPolynomial`] (a_j toward the old committee, b_j toward the new
 //!    one, a_j(0) = b_j(0) = ρ_j) and deals a_j(β_i) / b_j(β_k) through a dual `pq_vss`
 //!    session ([`crate::vss::Dealing::dual`], Π_LA over the joint code).
-//! 2. Q_ρ = the first t completed dealings. Old holder i computes ρ_i = Σ_{j∈Q_ρ} a_j(β_i)
+//! 2. Q_ρ = every dealing that succeeded in the dealing phase (at least n − f of them; fixed on
+//!    chain by `pq_dkr`, protocols.md §9.4). Old holder i computes ρ_i = Σ_{j∈Q_ρ} a_j(β_i)
 //!    ([`aggregate`]), adds it to its share and sends y_i = s_i + ρ_i ([`masked_opening`]) to
 //!    every new holder. The y_i lie on Δ = S + A, so they open the masked secret Δ(0) = r + ρ.
 //! 3. New holder k decodes x = Δ(0) = r + ρ from the y_i ([`decode_masked_openings`]),

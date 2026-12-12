@@ -29,10 +29,12 @@ fn old_committee(n: usize, rng: &mut ChaCha20Rng) -> Old {
     Old { th, key, shares }
 }
 
-/// Q_ρ = t dual dealings; returns the honest masked openings and the new-side sums.
+/// Q_ρ = n − f dual dealings (the fewest `pq_dkr` accepts; the math is the same for any size,
+/// and the KAT of SPEC.md §10.6 uses t); returns the honest masked openings and the new-side
+/// sums.
 fn reshare(old: &Old, n_new: usize, rng: &mut ChaCha20Rng) -> Reshare {
     let t_new = threshold(n_new);
-    let dealers: Vec<DualPolynomial> = (0..old.th.t)
+    let dealers: Vec<DualPolynomial> = (0..old.th.n - old.th.f)
         .map(|_| DualPolynomial::random(old.th.t, t_new, rng).unwrap())
         .collect();
     let dealt: Vec<(Vec<Share>, Vec<Share>)> = dealers

@@ -42,8 +42,11 @@ pub const DKR_STATE_AWAIT_DIGESTS: u8 = 4;
 /// key in the attempt's key set (no ciphertext, no ACK; served by the reveal path).
 pub const NO_KEY_EPOCH: u64 = u64::MAX;
 
-/// `pq_vss::ACK_WINDOW_MICROS`.
+/// `pq_vss::ACK_WINDOW_MICROS` (localnet value).
 pub const ACK_WINDOW_MICROS: u64 = 10_000_000;
+/// `pq_vss::DEALING_PHASE_MICROS` (localnet value): `pq_dkg` / `pq_dkr` close their dealing
+/// phase at the latest this long after `vss_start_micros`.
+pub const DEALING_PHASE_MICROS: u64 = 300_000_000;
 /// `pq_vss::MAX_ELEMENTS_PER_TX`.
 pub const MAX_ELEMENTS_PER_TX: usize = 5;
 
@@ -120,6 +123,15 @@ pub struct PqDkgSession {
     /// `worker_key_epochs[i]`: what every VSS session pins for `workers[i]`: `key_epoch`, or
     /// [`NO_KEY_EPOCH`] if the worker has no key in the attempt's key set.
     pub worker_key_epochs: Vec<u64>,
+    /// Start of the dealing phase (the move to VSS_IN_PROGRESS); 0 before.
+    pub vss_start_micros: u64,
+}
+
+impl PqDkgSession {
+    /// The dealing phase is running and its deadline has passed at `now`: a `touch` closes it.
+    pub fn dealing_phase_expired(&self, now: u64) -> bool {
+        self.state == DKG_STATE_VSS_IN_PROGRESS && now >= self.vss_start_micros.saturating_add(DEALING_PHASE_MICROS)
+    }
 }
 
 /// BCS of `pq_dkr::Session` (wire-formats §11.6).
@@ -145,11 +157,19 @@ pub struct PqDkrSession {
     /// [`PqDkgSession::worker_key_epochs`]).
     pub old_key_epochs: Vec<u64>,
     pub new_key_epochs: Vec<u64>,
+    /// Start of the dealing phase (the move to VSS_IN_PROGRESS); 0 before.
+    pub vss_start_micros: u64,
 }
 
 impl PqDkrSession {
+    /// Q_ρ is frozen (it then holds at least n − f sessions, so it is never empty).
     pub fn frozen(&self) -> bool {
         !self.q_rho.is_empty()
+    }
+
+    /// As [`PqDkgSession::dealing_phase_expired`].
+    pub fn dealing_phase_expired(&self, now: u64) -> bool {
+        self.state_code == DKR_STATE_VSS_IN_PROGRESS && now >= self.vss_start_micros.saturating_add(DEALING_PHASE_MICROS)
     }
 }
 
@@ -575,6 +595,7 @@ mod tests {
             qualified: Vec<bool>,
             key_epoch: u64,
             worker_key_epochs: Vec<u64>,
+            vss_start_micros: u64,
         }
         let g = Dkg {
             caller: [1; 32],
@@ -587,9 +608,13 @@ mod tests {
             qualified: vec![],
             key_epoch: 9,
             worker_key_epochs: vec![9, 9, 9, NO_KEY_EPOCH],
+            vss_start_micros: 1234,
         };
         let back: PqDkgSession = bcs::from_bytes(&bcs::to_bytes(&g).unwrap()).unwrap();
-        assert_eq!((back.key_epoch, back.worker_key_epochs), (9, vec![9, 9, 9, NO_KEY_EPOCH]));
+        assert_eq!((back.key_epoch, &back.worker_key_epochs), (9, &vec![9, 9, 9, NO_KEY_EPOCH]));
+        assert_eq!(back.vss_start_micros, 1234);
+        assert!(!back.dealing_phase_expired(1234 + DEALING_PHASE_MICROS - 1));
+        assert!(back.dealing_phase_expired(1234 + DEALING_PHASE_MICROS));
 
         #[derive(serde::Serialize)]
         struct Dkr {
@@ -610,6 +635,7 @@ mod tests {
             key_epoch: u64,
             old_key_epochs: Vec<u64>,
             new_key_epochs: Vec<u64>,
+            vss_start_micros: u64,
         }
         let d = Dkr {
             caller: [1; 32],
@@ -629,10 +655,14 @@ mod tests {
             key_epoch: 5,
             old_key_epochs: vec![5, NO_KEY_EPOCH, 5, 5],
             new_key_epochs: vec![5; 4],
+            vss_start_micros: 77,
         };
         let back: PqDkrSession = bcs::from_bytes(&bcs::to_bytes(&d).unwrap()).unwrap();
         assert_eq!(back.old_key_epochs, vec![5, NO_KEY_EPOCH, 5, 5]);
         assert_eq!(back.new_key_epochs, vec![5; 4]);
+        assert_eq!(back.vss_start_micros, 77);
+        // AWAIT_DIGESTS: the dealing phase is over, whatever the time.
+        assert!(!back.dealing_phase_expired(u64::MAX));
     }
 
     #[test]

@@ -4,9 +4,10 @@
 //! In-process simulator of `pq_share_key`, `pq_vss`, `pq_dkg` and `pq_dkr` for the node tests,
 //! plus an in-process transport.
 //!
-//! The state machines mirror the Move modules (states, aborts, ACK window, reveal cap, Q_ρ
-//! freeze and cancellation, digest quorum, the attempt's key set, cancel on FAILED, protected
-//! key labels). Reveal verification is delegated to the VSS backend's `share_from_reveal` (the
+//! The state machines mirror the Move modules (states, aborts, ACK window, reveal cap, the
+//! dealing phase of `pq_dkg` / `pq_dkr` with its deadline, Q / Q_ρ = every successful session
+//! and cancellation of the rest, digest quorum, the attempt's key set, cancel on FAILED,
+//! protected key labels). Reveal verification is delegated to the VSS backend's `share_from_reveal` (the
 //! real backend runs the same commitment and relation checks as `pq_vss::on_dealer_reveal`).
 //! The epoch change itself is not simulated: tests play its part (key set snapshot, creating
 //! sub-sessions, FAILED → cancel).
@@ -27,7 +28,6 @@ struct Vss {
     z: Vec<Vec<u64>>,
     /// position → (salt, elements so far)
     reveals: HashMap<u64, ([u8; 32], Vec<Vec<u64>>)>,
-    success_time: u64,
 }
 
 /// `pq_vss::KeySet`: an attempt's label and, per node, the label if it had a key under exactly
@@ -103,7 +103,6 @@ impl State {
                 layout,
                 z: vec![],
                 reveals: HashMap::new(),
-                success_time: 0,
             },
         );
         Ok(addr)
@@ -113,9 +112,8 @@ impl State {
         self.vss.get_mut(a).ok_or_else(|| anyhow!("no pq_vss session"))
     }
 
-    fn mark_success(v: &mut Vss, now: u64) {
+    fn mark_success(v: &mut Vss) {
         v.s.state_code = VSS_STATE_SUCCESS;
-        v.success_time = now;
     }
 
     fn completed(&self, a: &Addr) -> bool {
@@ -126,6 +124,20 @@ impl State {
         self.vss
             .get(a)
             .is_some_and(|v| matches!(v.s.state_code, VSS_STATE_FAILED | VSS_STATE_CANCELLED))
+    }
+
+    /// `pq_vss::dealing_phase_result(sessions, start)`: (done, failed).
+    fn dealing_phase_result(&self, sessions: &[Addr], start: u64) -> (bool, bool) {
+        let n = sessions.len();
+        let quorum = n - fault_bound(n);
+        let success = sessions.iter().filter(|v| self.completed(v)).count();
+        let dead = sessions.iter().filter(|v| self.dead(v)).count();
+        let open = n - success - dead;
+        let deadline_passed = self.now >= start + DEALING_PHASE_MICROS;
+        if n - dead < quorum || (deadline_passed && success < quorum) {
+            return (false, true);
+        }
+        (success >= quorum && (open == 0 || deadline_passed), false)
     }
 
     /// `pq_vss::cancel` of every non-terminal session in `sessions`.
@@ -220,6 +232,7 @@ impl FakeWorld {
                 qualified: vec![],
                 key_epoch,
                 worker_key_epochs,
+                vss_start_micros: 0,
             },
         );
         addr
@@ -263,6 +276,7 @@ impl FakeWorld {
                 key_epoch,
                 old_key_epochs,
                 new_key_epochs,
+                vss_start_micros: 0,
             },
         );
         Ok(addr)
@@ -295,6 +309,7 @@ impl FakeWorld {
             let idx = g.vss_sessions.len();
             if idx >= g.workers.len() {
                 g.state = DKG_STATE_VSS_IN_PROGRESS;
+                g.vss_start_micros = st.now;
             } else {
                 let n = g.workers.len();
                 let pins = g.worker_key_epochs.clone();
@@ -302,13 +317,13 @@ impl FakeWorld {
                 g.vss_sessions.push(v);
             }
         } else if g.state == DKG_STATE_VSS_IN_PROGRESS {
-            let flags: Vec<bool> = g.vss_sessions.iter().map(|v| st.completed(v)).collect();
-            if flags.iter().filter(|f| **f).count() as u64 >= g.threshold {
-                g.qualified = flags;
-                g.state = DKG_STATE_DONE;
-            } else {
-                let dead = g.vss_sessions.iter().filter(|v| st.dead(v)).count();
-                if ((g.workers.len() - dead) as u64) < g.threshold {
+            let (done, fail) = st.dealing_phase_result(&g.vss_sessions, g.vss_start_micros);
+            if done || fail {
+                st.cancel_vss(&g.vss_sessions);
+                if done {
+                    g.qualified = g.vss_sessions.iter().map(|v| st.completed(v)).collect();
+                    g.state = DKG_STATE_DONE;
+                } else {
                     g.state = DKG_STATE_FAIL;
                 }
             }
@@ -325,6 +340,7 @@ impl FakeWorld {
             let idx = d.vss_sessions.len();
             if idx >= d.current_nodes.len() {
                 d.state_code = DKR_STATE_VSS_IN_PROGRESS;
+                d.vss_start_micros = st.now;
             } else {
                 let mut holders = d.current_nodes.clone();
                 holders.extend(d.new_nodes.iter().copied());
@@ -340,26 +356,17 @@ impl FakeWorld {
                 d.vss_sessions.push(v);
             }
         } else if d.state_code == DKR_STATE_VSS_IN_PROGRESS {
-            let t = d.current_threshold as usize;
-            let done: Vec<usize> = (0..d.vss_sessions.len()).filter(|&j| st.completed(&d.vss_sessions[j])).collect();
-            if done.len() >= t {
-                let mut order = done.clone();
-                order.sort_by_key(|&j| (st.vss[&d.vss_sessions[j]].success_time, j));
-                let q: Vec<u64> = order[..t].iter().map(|&j| j as u64).collect();
-                for (j, v_addr) in d.vss_sessions.iter().enumerate() {
-                    if !q.contains(&(j as u64)) {
-                        let v = st.vss.get_mut(v_addr).unwrap();
-                        if !matches!(v.s.state_code, VSS_STATE_SUCCESS | VSS_STATE_FAILED | VSS_STATE_CANCELLED) {
-                            v.s.state_code = VSS_STATE_CANCELLED;
-                        }
-                    }
-                }
-                d.q_rho = q;
-                d.new_holder_digests = vec![vec![]; d.new_nodes.len()];
-                d.state_code = DKR_STATE_AWAIT_DIGESTS;
-            } else {
-                let dead = d.vss_sessions.iter().filter(|v| st.dead(v)).count();
-                if d.vss_sessions.len() - dead < t {
+            let (done, fail) = st.dealing_phase_result(&d.vss_sessions, d.vss_start_micros);
+            if done || fail {
+                st.cancel_vss(&d.vss_sessions);
+                if done {
+                    d.q_rho = (0..d.vss_sessions.len())
+                        .filter(|&j| st.completed(&d.vss_sessions[j]))
+                        .map(|j| j as u64)
+                        .collect();
+                    d.new_holder_digests = vec![vec![]; d.new_nodes.len()];
+                    d.state_code = DKR_STATE_AWAIT_DIGESTS;
+                } else {
                     d.state_code = DKR_STATE_FAIL;
                 }
             }
@@ -514,7 +521,6 @@ impl PqChain for FakeChain {
     async fn vss_ack(&self, vss: &Addr, position: Option<u64>) -> Result<()> {
         let mut st = self.world.st.lock().unwrap();
         st.txns += 1;
-        let now = st.now;
         let me = self.me;
         let v = st.vss_mut(vss)?;
         ensure!(v.s.state_code == VSS_STATE_RECIPIENT_ACK, "E_WRONG_STATE");
@@ -531,7 +537,7 @@ impl PqChain for FakeChain {
         ensure!(!v.s.share_holder_acks[p], "E_ALREADY_ACKED");
         v.s.share_holder_acks[p] = true;
         if v.s.share_holder_acks.iter().all(|a| *a) {
-            State::mark_success(v, now);
+            State::mark_success(v);
         }
         Ok(())
     }
@@ -571,7 +577,6 @@ impl PqChain for FakeChain {
         let backend = self.world.vss.clone();
         let mut st = self.world.st.lock().unwrap();
         st.txns += 1;
-        let now = st.now;
         let v = st.vss_mut(vss)?;
         ensure!(v.s.dealer == self.me, "E_ONLY_DEALER_CAN_DO_THIS");
         ensure!(v.s.state_code == VSS_STATE_DEALER_REVEAL, "E_WRONG_STATE");
@@ -616,7 +621,7 @@ impl PqChain for FakeChain {
         }
         v.s.reveal_verified[p] = true;
         if (0..v.s.share_holders.len()).all(|k| v.s.share_holder_acks[k] || v.s.reveal_verified[k]) {
-            State::mark_success(v, now);
+            State::mark_success(v);
         }
         Ok(())
     }

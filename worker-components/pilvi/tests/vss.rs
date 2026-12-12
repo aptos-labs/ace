@@ -438,9 +438,10 @@ fn vss_dkg_then_dkr(n: usize, n_new: usize) {
     let old = segment_shares(&verify_all(&dkg), Segment::Single);
     assert_eq!(prf_of(&old, n, x), expect);
 
-    // Q_ρ: t dual dealings, every position verified by its holder.
+    // Q_ρ: n − f dual dealings (the fewest `pq_dkr` accepts), every position verified by its
+    // holder.
     let dkr_session = bytes32("dkr session");
-    let received: Vec<Vec<ReceivedShare>> = (0..t)
+    let received: Vec<Vec<ReceivedShare>> = (0..n - f)
         .map(|j| {
             let session = bytes32(&format!("dual session {j}"));
             let d = Dealing::dual(
@@ -488,13 +489,14 @@ fn vss_dkg_then_dkr_20_to_20() {
     vss_dkg_then_dkr(20, 20);
 }
 
-/// DKG proper: t dealers with uniform constants; s_k = Σ_{j∈Q} f_j(β_k) is a consistent sharing
-/// (every t-subset agrees, and f junk partials are tolerated).
+/// DKG proper: n − f dealers (the fewest `pq_dkg` accepts) with uniform constants;
+/// s_k = Σ_{j∈Q} f_j(β_k) is a consistent sharing (every t-subset agrees, and f junk partials are
+/// tolerated).
 #[test]
 fn dkg_from_single_dealings() {
     let n = 7;
     let t = threshold(n);
-    let received: Vec<Vec<ReceivedShare>> = (0..t)
+    let received: Vec<Vec<ReceivedShare>> = (0..n - fault_bound(n))
         .map(|j| {
             let d = Dealing::single(
                 &bytes32(&format!("dkg dealer {j}")),

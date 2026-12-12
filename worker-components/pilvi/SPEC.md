@@ -14,6 +14,9 @@ The scheme itself is Pilvi Fig. 7 (Cini–Lai–Woo, ePrint 2025/1691), with the
   were replaced, because the earlier provisional prime was 0.031 bits below the
   `log2 q ≥ 318.231` bound of §1.1. Nothing had been deployed, so the version string, the
   domain separators and the wire version byte stay `ACE-PQPRF-v1` / `0x01`, and every KAT file
+  was regenerated in place. Also before deployment, the DKR masked opening (§10) changed sign:
+  old holders now open `s_i + ρ_i` (secret plus mask, `x = r + ρ`) instead of `ρ_i − s_i`, and
+  new holders set `s'_k = x − Σ b`. Only the values in `pilvi-dkr-c-kat-v1.json` changed; it
   was regenerated in place. Everything else is unchanged.
 - **Known-answer vectors:** `test-fixtures/pilvi-dprf-kat-v1.json` (§7).
 - **Independent reference:** `scripts/kat_reference.py` re-derives every vector from this document

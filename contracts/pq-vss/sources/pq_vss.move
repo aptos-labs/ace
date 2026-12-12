@@ -19,6 +19,28 @@
 /// A dealer that does not complete is simply never `completed()`, so `pq_dkg` / `pq_dkr` leave
 /// it out of the qualified set Q.
 ///
+/// ## Timing and the network model
+///
+/// The PQ protocols assume a synchronous network: an honest recipient fetches, verifies and ACKs
+/// its share within `ACK_WINDOW_MICROS` of the dealer's commit, and an honest dealer finishes its
+/// session (commit, then the reveal path for non-ACKers) within `DEALING_PHASE_MICROS` of the
+/// start of `pq_dkg` / `pq_dkr`'s dealing phase. An honest node that misses the ACK window counts
+/// toward the tolerated faults f: its opening may be revealed publicly. Both values here are
+/// localnet values; production must raise them well above node restart and RPC outage times.
+///
+/// `pq_dkg` and `pq_dkr` use one rule to close their dealing phase over their sessions (one per
+/// dealer of a committee of n, f = floor((n-1)/3)), `dealing_phase_result`:
+/// - DONE once at least n - f sessions succeeded and either no session is still open (each
+///   succeeded, failed or was cancelled) or the phase deadline passed. The qualified set is
+///   every successful session; the caller cancels the ones still open.
+/// - FAIL once fewer than n - f sessions can still succeed, or at the deadline with fewer than
+///   n - f successes.
+/// Under synchrony every honest dealer's session succeeds (at most f recipients are faulty and
+/// they can always be revealed), so at least n - f succeed; fewer means the model was violated
+/// in this attempt, and the epoch change rolls back and retries. The check does not catch every
+/// violation: an honest node that missed the ACK window may be revealed while every session
+/// still succeeds.
+///
 /// ## Recipient keys
 ///
 /// A session pins one `pq_share_key` key_epoch per position at creation
@@ -83,7 +105,7 @@
 ///   non-ACKers count toward the cap). Success needs every position of both segments ACKed or
 ///   verified.
 /// - `cancel` (creator only) moves an unfinished session to CANCELLED; it then accepts nothing.
-///   `pq_dkr` cancels the dual sessions left open when it freezes Q_rho.
+///   `pq_dkr` cancels the dual sessions still open when its dealing phase closes.
 /// Single-mode sessions (`new_session`, used by `pq_dkg`) have no `DualSegments`; their
 /// commitments, challenge, ACK and reveal checks are as described above.
 module ace::pq_vss {
@@ -145,8 +167,19 @@ module ace::pq_vss {
     const SALT_BYTES: u64 = 32;
     const DIGEST_BYTES: u64 = 32;
 
-    /// Same as v5's `vss::ACK_WINDOW_MICROS` (localnet value).
+    /// How long recipients have to ACK after the dealer's commit before the dealer may take the
+    /// reveal path: the synchrony bound of the network model (module docs). Same as v5's
+    /// `vss::ACK_WINDOW_MICROS`. Localnet value; production must raise it.
     const ACK_WINDOW_MICROS: u64 = 10_000_000;
+
+    /// Length of the dealing phase of `pq_dkg` / `pq_dkr`, from the moment all its VSS sessions
+    /// exist (`dealing_phase_result`). Localnet value; production must raise it together with
+    /// `ACK_WINDOW_MICROS`. Budget for an honest dealer: commit within ~30 s, the 10 s ACK
+    /// window, the worker's 20 s reveal grace, then the reveal path: z (at most 3 transactions)
+    /// and up to f reveals per segment of 11 transactions each (135 transactions for a dual
+    /// session at n = n' = 20), which leaves about 1.8 s per transaction. Well inside the epoch
+    /// change's 1-hour overall deadline, after its 10-minute key wait.
+    const DEALING_PHASE_MICROS: u64 = 300_000_000;
 
     const STATE__DEALER_COMMIT: u8 = 0;
     // Code 1 (DEALER_POST_Z) is retired: z is no longer posted on chain in the normal path.
@@ -154,8 +187,8 @@ module ace::pq_vss {
     const STATE__DEALER_REVEAL: u8 = 3;
     const STATE__SUCCESS: u8 = 4;
     const STATE__FAILED: u8 = 5;
-    /// Terminal: the creator cancelled the session before it finished (dual sessions left
-    /// open when `pq_dkr` freezes Q_rho).
+    /// Terminal: the creator cancelled the session before it finished (sessions still open when
+    /// `pq_dkg` / `pq_dkr` close their dealing phase, or when the attempt FAILED).
     const STATE__CANCELLED: u8 = 6;
 
     const DOMAIN_COMMIT: vector<u8> = b"ACE-PQVSS-v1/commit";
@@ -210,8 +243,6 @@ module ace::pq_vss {
         old_size: u64,
         /// t' = derived_threshold(n'). (`Session.threshold` holds t.)
         new_threshold: u64,
-        /// Block timestamp of the move to SUCCESS (0 before). `pq_dkr` orders completions by it.
-        success_time_micros: u64,
     }
 
     /// Verification progress of one recipient's reveal.
@@ -390,7 +421,7 @@ module ace::pq_vss {
         let share_holders = old_holders;
         share_holders.append(new_holders);
         let (session_addr, object_signer) = create_session(caller, dealer, share_holders, threshold, pins);
-        move_to(&object_signer, DualSegments { old_size, new_threshold, success_time_micros: 0 });
+        move_to(&object_signer, DualSegments { old_size, new_threshold });
         session_addr
     }
 
@@ -504,7 +535,7 @@ module ace::pq_vss {
     /// ACK for position `position` (same meaning as `on_share_holder_ack`). Works in both modes;
     /// required in dual sessions, where old holder i is position i and new holder k is
     /// position n + k.
-    public entry fun on_share_holder_ack_at(recipient: &signer, session_addr: address, position: u64) acquires Session, DualSegments {
+    public entry fun on_share_holder_ack_at(recipient: &signer, session_addr: address, position: u64) acquires Session {
         let session = &mut Session[session_addr];
         assert!(session.state_code == STATE__RECIPIENT_ACK, error::invalid_state(E_WRONG_STATE));
         assert!(
@@ -515,14 +546,7 @@ module ace::pq_vss {
         assert!(!session.share_holder_acks[position], error::invalid_state(E_ALREADY_ACKED));
         session.share_holder_acks[position] = true;
         if (session.share_holder_acks.all(|ack| *ack)) {
-            mark_success(session, session_addr);
-        };
-    }
-
-    fun mark_success(session: &mut Session, session_addr: address) acquires DualSegments {
-        session.state_code = STATE__SUCCESS;
-        if (exists<DualSegments>(session_addr)) {
-            DualSegments[session_addr].success_time_micros = timestamp::now_microseconds();
+            session.state_code = STATE__SUCCESS;
         };
     }
 
@@ -538,11 +562,10 @@ module ace::pq_vss {
     ///
     /// When the last element arrives the chain checks the uploaded z against z_hash. A mismatch
     /// proves the dealer faulty (it committed to a z it cannot produce) and moves the session to
-    /// FAILED. A dealer that never completes the upload never completes the session. No
-    /// per-session deadline: pq_dkg finalizes at t completed sessions and pq_dkr freezes Q_rho at
-    /// t and cancels the rest, so a stuck session blocks nothing by itself; if too few sessions
-    /// complete, the epoch change's overall deadline moves the transition to FAILED, which
-    /// cancels every open session.
+    /// FAILED. A dealer that never completes the upload never completes the session. There is no
+    /// per-session deadline: `pq_dkg` / `pq_dkr` close their dealing phase at the latest
+    /// `DEALING_PHASE_MICROS` after it started and cancel every session still open
+    /// (`dealing_phase_result`), so a stuck session holds nothing up beyond that deadline.
     entry fun on_dealer_upload_z(
         dealer: &signer,
         session_addr: address,
@@ -695,7 +718,7 @@ module ace::pq_vss {
         session.reveal_verified[recipient_idx] = true;
         let all_covered = range(0, n).all(|k| session.share_holder_acks[*k] || session.reveal_verified[*k]);
         if (all_covered) {
-            mark_success(session, session_addr);
+            session.state_code = STATE__SUCCESS;
         };
     }
 
@@ -761,6 +784,36 @@ module ace::pq_vss {
         from_bcs::to_u256(sha3_256(preimage))
     }
 
+    // ── Dealing phase of pq_dkg / pq_dkr ────────────────────────────────────
+
+    #[view]
+    /// `DEALING_PHASE_MICROS` (module docs).
+    public fun dealing_phase_micros(): u64 { DEALING_PHASE_MICROS }
+
+    /// The rule that closes the dealing phase of `pq_dkg` / `pq_dkr` (module docs, "Timing and
+    /// the network model"). `sessions`: one session per dealer of a committee of
+    /// n = sessions.length(); `start_micros`: when they all existed. Returns (done, failed):
+    /// - done: at least n - f sessions succeeded, and no session is open or the deadline
+    ///   `start_micros + DEALING_PHASE_MICROS` passed. The qualified set is every successful
+    ///   session; the caller must cancel the ones still open.
+    /// - failed: fewer than n - f sessions can still succeed (the others failed or were
+    ///   cancelled), or the deadline passed with fewer than n - f successes.
+    /// (false, false) while the phase is still running.
+    public fun dealing_phase_result(sessions: &vector<address>, start_micros: u64): (bool, bool) acquires Session {
+        let n = sessions.length();
+        let quorum = n - derived_fault_bound(n);
+        let num_success = 0;
+        let num_dead = 0;
+        sessions.for_each_ref(|v| {
+            if (completed(*v)) num_success += 1
+            else if (failed(*v) || cancelled(*v)) num_dead += 1;
+        });
+        let num_open = n - num_success - num_dead;
+        let deadline_passed = timestamp::now_microseconds() >= start_micros + DEALING_PHASE_MICROS;
+        if (n - num_dead < quorum || (deadline_passed && num_success < quorum)) return (false, true);
+        (num_success >= quorum && (num_open == 0 || deadline_passed), false)
+    }
+
     // ── Read API ─────────────────────────────────────────────────────────────
 
     public fun is_session(addr: address): bool {
@@ -798,12 +851,6 @@ module ace::pq_vss {
         let session = &Session[session_addr];
         let dual = &DualSegments[session_addr];
         (dual.old_size, session.threshold, session.share_holders.length() - dual.old_size, dual.new_threshold)
-    }
-
-    #[view]
-    /// Block timestamp at which a dual session reached SUCCESS (0 if it has not).
-    public fun success_time_micros(session_addr: address): u64 acquires DualSegments {
-        DualSegments[session_addr].success_time_micros
     }
 
     #[view]
@@ -939,7 +986,7 @@ module ace::pq_vss {
     #[test_only]
     /// ACKs from every signer in `ackers` for every position it holds (skipping positions with
     /// no pinned key, which cannot ACK).
-    public fun ack_for_testing(session_addr: address, ackers: &vector<signer>) acquires Session, DualSegments {
+    public fun ack_for_testing(session_addr: address, ackers: &vector<signer>) acquires Session {
         let dual = exists<DualSegments>(session_addr);
         ackers.for_each_ref(|a| {
             let holders = Session[session_addr].share_holders;

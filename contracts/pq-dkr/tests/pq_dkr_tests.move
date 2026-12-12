@@ -66,6 +66,44 @@ module ace::pq_dkr_tests {
         assert!(pq_vss::completed(vss[j]), 1002);
     }
 
+    /// Every dual session completes and Q_rho freezes at once (no session open), with every
+    /// dealer in it.
+    fun freeze_all(dkr: address, ws: &vector<signer>, vss: &vector<address>) {
+        range(0, vss.length()).for_each(|j| complete_dealing(ws, vss, j));
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::q_rho(dkr) == range(0, vss.length()), 1003);
+    }
+
+    /// The end of `dkr`'s dealing phase.
+    fun deadline(dkr: address): u64 {
+        pq_dkr::vss_start_micros_for_testing(dkr) + pq_vss::dealing_phase_micros()
+    }
+
+    /// Sets the chain clock to exactly `micros` (must be later than now).
+    fun set_time(micros: u64) {
+        timestamp::update_global_time_for_test(micros);
+    }
+
+    /// Dummy deal by old holder j, then old holder `fail_at` (global position) is not ACKed; after
+    /// the ACK window the dealer reveals it with an opening that does not open its commitment, so
+    /// the session FAILS (provably faulty dealer). `n_pos`: number of positions.
+    fun fail_dealing(ws: &vector<signer>, vss: &vector<address>, j: u64, n_old: u64, n_pos: u64, fail_at: u64) {
+        pq_vss::deal_dummy_for_testing(&ws[j], vss[j]);
+        range(0, n_pos).for_each(|p| {
+            if (p != fail_at) pq_vss::on_share_holder_ack_at(&ws[if (p < n_old) p else p - n_old], vss[j], p);
+        });
+        timestamp::fast_forward_seconds(11);
+        pq_vss::upload_dummy_z_for_testing(&ws[j], vss[j]);
+        let chunk = pq_vss::max_elements_per_tx();
+        let start = 0;
+        while (start < pq_vss::opening_elements()) {
+            let salt = if (start == 0) sha3_256(b"salt") else vector[];
+            pq_vss::reveal_for_testing(&ws[j], vss[j], fail_at, start, salt, range(0, chunk).map(|_| pq_rq::zero()));
+            start += chunk;
+        };
+        assert!(pq_vss::failed(vss[j]), 1004);
+    }
+
     fun post_digests(dkr: address, ws: &vector<signer>, holders: vector<u64>, digest: vector<u8>) {
         holders.for_each(|i| pq_dkr::on_new_holder_digest(&ws[i], dkr, digest));
     }
@@ -79,10 +117,11 @@ module ace::pq_dkr_tests {
     // ── Happy paths ──────────────────────────────────────────────────────────
 
     #[test(framework = @0x1)]
-    /// Old n = 4 (t = 2, f = 1) -> new n' = 7 (t' = 3, f' = 2), committees overlapping in 4 nodes.
-    /// Dealers 2, 0 and 3 complete in that order before anyone touches: Q_rho = [2, 0] (the
-    /// first t by completion time, not by index). Dealer 3 stays completed but outside Q_rho;
-    /// dealer 1's open session is cancelled. DONE at t' + f' = 5 matching digests.
+    /// Old n = 4 (t = 2, f = 1, n - f = 3) -> new n' = 7 (t' = 3, f' = 2), committees overlapping
+    /// in 4 nodes. Dealers 2, 0 and 3 complete in that order; dealer 1 never deals. While dealer 1
+    /// is open Q_rho waits (the old rule froze at the first t = 2); at the deadline it freezes
+    /// with every successful session, by dealer index: [0, 2, 3]. Dealer 1's session is
+    /// cancelled. DONE at t' + f' = 5 matching digests.
     fun test_dkr_4_to_7(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
@@ -96,33 +135,40 @@ module ace::pq_dkr_tests {
         complete_dealing(&ws, &vss, 2);
         timestamp::fast_forward_seconds(1);
         complete_dealing(&ws, &vss, 0);
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::q_rho(dkr).is_empty(), 2);
         timestamp::fast_forward_seconds(1);
         complete_dealing(&ws, &vss, 3);
-        assert!(pq_dkr::q_rho(dkr).is_empty(), 2);
         pq_dkr::touch(dkr);
-        assert!(pq_dkr::q_rho(dkr) == vector[2, 0], 3);
-        assert!(pq_dkr::state_code_for_testing(dkr) == pq_dkr::state_await_digests(), 4);
-        assert!(pq_vss::cancelled(vss[1]), 5);
-        assert!(pq_vss::completed(vss[3]) && !pq_vss::cancelled(vss[3]), 6);
-        assert!(!pq_dkr::completed(dkr), 7);
+        assert!(pq_dkr::q_rho(dkr).is_empty(), 3); // n - f succeeded, but dealer 1 is still open
+        set_time(deadline(dkr) - 1);
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::q_rho(dkr).is_empty(), 4);
+        set_time(deadline(dkr));
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::q_rho(dkr) == vector[0, 2, 3], 5);
+        assert!(pq_dkr::state_code_for_testing(dkr) == pq_dkr::state_await_digests(), 6);
+        assert!(pq_vss::cancelled(vss[1]), 7);
+        assert!(!pq_dkr::completed(dkr), 8);
 
         post_digests(dkr, &ws, vector[0, 1, 2, 3], digest_a());
         pq_dkr::touch(dkr); // no-op while waiting for digests
-        assert!(!pq_dkr::completed(dkr), 8);
+        assert!(!pq_dkr::completed(dkr), 9);
         post_digests(dkr, &ws, vector[6], digest_a());
-        assert!(pq_dkr::completed(dkr), 9);
+        assert!(pq_dkr::completed(dkr), 10);
         let (sessions, q_rho, digest) = pq_dkr::result(dkr);
-        assert!(sessions == vss && q_rho == vector[2, 0] && digest == digest_a(), 10);
+        assert!(sessions == vss && q_rho == vector[0, 2, 3] && digest == digest_a(), 11);
         let (original, nodes, t) = pq_dkr::params_for_resharing(dkr);
-        assert!(original == dkg && nodes == addrs(&ws, 0, 7) && t == 3, 11);
+        assert!(original == dkg && nodes == addrs(&ws, 0, 7) && t == 3, 12);
         let (kid, scheme, _, _) = pq_dkr::keypair_id_scheme_usage_and_note(dkr);
-        assert!(kid == dkg && scheme == secret_usage::group_scheme_none(), 12);
+        assert!(kid == dkg && scheme == secret_usage::group_scheme_none(), 13);
     }
 
     #[test(framework = @0x1)]
-    /// Old n = 7 (t = 3) -> new n' = 4 (t' = 2, f' = 1), new committee ws[5..9) (2 nodes overlap).
-    /// Dealers 0, 1, 6 complete in the same block: ties are broken by index. DONE at 3 matching
-    /// digests. A second DKR chained from this one is dealt by the 4 new holders.
+    /// Old n = 7 (t = 3, f = 2, n - f = 5) -> new n' = 4 (t' = 2, f' = 1), new committee ws[5..9)
+    /// (2 nodes overlap). Five dealers complete, dealers 4 and 5 stay open: Q_rho freezes at the
+    /// deadline with the five, and 4 and 5 are cancelled. DONE at 3 matching digests. A second
+    /// DKR chained from this one is dealt by the 4 new holders.
     fun test_dkr_7_to_4_and_chain(framework: signer) {
         let ws = setup(&framework, 9);
         let dkg = completed_dkg(&framework, &ws, 7);
@@ -132,90 +178,110 @@ module ace::pq_dkr_tests {
 
         complete_dealing(&ws, &vss, 6);
         complete_dealing(&ws, &vss, 1);
-        pq_dkr::touch(dkr);
-        assert!(pq_dkr::q_rho(dkr).is_empty(), 1); // 2 < t = 3
         complete_dealing(&ws, &vss, 0);
         pq_dkr::touch(dkr);
-        assert!(pq_dkr::q_rho(dkr) == vector[0, 1, 6], 2);
-        range(2, 6).for_each(|j| assert!(pq_vss::cancelled(vss[j]), 100 + j));
+        assert!(pq_dkr::q_rho(dkr).is_empty(), 1); // t = 3 completed: no longer enough
+        complete_dealing(&ws, &vss, 2);
+        complete_dealing(&ws, &vss, 3);
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::q_rho(dkr).is_empty(), 2);
+        set_time(deadline(dkr));
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::q_rho(dkr) == vector[0, 1, 2, 3, 6], 3);
+        assert!(pq_vss::cancelled(vss[4]) && pq_vss::cancelled(vss[5]), 4);
 
         post_digests(dkr, &ws, vector[5, 8], digest_a());
-        assert!(!pq_dkr::completed(dkr), 3);
+        assert!(!pq_dkr::completed(dkr), 5);
         post_digests(dkr, &ws, vector[7], digest_a());
-        assert!(pq_dkr::completed(dkr), 4);
+        assert!(pq_dkr::completed(dkr), 6);
         let (_, nodes, t2) = pq_dkr::params_for_resharing(dkr);
-        assert!(nodes == addrs(&ws, 5, 9) && t2 == 2, 5);
+        assert!(nodes == addrs(&ws, 5, 9) && t2 == 2, 7);
 
         // Chain: reshare from the 4 holders of `dkr` back to ws[0..4).
         let dkr2 = pq_dkr::new_session(&framework, dkr, addrs(&ws, 0, 4), all_keys(&ws));
         range(0, 5).for_each(|_| pq_dkr::touch(dkr2));
         let vss2 = pq_dkr::vss_sessions_for_testing(dkr2);
-        assert!(vss2.length() == 4, 6);
-        assert!(pq_vss::dealer_of(vss2[0]) == worker_addr(5), 7);
+        assert!(vss2.length() == 4, 8);
+        assert!(pq_vss::dealer_of(vss2[0]) == worker_addr(5), 9);
         let (kid2, _, _, _) = pq_dkr::keypair_id_scheme_usage_and_note(dkr2);
-        assert!(kid2 == dkg, 8);
+        assert!(kid2 == dkg, 10);
+    }
+
+    #[test(framework = @0x1)]
+    /// The dealer that completes first no longer fixes Q_rho (the race the old rule had): dealer
+    /// 3 completes first and dealer 0 second, which used to freeze Q_rho = [3, 0] and cancel the
+    /// rest. Now Q_rho waits while dealers 1 and 2 are open, then freezes with all four as soon as
+    /// they complete, well before the deadline. So a malicious dealer that finishes early cannot
+    /// choose Q_rho's composition, and every honest dealer is in it.
+    fun test_dkr_first_completed_dealers_do_not_fix_q_rho(framework: signer) {
+        let ws = setup(&framework, 4);
+        let dkg = completed_dkg(&framework, &ws, 4);
+        let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 4);
+        complete_dealing(&ws, &vss, 3);
+        pq_dkr::touch(dkr);
+        timestamp::fast_forward_seconds(20);
+        complete_dealing(&ws, &vss, 0);
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::q_rho(dkr).is_empty(), 0);
+        timestamp::fast_forward_seconds(20);
+        complete_dealing(&ws, &vss, 2);
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::q_rho(dkr).is_empty(), 1); // dealer 1 still open
+        complete_dealing(&ws, &vss, 1);
+        pq_dkr::touch(dkr);
+        assert!(timestamp::now_microseconds() < deadline(dkr), 2);
+        assert!(pq_dkr::q_rho(dkr) == vector[0, 1, 2, 3], 3);
+        assert!(vss.all(|v| pq_vss::completed(*v)), 4);
     }
 
     // ── Cheating dealer ──────────────────────────────────────────────────────
 
     #[test(framework = @0x1)]
     /// Dealer 0 is the first to reach the reveal phase, but its reveal for a non-ACKing new
-    /// holder does not open its commitment: its dual session FAILS and never enters Q_rho.
+    /// holder does not open its commitment: its dual session FAILS and never enters Q_rho. Once
+    /// the other three complete no session is open: Q_rho = [1, 2, 3] at once.
     fun test_cheating_dealer_excluded_via_reveal(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
-
-        pq_vss::deal_dummy_for_testing(&ws[0], vss[0]);
         // Everyone ACKs except new holder 6 (global position 4 + 6 = 10).
-        range(0, 10).for_each(|p| {
-            let w = if (p < 4) p else p - 4;
-            pq_vss::on_share_holder_ack_at(&ws[w], vss[0], p);
-        });
-        timestamp::fast_forward_seconds(11);
-        pq_vss::upload_dummy_z_for_testing(&ws[0], vss[0]); // matches z_hash; only the opening is bad
-        let chunk = pq_vss::max_elements_per_tx();
-        let start = 0;
-        while (start < pq_vss::opening_elements()) {
-            let salt = if (start == 0) sha3_256(b"salt") else vector[];
-            pq_vss::reveal_for_testing(&ws[0], vss[0], 10, start, salt, range(0, chunk).map(|_| pq_rq::zero()));
-            start += chunk;
-        };
-        assert!(pq_vss::failed(vss[0]), 0);
+        fail_dealing(&ws, &vss, 0, 4, 11, 10);
         pq_dkr::touch(dkr);
-        assert!(pq_dkr::q_rho(dkr).is_empty(), 1);
+        assert!(pq_dkr::q_rho(dkr).is_empty() && !pq_dkr::failed(dkr), 1);
 
         complete_dealing(&ws, &vss, 3);
         complete_dealing(&ws, &vss, 1);
         pq_dkr::touch(dkr);
-        assert!(pq_dkr::q_rho(dkr) == vector[1, 3], 2);
-        assert!(pq_vss::failed(vss[0]) && !pq_vss::cancelled(vss[0]), 3);
-        assert!(pq_vss::cancelled(vss[2]), 4);
+        assert!(pq_dkr::q_rho(dkr).is_empty(), 2); // dealer 2 still open
+        complete_dealing(&ws, &vss, 2);
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::q_rho(dkr) == vector[1, 2, 3], 3);
+        assert!(pq_vss::failed(vss[0]) && !pq_vss::cancelled(vss[0]), 4);
     }
 
     // ── Q_rho freeze and cancellation ────────────────────────────────────────
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x30005, location = ace::pq_vss)]
-    /// Dealer 3 had not committed when Q_rho froze: its session is cancelled and its commit is
-    /// rejected.
+    /// Dealer 3 had not committed when Q_rho froze at the deadline: its session is cancelled and
+    /// its commit is rejected.
     fun test_late_dealer_cancelled_at_freeze(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
-        complete_dealing(&ws, &vss, 0);
-        complete_dealing(&ws, &vss, 1);
+        range(0, 3).for_each(|j| complete_dealing(&ws, &vss, j));
+        set_time(deadline(dkr));
         pq_dkr::touch(dkr);
-        assert!(pq_dkr::q_rho(dkr) == vector[0, 1], 0);
-        assert!(pq_vss::cancelled(vss[3]) && pq_vss::cancelled(vss[2]), 1);
+        assert!(pq_dkr::q_rho(dkr) == vector[0, 1, 2], 0);
+        assert!(pq_vss::cancelled(vss[3]), 1);
         let digests = range(0, 11).map(|p| sha3_256(bcs::to_bytes(&p)));
         pq_vss::commit_for_testing(&ws[3], vss[3], digests, digests, sha3_256(b"z"));
     }
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x30005, location = ace::pq_vss)]
-    /// Dealer 2 had committed and was waiting for ACKs when Q_rho froze: after cancellation it
-    /// cannot start the reveal path (no z upload).
+    /// Dealer 2 had committed and was waiting for ACKs when Q_rho froze at the deadline: after
+    /// cancellation it cannot start the reveal path (no z upload).
     fun test_cancelled_session_rejects_z_upload(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
@@ -224,9 +290,10 @@ module ace::pq_dkr_tests {
         range(0, 10).for_each(|p| pq_vss::on_share_holder_ack_at(&ws[if (p < 4) p else p - 4], vss[2], p));
         complete_dealing(&ws, &vss, 0);
         complete_dealing(&ws, &vss, 1);
+        complete_dealing(&ws, &vss, 3);
+        set_time(deadline(dkr));
         pq_dkr::touch(dkr);
-        assert!(pq_vss::cancelled(vss[2]), 0);
-        timestamp::fast_forward_seconds(11);
+        assert!(pq_dkr::q_rho(dkr) == vector[0, 1, 3] && pq_vss::cancelled(vss[2]), 0);
         pq_vss::upload_dummy_z_for_testing(&ws[2], vss[2]);
     }
 
@@ -240,34 +307,50 @@ module ace::pq_dkr_tests {
         pq_vss::deal_dummy_for_testing(&ws[2], vss[2]);
         complete_dealing(&ws, &vss, 0);
         complete_dealing(&ws, &vss, 1);
+        complete_dealing(&ws, &vss, 3);
+        set_time(deadline(dkr));
         pq_dkr::touch(dkr);
         pq_vss::on_share_holder_ack_at(&ws[0], vss[2], 0);
     }
 
     #[test(framework = @0x1)]
-    /// Old n = 4, t = 2: once 3 dual sessions FAILED, t completions are impossible -> FAIL.
-    fun test_dkr_fails_when_too_few_dealings_can_complete(framework: signer) {
+    /// Old n = 4: once 2 dual sessions FAILED, n - f = 3 successes are impossible -> FAIL at
+    /// once, without waiting for the deadline; the open sessions are cancelled.
+    fun test_dkr_fails_when_n_minus_f_dealings_cannot_succeed(framework: signer) {
         let ws = setup(&framework, 4);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 4);
-        range(0, 3).for_each(|j| {
-            pq_vss::deal_dummy_for_testing(&ws[j], vss[j]);
-            // Every position ACKed except new holder 3 (global position 7).
-            range(0, 7).for_each(|p| pq_vss::on_share_holder_ack_at(&ws[p % 4], vss[j], p));
-        });
-        timestamp::fast_forward_seconds(11);
-        range(0, 3).for_each(|j| {
-            pq_vss::upload_dummy_z_for_testing(&ws[j], vss[j]);
-            let start = 0;
-            while (start < pq_vss::opening_elements()) {
-                let salt = if (start == 0) sha3_256(b"salt") else vector[];
-                pq_vss::reveal_for_testing(&ws[j], vss[j], 7, start, salt, range(0, 5).map(|_| pq_rq::zero()));
-                start += 5;
-            };
-            assert!(pq_vss::failed(vss[j]), j);
-            pq_dkr::touch(dkr);
-            assert!(pq_dkr::failed(dkr) == (j == 2), 10 + j);
-        });
+        // Every position ACKed except new holder 3 (global position 7), whose reveal is bad.
+        fail_dealing(&ws, &vss, 0, 4, 8, 7);
+        complete_dealing(&ws, &vss, 3);
+        pq_dkr::touch(dkr);
+        assert!(!pq_dkr::failed(dkr), 0);
+        fail_dealing(&ws, &vss, 1, 4, 8, 7);
+        pq_dkr::touch(dkr);
+        assert!(timestamp::now_microseconds() < deadline(dkr), 1);
+        assert!(pq_dkr::failed(dkr) && pq_dkr::q_rho(dkr).is_empty(), 2);
+        assert!(pq_vss::cancelled(vss[2]) && pq_vss::completed(vss[3]), 3);
+    }
+
+    #[test(framework = @0x1)]
+    /// Two dealers complete (t = 2, enough for the old rule) and two never deal: the session
+    /// waits until the deadline, then FAILs with 2 < n - f = 3 successes (the network model was
+    /// violated; the epoch change retries). The open sessions are cancelled.
+    fun test_dkr_fails_at_deadline_below_n_minus_f(framework: signer) {
+        let ws = setup(&framework, 4);
+        let dkg = completed_dkg(&framework, &ws, 4);
+        let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 4);
+        complete_dealing(&ws, &vss, 0);
+        complete_dealing(&ws, &vss, 1);
+        pq_dkr::touch(dkr);
+        assert!(!pq_dkr::failed(dkr) && pq_dkr::q_rho(dkr).is_empty(), 0);
+        set_time(deadline(dkr) - 1);
+        pq_dkr::touch(dkr);
+        assert!(!pq_dkr::failed(dkr), 1);
+        set_time(deadline(dkr));
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::failed(dkr) && pq_dkr::q_rho(dkr).is_empty(), 2);
+        assert!(pq_vss::cancelled(vss[2]) && pq_vss::cancelled(vss[3]), 3);
     }
 
     // ── New-holder digests ───────────────────────────────────────────────────
@@ -279,9 +362,7 @@ module ace::pq_dkr_tests {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
-        complete_dealing(&ws, &vss, 0);
-        complete_dealing(&ws, &vss, 1);
-        pq_dkr::touch(dkr);
+        freeze_all(dkr, &ws, &vss);
         post_digests(dkr, &ws, vector[0, 2, 4, 6], digest_a());
         post_digests(dkr, &ws, vector[1, 3], digest_b());
         assert!(!pq_dkr::completed(dkr) && !pq_dkr::failed(dkr), 0);
@@ -297,9 +378,7 @@ module ace::pq_dkr_tests {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
-        complete_dealing(&ws, &vss, 0);
-        complete_dealing(&ws, &vss, 1);
-        pq_dkr::touch(dkr);
+        freeze_all(dkr, &ws, &vss);
         post_digests(dkr, &ws, vector[0, 1, 2], digest_a());
         post_digests(dkr, &ws, vector[3, 4], digest_b());
         assert!(!pq_dkr::failed(dkr), 0); // A: 3 + 2 remaining = 5
@@ -313,9 +392,7 @@ module ace::pq_dkr_tests {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
-        complete_dealing(&ws, &vss, 0);
-        complete_dealing(&ws, &vss, 1);
-        pq_dkr::touch(dkr);
+        freeze_all(dkr, &ws, &vss);
         post_digests(dkr, &ws, vector[0], digest_a());
         post_digests(dkr, &ws, vector[0], digest_a());
     }
@@ -327,14 +404,13 @@ module ace::pq_dkr_tests {
         let ws = setup(&framework, 9);
         let dkg = completed_dkg(&framework, &ws, 7);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 7, 5, 9);
-        range(0, 3).for_each(|j| complete_dealing(&ws, &vss, j));
-        pq_dkr::touch(dkr);
+        freeze_all(dkr, &ws, &vss);
         post_digests(dkr, &ws, vector[0], digest_a());
     }
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x30003, location = ace::pq_dkr)]
-    /// Before Q_rho is frozen there is no x to digest.
+    /// Before Q_rho is frozen there is no x to digest (here dealers 1..3 are still open).
     fun test_digest_before_freeze(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
@@ -350,9 +426,7 @@ module ace::pq_dkr_tests {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
-        complete_dealing(&ws, &vss, 0);
-        complete_dealing(&ws, &vss, 1);
-        pq_dkr::touch(dkr);
+        freeze_all(dkr, &ws, &vss);
         post_digests(dkr, &ws, vector[0], b"short");
     }
 

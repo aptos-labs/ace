@@ -899,9 +899,8 @@ module ace::network {
         let pq = dkgs[0];
         range(0, 5).for_each(|_| pq_dkg::touch(pq));
         let vss = pq_dkg::vss_sessions_for_testing(pq);
-        pq_vss::deal_and_ack_for_testing(&ws[0], vss[0], &ws);
-        pq_vss::deal_and_ack_for_testing(&ws[1], vss[1], &ws);
-        pq_dkg::touch(pq);
+        range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
+        pq_dkg::touch(pq); // every session closed: DONE with Q = all four
         epoch_change::touch_for_testing(ec2);
         assert!(epoch_change::completed(ec2), 12);
         touch();

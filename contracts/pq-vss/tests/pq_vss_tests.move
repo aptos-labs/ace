@@ -675,13 +675,9 @@ module ace::pq_vss_tests {
         assert!(pq_vss::state_code(session) == pq_vss::state_recipient_ack(), 3);
         ack_positions(session, &ws, vector[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert!(!pq_vss::completed(session), 4);
-        assert!(pq_vss::success_time_micros(session) == 0, 5);
-        timestamp::fast_forward_seconds(3);
         ack_positions(session, &ws, vector[10]);
         assert!(pq_vss::completed(session), 6);
         assert!(pq_vss::ack_vec(session) == range(0, 11).map(|_| 1), 7);
-        assert!(pq_vss::success_time_micros(session) == timestamp::now_microseconds(), 8);
-        assert!(pq_vss::success_time_micros(session) > 0, 9);
     }
 
     #[test(framework = @0x1, dealer = @0xd0)]
@@ -728,7 +724,6 @@ module ace::pq_vss_tests {
         reveal_all_chunks(&dealer, session, 1, dealing.salts[1], &dealing.openings[1]);
         assert!(pq_vss::completed(session), 0);
         assert!(pq_vss::ack_vec(session) == vector[1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1], 1);
-        assert!(pq_vss::success_time_micros(session) == timestamp::now_microseconds(), 2);
     }
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5, f = @0xa6, g = @0xa7, h = @0xa8, i = @0xa9)]

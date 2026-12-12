@@ -284,7 +284,6 @@ module ace::pq_vss_kat_tests {
             replay_reveal(&dealer, session, DUAL_REVEAL_POSITION, dual_reveal_call(j))
         });
         check_success(session, n, DUAL_REVEAL_POSITION, DUAL_REVEAL_SALT);
-        assert!(pq_vss::success_time_micros(session) == timestamp::now_microseconds(), E_NOT_COMPLETED);
     }
 
     // ── Fixture data, case "single-4-2" (n = 4, t = 2) ──────────────────────────

@@ -80,7 +80,8 @@ module ace::epoch_change {
 
     /// Overall deadline of an attempt, from its creation (AWAIT_KEYS included). The slowest
     /// expected transition (n = n' = 20, a few PQ secrets: ~39 MB per old node per DKR, plus up
-    /// to f public reveals of ~11 transactions each per dealing) takes minutes after AWAIT_KEYS;
+    /// to f public reveals of ~11 transactions each per dealing) takes minutes after AWAIT_KEYS
+    /// (a PQ dealing phase lasts at most `pq_vss::dealing_phase_micros()`, 5 minutes);
     /// one hour leaves a wide margin for restarts and RPC outages while bounding how long a
     /// stalled sub-session can hold the network in the old epoch before a retry.
     const TRANSITION_DEADLINE_MICROS: u64 = 3_600_000_000;
@@ -525,8 +526,8 @@ module ace::epoch_change {
     }
 
     #[test_only]
-    /// A completed pq_dkg among `nodes` pinning their keys under `label` (dealers 0 and 1
-    /// complete; every holder ACKs).
+    /// A completed pq_dkg among `nodes` (= ws[0..n)) pinning their keys under `label`: every
+    /// dealer completes and every holder ACKs, so it finishes at once.
     fun completed_pq_secret(framework: &signer, ws: &vector<signer>, nodes: vector<address>, label: u64): address {
         let n = nodes.length();
         let pq = pq_dkg::new_session(
@@ -535,8 +536,7 @@ module ace::epoch_change {
         );
         range(0, n + 1).for_each(|_| pq_dkg::touch(pq));
         let vss = pq_dkg::vss_sessions_for_testing(pq);
-        pq_vss::deal_and_ack_for_testing(&ws[0], vss[0], ws);
-        pq_vss::deal_and_ack_for_testing(&ws[1], vss[1], ws);
+        range(0, n).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], ws));
         pq_dkg::touch(pq);
         assert!(pq_dkg::completed(pq), 900);
         pq
@@ -599,9 +599,8 @@ module ace::epoch_change {
         let vss = pq_dkg::vss_sessions_for_testing(pq);
         assert!(pq_vss::threshold(vss[0]) == 2, 2); // derived from n = 4, not 3
         assert!(pq_vss::recipient_key_epochs(vss[0]) == vector[1, 1, 1, 1], 22);
-        pq_vss::deal_and_ack_for_testing(&ws[0], vss[0], &ws);
-        pq_vss::deal_and_ack_for_testing(&ws[1], vss[1], &ws);
-        pq_dkg::touch(pq);
+        range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
+        pq_dkg::touch(pq); // every session closed: DONE with Q = all four
         touch(ec1);
         assert!(completed(ec1) && !failed(ec1) && failure_reason(ec1) == 0, 3);
         let (_, _, secrets, _) = results(ec1);
@@ -623,8 +622,14 @@ module ace::epoch_change {
         assert!(pq_vss::recipient_key_epochs(vss2[0]) == range(0, 9).map(|_| 2), 23);
         pq_vss::deal_and_ack_for_testing(&ws[0], vss2[0], &ws);
         pq_vss::deal_and_ack_for_testing(&ws[3], vss2[3], &ws);
-        pq_dkr::touch(pq2); // Q_rho = [0, 3] (t = 2 of the old committee); 1 and 2 cancelled
-        assert!(pq_dkr::q_rho(pq2) == vector[0, 3], 11);
+        pq_vss::deal_and_ack_for_testing(&ws[1], vss2[1], &ws);
+        pq_dkr::touch(pq2); // n - f = 3 succeeded, but dealer 2 is still open: wait
+        assert!(pq_dkr::q_rho(pq2).is_empty(), 13);
+        timestamp::update_global_time_for_test(
+            pq_dkr::vss_start_micros_for_testing(pq2) + pq_vss::dealing_phase_micros(),
+        );
+        pq_dkr::touch(pq2); // dealing phase over: Q_rho = every success; 2 cancelled
+        assert!(pq_dkr::q_rho(pq2) == vector[0, 1, 3] && pq_vss::cancelled(vss2[2]), 11);
         touch(ec2);
         assert!(!completed(ec2), 7); // waiting for t' + f' = 3 matching new-holder digests
         let digest = std::hash::sha3_256(b"x");
@@ -833,7 +838,7 @@ module ace::epoch_change {
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// A failed sub-session moves the attempt to FAILED (reason 2) and cancels every other
     /// unfinished PQ sub-session (and their VSS sessions). Here the first of two PQ DKGs fails:
-    /// 3 of its 4 dealers are proven faulty, leaving fewer than t = 2 possible dealings.
+    /// 2 of its 4 dealers are proven faulty, leaving fewer than n - f = 3 possible dealings.
     fun test_subsession_failure_fails_attempt(framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer) {
         setup_time(&framework);
         let ws = vector[a, b, c, d];
@@ -846,7 +851,7 @@ module ace::epoch_change {
         range(0, 5).for_each(|_| { pq_dkg::touch(g0); pq_dkg::touch(g1) });
         let vss0 = pq_dkg::vss_sessions_for_testing(g0);
         let vss1 = pq_dkg::vss_sessions_for_testing(g1);
-        range(0, 3).for_each(|i| fail_dealer(&ws[i], vss0[i], &ws));
+        range(0, 2).for_each(|i| fail_dealer(&ws[i], vss0[i], &ws));
         pq_dkg::touch(g0);
         assert!(pq_dkg::failed(g0) && !pq_dkg::failed(g1), 0);
         touch(ec);
@@ -871,7 +876,9 @@ module ace::epoch_change {
         let g = Session[ec].dkgs[0];
         range(0, 5).for_each(|_| pq_dkg::touch(g));
         let vss = pq_dkg::vss_sessions_for_testing(g);
-        pq_vss::deal_and_ack_for_testing(&ws[0], vss[0], &ws); // one dealing of t = 2: stalls
+        // One dealing of n - f = 3, and nobody touches the DKG after its dealing phase (5 minutes),
+        // so it never moves to FAIL by itself: the overall deadline catches it.
+        pq_vss::deal_and_ack_for_testing(&ws[0], vss[0], &ws);
         pq_dkg::touch(g);
         timestamp::fast_forward_seconds(3599);
         touch(ec);

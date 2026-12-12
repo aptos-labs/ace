@@ -9,12 +9,21 @@
 /// - The threshold is derived from the worker count (t = floor((n-1)/3) + 1, 4 <= n <= 20); there
 ///   is no threshold parameter.
 /// - No public key is produced (no `secretly_scaled_element`, no share PKs).
-/// - Q is the set of VSS sessions completed when the DKG finalizes (at least t of them, so Q
-///   contains an honest dealer). Dealers that never deal, never get enough ACKs, or fail a reveal
-///   check are excluded.
-/// - FAIL once fewer than t VSS sessions can still complete (the others FAILED or were
-///   cancelled), or when the creator cancels it (`ace::epoch_change` does so when the transition
-///   attempt goes to FAILED).
+/// - No race to finalize: the dealing phase closes by `pq_vss::dealing_phase_result`, the same
+///   rule `pq_dkr` uses (docs/auditor/protocols.md §9.3). It starts when the last VSS session
+///   is created (`vss_start_micros`) and lasts at most `pq_vss::dealing_phase_micros()`, f being
+///   floor((n-1)/3) of the n workers:
+///   - DONE once at least n - f sessions succeeded and none is still open, or at the deadline
+///     with at least n - f successes. Q = every successful session; the sessions still open are
+///     cancelled. Dealers that never deal, never get enough ACKs, or fail a reveal check are
+///     excluded.
+///   - FAIL once fewer than n - f sessions can still succeed, or at the deadline with fewer than
+///     n - f successes, or when the creator cancels it (`ace::epoch_change` does so when the
+///     transition attempt goes to FAILED).
+///   Under synchrony (the ACK window is the bound; see `ace::pq_vss`) every honest dealer
+///   succeeds, so at least n - f do; fewer means the network model was violated in this attempt
+///   and the epoch change retries. Privacy needs only t = f + 1 dealings in Q (one honest),
+///   which n - f implies.
 ///
 /// Recipient keys: every VSS session pins, per worker, the key the transition attempt's key set
 /// records for it (`pq_vss::KeySet`, taken by `ace::epoch_change` when AWAIT_KEYS ends; its label
@@ -33,6 +42,7 @@ module ace::pq_dkg {
     use std::string::String;
     use aptos_framework::event;
     use aptos_framework::object::{Self, ExtendRef};
+    use aptos_framework::timestamp;
     use ace::pq_vss;
     use ace::secret_usage;
 
@@ -44,7 +54,7 @@ module ace::pq_dkg {
 
     /// VSS sessions are being created one per touch().
     const STATE__START_VSSS: u8 = 0;
-    /// All VSS sessions exist; waiting for at least `threshold` of them to complete.
+    /// All VSS sessions exist; the dealing phase runs (see module docs).
     const STATE__VSS_IN_PROGRESS: u8 = 1;
     const STATE__DONE: u8 = 2;
     const STATE__FAIL: u8 = 3;
@@ -66,6 +76,10 @@ module ace::pq_dkg {
         /// workers[i] (`key_epoch`, or `pq_vss::no_key_epoch()` if the worker has no key in the
         /// attempt's key set).
         worker_key_epochs: vector<u64>,
+        /// Block timestamp at which the session entered VSS_IN_PROGRESS (every VSS session
+        /// created): the start of the dealing phase, whose deadline is
+        /// `vss_start_micros + pq_vss::dealing_phase_micros()`. 0 before.
+        vss_start_micros: u64,
     }
 
     struct SignerStore has key {
@@ -115,6 +129,7 @@ module ace::pq_dkg {
             qualified: vector[],
             key_epoch,
             worker_key_epochs,
+            vss_start_micros: 0,
         });
         move_to(&object_signer, SignerStore { extend_ref });
         event::emit(SessionCreated { session_addr });
@@ -127,29 +142,32 @@ module ace::pq_dkg {
         new_session(caller, workers, expected_usage, note, pq_vss::key_set_snapshot(key_epoch, workers));
     }
 
+    /// Advances the session: creates the next VSS session, or closes the dealing phase (module
+    /// docs). Anyone may call it; workers call it again after the phase deadline.
     public fun touch(session_addr: address) acquires Session, SignerStore {
         let session = &mut Session[session_addr];
         if (session.state == STATE__START_VSSS) {
             let idx = session.vss_sessions.length();
             if (idx >= session.workers.length()) {
                 session.state = STATE__VSS_IN_PROGRESS;
+                session.vss_start_micros = timestamp::now_microseconds();
                 return;
             };
             let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
             let vss_addr = pq_vss::new_session_with_pins(&caller, session.workers[idx], session.workers, session.worker_key_epochs);
             session.vss_sessions.push_back(vss_addr);
         } else if (session.state == STATE__VSS_IN_PROGRESS) {
-            let flags = session.vss_sessions.map_ref(|vss| pq_vss::completed(*vss));
-            let num_done = flags.filter(|f| *f).length();
-            if (num_done >= session.threshold) {
-                session.qualified = flags;
+            let (done, fail) = pq_vss::dealing_phase_result(&session.vss_sessions, session.vss_start_micros);
+            if (!done && !fail) return;
+            // Q is fixed now: every session still open is cancelled (no-op on finished ones).
+            let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
+            session.vss_sessions.for_each_ref(|v| pq_vss::cancel(&caller, *v));
+            if (done) {
+                session.qualified = session.vss_sessions.map_ref(|vss| pq_vss::completed(*vss));
                 session.state = STATE__DONE;
                 event::emit(SessionCompleted { session_addr });
             } else {
-                let num_dead = session.vss_sessions.filter(|v| pq_vss::failed(*v) || pq_vss::cancelled(*v)).length();
-                if (session.vss_sessions.length() - num_dead < session.threshold) {
-                    session.state = STATE__FAIL;
-                }
+                session.state = STATE__FAIL;
             }
         }
     }
@@ -220,5 +238,10 @@ module ace::pq_dkg {
     #[test_only]
     public fun vss_sessions_for_testing(session_addr: address): vector<address> acquires Session {
         Session[session_addr].vss_sessions
+    }
+
+    #[test_only]
+    public fun vss_start_micros_for_testing(session_addr: address): u64 acquires Session {
+        Session[session_addr].vss_start_micros
     }
 }

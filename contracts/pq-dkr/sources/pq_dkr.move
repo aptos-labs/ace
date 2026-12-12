@@ -22,11 +22,13 @@
 ///    index). Every other session that is still open is cancelled in the same transaction, so it
 ///    accepts no more commits, ACKs, z uploads or reveals. t = f + 1 dealers include an honest one. No chain
 ///    randomness.
-/// 3. Masked opening (off chain). Old holder i computes rho_i = sum_{j in Q_rho} a_j(beta_i) and
-///    sends y_i = rho_i - s_i to every new holder. rho_i must be erased together with s_i.
+/// 3. Masked opening (off chain). Old holder i computes rho_i = sum_{j in Q_rho} a_j(beta_i), adds
+///    it to its share and sends y_i = s_i + rho_i to every new holder. rho_i must be erased
+///    together with s_i.
 /// 4. Decode (off chain). New holder k RS-decodes the degree-(t-1) polynomial Delta through at
-///    least t + f of the y_i, sets x = Delta(0) and s'_k = sum_{j in Q_rho} b_j(beta_k) - x,
-///    persists s'_k, erases x, and calls `on_new_holder_digest` with the opening digest
+///    least t + f of the y_i, sets x = Delta(0) (the masked secret r + rho), subtracts its share
+///    of the mask, s'_k = x - sum_{j in Q_rho} b_j(beta_k), persists s'_k, erases x, and calls
+///    `on_new_holder_digest` with the opening digest
 ///      d_k = SHA3-256("ACE-PQPRF-v1/DKR-X" || session_addr || x_body),
 ///    session_addr as its 32 raw bytes and x_body the 500,192-byte module-element body of x
 ///    (49 x 256 canonical NTT-domain values, 319 bits each, LE bit-packed, no header, no length

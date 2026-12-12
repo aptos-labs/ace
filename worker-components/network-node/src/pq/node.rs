@@ -9,8 +9,8 @@
 //! | Session | Role | What the tick does |
 //! |---|---|---|
 //! | `pq_dkg` | worker | touch; commit its `pq_vss` dealing (and serve it); pull, verify, store and ACK the dealings to it; reveal on complaint; once DONE, sum the qualified contributions into its share |
-//! | `pq_dkr` | old holder `i` | commit its dual `pq_vss` dealing (fresh mask; serve it); pull, store, ACK; reveal; after Q_ρ freezes, serve the signed masked opening `y_i = ρ_i − s_i` to every new holder |
-//! | `pq_dkr` | new holder `k` | pull, store, ACK its new-segment positions; after Q_ρ freezes, pull the masked openings from every old holder, RS-decode `x`, persist `s'_k = Σ b_j(β'_k) − x`, post the opening digest |
+//! | `pq_dkr` | old holder `i` | commit its dual `pq_vss` dealing (fresh mask; serve it); pull, store, ACK; reveal; after Q_ρ freezes, serve the signed masked opening `y_i = s_i + ρ_i` to every new holder |
+//! | `pq_dkr` | new holder `k` | pull, store, ACK its new-segment positions; after Q_ρ freezes, pull the masked openings from every old holder, RS-decode `x = r + ρ`, persist `s'_k = x − Σ b_j(β'_k)`, post the opening digest |
 //!
 //! **Recipients pull** (protocols.md §9.6; [`super::wire`]). A recipient asks the
 //! dealer for its ciphertext once the dealer's commitment is on chain, and keeps asking with
@@ -63,7 +63,7 @@
 //! An old holder that does not hold its old share (lost store) does not deal and sits the DKR out.
 //!
 //! **Masked openings.** An old holder withholds `y_i` if its position was publicly revealed in
-//! any `Q_ρ` session: then (part of) `ρ_i` is public and `y_i = ρ_i − s_i` could expose `s_i`.
+//! any `Q_ρ` session: then (part of) `ρ_i` is public and `y_i = s_i + ρ_i` could expose `s_i`.
 //! Such a node is already one of the tolerated faults. A new holder whose opening-key pin is
 //! `NO_KEY_EPOCH` receives no openings and sits the DKR out.
 
@@ -1080,7 +1080,7 @@ impl PqNode {
     }
 
     /// The first Q_ρ session in which old position `i` was revealed publicly, if any: then (part
-    /// of) `ρ_i` is public and `y_i = ρ_i − s_i` could expose `s_i`, so `y_i` is withheld. Such a
+    /// of) `ρ_i` is public and `y_i = s_i + ρ_i` could expose `s_i`, so `y_i` is withheld. Such a
     /// node is already one of the tolerated faults.
     async fn revealed_in_q_rho(&self, d: &PqDkrSession, i: usize) -> Result<Option<u64>> {
         for &j in &d.q_rho {
@@ -1092,7 +1092,7 @@ impl PqNode {
         Ok(None)
     }
 
-    /// y_i = ρ_i − s_i with ρ_i = Σ_{j∈Q_ρ} a_j(β_i), serialized (pilvi kind 0x03). ρ_i and
+    /// y_i = s_i + ρ_i with ρ_i = Σ_{j∈Q_ρ} a_j(β_i), serialized (pilvi kind 0x03). ρ_i and
     /// s_i only live in this function; `None` while a Q_ρ contribution is still missing. `s_i` is
     /// read at `old_label`.
     async fn masked_opening(

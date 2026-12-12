@@ -310,9 +310,11 @@ def check_dkr(path):
         # Dual dealings of Q_rho: layout [c0, a_1..a_{t-1}, b_1..b_{t'-1}].
         rho = [None] * n
         bsum = [None] * n2
+        rho0 = None  # the mask rho = sum_j c0_j = A(0) = B(0)
         for dj in case["dealers_q_rho"]:
             smp = Sampler(DKR_DEAL_DST, bytes.fromhex(dj["seed_hex"]))
             co = [smp.polys(RANK) for _ in range(t + t2 - 1)]
+            rho0 = co[0] if rho0 is None else vadd(rho0, co[0])
             a = [co[0]] + co[1:t]
             b = [co[0]] + co[t:]
             for l, c in enumerate(co):
@@ -329,7 +331,8 @@ def check_dkr(path):
                 ev = eval_sharing(b, k)
                 assert sha3hex(body(ev)) == dj["new_eval_body_sha3"][k]
                 bsum[k] = ev if bsum[k] is None else vadd(bsum[k], ev)
-        y = [vsub(rho[i], old_shares[i]) for i in range(n)]
+        # Masked opening: the old holder adds its mask share to its share, y_i = s_i + rho_i.
+        y = [vadd(old_shares[i], rho[i]) for i in range(n)]
         for i, mo in enumerate(case["masked_openings"]):
             w = bytes([1, 3, i]) + body(y[i])
             assert mo["i"] == i and sha3hex(w) == mo["wire_sha3"] and w[:64].hex() == mo["wire_first64_hex"]
@@ -370,11 +373,14 @@ def check_dkr(path):
                     dis = True
                     break
             assert dis, f"bad sender {g} actually agrees"
+        # The opened value is the masked secret: x = Delta(0) = r + rho.
+        assert x == vadd(old_coeffs[0], rho0), "x != r + rho"
         xb = body(x)
         assert sha3hex(xb) == exp["x_body_sha3"] and xb[:64].hex() == exp["x_body_first64_hex"]
         session = bytes.fromhex(exp["session_hex"])
         assert sha3hex(DKR_DIGEST_DST + session + xb) == exp["digest_hex"]
-        new_shares = [vsub(bsum[k], x) for k in range(n2)]
+        # New share: subtract the mask share from the opened value, s'_k = x - B(beta_k).
+        new_shares = [vsub(x, bsum[k]) for k in range(n2)]
         for k in range(n2):
             assert sha3hex(ser_share(k, new_shares[k])) == case["new_share_wire_sha3"][k], f"new share {k}"
         # PRF from t' new shares equals the base KAT's value for the same input.

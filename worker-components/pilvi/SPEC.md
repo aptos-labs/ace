@@ -421,6 +421,8 @@ the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §9.4).
 - The old committee is `(n, t, f)` and the new one `(n', t', f')`, both derived as in §1.
 - Each committee indexes its slots from 0 on its own, and slot `i` of either committee uses the
   point `β_i = X^{16 i}` (§1.3).
+- The secret `r ∈ R_q^49` is shared on the old committee by `S` (degree `≤ t−1`, `S(0) = r`):
+  old holder `i` holds `s_i = S(β_i)`.
 - `Q_ρ` is the set of the first `t` completed dual dealings. `t = f + 1`, so `Q_ρ` holds at
   least one honest dealer. Late dealings are not merged.
 
@@ -455,21 +457,23 @@ the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §9.4).
 
 ### 10.2 Masked opening (old holder `i`)
 
-- `ρ_i = Σ_{j∈Q_ρ} a_j(β_i)`, then `y_i = ρ_i − s_i`, both elementwise mod `q` in `R_q^49`.
+- `ρ_i = Σ_{j∈Q_ρ} a_j(β_i)`, then `y_i = s_i + ρ_i`, both elementwise mod `q` in `R_q^49`.
+  The old holder adds its share of the mask to its share, so the `y_i` lie on `Δ = S + A`
+  (with `A = Σ_{j∈Q_ρ} a_j`) and open the masked secret `Δ(0) = r + ρ`.
 - `y_i` is sent to every new holder as a **masked opening**: wire kind `0x03`, header index `i`,
   and the module-element body of `y_i` (§4). That is 500,195 B.
 - **Erasure rule (normative).**
-  - `y_i` is public-safe, so `ρ_i = y_i + s_i` is exactly as sensitive as `s_i`.
+  - `y_i` is public-safe, so `ρ_i = y_i − s_i` is exactly as sensitive as `s_i`.
   - An old holder MUST therefore erase `ρ_i`, and every individual `a_j(β_i)` it received,
     **together with** `s_i`, and no later than it erases `s_i`.
   - Erasing them right after `y_i` has been computed is recommended. To serve retransmissions,
     keep `y_i` (public-safe), not `ρ_i`.
   - A retained `ρ_i` or full set `{a_j(β_i)}` is as dangerous as a retained `s_i`.
   - **Dealers.** A dealer MUST erase its dual polynomial, and its seed if it used the seeded
-    variant, no later than it erases its old share. The opened value `x = ρ − r` (§10.3) is
-    public-safe only while `ρ = Σ_{j∈Q_ρ} ρ_j` stays unknown. One honest dealer that erases
-    its `ρ_j` is enough to keep it unknown.
-- On the new side, `Σ_j b_j(β_k) = s'_k + x`, so given `x` it is equivalent to `s'_k`.
+    variant, no later than it erases its old share. The opened value `x = r + ρ` (§10.3) is
+    public-safe only while `ρ = Σ_{j∈Q_ρ} ρ_j` stays unknown: then `ρ` is uniform and `r + ρ`
+    is independent of `r`. One honest dealer that erases its `ρ_j` is enough to keep it unknown.
+- On the new side, `Σ_j b_j(β_k) = x − s'_k`, so given `x` it is equivalent to `s'_k`.
   - A new holder MUST keep only `s'_k`. Once `s'_k` is persisted, it MUST erase
     `Σ_j b_j(β_k)` and the individual `b_j(β_k)`.
   - It also erases `x` after computing the §10.5 digest (persist `s'_k`, then delete `x`).
@@ -490,7 +494,7 @@ the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §9.4).
 **Decoding bound.** Suppose at most `f` of the `n` old holders are faulty, whether they send
 wrong values or nothing.
 - **Liveness.** At least `n − f ≥ t + f` honest values arrive, and they lie on
-  `Δ = A − S` (with `A = Σ_{j∈Q_ρ} a_j`).
+  `Δ = S + A` (with `A = Σ_{j∈Q_ρ} a_j`), so `x = Δ(0) = r + ρ`.
 - **Uniqueness.** Any `Δ'` that agrees with `t + f` values agrees with at least `t` honest
   ones, so `Δ' = Δ`.
 - `n ≥ t + 2f` is exactly the condition that gives both at once. Since uniqueness does not
@@ -540,9 +544,10 @@ wrong values or nothing.
 
 ### 10.4 New-share assembly
 
-- `s'_k = Σ_{j∈Q_ρ} b_j(β_k) − x`.
-- The new shares lie on `B − x` with `B = Σ_{j∈Q_ρ} b_j` (degree `≤ t'−1`), whose constant is
-  `ρ − (ρ − r) = r`. So every PRF output is unchanged.
+- `s'_k = x − Σ_{j∈Q_ρ} b_j(β_k)`: the new holder subtracts its share of the mask from the
+  opened value.
+- The new shares lie on `S' = x − B` with `B = Σ_{j∈Q_ρ} b_j` (degree `≤ t'−1`), whose constant
+  is `(r + ρ) − ρ = r`. So every PRF output is unchanged.
 - Tests check this through `robust_decode` on the new committee's partials.
 
 ### 10.5 Opening digest (ACK payload)
@@ -593,7 +598,8 @@ d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x_body)
 **Checks.**
 - Regenerate with `cargo test -p pilvi regenerate_dkr_kat_fixture -- --ignored`.
 - `scripts/kat_reference.py` re-derives the dealings, openings, `x`, `d`, the new shares and the
-  PRF check independently. It checks that the claimed decoding satisfies the §10.3 rule.
+  PRF check independently. It checks that the claimed decoding satisfies the §10.3 rule and that
+  `x = r + ρ`, with `r` and `ρ` taken directly from the §6 and §10.1 coefficients.
 
 ### 10.7 Timing (non-normative)
 

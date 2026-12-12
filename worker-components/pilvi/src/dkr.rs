@@ -8,10 +8,11 @@
 //!    one, a_j(0) = b_j(0) = ρ_j) and deals a_j(β_i) / b_j(β_k) through a dual `pq_vss`
 //!    session ([`crate::vss::Dealing::dual`], Π_LA over the joint code).
 //! 2. Q_ρ = the first t completed dealings. Old holder i computes ρ_i = Σ_{j∈Q_ρ} a_j(β_i)
-//!    ([`aggregate`]) and sends y_i = ρ_i − s_i ([`masked_opening`]) to every new holder.
-//! 3. New holder k decodes x = Δ(0) from the y_i ([`decode_masked_openings`]), computes
-//!    s'_k = Σ_{j∈Q_ρ} b_j(β_k) − x ([`assemble_new_share`]) and ACKs with
-//!    [`opening_digest`]`(session, x)`.
+//!    ([`aggregate`]), adds it to its share and sends y_i = s_i + ρ_i ([`masked_opening`]) to
+//!    every new holder. The y_i lie on Δ = S + A, so they open the masked secret Δ(0) = r + ρ.
+//! 3. New holder k decodes x = Δ(0) = r + ρ from the y_i ([`decode_masked_openings`]),
+//!    subtracts its share of the mask, s'_k = x − Σ_{j∈Q_ρ} b_j(β_k) ([`assemble_new_share`]),
+//!    and ACKs with [`opening_digest`]`(session, x)`.
 
 use crate::decode::check_params;
 use crate::field::Fq;
@@ -255,20 +256,21 @@ pub fn aggregate<P: Borrow<Share>>(parts: &[P]) -> Result<Share, Error> {
     Ok(acc)
 }
 
-/// y_i = ρ_i − s_i (SPEC.md §10.2). Both must be at the same old committee slot.
+/// y_i = s_i + ρ_i (SPEC.md §10.2): the old share masked with this slot's share of the mask.
+/// Both must be at the same old committee slot.
 pub fn masked_opening(rho_i: &Share, s_i: &Share) -> Result<Share, Error> {
     if rho_i.idx != s_i.idx {
         return Err(Error::InvalidParameters(
             "masked_opening: ρ_i and s_i at different slots",
         ));
     }
-    let mut y = rho_i.clone();
-    sub_assign(&mut y.s, &s_i.s);
+    let mut y = s_i.clone();
+    add_assign(&mut y.s, &rho_i.s);
     Ok(y)
 }
 
-/// The opened value x = Δ(0) = ρ − r ∈ R_q^49 (NTT domain). Zeroized on drop: delete it after
-/// the new share is persisted.
+/// The opened value x = Δ(0) = r + ρ ∈ R_q^49 (NTT domain), the masked secret. Zeroized on
+/// drop: delete it after the new share is persisted.
 #[derive(Clone)]
 pub struct OpenedValue {
     pub(crate) v: Vec<Poly>,
@@ -638,10 +640,14 @@ pub fn decode_masked_openings<P: Borrow<Share>>(
     Err(Error::NoConsistentSet)
 }
 
-/// s'_k = Σ_{j∈Q_ρ} b_j(β_k) − x (SPEC.md §10.4). `b_sum` comes from [`aggregate`].
+/// s'_k = x − Σ_{j∈Q_ρ} b_j(β_k) (SPEC.md §10.4): the opened value minus this slot's share of
+/// the mask. `b_sum` comes from [`aggregate`]; the result has its index.
 pub fn assemble_new_share(b_sum: &Share, x: &OpenedValue) -> Share {
-    let mut s = b_sum.clone();
-    sub_assign(&mut s.s, &x.v);
+    let mut s = Share {
+        idx: b_sum.idx,
+        s: x.v.clone(),
+    };
+    sub_assign(&mut s.s, &b_sum.s);
     s
 }
 

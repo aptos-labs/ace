@@ -14,7 +14,9 @@ struct Old {
 }
 
 struct Reshare {
-    /// y_i for every old slot i (honest).
+    /// ρ_i = Σ_{j∈Q_ρ} a_j(β_i) for every old slot i.
+    rho: Vec<Share>,
+    /// y_i = s_i + ρ_i for every old slot i (honest).
     y: Vec<Share>,
     /// Σ_{j∈Q_ρ} b_j(β_k) for every new slot k.
     b_sum: Vec<Share>,
@@ -37,12 +39,16 @@ fn reshare(old: &Old, n_new: usize, rng: &mut ChaCha20Rng) -> Reshare {
         .iter()
         .map(|d| d.deal(old.th.n, n_new).unwrap())
         .collect();
-    let y = (0..old.th.n)
+    let rho: Vec<Share> = (0..old.th.n)
         .map(|i| {
             let parts: Vec<&Share> = dealt.iter().map(|(a, _)| &a[i]).collect();
-            let rho = aggregate(&parts).unwrap();
-            masked_opening(&rho, &old.shares[i]).unwrap()
+            aggregate(&parts).unwrap()
         })
+        .collect();
+    let y = rho
+        .iter()
+        .zip(&old.shares)
+        .map(|(rho_i, s_i)| masked_opening(rho_i, s_i).unwrap())
         .collect();
     let b_sum = (0..n_new)
         .map(|k| {
@@ -50,7 +56,7 @@ fn reshare(old: &Old, n_new: usize, rng: &mut ChaCha20Rng) -> Reshare {
             aggregate(&parts).unwrap()
         })
         .collect();
-    Reshare { y, b_sum }
+    Reshare { rho, y, b_sum }
 }
 
 /// A uniformly random module element at slot `idx`, via a seeded dealing.
@@ -72,8 +78,11 @@ fn perturbed(y: &Share, rng: &mut ChaCha20Rng) -> Share {
     deserialize_masked_opening(&b).expect("still canonical w.o.p.")
 }
 
-fn sub_shares(a: &Share, b: &Share) -> Share {
-    masked_opening(a, b).unwrap()
+/// The module element `x` as a share at slot 0 (same body, share header).
+fn as_share(x: &OpenedValue) -> Share {
+    let mut w = vec![WIRE_VERSION, KIND_SHARE, 0];
+    w.extend_from_slice(&x.to_bytes());
+    deserialize_share(&w).unwrap()
 }
 
 fn prf_via(shares: &[Share], th: Threshold, x: &[u8]) -> PrfValue {
@@ -326,23 +335,30 @@ fn masked_opening_and_opened_value_serialization() {
 }
 
 #[test]
-fn opened_value_is_rho_minus_r() {
-    // x = ρ − r: the masked openings of a zero-mask dealing (all y_i = −s_i) decode to −r, and
-    // assembling with zero new-side sums yields a sharing whose PRF is that of −r... check the
-    // simpler identity: decode(ρ_i − s_i) + decode(s_i − ρ_i) = 0 via PRF of new shares.
+fn opened_value_is_r_plus_rho() {
+    // x = Δ(0) = r + ρ. Decoded on their own, the old shares s_i (on S) give r and the mask sums
+    // ρ_i (on A) give ρ; the masked openings y_i = s_i + ρ_i (on Δ = S + A) give their sum.
     let mut rng = ChaCha20Rng::seed_from_u64(10);
     let old = old_committee(7, &mut rng);
-    let rs = reshare(&old, 7, &mut rng);
-    let neg: Vec<Share> =
-        rs.y.iter()
-            .map(|y| sub_shares(&sub_shares(y, y), y))
-            .collect();
-    let x1 = decode_masked_openings(&rs.y, 7, 3, 2, &[2u8; 32])
+    let rs = reshare(&old, 5, &mut rng);
+    let Threshold { n, t, f } = old.th;
+    let x = decode_masked_openings(&rs.y, n, t, f, &[2u8; 32])
         .unwrap()
         .x;
-    let x2 = decode_masked_openings(&neg, 7, 3, 2, &[3u8; 32]).unwrap().x;
-    let zero = sub_shares(&rs.y[0], &rs.y[0]);
-    let a = assemble_new_share(&zero, &x1);
-    let b = assemble_new_share(&a, &x2); // 0 − x1 − x2 = 0
-    assert!(b.ct_eq(&zero));
+    let r = decode_masked_openings(&old.shares, n, t, f, &[3u8; 32])
+        .unwrap()
+        .x;
+    let rho = decode_masked_openings(&rs.rho, n, t, f, &[4u8; 32])
+        .unwrap()
+        .x;
+    let r_plus_rho = masked_opening(&as_share(&rho), &as_share(&r)).unwrap();
+    assert!(as_share(&x).ct_eq(&r_plus_rho));
+    assert!(!x.ct_eq(&r));
+    // The new shares s'_k = x − B(β'_k) lie on S' = x − B, whose constant is x − ρ = r.
+    let th_new = Threshold::for_committee(5).unwrap();
+    let new_shares: Vec<Share> = rs.b_sum.iter().map(|b| assemble_new_share(b, &x)).collect();
+    let s_new =
+        decode_masked_openings(&new_shares, th_new.n, th_new.t, th_new.f, &[5u8; 32]).unwrap();
+    assert!(s_new.disagreeing.is_empty());
+    assert!(s_new.x.ct_eq(&r));
 }

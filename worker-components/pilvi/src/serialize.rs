@@ -21,7 +21,7 @@ pub const WIRE_VERSION: u8 = 0x01;
 pub const KIND_SHARE: u8 = 0x01;
 /// Object kind byte: partial evaluation.
 pub const KIND_PARTIAL: u8 = 0x02;
-/// Object kind byte: DKR masked opening y_i = ρ_i − s_i (SPEC.md §10.2).
+/// Object kind byte: DKR masked opening y_i = s_i + ρ_i (SPEC.md §10.2).
 pub const KIND_MASKED_OPENING: u8 = 0x03;
 /// Header length (version, kind, idx).
 pub const HEADER_LEN: usize = 3;

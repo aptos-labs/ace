@@ -182,6 +182,10 @@ pnpm dev deployment default <alias>       # set the default deployment profile
 - **Aptos:** See [Run a public fullnode](https://aptos.dev/network/nodes/full-node)
 - **Solana:** See [Setup a Solana RPC node](https://docs.solanalabs.com/operations/setup-an-rpc-node)
 
+**Persistent state store** *(optional; for upcoming post-quantum secrets)*
+
+The maintainer can keep PQ worker state in a store selected with `--state-store <url>`. The supported backends are `file://`, `sqlite://`, `redis://`, `postgres://`, and `s3://`. The store must not be backed up. See [`docs/operators/state-store.md`](./docs/operators/state-store.md) for URL formats, permissions, the no-backup rule, and what happens on state loss.
+
 ---
 
 ## Examples

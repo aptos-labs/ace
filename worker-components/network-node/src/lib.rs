@@ -19,9 +19,21 @@
 //! The split lets the maintainer remain a `min/max=1` singleton (it owns the
 //! on-chain DKR ordering invariant) while handlers scale out horizontally
 //! behind a load balancer.
+//!
+//! **Optional persistent state store.** When `MaintainerConfig::state_store`
+//! is set (`--state-store <url>`), the maintainer (monolith or maintainer
+//! mode) opens an [`ace_state_store::PqState`] — AEAD-encrypted at rest with a
+//! key derived from the account key — for post-quantum secret material that
+//! cannot be re-read from chain. The maintainer is its only writer; handlers
+//! never open it and keep pulling from `GET /secrets`. With a state store the
+//! maintainer also runs the PQ node ([`pq::PqMaintainer`]): per-epoch X-Wing
+//! keys, PQ DKG/DKR roles, the PQ pull route (`POST /pq/v1/fetch`, which
+//! handlers forward to the maintainer: peers pull dealings and masked openings
+//! from this node), and the epoch decryption keys in the `/secrets` snapshot. When unset, behavior is exactly as before.
 
 pub mod crypto;
 mod http_server;
+pub mod pq;
 mod secret_usage;
 pub mod secrets;
 pub mod verify;
@@ -218,6 +230,10 @@ pub struct MaintainerConfig {
     /// share decryption during DKR/URH); also passed to monolith/handler
     /// for user-request decryption. Never crosses the `/secrets` wire.
     pub pke_dk: String,
+    /// Optional `--state-store <url>` (file://, sqlite://, redis://,
+    /// postgres://, s3://). `None` ⇒ no persistent state store; v5 behavior
+    /// is unchanged.
+    pub state_store: Option<String>,
 }
 
 /// Fields needed for the user-request HTTP server when running in the same
@@ -317,6 +333,17 @@ fn stop_tasks(tasks: &mut HashMap<String, oneshot::Sender<()>>) {
     }
 }
 
+/// Stop every task except the one keyed `keep`.
+fn stop_tasks_except(tasks: &mut HashMap<String, oneshot::Sender<()>>, keep: &str) {
+    let stale: Vec<String> = tasks.keys().filter(|k| k.as_str() != keep).cloned().collect();
+    for k in stale {
+        if let Some(tx) = tasks.remove(&k) {
+            let _ = tx.send(());
+            wlog!("network-node: stopped epoch-change worker for session={} (no longer running)", k);
+        }
+    }
+}
+
 // ── Dispatch ─────────────────────────────────────────────────────────────────
 
 pub async fn run(mode: Mode, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
@@ -401,6 +428,43 @@ fn parse_ace_addr_opt(ace_addr: &str) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
+// ── Persistent state store ───────────────────────────────────────────────────
+
+/// Open the optional persistent state store. `None`/empty URL ⇒ `Ok(None)`.
+///
+/// Values are encrypted with `k_state = KDF(account_sk, "ace-state-v1")`, so
+/// the store must be opened with the same account key that wrote it.
+pub async fn open_state_store(
+    url: Option<&str>,
+    account_sk: &ed25519_dalek::SigningKey,
+) -> Result<Option<Arc<ace_state_store::PqState>>> {
+    let Some(url) = url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let spec = ace_state_store::StoreUrl::parse(url)?;
+    let raw = ace_state_store::open_spec(&spec)
+        .await
+        .map_err(|e| anyhow!("open state store {}: {:#}", spec.redacted(), e))?;
+    let seed = zeroize::Zeroizing::new(account_sk.to_bytes());
+    let state = ace_state_store::PqState::open_encrypted(raw, seed.as_ref())
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "load state store {}: {:#} (if the account key changed, the old store \
+                 cannot be decrypted; point --state-store at an empty location)",
+                spec.redacted(),
+                e
+            )
+        })?;
+    wlog!(
+        "network-node: state store opened (backend={} url={} epochs={:?})",
+        spec.backend.name(),
+        spec.redacted(),
+        state.epochs().await
+    );
+    Ok(Some(Arc::new(state)))
+}
+
 // ── Maintainer / monolith ─────────────────────────────────────────────────────
 
 async fn run_with_maintainer(
@@ -418,6 +482,27 @@ async fn run_with_maintainer(
     let vk = sk.verifying_key();
     let account_addr = normalize_account_addr(&config.account_addr);
     let ace = normalize_account_addr(&config.ace_deployment_addr);
+
+    // Optional persistent PQ state (single writer: this process). With it, the
+    // PQ node runs: per-epoch X-Wing keys, PQ DKG/DKR roles, state-store GC by
+    // key label, and the epoch decryption keys in the `/secrets` snapshot
+    // (`pq::maintainer`). Without it, v5 behavior is unchanged.
+    let pq_state = open_state_store(config.state_store.as_deref(), &sk).await?;
+    let pq_maintainer = match &pq_state {
+        Some(store) => Some(pq::PqMaintainer::start(
+            rpc.clone(),
+            ace.clone(),
+            &account_addr,
+            sk.clone(),
+            store.clone(),
+        )?),
+        None => None,
+    };
+    let pq_routes = || {
+        pq_maintainer
+            .as_ref()
+            .map(|m| pq::pq_router(m.serve_target()))
+    };
 
     let pke_dk_bytes: Arc<Vec<u8>> = {
         let raw = config.pke_dk.trim().trim_start_matches("0x");
@@ -450,7 +535,7 @@ async fn run_with_maintainer(
     let expiry_queue: Arc<Mutex<Vec<(Instant, String, u64)>>> =
         Arc::new(Mutex::new(Vec::new()));
 
-    let local = LocalSecrets { shares: shares.clone() };
+    let local = LocalSecrets::new(shares.clone());
     let deployment_dependency =
         http_server::DependencyTarget::aptos("ace_deployment_api", rpc.clone(), None);
 
@@ -486,7 +571,7 @@ async fn run_with_maintainer(
         if let Some(admin_port) = admin_status_port(h.port) {
             tokio::spawn(http_server::run_user_admin_server(admin_port, state.clone()));
         }
-        tokio::spawn(http_server::run_user_server(h.port, state));
+        tokio::spawn(http_server::run_user_server(h.port, state, pq_routes()));
     }
 
     // Optional secrets server (maintainer mode).
@@ -506,7 +591,7 @@ async fn run_with_maintainer(
         if let Some(admin_port) = admin_status_port(port) {
             tokio::spawn(http_server::run_secrets_admin_server(admin_port, state.clone()));
         }
-        tokio::spawn(http_server::run_secrets_server(port, state));
+        tokio::spawn(http_server::run_secrets_server(port, state, pq_routes()));
     }
 
     // Share cleanup timer.
@@ -567,6 +652,31 @@ async fn run_with_maintainer(
             }
         };
 
+        // PQ node: view, state-store GC by key label (not by epoch number:
+        // labels are per transition attempt), epoch decryption keys for `/secrets`.
+        if let Some(pq) = &pq_maintainer {
+            let obs = pq::NetworkObservation {
+                cur_nodes: state.cur_nodes.clone(),
+                epoch_change: state
+                    .epoch_change_info
+                    .as_ref()
+                    .map(|i| (i.session_addr, i.nxt_nodes.clone())),
+                pq_secret_sessions: state
+                    .secrets
+                    .iter()
+                    .filter(|s| s.scheme == secret_usage::GROUP_SCHEME_NONE)
+                    .map(|s| s.current_session)
+                    .collect(),
+                pq_secrets: state
+                    .secrets
+                    .iter()
+                    .filter(|s| s.scheme == secret_usage::GROUP_SCHEME_NONE)
+                    .map(|s| (s.keypair_id, s.expected_usage))
+                    .collect(),
+            };
+            pq.on_state(&obs, &local).await;
+        }
+
         let cur_node_idx = state
             .cur_nodes
             .iter()
@@ -606,6 +716,10 @@ async fn run_with_maintainer(
         match &state.epoch_change_info {
             Some(info) => {
                 let session = addr_bytes_to_string(&info.session_addr);
+                // A FAILED attempt may have been replaced by a new one between two iterations:
+                // stop the workers of any other epoch-change session.
+                stop_tasks_except(&mut epoch_change_cur_tasks, &session);
+                stop_tasks_except(&mut epoch_change_nxt_tasks, &session);
 
                 if in_cur_nodes {
                     if !epoch_change_cur_tasks.contains_key(&session) {
@@ -673,10 +787,13 @@ async fn run_with_maintainer(
             .position(|n| addr_bytes_to_string(n) == account_addr)
             .map(|i| (i + 1) as u64);
 
+        // PQ secrets (no group) are not URH secrets: their shares come from the
+        // PQ node's state store, not from on-chain VSS ciphertexts.
         let active_secrets: HashMap<String, (u64, String)> = if in_cur_nodes {
             state
                 .secrets
                 .iter()
+                .filter(|s| s.scheme != secret_usage::GROUP_SCHEME_NONE)
                 .map(|s| {
                     (
                         addr_bytes_to_string(&s.current_session),
@@ -805,6 +922,7 @@ async fn run_handler(
         let raw = pke_dk.trim().trim_start_matches("0x");
         Arc::new(hex::decode(raw).map_err(|e| anyhow::anyhow!("pke_dk decode: {}", e))?)
     };
+    let maintainer_url_for_pq = maintainer_url.clone();
     let remote = Arc::new(RemoteSecrets::new(maintainer_url.clone()));
     let max_concurrent_requests = resolve_max_concurrent(max_concurrent);
     let mut dependencies = vec![http_server::DependencyTarget::http_json(
@@ -830,7 +948,11 @@ async fn run_handler(
     if let Some(admin_port) = admin_status_port(port) {
         tokio::spawn(http_server::run_user_admin_server(admin_port, state.clone()));
     }
-    tokio::spawn(http_server::run_user_server(port, state));
+    // Peers pull PQ dealings and masked openings from the registered
+    // (handler-facing) endpoint; handlers forward to the maintainer, which holds
+    // the seeds and shares.
+    let pq_proxy = pq::pq_router(pq::PqServeTarget::proxy_from_secrets_url(&maintainer_url_for_pq));
+    tokio::spawn(http_server::run_user_server(port, state, Some(pq_proxy)));
     let _ = shutdown_rx.await;
     wlog!("network-node: handler shutdown signal received.");
     Ok(())
@@ -875,6 +997,39 @@ mod tests {
             cfg.aptos_rpc_for_chain_id(119).unwrap().base_url,
             "https://shelbynet.example/v1"
         );
+    }
+
+    fn test_sk(b: u8) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[b; 32])
+    }
+
+    #[tokio::test]
+    async fn state_store_absent_means_none() {
+        assert!(open_state_store(None, &test_sk(1)).await.unwrap().is_none());
+        assert!(open_state_store(Some("  "), &test_sk(1)).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn state_store_rejects_bad_url() {
+        assert!(open_state_store(Some("ftp://x/y"), &test_sk(1)).await.is_err());
+        assert!(open_state_store(Some("/no/scheme"), &test_sk(1)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn state_store_file_backend_persists_and_is_bound_to_account_key() {
+        let dir = std::env::temp_dir().join(format!("ace-nn-state-{}", uuid::Uuid::new_v4()));
+        let url = format!("file://{}", dir.display());
+        {
+            let st = open_state_store(Some(&url), &test_sk(1)).await.unwrap().unwrap();
+            st.put_epoch_seed(4, &[9u8; 32]).await.unwrap();
+        }
+        let st = open_state_store(Some(&url), &test_sk(1)).await.unwrap().unwrap();
+        assert_eq!(*st.get_epoch_seed(4).await.unwrap().unwrap(), [9u8; 32]);
+        drop(st);
+        // A different account key cannot open (decrypt) the same store.
+        let err = open_state_store(Some(&url), &test_sk(2)).await.err().unwrap();
+        assert!(format!("{err:#}").contains("account key changed"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

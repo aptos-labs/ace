@@ -2,10 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Shared constants for ACE worker / protocol packages (epoch status, crypto formats).
+///
+/// Post-quantum flows do not use a worker key from this module: each worker has exactly one
+/// X-Wing key per epoch, registered per transition attempt in `ace::pq_share_key` (it receives
+/// the transition's shares and, once the attempt is DONE, serves as the request-envelope key for
+/// the epoch; `ace::network::pq_key_labels` names the active label).
 module ace::worker_config {
     use std::bcs;
     use std::string::String;
     use ace::pke;
+
+    /// `register_pke_enc_key` (v1) was given a key whose scheme v1 must not carry.
+    /// v1 keys are read by clients that predate PKE scheme 2 (X-Wing) and cannot parse it.
+    const EV1_SCHEME_NOT_ALLOWED: u64 = 1;
 
     struct Endpoint has key {
         endpoint: String,
@@ -21,6 +30,11 @@ module ace::worker_config {
 
     public entry fun register_pke_enc_key(worker: &signer, bytes: vector<u8>) {
         let ek = pke::enc_key_from_bytes(bytes);
+        // v1 stays restricted to the v5 schemes so v5 clients can always parse it.
+        assert!(
+            pke::get_enc_key_scheme(&ek) != pke::scheme_xwing(),
+            EV1_SCHEME_NOT_ALLOWED
+        );
         move_to(worker, PkeEncryptionKey { ek });
     }
 
@@ -49,5 +63,43 @@ module ace::worker_config {
     /// Return the worker's PKE encryption key by value (EncryptionKey has `copy`).
     public fun get_pke_enc_key(worker: address): pke::EncryptionKey acquires PkeEncryptionKey {
         borrow_global<PkeEncryptionKey>(worker).ek
+    }
+
+    // ── Tests ─────────────────────────────────────────────────────────────────
+
+    #[test_only]
+    use std::signer;
+    #[test_only]
+    use ace::pke_xwing;
+
+    #[test_only]
+    fun xwing_ek_bytes(): vector<u8> {
+        let out = vector[2u8];
+        out.append(pke_xwing::golden_enc_key_inner());
+        out
+    }
+
+    #[test_only]
+    fun hpke_ek_bytes(fill: u8): vector<u8> {
+        let out = vector[1u8, 32u8];
+        let i = 0;
+        while (i < 32) { out.push_back(fill); i = i + 1; };
+        out
+    }
+
+    #[test(worker = @0x123)]
+    fun test_v1_unchanged_for_legacy_scheme(worker: &signer) acquires PkeEncryptionKey {
+        let bytes = hpke_ek_bytes(7);
+        register_pke_enc_key(worker, bytes);
+        let addr = signer::address_of(worker);
+        assert!(has_pke_enc_key(addr), 1);
+        assert!(get_pke_enc_key_bcs(addr) == bytes, 3);
+        assert!(pke::get_enc_key_scheme(&get_pke_enc_key(addr)) == pke::scheme_hpke_x25519_chacha20poly1305(), 4);
+    }
+
+    #[test(worker = @0x123)]
+    #[expected_failure(abort_code = EV1_SCHEME_NOT_ALLOWED)]
+    fun test_v1_rejects_xwing(worker: &signer) {
+        register_pke_enc_key(worker, xwing_ek_bytes());
     }
 }

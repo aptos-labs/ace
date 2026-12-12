@@ -8,6 +8,7 @@ pub(crate) enum Flow {
     Custom,
     ThresholdVrf,
     Reconstruction,
+    PqPrf,
 }
 
 impl Flow {
@@ -18,6 +19,7 @@ impl Flow {
             Flow::Custom => "custom",
             Flow::ThresholdVrf => "threshold_vrf",
             Flow::Reconstruction => "reconstruction",
+            Flow::PqPrf => "pq_prf",
         }
     }
 }

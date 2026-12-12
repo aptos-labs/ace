@@ -19,7 +19,20 @@ path = "src/bin/bench_request_mem.rs"
 name = "network_node"
 path = "src/lib.rs"
 
+[features]
+default = []
+# Optional `--state-store` backends (`file://` is always available).
+state-store-sqlite = ["ace-state-store/sqlite"]
+state-store-postgres = ["ace-state-store/postgres"]
+state-store-redis = ["ace-state-store/redis"]
+state-store-s3 = ["ace-state-store/s3"]
+state-store-all = ["ace-state-store/all-backends"]
+
 [dependencies]
+ace-state-store = { path = "../state-store" }
+pilvi = { path = "../pilvi" }
+async-trait = "0.1"
+rand = "0.8"
 ace-anchor-kit = { path = "../../ace-anchor-kit" }
 vss-common = { path = "../vss-common" }
 epoch-change-cur = { path = "../epoch-change-cur" }
@@ -48,6 +61,9 @@ uuid = { version = "1", features = ["v4"] }
 reqwest = { version = "0.12", features = ["json"] }
 base64 = "0.22"
 futures = "0.3"
+zeroize = "1"
 
 [dev-dependencies]
+pilvi = { path = "../pilvi", features = ["test-utils"] }
 tower = { version = "0.5", features = ["util"] }
+tempfile = "3"

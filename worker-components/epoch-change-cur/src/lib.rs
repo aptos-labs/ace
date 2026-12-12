@@ -9,9 +9,11 @@
 //!    decide when to start or stop this client; see `RunConfig::epoch_change_session`).
 //! 2. Drives the on-chain state machine (DKR fan-out, then `AWAIT` → `DONE`).
 //! 3. If the operator is in the session's `cur_nodes`, starts one [`dkr_src::RunConfig`] per
-//!    `dkr` in `dkrs` and reconciles a local map.
+//!    v5 `dkr` in `dkrs` and reconciles a local map. Post-quantum sub-sessions (`pq_dkr`) are
+//!    skipped: the PQ node in `network-node` runs them.
 //!
-//! When the session reaches `STATE__DONE`, this client exits successfully.
+//! When the session reaches `STATE__DONE` or `STATE__FAILED` (the attempt was abandoned; the
+//! network stays in the old epoch), this client exits successfully.
 //! A separate `network::touch` (e.g. from `network-node`) is still required to
 //! apply `epoch_change::results` to global `State`.
 
@@ -22,11 +24,13 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use vss_common::{
     normalize_account_addr, parse_ed25519_signing_key_hex, should_submit_rotating_touch, AptosRpc,
-    TxnArg,
+    SubsessionKind, TxnArg,
 };
 
 /// Must match `ace::epoch_change::Session.state_code` when the session is finished.
 const STATE_DONE: u8 = 3;
+/// `ace::epoch_change` STATE__FAILED: terminal, nothing more to do.
+const STATE_FAILED: u8 = 5;
 
 #[derive(Debug, Clone)]
 struct EpochChangeSession {
@@ -117,12 +121,14 @@ pub async fn run(config: RunConfig, mut shutdown_rx: oneshot::Receiver<()>) -> R
 
     // Verify session exists before the main loop.
     let initial = fetch_epoch_change_session(&rpc, &ace, &session_addr).await?;
-    if initial.state_code == STATE_DONE {
-        println!("epoch-change-cur: session already STATE__DONE; nothing to do.");
+    if initial.state_code == STATE_DONE || initial.state_code == STATE_FAILED {
+        println!("epoch-change-cur: session already finished (state {}); nothing to do.", initial.state_code);
         return Ok(());
     }
 
     let mut dkr_src_tasks: HashMap<String, oneshot::Sender<()>> = HashMap::new();
+    // `pq_dkr` sub-sessions: never handed to dkr-src.
+    let mut pq_dkrs: HashSet<String> = HashSet::new();
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -144,8 +150,8 @@ pub async fn run(config: RunConfig, mut shutdown_rx: oneshot::Receiver<()>) -> R
             }
         };
 
-        if session.state_code == STATE_DONE {
-            println!("epoch-change-cur: session reached STATE__DONE; exiting.");
+        if session.state_code == STATE_DONE || session.state_code == STATE_FAILED {
+            println!("epoch-change-cur: session finished (state {}); exiting.", session.state_code);
             stop_dkr_tasks(&mut dkr_src_tasks);
             return Ok(());
         }
@@ -194,8 +200,16 @@ pub async fn run(config: RunConfig, mut shutdown_rx: oneshot::Receiver<()>) -> R
         // Reconcile DKR-src: one sub-task per DKR session address in `dkrs`.
         let active: HashSet<String> = session.dkrs.iter().cloned().collect();
         for dkr in &session.dkrs {
-            if dkr_src_tasks.contains_key(dkr) {
+            if dkr_src_tasks.contains_key(dkr) || pq_dkrs.contains(dkr) {
                 continue;
+            }
+            match rpc.subsession_kind(&ace, dkr, "dkr").await {
+                SubsessionKind::V5 => {}
+                SubsessionKind::Pq => {
+                    pq_dkrs.insert(dkr.clone());
+                    continue;
+                }
+                SubsessionKind::Unknown => continue, // not readable yet: retry next tick
             }
             let (tx, rx) = oneshot::channel::<()>();
             dkr_src_tasks.insert(dkr.clone(), tx);

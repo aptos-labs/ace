@@ -36,6 +36,12 @@ pub enum TxnArg<'a> {
     Address(&'a str),
     /// A Move `vector<u8>` — raw bytes.
     Bytes(&'a [u8]),
+    /// A Move `u64`.
+    U64(u64),
+    /// A Move `vector<vector<u8>>`.
+    VecBytes(&'a [Vec<u8>]),
+    /// A Move `vector<vector<u64>>` (e.g. `pq_rq` ring elements).
+    VecVecU64(&'a [Vec<u64>]),
 }
 
 impl<'a> TxnArg<'a> {
@@ -43,6 +49,16 @@ impl<'a> TxnArg<'a> {
         match self {
             TxnArg::Address(s) => json!(s),
             TxnArg::Bytes(b) => Value::String(format!("0x{}", hex::encode(b))),
+            // The REST JSON encoding carries u64 as a decimal string.
+            TxnArg::U64(v) => Value::String(v.to_string()),
+            TxnArg::VecBytes(vs) => Value::Array(
+                vs.iter().map(|b| Value::String(format!("0x{}", hex::encode(b)))).collect(),
+            ),
+            TxnArg::VecVecU64(vs) => Value::Array(
+                vs.iter()
+                    .map(|v| Value::Array(v.iter().map(|x| Value::String(x.to_string())).collect()))
+                    .collect(),
+            ),
         }
     }
 
@@ -51,6 +67,11 @@ impl<'a> TxnArg<'a> {
         match self {
             TxnArg::Address(s) => Ok(parse_addr(s)?.to_vec()),
             TxnArg::Bytes(b) => bcs::to_bytes(b).map_err(|e| anyhow!("bcs Bytes arg: {}", e)),
+            TxnArg::U64(v) => bcs::to_bytes(v).map_err(|e| anyhow!("bcs U64 arg: {}", e)),
+            TxnArg::VecBytes(vs) => bcs::to_bytes(vs).map_err(|e| anyhow!("bcs VecBytes arg: {}", e)),
+            TxnArg::VecVecU64(vs) => {
+                bcs::to_bytes(vs).map_err(|e| anyhow!("bcs VecVecU64 arg: {}", e))
+            }
         }
     }
 }
@@ -252,6 +273,14 @@ pub struct AccountInfo {
 
 pub fn json_move_vec_u8_hex(bytes: &[u8]) -> Value {
     Value::String(format!("0x{}", hex::encode(bytes)))
+}
+
+/// See [`AptosRpc::subsession_kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubsessionKind {
+    V5,
+    Pq,
+    Unknown,
 }
 
 impl AptosRpc {
@@ -728,6 +757,81 @@ impl AptosRpc {
         bcs::from_bytes(&bytes).map_err(|e| anyhow!("EncryptionKey BCS decode: {}", e))
     }
 
+    /// Which flavor of epoch-change sub-session `addr` holds, for a v5 worker family `module`
+    /// (`"dkg"` or `"dkr"`): a v5 `<module>::Session`, a post-quantum `pq_<module>::Session`
+    /// (which v5 workers must never run on), or neither yet (not indexed, or a transient read
+    /// error: retry).
+    pub async fn subsession_kind(&self, ace: &str, addr: &str, module: &str) -> SubsessionKind {
+        if self.get_resource_data(addr, &format!("{}::{}::Session", ace, module)).await.is_ok() {
+            SubsessionKind::V5
+        } else if self.get_resource_data(addr, &format!("{}::pq_{}::Session", ace, module)).await.is_ok() {
+            SubsessionKind::Pq
+        } else {
+            SubsessionKind::Unknown
+        }
+    }
+
+    /// `network::pq_key_labels()`: the `(current, previous, pending)` labels (`pq_share_key`
+    /// key_epoch) of the workers' per-epoch X-Wing keys; 0 = none.
+    pub async fn get_pq_key_labels(&self, ace: &str) -> Result<(u64, u64, u64)> {
+        let result = self
+            .call_view(&format!("{}::network::pq_key_labels", ace), &[])
+            .await?;
+        let get = |i: usize| -> Result<u64> {
+            result
+                .get(i)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("expected u64 string at index {} of pq_key_labels", i))?
+                .parse::<u64>()
+                .map_err(|e| anyhow!("pq_key_labels[{}]: {}", i, e))
+        };
+        Ok((get(0)?, get(1)?, get(2)?))
+    }
+
+    /// A worker's per-epoch X-Wing key registered under `label` (`pq_share_key::get_key_bcs`).
+    pub async fn get_pq_share_key(
+        &self,
+        ace: &str,
+        worker_addr: &str,
+        label: u64,
+    ) -> Result<crate::pke_xwing::EncryptionKey> {
+        let result = self
+            .call_view(
+                &format!("{}::pq_share_key::get_key_bcs", ace),
+                &[json!(worker_addr), json!(label.to_string())],
+            )
+            .await?;
+        let hex = result
+            .first()
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("expected string in view result"))?;
+        let bytes = hex::decode(hex.trim_start_matches("0x"))?;
+        match bcs::from_bytes::<crate::pke::EncryptionKey>(&bytes)
+            .map_err(|e| anyhow!("EncryptionKey BCS decode: {}", e))?
+        {
+            crate::pke::EncryptionKey::XWing(ek) => {
+                ek.validate()?;
+                Ok(ek)
+            }
+            _ => Err(anyhow!("pq_share_key entry is not X-Wing")),
+        }
+    }
+
+    /// A worker's X-Wing key for the current epoch (its request-envelope key): the key under
+    /// `network::pq_key_labels().current`, not the worker's latest key, which may belong to a
+    /// running transition. Returns `(label, key)`; errors if the epoch has no PQ key label.
+    pub async fn get_pq_current_epoch_key(
+        &self,
+        ace: &str,
+        worker_addr: &str,
+    ) -> Result<(u64, crate::pke_xwing::EncryptionKey)> {
+        let (current, _, _) = self.get_pq_key_labels(ace).await?;
+        if current == 0 {
+            return Err(anyhow!("the current epoch has no PQ key label"));
+        }
+        Ok((current, self.get_pq_share_key(ace, worker_addr, current).await?))
+    }
+
     pub async fn wait_for_txn(&self, hash: &str) -> Result<()> {
         let url = format!(
             "{}/transactions/by_hash/{}",
@@ -811,6 +915,24 @@ mod tests {
         assert_eq!(bytes[99], 0x01); // replay_nonce: Some
         assert_eq!(&bytes[100..108], &42u64.to_le_bytes());
         assert_eq!(bytes.len(), 108);
+    }
+
+    #[test]
+    fn extended_txn_args_encode() {
+        let vb = vec![vec![1u8, 2], vec![]];
+        let vv = vec![vec![1u64, u64::MAX]];
+        assert_eq!(TxnArg::U64(7).to_json(), json!("7"));
+        assert_eq!(TxnArg::VecBytes(&vb).to_json(), json!(["0x0102", "0x"]));
+        assert_eq!(
+            TxnArg::VecVecU64(&vv).to_json(),
+            json!([["1", "18446744073709551615"]])
+        );
+        assert_eq!(TxnArg::U64(7).bcs_inner().unwrap(), 7u64.to_le_bytes().to_vec());
+        assert_eq!(TxnArg::VecBytes(&vb).bcs_inner().unwrap(), vec![2, 2, 1, 2, 0]);
+        let mut expect = vec![1u8, 2];
+        expect.extend_from_slice(&1u64.to_le_bytes());
+        expect.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(TxnArg::VecVecU64(&vv).bcs_inner().unwrap(), expect);
     }
 
     fn sample_raw_txn() -> RawTransaction {

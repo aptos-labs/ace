@@ -34,7 +34,7 @@ export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url
 /** Placeholder address baked into every package's `Move.toml` `[addresses]` section. */
 export const ADMIN_PLACEHOLDER_FOR_MOVE_TOML = '0xcafe';
 
-/** Canonical dep order. `vss → dkg → dkr → epoch-change → network` must be preserved. */
+/** Canonical dep order. `vss → dkg → dkr → pq-vss → pq-dkg → pq-dkr → epoch-change → network` must be preserved. */
 export const ACE_CONTRACT_PACKAGES: readonly string[] = [
     'pke',
     'worker_config',
@@ -46,6 +46,9 @@ export const ACE_CONTRACT_PACKAGES: readonly string[] = [
     'vss',
     'dkg',
     'dkr',
+    'pq-vss',
+    'pq-dkg',
+    'pq-dkr',
     'epoch-change',
     'voting',
     'network',

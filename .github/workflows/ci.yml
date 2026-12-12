@@ -143,6 +143,12 @@ jobs:
           aptos move test --package-dir contracts/sigma-dlog-linear
           aptos move test --package-dir contracts/pedersen-polynomial-commitment
           aptos move test --package-dir contracts/network
+          aptos move test --package-dir contracts/secret-usage
+          aptos move test --package-dir contracts/worker_config
+          aptos move test --package-dir contracts/pq-vss
+          aptos move test --package-dir contracts/pq-dkg
+          aptos move test --package-dir contracts/pq-dkr
+          aptos move test --package-dir contracts/epoch-change
 
   scenarios:
     name: scenario / ${{ matrix.scenario }}

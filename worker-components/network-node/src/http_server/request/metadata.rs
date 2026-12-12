@@ -5,7 +5,7 @@ use vss_common::pke::EncryptionKey;
 
 use super::super::outcome::{Flow, RequestContext};
 use crate::verify::{
-    DecryptionBasicFlowRequest, DecryptionCustomFlowRequest, ReconstructionRequest,
+    DecryptionBasicFlowRequest, DecryptionCustomFlowRequest, PqPrfRequest, ReconstructionRequest,
     ThresholdVrfRequest,
 };
 
@@ -35,6 +35,13 @@ pub(crate) fn record_reconstruction(ctx: &mut RequestContext, req: &Reconstructi
     ctx.keypair_short = Some(short_hex(&req.payload.keypair_id));
     ctx.epoch = Some(req.payload.epoch);
     ctx.enc_pk_hex = enc_pk_to_hex(&req.payload.eph_pke_ek);
+}
+
+pub(crate) fn record_pq_prf(ctx: &mut RequestContext, req: &PqPrfRequest) {
+    ctx.flow = Some(Flow::PqPrf);
+    ctx.keypair_short = Some(short_hex(&req.payload.keypair_id));
+    ctx.epoch = Some(req.payload.key_label);
+    ctx.enc_pk_hex = enc_pk_to_hex(&req.payload.response_enc_key);
 }
 
 fn enc_pk_to_hex(ek: &EncryptionKey) -> Option<String> {

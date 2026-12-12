@@ -39,3 +39,4 @@ export type { DiscoveryReadableV0, SessionPks } from "./_internal/discovery";
 // Aptos IBE and VRF APIs
 export * as IBE_Aptos from "./ibe-for-aptos";
 export * as VRF_Aptos from "./vrf-for-aptos";
+export * as PQPRF_Aptos from "./pq-prf-for-aptos";

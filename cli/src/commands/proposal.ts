@@ -9,7 +9,11 @@ import { network as aceNetwork } from '@aptos-labs/ace-sdk';
 import { buildFromEditor } from '../editor.js';
 import type { ProposalInput } from '../network-client.js';
 import {
+    isPqSecret,
+    isPqUsage,
     parseSecretRequestSpec,
+    PQ_MAX_COMMITTEE,
+    PQ_MIN_COMMITTEE,
     primitiveCatalogLines,
     secretInfoLabel,
 } from '../secret-usage.js';
@@ -46,6 +50,9 @@ function generateTemplate(state: aceNetwork.State): string {
         `# Comment out a node to remove it from the next epoch.`,
         `# Append an address to add a new node (must have a registered PKE key).`,
         `# Constraint: threshold >= 2, 2*threshold > n, threshold <= n`,
+        `# \`threshold\` applies to the BLS secrets only. Post-quantum secrets (primitive 4) take no`,
+        `# threshold: t = floor((n-1)/3) + 1 is derived from n, and while any post-quantum secret is`,
+        `# retained or requested the committee must have ${PQ_MIN_COMMITTEE} to ${PQ_MAX_COMMITTEE} nodes.`,
         `nodes = [`,
         nodesLines,
         `]`,
@@ -69,6 +76,9 @@ function generateTemplate(state: aceNetwork.State): string {
         `# A request may list multiple same-group primitives for one shared secret:`,
         `#   new_secrets = [{ primitives = [1, 2], note = "BFIBE + VRF" }]`,
         `# Cross-group requests such as [0, 1] are rejected.`,
+        `# \`new_secrets = [4]\` creates a post-quantum PRF secret (DKG run by the nodes' PQ agents;`,
+        `# every node needs a registered pq_share_key, i.e. runs with --state-store). It cannot share a`,
+        `# request with other primitives.`,
         `new_secrets = []`,
         ``,
     ].join('\n');
@@ -177,5 +187,34 @@ function parseAndValidate(content: string, state: aceNetwork.State): ProposalInp
             throw new Error(`secrets_to_retain: "${addr.toStringLong()}" is not an active secret`);
     }
 
+    checkPqCommittee(proposal, state);
     return proposal;
+}
+
+/**
+ * Post-quantum secrets have no threshold input: (t, f) are derived from n (t = f + 1,
+ * f = floor((n-1)/3)), which needs 4 <= n <= 20. Enforced whenever the next epoch holds a PQ
+ * secret, retained or new. The BLS rule on `threshold` is checked separately and still applies.
+ */
+export function checkPqCommittee(proposal: ProposalInput, state: aceNetwork.State): void {
+    const bySession = new Map(state.secrets.map(s => [s.currentSession.toStringLong(), s]));
+    const retainsPq = proposal.secretsToRetain.some(a => {
+        const s = bySession.get(a.toStringLong());
+        return s !== undefined && isPqSecret(s);
+    });
+    const requestsPq = proposal.newSecrets.some(r => isPqUsage(r.expectedUsage));
+    if (!retainsPq && !requestsPq) return;
+    const n = proposal.nodes.length;
+    if (n < PQ_MIN_COMMITTEE || n > PQ_MAX_COMMITTEE) {
+        const why = retainsPq ? 'retains a post-quantum secret' : 'requests a post-quantum secret';
+        throw new Error(
+            `nodes: this proposal ${why}, so the committee must have ${PQ_MIN_COMMITTEE} to ` +
+            `${PQ_MAX_COMMITTEE} nodes (got ${n})`,
+        );
+    }
+}
+
+/** Parse and validate proposal TOML against the current state (exported for tests). */
+export function validateProposalToml(content: string, state: aceNetwork.State): ProposalInput | null {
+    return parseAndValidate(content, state);
 }

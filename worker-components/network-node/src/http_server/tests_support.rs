@@ -46,9 +46,9 @@ pub(crate) fn app_state_with_reconstructor(
     chain_id: Option<u8>,
 ) -> AppState {
     AppState {
-        provider: Arc::new(SecretsProvider::Local(LocalSecrets {
-            shares: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        })),
+        provider: Arc::new(SecretsProvider::Local(LocalSecrets::new(Arc::new(
+            tokio::sync::RwLock::new(HashMap::new()),
+        )))),
         chain_rpc: Arc::new(dummy_chain_rpc()),
         concurrency: Arc::new(Semaphore::new(1)),
         pke_dk_bytes: Arc::new(Vec::new()),
@@ -64,5 +64,6 @@ pub(crate) fn snapshot_with_share(keypair_id: &str, epoch: u64, entry: ShareEntr
     entries.insert((keypair_id.to_string(), epoch), entry);
     Snapshot {
         entries: Arc::new(entries),
+        ..Default::default()
     }
 }

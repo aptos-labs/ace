@@ -8,13 +8,14 @@ pub mod crypto;
 pub mod group;
 pub mod pke;
 pub mod pke_hpke_x25519_chacha20poly1305;
+pub mod pke_xwing;
 pub mod session;
 pub mod share_reconstruction;
 pub mod sig;
 pub mod sigma_dlog_linear;
 pub mod vss_types;
 
-pub use aptos::{AptosRpc, TxnArg};
+pub use aptos::{AptosRpc, SubsessionKind, TxnArg};
 pub use session::Session;
 pub use share_reconstruction::reconstruct_share;
 

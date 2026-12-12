@@ -8,7 +8,7 @@ import { resolveProfile } from '../resolve-profile.js';
 import { NetworkClient } from '../network-client.js';
 import { formatError } from '../format-error.js';
 import { fmtSecs } from '../render-state.js';
-import { secretInfoLabel, secretRequestLabel } from '../secret-usage.js';
+import { isPqSecret, isPqUsage, pqThreshold, secretInfoLabel, secretRequestLabel } from '../secret-usage.js';
 
 const R = '\x1b[0m', D = '\x1b[2m', B = '\x1b[1m';
 const G = '\x1b[32m', E = '\x1b[31m', C = '\x1b[36m', Y = '\x1b[33m';
@@ -46,6 +46,13 @@ function proposalDiff(p: aceNetwork.ProposedEpochConfig, state: aceNetwork.State
     const thresholdSame = p.threshold === state.curThreshold;
     lines.push(`  Committee   : ${p.nodes.length} nodes, threshold ${p.threshold}` +
         (thresholdSame ? '' : `  ${Y}(was ${state.curThreshold})${R}`));
+    const retained = new Set(p.secretsToRetain.map(a => a.toStringLong()));
+    const pqInvolved = state.secrets.some(s => retained.has(s.currentSession.toStringLong()) && isPqSecret(s))
+        || p.newSecrets.some(r => isPqUsage(r.expectedUsage));
+    if (pqInvolved) {
+        const { t, f } = pqThreshold(p.nodes.length);
+        lines.push(`  ${D}post-quantum secrets: t = ${t}, f = ${f} (derived from n = ${p.nodes.length})${R}`);
+    }
 
     for (const n of state.curNodes) {
         const addr = n.toStringLong();

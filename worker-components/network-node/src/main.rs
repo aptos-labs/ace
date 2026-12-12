@@ -74,6 +74,13 @@ struct RunArgs {
     /// requests by releasing its raw scalar share. Leave unset to disable the feature.
     #[arg(long)]
     reconstructor_pk: Option<String>,
+    /// Optional persistent state store for post-quantum secret material
+    /// (maintainer / monolith only). One of `file:///dir`, `sqlite:///path.db`,
+    /// `redis://host:6379/0`, `postgres://user@host/db`,
+    /// `s3://bucket/prefix?endpoint=…&region=…`. Unset = no state store.
+    /// Falls back to `ACE_STATE_STORE` / `ACE_CONFIG_JSON.stateStore`.
+    #[arg(long)]
+    state_store: Option<String>,
 
     // ── HTTP-server port (all modes) ─────────────────────────────────────────
     /// TCP port. In monolith and handler modes serves `POST /` (user requests);
@@ -126,6 +133,7 @@ struct EnvConfig {
     account_sk: Option<String>,
     pke_dk: Option<String>,
     reconstructor_pk: Option<String>,
+    state_store: Option<String>,
     deployment_api_key: Option<String>,
     deployment_gas_key: Option<String>,
     aptos_mainnet_api_key: Option<String>,
@@ -185,6 +193,11 @@ impl RunArgs {
             self.reconstructor_pk,
             "ACE_RECONSTRUCTOR_PK",
             cfg.reconstructor_pk.clone(),
+        );
+        self.state_store = option_or_env_or_config(
+            self.state_store,
+            "ACE_STATE_STORE",
+            cfg.state_store.clone(),
         );
         self.aptos_mainnet_apikey = option_or_env_or_config(
             self.aptos_mainnet_apikey,
@@ -273,6 +286,7 @@ fn build_maintainer_config(args: &RunArgs) -> network_node::MaintainerConfig {
         account_addr: require_str("account-addr", &args.account_addr),
         account_sk_hex: require_str("account-sk", &args.account_sk),
         pke_dk: require_str("pke-dk", &args.pke_dk),
+        state_store: args.state_store.clone(),
     }
 }
 
@@ -297,7 +311,14 @@ async fn main() {
                     maintainer: build_maintainer_config(&args),
                     port: require("port", args.port),
                 },
-                CliMode::Handler => network_node::Mode::Handler {
+                CliMode::Handler => {
+                    if args.state_store.is_some() {
+                        network_node::wlog!(
+                            "network-node: --state-store / ACE_STATE_STORE is ignored in handler \
+                             mode (only the maintainer opens the state store)"
+                        );
+                    }
+                    network_node::Mode::Handler {
                     maintainer_url: require("maintainer-url", args.maintainer_url.clone()),
                     pke_dk: require_str("pke-dk", &args.pke_dk),
                     port: require("port", args.port),
@@ -307,7 +328,8 @@ async fn main() {
                     // Optional in handler mode; enable the reconstruction domain check.
                     ace_addr: args.ace_deployment_addr.clone(),
                     ace_deployment_api: args.ace_deployment_api.clone(),
-                },
+                    }
+                }
             };
 
             let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

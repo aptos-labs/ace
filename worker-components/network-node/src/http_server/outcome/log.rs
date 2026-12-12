@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -21,28 +21,40 @@ pub(crate) fn finish_response(
     start: Instant,
     ctx: &RequestContext,
     outcome: Outcome,
-) -> Result<String, StatusCode> {
+) -> Response {
     let mut log = base_log(handling_session_id, start, ctx);
     match outcome {
         Outcome::Ok { share_hex } => {
             log["result"] = json!("ok");
             log["share_bytes"] = json!(share_hex.len() / 2);
             eprintln!("{}", log);
-            Ok(share_hex)
+            share_hex.into_response()
         }
         Outcome::Rejected { reason, detail } => {
-            log["result"] = json!(reason.result_label());
-            log["reason"] = json!(reason.label());
-            if matches!(reason, Reason::Internal) {
-                log["level"] = json!("error");
-            }
-            if let Some(d) = detail {
-                log["detail"] = json!(d);
-            }
-            eprintln!("{}", log);
-            Err(reason.status())
+            log_rejection(&mut log, reason, detail);
+            reason.status().into_response()
+        }
+        Outcome::RejectedWithBody {
+            reason,
+            detail,
+            body,
+        } => {
+            log_rejection(&mut log, reason, detail);
+            (reason.status(), body).into_response()
         }
     }
+}
+
+fn log_rejection(log: &mut serde_json::Value, reason: Reason, detail: Option<String>) {
+    log["result"] = json!(reason.result_label());
+    log["reason"] = json!(reason.label());
+    if matches!(reason, Reason::Internal) {
+        log["level"] = json!("error");
+    }
+    if let Some(d) = detail {
+        log["detail"] = json!(d);
+    }
+    eprintln!("{}", log);
 }
 
 fn base_log(id: String, start: Instant, ctx: &RequestContext) -> serde_json::Value {

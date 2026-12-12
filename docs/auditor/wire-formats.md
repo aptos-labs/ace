@@ -752,7 +752,7 @@ struct PqVssSession {
 }
 ```
 
-A dual session also has `DualSegments { old_size: u64, new_threshold: u64, success_time_micros: u64 }`. It is read through the views `is_dual`, `dual_layout` (returns $(n, t, n', t')$) and `success_time_micros`. $z$ is on chain only after a reveal-path upload: `num_z_uploaded(session)` gives the count, and elements are read with `get_z_element(session, l)`. Revealed elements are read with `get_revealed_element(session, p, m)` and `get_revealed_salt(session, p)`. The RevealStore key is $p \cdot 50 + m$.
+A dual session also has `DualSegments { old_size: u64, new_threshold: u64 }`. It is read through the views `is_dual` and `dual_layout` (returns $(n, t, n', t')$). $z$ is on chain only after a reveal-path upload: `num_z_uploaded(session)` gives the count, and elements are read with `get_z_element(session, l)`. Revealed elements are read with `get_revealed_element(session, p, m)` and `get_revealed_salt(session, p)`. The RevealStore key is $p \cdot 50 + m$.
 
 ### 11.6 `pq_dkr` digest and on-chain state
 
@@ -785,16 +785,17 @@ struct PqDkrSession {
     new_threshold:      u64,
     state_code:         u8,            // 0 START_VSSS, 1 VSS_IN_PROGRESS, 2 DONE, 3 FAIL, 4 AWAIT_DIGESTS
     vss_sessions:       Vec<[u8; 32]>, // [j] dealt by current_nodes[j]
-    q_rho:              Vec<u64>,      // completion order; empty until frozen, then t entries
+    q_rho:              Vec<u64>,      // every successful dual session, ascending; empty until frozen, then ≥ n − f entries
     new_holder_digests: Vec<Vec<u8>>,  // empty until frozen, then n' entries (empty = not posted)
     agreed_digest:      Vec<u8>,       // 32 B once DONE
     key_epoch:          u64,           // transition attempt label (§11.7)
     old_key_epochs:     Vec<u64>,      // [j] pin of current_nodes[j] from the attempt's key set
     new_key_epochs:     Vec<u64>,      // [k] pin of new_nodes[k]
+    vss_start_micros:   u64,           // start of the dealing phase (move to VSS_IN_PROGRESS); 0 before
 }
 ```
 
-`pq_dkg::get_session_bcs(session)` likewise ends with `key_epoch: u64, worker_key_epochs: Vec<u64>` after `qualified: Vec<bool>` (`worker_key_epochs[i]` = pin of `workers[i]`). A pin is `key_epoch` or `NO_KEY_EPOCH`. Both modules take the attempt's `pq_vss::KeySet` in `new_session` (abort `E_INVALID_KEY_EPOCH` if its label is `u64::MAX`) and create every VSS session with `pq_vss::new_session_with_pins` / `new_dual_session_with_pins` (old segment first) from these pins. `pq_dkg::cancel` / `pq_dkr::cancel` (creator only; `epoch_change` on FAILED) cancel every open VSS session and move the DKG/DKR to its FAIL state.
+`pq_dkg::get_session_bcs(session)` likewise ends with `key_epoch: u64, worker_key_epochs: Vec<u64>, vss_start_micros: u64` after `qualified: Vec<bool>` (`worker_key_epochs[i]` = pin of `workers[i]`; `qualified[j]`: session $j$ succeeded, at least $n - f$ of them once DONE). The dealing phase of either module ends at the latest at `vss_start_micros + pq_vss::dealing_phase_micros()` (protocols.md §9.3). A pin is `key_epoch` or `NO_KEY_EPOCH`. Both modules take the attempt's `pq_vss::KeySet` in `new_session` (abort `E_INVALID_KEY_EPOCH` if its label is `u64::MAX`) and create every VSS session with `pq_vss::new_session_with_pins` / `new_dual_session_with_pins` (old segment first) from these pins. `pq_dkg::cancel` / `pq_dkr::cancel` (creator only; `epoch_change` on FAILED) cancel every open VSS session and move the DKG/DKR to its FAIL state.
 
 ### 11.7 Per-epoch worker keys and key labels
 
@@ -840,7 +841,7 @@ struct SignedPullRequest {
 //              recipient_key_epochs[requester_pos] ≠ NO_KEY_EPOCH;
 //     opening: responder = current_nodes[i], new_nodes[requester_pos] = requester, Q_rho frozen,
 //              new_key_epochs[requester_pos] ≠ NO_KEY_EPOCH, responder still holds its old share,
-//              and position i was not revealed in any Q_rho session
+//              and position i ACKed at least f + 1 of the Q_rho sessions (protocols.md §9.4 step 3)
 //   rate-limited per requester (token bucket; default 120 at once, 4 per second)
 
 struct DealingMsg { version: u8 /* 1 */, vss_session: [u8; 32], position: u64, ct: Vec<u8> }

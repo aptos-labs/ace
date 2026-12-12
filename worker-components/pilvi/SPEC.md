@@ -443,8 +443,10 @@ the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §9.4).
   point `β_i = X^{16 i}` (§1.3).
 - The secret `r ∈ R_q^54` is shared on the old committee by `S` (degree `≤ t−1`, `S(0) = r`):
   old holder `i` holds `s_i = S(β_i)`.
-- `Q_ρ` is the set of the first `t` completed dual dealings. `t = f + 1`, so `Q_ρ` holds at
-  least one honest dealer. Late dealings are not merged.
+- `Q_ρ` is the set of dual dealings that succeeded, as fixed on chain by `pq_dkr` (every
+  dealing that succeeded by the end of its dealing phase, at least `n − f`). It holds at least
+  `f + 1 = t` honest dealers. The math here is generic in `|Q_ρ|`; it needs at least one honest
+  dealer in `Q_ρ`.
 
 ### 10.1 Dual dealing
 
@@ -482,6 +484,11 @@ the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §9.4).
   (with `A = Σ_{j∈Q_ρ} a_j`) and open the masked secret `Δ(0) = r + ρ`.
 - `y_i` is sent to every new holder as a **masked opening**: wire kind `0x03`, header index `i`,
   and the module-element body of `y_i` (§4). That is 551,235 B.
+- `y_i` hides `s_i` only while some `a_j(β_i)` in the sum, from an honest dealer, is unknown to
+  the adversary. A public reveal of position `i` makes that dealer's term public. The worker
+  therefore sends `y_i` only if position `i` ACKed (was never revealed in) at least `f + 1`
+  sessions of `Q_ρ`; at most `f` dealers are faulty, so one of them is honest. Otherwise it
+  withholds `y_i` and counts as one of the `f` missing openings.
 - **Erasure rule (normative).**
   - `y_i` is public-safe, so `ρ_i = y_i − s_i` is exactly as sensitive as `s_i`.
   - An old holder MUST therefore erase `ρ_i`, and every individual `a_j(β_i)` it received,
@@ -595,7 +602,8 @@ d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x_body)
 **How the cases are built.**
 - The old committees come from the §6 dealer, with the base KAT's seeds.
 - Dealer `j = 0..t−1` of `Q_ρ` uses the §10.1 seeded variant with seed `prefix ‖ [j]`, where
-  `[j]` is one byte. The prefixes are ASCII `kat-dkr-dealer-a` and `kat-dkr-dealer-b`.
+  `[j]` is one byte. The vectors use `|Q_ρ| = t` dealers. On chain `|Q_ρ| ≥ n − f`, which only
+  adds terms to the same sums; the unit tests run with `n − f` dealers. The prefixes are ASCII `kat-dkr-dealer-a` and `kat-dkr-dealer-b`.
 - The junk opening for old slot `i` is the module element whose canonical NTT-domain values
   are sampled (§2.3) from `SHAKE256("ACE-PQPRF-v1/KAT-DKR-JUNK" ‖ [i])`, with `[i]` one byte.
   Junk senders send the same junk to every holder.

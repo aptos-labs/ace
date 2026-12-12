@@ -22,7 +22,7 @@ pub const KDF_DST: &[u8] = b"ACE-PQPRF-v1/KDF";
 
 pub(crate) const MASK_P: u128 = (1u128 << LOG_P) - 1;
 
-/// A worker's key share s_i = f(ζ_K^i) ∈ R_q^49, held in the NTT domain (Montgomery form).
+/// A worker's key share s_i = f(ζ_K^i) ∈ R_q^54, held in the NTT domain (Montgomery form).
 /// Zeroized on drop.
 #[derive(Clone)]
 pub struct Share {

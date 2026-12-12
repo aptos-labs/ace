@@ -687,7 +687,7 @@ module ace::network {
 
     #[test_only]
     fun pq_request(): secret_usage::SecretRequest {
-        secret_usage::new_request(secret_usage::usage_pilvi_dprf_12544_q318(), string::utf8(b"pq"))
+        secret_usage::new_request(secret_usage::usage_pilvi_dprf_13824_q318(), string::utf8(b"pq"))
     }
 
     #[test_only]
@@ -711,7 +711,7 @@ module ace::network {
     /// Retaining an existing PQ secret while growing the committee to 21 is rejected.
     fun test_pq_retained_secret_rejects_21_nodes(framework: signer) {
         let four = many_addrs(4);
-        let pq = pq_dkg::new_session(&framework, four, secret_usage::usage_pilvi_dprf_12544_q318(), string::utf8(b""), pq_vss::empty_key_set(1));
+        let pq = pq_dkg::new_session(&framework, four, secret_usage::usage_pilvi_dprf_13824_q318(), string::utf8(b""), pq_vss::empty_key_set(1));
         check_proposal(test_state(four, vector[pq]), test_proposal(many_addrs(21), vector[pq], vector[]));
     }
 
@@ -760,14 +760,14 @@ module ace::network {
         let ws = vector[a, b, c, d];
         ws.for_each_ref(|w| register_worker(w, true));
         let nodes = ws.map_ref(|w| w.address_of());
-        let pq = pq_dkg::new_session(&framework, nodes, secret_usage::usage_pilvi_dprf_12544_q318(), string::utf8(b"pq"), pq_vss::empty_key_set(1));
+        let pq = pq_dkg::new_session(&framework, nodes, secret_usage::usage_pilvi_dprf_13824_q318(), string::utf8(b"pq"), pq_vss::empty_key_set(1));
         move_to(&ace, test_state(nodes, vector[pq]));
         let view = build_state_view_v0();
         assert!(view.secrets.length() == 1, 0);
         let info = &view.secrets[0];
         assert!(info.current_session == pq && info.keypair_id == pq, 1);
         assert!(info.scheme == secret_usage::group_scheme_none(), 2);
-        assert!(info.expected_usage == secret_usage::usage_pilvi_dprf_12544_q318(), 3);
+        assert!(info.expected_usage == secret_usage::usage_pilvi_dprf_13824_q318(), 3);
         // Must not abort on the PQ secret.
         discovery_view_v0_bcs();
     }

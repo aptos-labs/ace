@@ -90,13 +90,13 @@ export async function runPqDkg(opts: {
         adminAddr: opts.adminAddr,
         adminAccountAddress: opts.adminAccountAddress,
         expectedSecretsCountAfter: opts.expectedSecretsCountAfter,
-        primitive: ACE.network.PRIMITIVE_PILVI_DPRF_12544_Q318,
+        primitive: ACE.network.PRIMITIVE_PILVI_DPRF_13824_Q318,
         timeoutMs: opts.timeoutMs ?? 240_000,
         label: 'PQ PRF secret',
     });
     const state = (await getNetworkState(opts.adminAccountAddress)).unwrapOrThrow('state after PQ DKG');
     const secret = state.secrets.find((s) => s.keypairId.toStringLong() === keypairId.toStringLong());
-    if (secret === undefined || secret.scheme !== ACE.network.GROUP_SCHEME_NONE || secret.expectedUsage !== ACE.network.USAGE_PILVI_DPRF_12544_Q318) {
+    if (secret === undefined || secret.scheme !== ACE.network.GROUP_SCHEME_NONE || secret.expectedUsage !== ACE.network.USAGE_PILVI_DPRF_13824_Q318) {
         throw new Error(`expected a PQ PRF secret (scheme 254, usage 16), got ${JSON.stringify(secret, (_, v) => typeof v === 'bigint' ? v.toString() : v)}`);
     }
     const labels = await pqKeyLabels(opts.adminAccountAddress);

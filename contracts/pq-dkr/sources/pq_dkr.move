@@ -30,8 +30,8 @@
 ///    of the mask, s'_k = x - sum_{j in Q_rho} b_j(beta_k), persists s'_k, erases x, and calls
 ///    `on_new_holder_digest` with the opening digest
 ///      d_k = SHA3-256("ACE-PQPRF-v1/DKR-X" || session_addr || x_body),
-///    session_addr as its 32 raw bytes and x_body the 500,192-byte module-element body of x
-///    (49 x 256 canonical NTT-domain values, 319 bits each, LE bit-packed, no header, no length
+///    session_addr as its 32 raw bytes and x_body the 551,232-byte module-element body of x
+///    (54 x 256 canonical NTT-domain values, 319 bits each, LE bit-packed, no header, no length
 ///    prefixes). The normative definition is worker-components/pilvi/SPEC.md §10.5
 ///    (`pilvi::opening_digest`). The chain treats d_k as an opaque 32-byte value: it only
 ///    compares digests and never computes one.

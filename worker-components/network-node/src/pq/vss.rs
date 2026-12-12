@@ -26,7 +26,7 @@ use super::types::{Addr, VssLayout};
 use anyhow::{anyhow, Result};
 use zeroize::Zeroizing;
 
-/// Number of R_q elements in one opening (49 secret + 1 mask).
+/// Number of R_q elements in one opening (54 secret + 1 mask).
 pub const OPENING_ELEMENTS: usize = pilvi::vss::OPENING_ELEMENTS;
 /// Limbs per `pq_rq` element.
 pub const ELEMENT_LIMBS: usize = pilvi::vss::ELEMENT_LIMBS;

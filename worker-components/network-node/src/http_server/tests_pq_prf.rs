@@ -109,7 +109,7 @@ fn snapshot_of(i: usize) -> Snapshot {
     let mut pq = HashMap::new();
     pq.insert(
         (kid_str(), LABEL),
-        entry(&sh[i], secret_usage::USAGE_PILVI_DPRF_12544_Q318),
+        entry(&sh[i], secret_usage::USAGE_PILVI_DPRF_13824_Q318),
     );
     Snapshot {
         pq_epoch_keys: Arc::new(keys),
@@ -360,7 +360,7 @@ fn build_fixture() -> Value {
     let mut responses = Vec::new();
     let mut parsed = Vec::new();
     for (i, s) in sh.iter().enumerate() {
-        let e = entry(s, secret_usage::USAGE_PILVI_DPRF_12544_Q318);
+        let e = entry(s, secret_usage::USAGE_PILVI_DPRF_13824_Q318);
         let partial = partial_bytes(p, &e);
         let es = eseed(1 + i as u8);
         let ct = pke_xwing::encrypt_derand(&resp_ek, &partial, &p.response_ad(), &es).unwrap();

@@ -79,8 +79,8 @@ module ace::epoch_change {
     const KEY_WAIT_DEADLINE_MICROS: u64 = 600_000_000;
 
     /// Overall deadline of an attempt, from its creation (AWAIT_KEYS included). The slowest
-    /// expected transition (n = n' = 20, a few PQ secrets: ~36 MB per old node per DKR, plus up
-    /// to f public reveals of ~8 transactions each per dealing) takes minutes after AWAIT_KEYS;
+    /// expected transition (n = n' = 20, a few PQ secrets: ~39 MB per old node per DKR, plus up
+    /// to f public reveals of ~11 transactions each per dealing) takes minutes after AWAIT_KEYS;
     /// one hour leaves a wide margin for restarts and RPC outages while bounding how long a
     /// stalled sub-session can hold the network in the old epoch before a retry.
     const TRANSITION_DEADLINE_MICROS: u64 = 3_600_000_000;
@@ -521,7 +521,7 @@ module ace::epoch_change {
 
     #[test_only]
     fun pq_request(): secret_usage::SecretRequest {
-        secret_usage::new_request(secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b"pq"))
+        secret_usage::new_request(secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"))
     }
 
     #[test_only]
@@ -530,7 +530,7 @@ module ace::epoch_change {
     fun completed_pq_secret(framework: &signer, ws: &vector<signer>, nodes: vector<address>, label: u64): address {
         let n = nodes.length();
         let pq = pq_dkg::new_session(
-            framework, nodes, secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b"pq"),
+            framework, nodes, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"),
             pq_vss::key_set_snapshot(label, nodes),
         );
         range(0, n + 1).for_each(|_| pq_dkg::touch(pq));

@@ -21,7 +21,7 @@ from fractions import Fraction
 C = 0x4B95623E69F937  # SPEC.md §1.1: least odd c >= ceil(2^54.24) with c*2^264 + 1 prime
 Q = C * 2**264 + 1
 PSI = pow(3, (Q - 1) // 512, Q)  # 3 is the least quadratic non-residue mod q
-PHI, RANK, LOG_P, XI, K = 256, 49, 95, 8, 32
+PHI, RANK, LOG_P, XI, K = 256, 54, 95, 8, 32
 P = 2**LOG_P
 H_DST = b"ACE-PQPRF-v1/H"
 KDF_DST = b"ACE-PQPRF-v1/KDF"
@@ -253,7 +253,7 @@ def slot_points(i):
 
 
 def eval_sharing(coeffs, i):
-    """F(beta_i) for F = sum_d coeffs[d] Z^d, coeffs[d] in R_q^49 (NTT domain)."""
+    """F(beta_i) for F = sum_d coeffs[d] Z^d, coeffs[d] in R_q^54 (NTT domain)."""
     pts = slot_points(i)
     out = []
     for k in range(RANK):
@@ -319,10 +319,10 @@ def check_dkr(path):
             b = [co[0]] + co[t:]
             for l, c in enumerate(co):
                 limbs = b""
-                for k in (0, 48):
+                for k in (0, RANK - 1):
                     for v in intt(c[k]):
                         limbs += v.to_bytes(40, "little")
-                assert sha3hex(limbs) == dj["coeff_pq_rq_ring0_ring48_sha3"][l], "pq_rq export"
+                assert sha3hex(limbs) == dj["coeff_pq_rq_ring0_ring53_sha3"][l], "pq_rq export"
             for i in range(n):
                 ev = eval_sharing(a, i)
                 assert sha3hex(body(ev)) == dj["old_eval_body_sha3"][i]
@@ -413,7 +413,7 @@ def main():
         y = Sampler(H_DST, x).polys(RANK)
         assert [h(v) for v in y[0][:4]] == case["y_0_first4_slots_hex"]
         assert h(y[1][0]) == case["y_1_slot0_hex"]
-        assert h(y[RANK - 1][PHI - 1]) == case["y_48_slot255_hex"]
+        assert h(y[RANK - 1][PHI - 1]) == case["y_53_slot255_hex"]
         allb = b"".join(v.to_bytes(40, "little") for poly in y for v in poly)
         assert hashlib.sha3_256(allb).hexdigest() == case["y_all_le40_sha3_256"]
     print("hash_input ok")

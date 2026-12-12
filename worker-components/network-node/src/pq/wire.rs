@@ -59,8 +59,8 @@ pub const PULL_SIG_DST: &[u8] = b"ACE-PQ-PULL-v1";
 pub const PULL_PATH: &str = "/pq/v1/fetch";
 /// Largest accepted request body (a signed request is ≈ 210 bytes).
 pub const MAX_REQUEST_BYTES: usize = 1024;
-/// Largest accepted response body. A dealing is ≈ 0.5 MB of ciphertext plus z (≈ 70–133 KB at
-/// t = 7); a masked opening ≈ 0.5 MB.
+/// Largest accepted response body. A dealing is ≈ 0.56 MB of opening plus z (≈ 70–133 KB at
+/// t = 7), at most ≈ 0.7 MB of ciphertext; a masked opening ≈ 0.55 MB.
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// What a pull asks for (`PullRequest::kind`).

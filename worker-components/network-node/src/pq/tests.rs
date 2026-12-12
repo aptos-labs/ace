@@ -168,7 +168,7 @@ fn derive_via_worker(shares: &[pilvi::Share], n: usize, label: &[u8]) -> [u8; 32
     let mut responses = Vec::new();
     for s in shares {
         let share = pilvi::deserialize_share(&pilvi::serialize_share(s)).unwrap();
-        let entry = PqShareEntry::new(share, crate::secret_usage::USAGE_PILVI_DPRF_12544_Q318);
+        let entry = PqShareEntry::new(share, crate::secret_usage::USAGE_PILVI_DPRF_13824_Q318);
         let wire = crate::http_server::pq_prf_partial_bytes(&payload, &entry);
         let (slot, partial) = pilvi::deserialize_partial(&wire).unwrap();
         assert_eq!(slot, s.index());

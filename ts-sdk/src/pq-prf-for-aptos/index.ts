@@ -44,7 +44,7 @@ import {
     WorkerRequest,
 } from "../_internal/common";
 import type { ChainReader } from "../_internal/discovery";
-import { GROUP_SCHEME_NONE, USAGE_PILVI_DPRF_12544_Q318 } from "../network";
+import { GROUP_SCHEME_NONE, USAGE_PILVI_DPRF_13824_Q318 } from "../network";
 import { AptosAccountSignatureProof } from "../vrf-for-aptos";
 
 export { buildAptosWalletFullMessage } from "../ibe-for-aptos/aptos-wallet-message";
@@ -308,7 +308,7 @@ export class DerivationSession {
         if (secret === undefined) {
             throw new Error(`ACE.PQPRF_Aptos: ${kid} is not a secret of the current epoch`);
         }
-        if (secret.scheme !== GROUP_SCHEME_NONE || (secret.expectedUsage & USAGE_PILVI_DPRF_12544_Q318) === 0n) {
+        if (secret.scheme !== GROUP_SCHEME_NONE || (secret.expectedUsage & USAGE_PILVI_DPRF_13824_Q318) === 0n) {
             throw new Error(`ACE.PQPRF_Aptos: ${kid} is not a post-quantum PRF secret (scheme ${secret.scheme}, usage ${secret.expectedUsage})`);
         }
         pilvi.thresholdForCommittee(networkState.curNodes.length);

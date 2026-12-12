@@ -5,7 +5,7 @@
 //! **ACE-PQPRF-v1** conventions. See `SPEC.md` in this crate for every interoperability
 //! convention and `docs/auditor/protocols.md` §9 for the DKG and DKR protocols that use it.
 //!
-//! Parameters: `R_q = Z_q[X]/(X^256+1)`, module rank 49, log2 q = 318.24, p = 2^95, u = 2,
+//! Parameters: `R_q = Z_q[X]/(X^256+1)`, module rank 54, log2 q = 318.24, p = 2^95, u = 2,
 //! K = 32 evaluation points ζ_32^i = X^{16 i}, fixed ξ = 8, committees of n ≤ 20 with
 //! f = ⌊(n−1)/3⌋ and t = f+1.
 //!
@@ -56,7 +56,7 @@ pub use serialize::{
 pub use dealer::{deal, deal_from_seed, prf_direct, PrfKey, TEST_DEALER_DST};
 
 /// Module rank n (number of R_q elements in a key, share or hashed input).
-pub const RANK: usize = 49;
+pub const RANK: usize = 54;
 /// log2 p: partials live in R_p with p = 2^95.
 pub const LOG_P: u32 = 95;
 /// Final rounding modulus u (one output bit per coefficient).
@@ -124,7 +124,7 @@ pub enum Error {
     ZHashMismatch,
     /// `pq_vss`: the opening does not match its on-chain commitment c_p (SPEC.md §11).
     CommitmentMismatch,
-    /// `pq_vss`: the opening violates the Π_LA relation e_49 + Σ d_m e_m = z(β) (SPEC.md §11).
+    /// `pq_vss`: the opening violates the Π_LA relation e_54 + Σ d_m e_m = z(β) (SPEC.md §11).
     RelationMismatch,
 }
 

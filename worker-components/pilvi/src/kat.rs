@@ -106,7 +106,7 @@ fn hash_input_case(x: &[u8]) -> Value {
         "x_hex": hex::encode(x),
         "y_0_first4_slots_hex": first,
         "y_1_slot0_hex": be_hex(&y.0[1][0].0),
-        "y_48_slot255_hex": be_hex(&y.0[RANK - 1][PHI - 1].0),
+        "y_53_slot255_hex": be_hex(&y.0[RANK - 1][PHI - 1].0),
         "y_all_le40_sha3_256": sha3(&all),
     })
 }
@@ -394,7 +394,7 @@ fn dkr_case(c: DkrCase<'_>, session: [u8; 32]) -> Value {
         let body = |s: &Share| sha3(&crate::serialize::module_body(&s.s));
         dealers_json.push(json!({
             "seed_hex": hex::encode(&seed),
-            "coeff_pq_rq_ring0_ring48_sha3": co.iter().map(|c| pq_rq_digest(c, &[0, 48])).collect::<Vec<_>>(),
+            "coeff_pq_rq_ring0_ring53_sha3": co.iter().map(|c| pq_rq_digest(c, &[0, RANK - 1])).collect::<Vec<_>>(),
             "old_eval_body_sha3": a.iter().map(body).collect::<Vec<_>>(),
             "new_eval_body_sha3": b.iter().map(body).collect::<Vec<_>>(),
         }));

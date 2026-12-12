@@ -40,18 +40,18 @@
 ///
 /// - R_q element: see `ace::pq_rq` (1280 little-endian u64 limbs, coefficient form, canonical).
 /// - Opening for recipient k (0-based position in `share_holders`, evaluation point
-///   beta_k = zeta_32^k = X^(16k)): OPENING_ELEMENTS = 50 elements
-///   e_0..e_48 = f^(1)(beta_k)..f^(49)(beta_k) (the module-rank-49 secret vector), e_49 = r(beta_k),
+///   beta_k = zeta_32^k = X^(16k)): OPENING_ELEMENTS = 55 elements
+///   e_0..e_53 = f^(1)(beta_k)..f^(54)(beta_k) (the module-rank-54 secret vector), e_54 = r(beta_k),
 ///   plus a 32-byte salt gamma_k.
 /// - leaf_m = SHA3-256(BCS(e_m)) (BCS of `vector<u64>`: ULEB128(1280) || limbs as u64 LE).
 /// - c_k = SHA3-256("ACE-PQVSS-v1/commit" || BCS(session_addr) || BCS(k: u64) || gamma_k
-///                  || leaf_0 || ... || leaf_49).
+///                  || leaf_0 || ... || leaf_54).
 ///   The two-level hash lets the chain verify a reveal chunk by chunk (no incremental SHA3 in Move).
 /// - challenge_seed = SHA3-256("ACE-PQVSS-v1/challenge" || BCS(session_addr) || c_0 || ... || c_{n-1}).
-/// - d_m = u256 from SHA3-256(challenge_seed || BCS(m: u64)) read as little-endian, m in 0..49.
+/// - d_m = u256 from SHA3-256(challenge_seed || BCS(m: u64)) read as little-endian, m in 0..54.
 ///   d_m < 2^256 < q. The r term has coefficient 1.
-/// - z = r + sum_{m<49} d_m f^(m+1), coefficient-wise (scalar times ring element), so
-///   z(beta_k) = e_49 + sum_{m<49} d_m e_m is exactly what recipient k (and, on reveal, the chain)
+/// - z = r + sum_{m<54} d_m f^(m+1), coefficient-wise (scalar times ring element), so
+///   z(beta_k) = e_54 + sum_{m<54} d_m e_m is exactly what recipient k (and, on reveal, the chain)
 ///   checks. A scalar d_m acts as the same challenge in every CRT slot, which is the per-slot
 ///   k-batched Π_LA relation.
 /// - ct digest = SHA3-256(BCS(pke::Ciphertext)) of the X-Wing ciphertext the dealer sends.
@@ -137,9 +137,9 @@ module ace::pq_vss {
     /// K = 32 evaluation points, of which at most 20 are used (pilvi SPEC.md §1).
     const MAX_COMMITTEE_SIZE: u64 = 20;
     /// Module rank n of the PRF key r in R_q^n (pilvi SPEC.md §1).
-    const MODULE_RANK: u64 = 49;
+    const MODULE_RANK: u64 = 54;
     /// Elements in one opening: MODULE_RANK secret components + the Π_LA mask r(beta_k).
-    const OPENING_ELEMENTS: u64 = 50;
+    const OPENING_ELEMENTS: u64 = 55;
     /// Max R_q elements per transaction: 5 * 10242 B = 51210 B, under the 64 KB tx limit.
     const MAX_ELEMENTS_PER_TX: u64 = 5;
     const SALT_BYTES: u64 = 32;
@@ -220,7 +220,7 @@ module ace::pq_vss {
         salt: vector<u8>,
         /// leaf_0 || leaf_1 || ... (32 bytes each) of the elements received so far.
         leaves: vector<u8>,
-        /// sum_m d_m e_m over the elements received so far (d_49 = 1).
+        /// sum_m d_m e_m over the elements received so far (d_54 = 1).
         acc: vector<u64>,
     }
 
@@ -602,13 +602,13 @@ module ace::pq_vss {
 
     /// Reveal path, step 2 (after all of z is uploaded and matched z_hash): reveal part of
     /// recipient `recipient_idx`'s opening: elements [element_start, element_start +
-    /// elements.length()) of the 50, in order. `salt` (gamma_k) must be given with the first chunk
+    /// elements.length()) of the 55, in order. `salt` (gamma_k) must be given with the first chunk
     /// and be empty afterwards. In a dual session `recipient_idx` is the global position and
     /// check 2 evaluates the segment's part of z (see module docs).
     ///
     /// When the last chunk of an opening arrives the chain checks
-    ///   1. c_k == SHA3("ACE-PQVSS-v1/commit" || session || k || gamma_k || leaf_0..leaf_49), and
-    ///   2. e_49 + sum_{m<49} d_m e_m == z(beta_k) in R_q.
+    ///   1. c_k == SHA3("ACE-PQVSS-v1/commit" || session || k || gamma_k || leaf_0..leaf_54), and
+    ///   2. e_54 + sum_{m<54} d_m e_m == z(beta_k) in R_q.
     /// If either fails the dealer is provably faulty and the session moves to FAILED.
     /// When every non-ACKing recipient has a verified reveal, the session succeeds.
     entry fun on_dealer_reveal(
@@ -753,7 +753,7 @@ module ace::pq_vss {
         sha3_256(preimage)
     }
 
-    /// d_m for element m; d_49 (the r term) is 1.
+    /// d_m for element m; d_54 (the r term) is 1.
     fun challenge_scalar(challenge_seed: &vector<u8>, m: u64): u256 {
         if (m == MODULE_RANK) return 1;
         let preimage = *challenge_seed;
@@ -844,7 +844,7 @@ module ace::pq_vss {
     }
 
     #[view]
-    /// The Π_LA challenge scalars d_0..d_49 (d_49 = 1). Aborts before the dealer commits.
+    /// The Π_LA challenge scalars d_0..d_54 (d_54 = 1). Aborts before the dealer commits.
     public fun challenge_scalars(session_addr: address): vector<u256> acquires Session {
         let seed = &Session[session_addr].challenge_seed;
         assert!(!seed.is_empty(), error::invalid_state(E_WRONG_STATE));

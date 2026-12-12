@@ -62,7 +62,7 @@ pub(crate) fn preflight(
     };
     if !secret_usage::allows_usage(
         entry.expected_usage,
-        secret_usage::USAGE_PILVI_DPRF_12544_Q318,
+        secret_usage::USAGE_PILVI_DPRF_13824_Q318,
     ) {
         return Err(bad_request(format!(
             "keypair_id={} usage mask {} does not allow the PQ threshold PRF",

@@ -69,7 +69,7 @@ fn junk_at(idx: u8, rng: &mut ChaCha20Rng) -> Share {
 }
 
 /// y with a sparse error: the least significant bit of one random NTT-domain element flipped
-/// (via the wire format), i.e. an error of ±1 in a single one of the 12,544 coordinates.
+/// (via the wire format), i.e. an error of ±1 in a single one of the 13,824 coordinates.
 fn perturbed(y: &Share, rng: &mut ChaCha20Rng) -> Share {
     let mut b = serialize_masked_opening(y);
     let e = rng.gen_range(0..RANK * PHI);

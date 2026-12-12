@@ -30,15 +30,15 @@ module ace::secret_usage {
     const PRIMITIVE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM: u8 = 3;
     // Post-quantum threshold PRF: Pilvi distributed weak PRF over R_q (ePrint 2025/1691 Fig. 7),
     // DKG/DKR via ace::pq_dkg / ace::pq_dkr. See docs/auditor/protocols.md §9.
-    // The suffix names the parameter set: lattice dimension 49 x 256 = 12544, log2 q ~ 318. A future
+    // The suffix names the parameter set: lattice dimension 54 x 256 = 13824, log2 q ~ 318. A future
     // parameter set gets a new name.
-    const PRIMITIVE__PILVI_DPRF_12544_Q318: u8 = 4;
+    const PRIMITIVE__PILVI_DPRF_13824_Q318: u8 = 4;
 
     const USAGE__BFIBE_BLS12381_SHORTPK_OTP_HMAC: u64 = 1;
     const USAGE__BFIBE_BLS12381_SHORTSIG_AEAD: u64 = 2;
     const USAGE__BLS12381_THRESHOLD_VRF: u64 = 4;
     const USAGE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM: u64 = 8;
-    const USAGE__PILVI_DPRF_12544_Q318: u64 = 16;
+    const USAGE__PILVI_DPRF_13824_Q318: u64 = 16;
 
     const SUPPORTED_USAGE_MASK: u64 = 31;
     const MAX_NOTE_BYTES: u64 = 256;
@@ -69,8 +69,8 @@ module ace::secret_usage {
     }
 
     #[view]
-    public fun primitive_pilvi_dprf_12544_q318(): u8 {
-        PRIMITIVE__PILVI_DPRF_12544_Q318
+    public fun primitive_pilvi_dprf_13824_q318(): u8 {
+        PRIMITIVE__PILVI_DPRF_13824_Q318
     }
 
     #[view]
@@ -94,8 +94,8 @@ module ace::secret_usage {
     }
 
     #[view]
-    public fun usage_pilvi_dprf_12544_q318(): u64 {
-        USAGE__PILVI_DPRF_12544_Q318
+    public fun usage_pilvi_dprf_13824_q318(): u64 {
+        USAGE__PILVI_DPRF_13824_Q318
     }
 
     #[view]
@@ -124,8 +124,8 @@ module ace::secret_usage {
             USAGE__BLS12381_THRESHOLD_VRF
         } else if (primitive == PRIMITIVE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM) {
             USAGE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM
-        } else if (primitive == PRIMITIVE__PILVI_DPRF_12544_Q318) {
-            USAGE__PILVI_DPRF_12544_Q318
+        } else if (primitive == PRIMITIVE__PILVI_DPRF_13824_Q318) {
+            USAGE__PILVI_DPRF_13824_Q318
         } else {
             abort error::invalid_argument(E_UNSUPPORTED_USAGE)
         }
@@ -179,7 +179,7 @@ module ace::secret_usage {
         if (has_usage(expected_usage, USAGE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM)) {
             scheme = merge_group_scheme(scheme, group::scheme_bls12381_g2());
         };
-        if (has_usage(expected_usage, USAGE__PILVI_DPRF_12544_Q318)) {
+        if (has_usage(expected_usage, USAGE__PILVI_DPRF_13824_Q318)) {
             scheme = merge_group_scheme(scheme, GROUP_SCHEME__NONE);
         };
 

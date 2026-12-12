@@ -56,10 +56,10 @@ fn check_committee(n: usize, t: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// One dealer's dual sharing polynomial pair (a, b) over R_q^49 with a(0) = b(0) = c_0.
+/// One dealer's dual sharing polynomial pair (a, b) over R_q^54 with a(0) = b(0) = c_0.
 ///
 /// Coefficient layout (shared with the on-chain joint-code VSS):
-/// `[c_0, a_1, …, a_{t−1}, b_1, …, b_{t'−1}]`, i.e. t + t' − 1 elements of R_q^49.
+/// `[c_0, a_1, …, a_{t−1}, b_1, …, b_{t'−1}]`, i.e. t + t' − 1 elements of R_q^54.
 /// Held in the NTT domain (Montgomery form). Zeroized on drop.
 #[derive(Clone)]
 pub struct DualPolynomial {
@@ -186,7 +186,7 @@ impl DualPolynomial {
 
     /// The coefficients in layout order, each R_q element in the on-chain `pq_rq` wire form:
     /// coefficient domain, 256 × 5 little-endian u64 limbs, canonical. Shape:
-    /// `[t + t' − 1][49][1280]`. Secret material: the caller must zeroize.
+    /// `[t + t' − 1][54][1280]`. Secret material: the caller must zeroize.
     pub fn coefficients_pq_rq(&self) -> Vec<Vec<Vec<u64>>> {
         let mut cd = self.coefficient_domain();
         let out = cd
@@ -269,7 +269,7 @@ pub fn masked_opening(rho_i: &Share, s_i: &Share) -> Result<Share, Error> {
     Ok(y)
 }
 
-/// The opened value x = Δ(0) = r + ρ ∈ R_q^49 (NTT domain), the masked secret. Zeroized on
+/// The opened value x = Δ(0) = r + ρ ∈ R_q^54 (NTT domain), the masked secret. Zeroized on
 /// drop: delete it after the new share is persisted.
 #[derive(Clone)]
 pub struct OpenedValue {
@@ -277,7 +277,7 @@ pub struct OpenedValue {
 }
 
 impl OpenedValue {
-    /// Headerless ACE-PQPRF-v1 module-element body (SPEC.md §4): 500,192 bytes.
+    /// Headerless ACE-PQPRF-v1 module-element body (SPEC.md §4): 551,232 bytes.
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
         module_body(&self.v)
     }
@@ -652,7 +652,7 @@ pub fn assemble_new_share(b_sum: &Share, x: &OpenedValue) -> Share {
 }
 
 /// d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x) with dkr_session the 32-byte address
-/// of the DKR session object and x its 500,192-byte module-element body (SPEC.md §10.5).
+/// of the DKR session object and x its 551,232-byte module-element body (SPEC.md §10.5).
 pub fn opening_digest(dkr_session: &[u8; 32], x: &OpenedValue) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(DKR_DIGEST_DST);
@@ -731,7 +731,7 @@ mod tests {
                 (&a_parts[..], d.eval_old(i as u8).unwrap()),
                 (&b_parts[..], d.eval_new(i as u8).unwrap()),
             ] {
-                for k in [0usize, 13, 48] {
+                for k in [0usize, 13, RANK - 1] {
                     let mut p = share.s[k];
                     c.intt(&mut p);
                     assert_eq!(

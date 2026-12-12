@@ -17,7 +17,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// Domain separator of the deterministic test dealer (SPEC.md §6).
 pub const TEST_DEALER_DST: &[u8] = b"ACE-PQPRF-v1/TEST-DEALER";
 
-/// The root PRF key r ∈ R_q^49 (NTT domain, Montgomery form). TEST-ONLY. Zeroized on drop.
+/// The root PRF key r ∈ R_q^54 (NTT domain, Montgomery form). TEST-ONLY. Zeroized on drop.
 #[derive(Clone)]
 pub struct PrfKey {
     pub(crate) r: Vec<Poly>,
@@ -75,7 +75,7 @@ fn evaluate_shares(coeffs: &[Vec<Poly>], n: usize) -> Vec<Share> {
         .collect()
 }
 
-/// Trusted dealer: f(X) = r + a_1 X + … + a_{t−1} X^{t−1} over R_q^49 with uniform a_d from
+/// Trusted dealer: f(X) = r + a_1 X + … + a_{t−1} X^{t−1} over R_q^54 with uniform a_d from
 /// `rng`; returns the shares s_i = f(ζ_32^i) for i = 0..n−1. TEST-ONLY.
 pub fn deal<R: RngCore + CryptoRng>(
     r: &PrfKey,

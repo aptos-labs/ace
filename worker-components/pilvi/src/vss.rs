@@ -11,7 +11,7 @@
 //! frozen by SPEC.md §11.
 //!
 //! Two modes, matching `pq_vss::new_session` and `pq_vss::new_dual_session`:
-//! - [`VssParams::Single`] (DKG): 49 secret polynomials f^(m) of degree ≤ t−1 toward n holders;
+//! - [`VssParams::Single`] (DKG): 54 secret polynomials f^(m) of degree ≤ t−1 toward n holders;
 //! - [`VssParams::Dual`] (DKR Option C): a [`DualPolynomial`] (a toward the n old holders, b
 //!   toward the n' new holders, shared constant), positions `0..n` old then `n..n+n'` new.
 //!
@@ -43,7 +43,7 @@ pub const DOMAIN_DUAL_CHALLENGE: &[u8] = b"ACE-PQVSS-v1/dual-challenge";
 pub const DOMAIN_Z_HASH: &[u8] = b"ACE-PQVSS-v1/z-hash";
 /// `pq_vss::MIN_COMMITTEE_SIZE` (the maximum is [`MAX_N`] = 20).
 pub const MIN_COMMITTEE_SIZE: usize = 4;
-/// `pq_vss::OPENING_ELEMENTS`: e_0..e_48 (the secret vector) and e_49 (the Π_LA mask r).
+/// `pq_vss::OPENING_ELEMENTS`: e_0..e_53 (the secret vector) and e_54 (the Π_LA mask r).
 pub const OPENING_ELEMENTS: usize = RANK + 1;
 /// `pq_rq::ELEMENT_LIMBS`: u64 limbs per R_q element.
 pub const ELEMENT_LIMBS: usize = PHI * LIMBS;
@@ -210,7 +210,7 @@ impl VssParams {
 
 // ── Openings ─────────────────────────────────────────────────────────────────────────────────
 
-/// The opening for one position: e_0..e_48 = f^(1..49)(β), e_49 = r(β) (`pq_rq` form) and the
+/// The opening for one position: e_0..e_53 = f^(1..54)(β), e_54 = r(β) (`pq_rq` form) and the
 /// salt γ_p. Secret until revealed. Zeroized on drop.
 #[derive(Clone)]
 pub struct Opening {
@@ -367,11 +367,11 @@ fn scalar_to_fq(d: &[u8; 32]) -> Fq {
 
 // ── Hashes fixed by Move ─────────────────────────────────────────────────────────────────────
 
-/// c_p = SHA3-256("ACE-PQVSS-v1/commit" ‖ session ‖ u64 p ‖ γ_p ‖ leaf_0 ‖ … ‖ leaf_49)
+/// c_p = SHA3-256("ACE-PQVSS-v1/commit" ‖ session ‖ u64 p ‖ γ_p ‖ leaf_0 ‖ … ‖ leaf_54)
 /// (`pq_vss::commitment_for_testing`; p is the global position).
 pub fn commitment(session: &[u8; 32], position: u64, opening: &Opening) -> Result<[u8; 32], Error> {
     if opening.elements.len() != OPENING_ELEMENTS {
-        return Err(Error::Malformed("an opening has 50 elements"));
+        return Err(Error::Malformed("an opening has 55 elements"));
     }
     if opening.elements.iter().any(|e| e.len() != ELEMENT_LIMBS) {
         return Err(Error::Malformed("R_q element must have 1280 limbs"));
@@ -432,8 +432,8 @@ fn challenge_seed_unchecked(
     h.finalize().into()
 }
 
-/// d_0..d_49 as 32-byte little-endian u256 (`pq_vss::challenge_scalars`):
-/// d_m = SHA3-256(seed ‖ u64 m) for m < 49, d_49 = 1.
+/// d_0..d_54 as 32-byte little-endian u256 (`pq_vss::challenge_scalars`):
+/// d_m = SHA3-256(seed ‖ u64 m) for m < 54, d_54 = 1.
 pub fn challenge_scalars(seed: &[u8; 32]) -> Vec<[u8; 32]> {
     let mut out: Vec<[u8; 32]> = (0..RANK as u64)
         .map(|m| {
@@ -536,7 +536,7 @@ impl Dealing {
         params.validate()?;
         if let Some(c) = constant {
             if c.s.len() != RANK {
-                return Err(Error::InvalidParameters("constant must have rank 49"));
+                return Err(Error::InvalidParameters("constant must have rank 54"));
             }
         }
         let l_len = params.z_len();
@@ -571,7 +571,7 @@ impl Dealing {
                 e.zeroize();
                 out
             };
-            // e_0..e_48 from the secret, e_49 from the mask.
+            // e_0..e_53 from the secret, e_54 from the mask.
             let mut elements: Vec<RqElement> = (0..RANK)
                 .map(|m| eval(cols.iter().map(|&l| &secret[l][m]).collect()))
                 .collect();
@@ -587,7 +587,7 @@ impl Dealing {
         let challenge_seed = challenge_seed_unchecked(session, &params, &commitments);
         let challenge_scalars = challenge_scalars(&challenge_seed);
         let d: Vec<Fq> = challenge_scalars[..RANK].iter().map(scalar_to_fq).collect();
-        // z_l = r_l + Σ_{m<49} d_m f^(m+1)_l, coefficient by coefficient.
+        // z_l = r_l + Σ_{m<54} d_m f^(m+1)_l, coefficient by coefficient.
         let z: Vec<RqElement> = (0..l_len)
             .map(|l| {
                 let mut acc = mask[l];
@@ -648,7 +648,7 @@ impl Dealing {
         &self.challenge_seed
     }
 
-    /// d_0..d_49 (32-byte little-endian u256; d_49 = 1), as `pq_vss::challenge_scalars`.
+    /// d_0..d_54 (32-byte little-endian u256; d_54 = 1), as `pq_vss::challenge_scalars`.
     pub fn challenge_scalars(&self) -> &[[u8; 32]] {
         &self.challenge_scalars
     }
@@ -1020,11 +1020,11 @@ impl core::fmt::Debug for ReceivedShare {
 /// The recipient's check before it ACKs (what the chain checks on reveal, plus `z_hash`):
 /// 1. z has the session's length, every element is canonical, and it hashes to `z_hash`;
 /// 2. the opening hashes to `commitments[position]`;
-/// 3. e_49 + Σ_{m<49} d_m e_m = P(β), with d_m from the commitments and P the position's
+/// 3. e_54 + Σ_{m<54} d_m e_m = P(β), with d_m from the commitments and P the position's
 ///    segment polynomial of z.
 ///
 /// `commitments` and `z_hash` are the on-chain values; z comes from the plaintext or, on the
-/// reveal path, from `get_z_element`. On success returns e_0..e_48 as a pilvi [`Share`].
+/// reveal path, from `get_z_element`. On success returns e_0..e_53 as a pilvi [`Share`].
 pub fn verify_opening(
     session: &[u8; 32],
     params: &VssParams,
@@ -1053,7 +1053,7 @@ pub fn verify_opening(
     }
 
     if opening.elements.len() != OPENING_ELEMENTS {
-        return Err(Error::Malformed("an opening has 50 elements"));
+        return Err(Error::Malformed("an opening has 55 elements"));
     }
     let mut e = Vec::with_capacity(OPENING_ELEMENTS);
     for el in &opening.elements {
@@ -1353,8 +1353,8 @@ mod tests {
         uleb128(1280, &mut v);
         assert_eq!(v, [0x80, 0x0a]);
         v.clear();
-        uleb128(50, &mut v);
-        assert_eq!(v, [50]);
+        uleb128(55, &mut v);
+        assert_eq!(v, [55]);
         v.clear();
         uleb128(127, &mut v);
         uleb128(128, &mut v);

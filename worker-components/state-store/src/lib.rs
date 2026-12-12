@@ -180,8 +180,8 @@ pub mod conformance {
         store.put(&k1, b"").await.unwrap(); // empty value is distinct from missing
         assert_eq!(store.get(&k1).await.unwrap().as_deref(), Some(&b""[..]));
 
-        // ≈ 500 KB share-sized value round-trips intact.
-        let big: Vec<u8> = (0..500_000u32).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+        // ≈ 550 KB share-sized value round-trips intact.
+        let big: Vec<u8> = (0..551_235u32).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
         store.put(&k2, &big).await.unwrap();
         assert_eq!(store.get(&k2).await.unwrap().as_deref(), Some(&big[..]));
 

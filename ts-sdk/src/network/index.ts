@@ -9,14 +9,14 @@ export const PRIMITIVE_BFIBE_BLS12381_SHORTSIG_AEAD = 1;
 export const PRIMITIVE_BLS12381_THRESHOLD_VRF = 2;
 // Streaming + seekable sibling of shortsig-aead. Same G2 IBE half; only the client DEM/API differs.
 export const PRIMITIVE_BFIBE_BLS12381_SHORTSIG_AEADSTREAM = 3;
-// Post-quantum threshold PRF (Pilvi dPRF, `secret_usage::PRIMITIVE__PILVI_DPRF_12544_Q318`).
-export const PRIMITIVE_PILVI_DPRF_12544_Q318 = 4;
+// Post-quantum threshold PRF (Pilvi dPRF, `secret_usage::PRIMITIVE__PILVI_DPRF_13824_Q318`).
+export const PRIMITIVE_PILVI_DPRF_13824_Q318 = 4;
 
 export const USAGE_BFIBE_BLS12381_SHORTPK_OTP_HMAC = 1n;
 export const USAGE_BFIBE_BLS12381_SHORTSIG_AEAD = 2n;
 export const USAGE_BLS12381_THRESHOLD_VRF = 4n;
 export const USAGE_BFIBE_BLS12381_SHORTSIG_AEADSTREAM = 8n;
-export const USAGE_PILVI_DPRF_12544_Q318 = 16n;
+export const USAGE_PILVI_DPRF_13824_Q318 = 16n;
 
 /** `SecretInfo.scheme` of a secret with no group: the post-quantum (Pilvi dPRF) secrets. */
 export const GROUP_SCHEME_NONE = 254;
@@ -31,8 +31,8 @@ export function usageForPrimitive(primitive: number): bigint {
             return USAGE_BLS12381_THRESHOLD_VRF;
         case PRIMITIVE_BFIBE_BLS12381_SHORTSIG_AEADSTREAM:
             return USAGE_BFIBE_BLS12381_SHORTSIG_AEADSTREAM;
-        case PRIMITIVE_PILVI_DPRF_12544_Q318:
-            return USAGE_PILVI_DPRF_12544_Q318;
+        case PRIMITIVE_PILVI_DPRF_13824_Q318:
+            return USAGE_PILVI_DPRF_13824_Q318;
         default:
             throw new Error(`unsupported ACE primitive ${primitive}`);
     }

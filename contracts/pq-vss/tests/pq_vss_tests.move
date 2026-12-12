@@ -14,7 +14,7 @@ module ace::pq_vss_tests {
 
     /// A full dealing generated off-chain-style: the dealer's polynomials and every opening.
     struct Dealing has drop {
-        /// polys[m] = coefficients (t elements) of f^(m+1) for m < 49; polys[49] = r.
+        /// polys[m] = coefficients (t elements) of f^(m+1) for m < 54; polys[54] = r.
         polys: vector<vector<vector<u64>>>,
         /// openings[k][m] = polys[m](beta_k).
         openings: vector<vector<vector<u64>>>,
@@ -30,14 +30,23 @@ module ace::pq_vss_tests {
     }
 
     fun make_dealing(seed: u64, n: u64, t: u64): Dealing {
+        make_dealing_revealing(seed, n, t, range(0, n))
+    }
+
+    /// As `make_dealing`, but only the positions in `revealed` get an opening (the rest stay empty
+    /// and `deal` gives them a dummy commitment). Reveal tests use it to stay within the unit-test
+    /// gas budget: a full single dealing of 4 x 55 elements plus a complete reveal exceeds it.
+    fun make_dealing_revealing(seed: u64, n: u64, t: u64, revealed: vector<u64>): Dealing {
         let num = pq_vss::opening_elements();
         let polys = range(0, num).map(|m| range(0, t).map(|l| pq_rq::test_element(seed * 1000 + m * 10 + l + 1)));
-        let openings = range(0, n).map(|k| polys.map_ref(|p| pq_rq::eval_at_root(p, k)));
+        let openings = range(0, n).map(|k| {
+            if (revealed.contains(&k)) polys.map_ref(|p| pq_rq::eval_at_root(p, k)) else vector[]
+        });
         let salts = range(0, n).map(|k| sha3_256(bcs::to_bytes(&(seed * 100 + k))));
         Dealing { polys, openings, salts }
     }
 
-    /// z_l = r_l + sum_{m<49} d_m f^(m+1)_l, computed on the polynomial side (coefficients),
+    /// z_l = r_l + sum_{m<54} d_m f^(m+1)_l, computed on the polynomial side (coefficients),
     /// independently of the chain's evaluation-side check.
     fun compute_z(dealing: &Dealing, ds: &vector<u256>, t: u64): vector<vector<u64>> {
         let num = pq_vss::opening_elements();
@@ -56,7 +65,7 @@ module ace::pq_vss_tests {
         })
     }
 
-    /// d_0..d_49 from a challenge seed (d_49 = 1), computed independently of the chain.
+    /// d_0..d_54 from a challenge seed (d_54 = 1), computed independently of the chain.
     fun scalars_from_seed(seed: vector<u8>): vector<u256> {
         range(0, pq_vss::opening_elements()).map(|m| {
             if (m == pq_vss::module_rank()) {
@@ -86,10 +95,14 @@ module ace::pq_vss_tests {
     }
 
     /// Commit for `dealing`, using `commit_openings` for the commitments (normally the honest
-    /// openings), together with H(z). z stays off chain; it is returned for the reveal path.
+    /// openings; an empty opening gets a dummy commitment), together with H(z). z stays off chain;
+    /// it is returned for the reveal path.
     fun deal(dealer: &signer, session: address, dealing: &Dealing, commit_openings: &vector<vector<vector<u64>>>, t: u64): vector<vector<u64>> {
         let n = commit_openings.length();
-        let commitments = range(0, n).map(|k| pq_vss::commitment_for_testing(session, k, dealing.salts[k], &commit_openings[k]));
+        let commitments = range(0, n).map(|k| {
+            if (commit_openings[k].is_empty()) sha3_256(bcs::to_bytes(&k))
+            else pq_vss::commitment_for_testing(session, k, dealing.salts[k], &commit_openings[k])
+        });
         let ct_digests = range(0, n).map(|k| sha3_256(bcs::to_bytes(&k)));
         let ds = single_scalars(session, &commitments);
         let z = compute_z(dealing, &ds, t);
@@ -206,7 +219,7 @@ module ace::pq_vss_tests {
     fun test_non_ack_reveal_succeeds(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
-        let dealing = make_dealing(2, 4, 2);
+        let dealing = make_dealing_revealing(2, 4, 2, vector[2]);
         let z = deal(&dealer, session, &dealing, &dealing.openings, 2);
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
@@ -219,7 +232,7 @@ module ace::pq_vss_tests {
         reveal_all_chunks(&dealer, session, 2, dealing.salts[2], &dealing.openings[2]);
         assert!(pq_vss::completed(session), 0);
         assert!(pq_vss::ack_vec(session) == vector[1, 1, 0, 1], 1);
-        assert!(pq_vss::get_revealed_element(session, 2, 49) == dealing.openings[2][49], 2);
+        assert!(pq_vss::get_revealed_element(session, 2, 54) == dealing.openings[2][54], 2);
         assert!(pq_vss::get_revealed_salt(session, 2) == dealing.salts[2], 3);
     }
 
@@ -227,7 +240,7 @@ module ace::pq_vss_tests {
     fun test_tampered_reveal_fails_dealer(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
-        let dealing = make_dealing(3, 4, 2);
+        let dealing = make_dealing_revealing(3, 4, 2, vector[1]);
         let z = deal(&dealer, session, &dealing, &dealing.openings, 2);
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
@@ -248,7 +261,7 @@ module ace::pq_vss_tests {
     fun test_reveal_violating_z_relation_fails(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
-        let dealing = make_dealing(4, 4, 2);
+        let dealing = make_dealing_revealing(4, 4, 2, vector[0]);
         let commit_openings = dealing.openings;
         commit_openings[3] = dealing.openings[0]; // recipient 3 gets beta_0's evaluations
         let z = deal(&dealer, session, &dealing, &commit_openings, 2);
@@ -514,7 +527,7 @@ module ace::pq_vss_tests {
         let set = pq_vss::key_set_snapshot(2, addrs(&hs));
         let session = pq_vss::new_session_with_pins(&framework, @0xd0, addrs(&hs), pq_vss::key_set_pins(&set, &addrs(&hs)));
         assert!(pq_vss::recipient_key_epochs(session) == vector[2, 2, pq_vss::no_key_epoch(), 2], 0);
-        let dealing = make_dealing(8, 4, 2);
+        let dealing = make_dealing_revealing(8, 4, 2, vector[2]);
         let z = deal(&dealer, session, &dealing, &dealing.openings, 2);
         pq_vss::ack_for_testing(session, &hs);
         timestamp::fast_forward_seconds(11);
@@ -734,7 +747,7 @@ module ace::pq_vss_tests {
         reveal_all_chunks(&dealer, session, 9, dealing.salts[9], &dealing.openings[9]);
         assert!(pq_vss::completed(session), 0);
         assert!(pq_vss::ack_vec(session) == vector[1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1], 1);
-        assert!(pq_vss::get_revealed_element(session, 9, 49) == dealing.openings[9][49], 2);
+        assert!(pq_vss::get_revealed_element(session, 9, 54) == dealing.openings[9][54], 2);
     }
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5, f = @0xa6, g = @0xa7, h = @0xa8, i = @0xa9)]
@@ -825,11 +838,12 @@ module ace::pq_vss_tests {
         let ds = pq_vss::challenge_scalars(session);
         let s0 = seed;
         s0.append(bcs::to_bytes(&0u64));
-        let s48 = seed;
-        s48.append(bcs::to_bytes(&48u64));
+        let s53 = seed;
+        s53.append(bcs::to_bytes(&53u64));
         assert!(ds[0] == aptos_std::from_bcs::to_u256(sha3_256(s0)), 0);
-        assert!(ds[48] == aptos_std::from_bcs::to_u256(sha3_256(s48)), 1);
-        assert!(ds[49] == 1, 2);
+        assert!(ds[53] == aptos_std::from_bcs::to_u256(sha3_256(s53)), 1);
+        assert!(ds[54] == 1, 2);
+        assert!(ds.length() == pq_vss::opening_elements(), 3);
     }
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5, f = @0xa6, g = @0xa7, h = @0xa8, i = @0xa9)]

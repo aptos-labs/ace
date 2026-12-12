@@ -205,7 +205,7 @@ fn tampering_is_rejected() {
         assert!(f.verify(&c, &zh, &z, f.pos, &f.honest()).is_ok());
 
         // Opening: any element (secret or mask) or the salt.
-        for m in [0, 17, 48, 49] {
+        for m in [0, 17, RANK - 1, RANK] {
             let mut o = f.honest();
             o.elements[m][5 * 3] ^= 1;
             assert_eq!(
@@ -357,7 +357,7 @@ fn reveal_and_upload_calls() {
         assert_eq!(z, f.d.z());
 
         let calls = f.d.reveal_calls(f.pos).unwrap();
-        assert_eq!(calls.len(), OPENING_ELEMENTS / MAX_ELEMENTS_PER_TX);
+        assert_eq!(calls.len(), OPENING_ELEMENTS.div_ceil(MAX_ELEMENTS_PER_TX));
         let mut elements = Vec::new();
         for (i, r) in calls.iter().enumerate() {
             assert_eq!(r.position as usize, f.pos);

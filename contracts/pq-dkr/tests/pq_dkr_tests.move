@@ -41,7 +41,7 @@ module ace::pq_dkr_tests {
 
     /// A completed pq_dkg among ws[0..n), every dealer qualified.
     fun completed_dkg(framework: &signer, ws: &vector<signer>, n: u64): address {
-        let dkg = pq_dkg::new_session(framework, addrs(ws, 0, n), secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b"pq"), all_keys(ws));
+        let dkg = pq_dkg::new_session(framework, addrs(ws, 0, n), secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), all_keys(ws));
         range(0, n + 1).for_each(|_| pq_dkg::touch(dkg));
         let vss = pq_dkg::vss_sessions_for_testing(dkg);
         range(0, n).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], ws));
@@ -363,7 +363,7 @@ module ace::pq_dkr_tests {
     fun test_dkr_requires_completed_source(framework: signer) {
         let ws = setup(&framework, 4);
         let nodes = addrs(&ws, 0, 4);
-        let dkg = pq_dkg::new_session(&framework, nodes, secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b""), all_keys(&ws));
+        let dkg = pq_dkg::new_session(&framework, nodes, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b""), all_keys(&ws));
         pq_dkr::new_session(&framework, dkg, nodes, all_keys(&ws));
     }
 

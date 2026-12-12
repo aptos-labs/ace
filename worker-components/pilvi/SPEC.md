@@ -17,7 +17,13 @@ The scheme itself is Pilvi Fig. 7 (Cini–Lai–Woo, ePrint 2025/1691), with the
   was regenerated in place. Also before deployment, the DKR masked opening (§10) changed sign:
   old holders now open `s_i + ρ_i` (secret plus mask, `x = r + ρ`) instead of `ρ_i − s_i`, and
   new holders set `s'_k = x − Σ b`. Only the values in `pilvi-dkr-c-kat-v1.json` changed; it
-  was regenerated in place. Everything else is unchanged.
+  was regenerated in place. Also before deployment, the module rank (§1) changed 49 → 54
+  (lattice dimension 12,544 → 13,824) to absorb the adaptive-corruption guessing loss: the
+  static lattice target became `128 + log2 C(20, 6) ≈ 143.2` bits so that one epoch stays at
+  ≥ 128 bits under adaptive corruption (§1.1). `q`, `p`, `u`, `ξ` and the noise are unchanged.
+  Every rank-dependent size moved with it (§4, §11), the secret usage was renamed to
+  `PILVI_DPRF_13824_Q318` (same numeric IDs), and all rank-dependent KATs were regenerated in
+  place. Everything else is unchanged.
 - **Known-answer vectors:** `test-fixtures/pilvi-dprf-kat-v1.json` (§7).
 - **Independent reference:** `scripts/kat_reference.py` re-derives every vector from this document
   alone, using plain big integers and no code shared with the Rust crate.
@@ -35,13 +41,24 @@ Notation:
 | Symbol | Value |
 |---|---|
 | ring | `R_q = Z_q[X]/(X^256 + 1)`. `ζ_512` is identified with `X`. `φ = 256` |
-| module rank `n` | 49 |
+| module rank `n` | 54 (lattice dimension `n·φ = 13,824`) |
 | `q` | see §1.1, `log2 q = 318.2400…` |
 | `p` | `2^95` |
 | `u` | 2 |
 | `K` | 32. Evaluation points are `ζ_32^i = X^{16 i}` |
 | `ξ` | 8, fixed for all `t` |
 | committee | `1 ≤ n_c ≤ 20`, `f = ⌊(n_c − 1)/3⌋`, `t = f + 1 ≤ 7` |
+
+**Module rank.** The rank is sized by the lattice-estimator cost (MATZOV model, every attack
+except BKW) against a **static** target of `128 + log2 C(20, 6) = 143.24` bits:
+- Under adaptive corruption within one epoch, a reduction that guesses the corrupted `f`-subset
+  up front loses at most a factor `C(n_c, f) ≤ C(20, 6) = 2^15.24`, so one epoch keeps ≥ 128
+  bits. This is an argument, not yet a written proof.
+- Only the LWE step pays this factor. The statistical term (§1.1) bounds a bad event that does
+  not depend on who is corrupted, so `q`, `p`, `u`, `ξ` and the noise are unchanged.
+- Rank 53 is the minimum (145.63 bits). Rank 54 (148.49 bits) adds one rank of margin.
+- Not covered: the DKR window, when two committees hold shares at once, and corruption across
+  epochs.
 
 ### 1.1 The prime q
 
@@ -63,8 +80,8 @@ log2 q = 318.2400…        q − 1 = c · 2^264 with c odd: 2-adicity 264
   `q > 2^318.24`.
   - The earlier provisional prime `0x4984461aeb99d3·2^264 + 0xf001` (`log2 q = 318.2000`) was
     0.031 bits short (statistical term `2^−127.97`). It is replaced.
-  - The lattice estimate moves by about −0.02 bits (about 0.43 bits of security per bit of
-    `log2 q`; 133.7 bits at rank 49).
+  - The lattice estimate moves by about −0.04 bits (about 0.43 bits of security per bit of
+    `log2 q`; 133.67 bits at rank 49 with this prime, against 133.70 with the old one).
 - **Upper bound.** `3q < 2^320` (`log2 3q = 319.825`) for the §2.3 sampler, and `q < 2^319`
   so that `2q < 2^320` in the 5-limb arithmetic. So `log2 q < 318.4` holds with room.
 - **2-adicity 264 (`d = 1`, `c` odd).** `Z_q^*` contains roots of unity of every order `2^k`,
@@ -116,7 +133,7 @@ log2 q = 318.2400…        q − 1 = c · 2^264 with c odd: 2-adicity 264
 
 ---
 
-## 2. Input hash `H(x) → y ∈ R_q^49`
+## 2. Input hash `H(x) → y ∈ R_q^54`
 
 ### 2.1 XOF
 
@@ -130,13 +147,13 @@ stream = SHAKE256("ACE-PQPRF-v1/H" ‖ x)
 
 ### 2.2 Order: sampled directly in the NTT domain
 
-- The sampler (§2.3) produces 49·256 elements of `Z_q`. They are assigned in this order:
-  ring element `k = 0..48` (outer loop), then NTT slot `j = 0..255` (inner loop), to `ŷ_k[j]`.
+- The sampler (§2.3) produces 54·256 elements of `Z_q`. They are assigned in this order:
+  ring element `k = 0..53` (outer loop), then NTT slot `j = 0..255` (inner loop), to `ŷ_k[j]`.
 - `ŷ_k` is the NTT (§1.2) of the `k`-th component `y_k` of `y`. Implementations never need
   `y` in the coefficient domain.
 - **Why the NTT domain.** The NTT is a bijection of `Z_q^256`. Uniform `ŷ` is therefore
   exactly uniform `y`, which is the distribution the PRF needs. Sampling
-  in the NTT domain saves 49 forward NTTs per request, about half of the worker's cost
+  in the NTT domain saves 54 forward NTTs per request, about half of the worker's cost
   (as in Kyber's matrix `A`).
 
 ### 2.3 Rejection sampling
@@ -148,7 +165,7 @@ stream = SHAKE256("ACE-PQPRF-v1/H" ‖ x)
 - Chunks are never split or reused.
 - Every residue has exactly three preimages in `[0, 3q)`, so accepted outputs are exactly
   uniform.
-- The acceptance rate is `3q/2^320 ≈ 0.886`. A typical `H(x)` squeezes about 555 KiB.
+- The acceptance rate is `3q/2^320 ≈ 0.886`. A typical `H(x)` squeezes about 610 KiB.
 
 ---
 
@@ -251,15 +268,15 @@ Every object starts with a 3-byte header:
 **Body bit-packing.**
 - The body is one little-endian bit stream: bit `b` of element `e` (width `w`) is stream
   bit `e·w + b`, and stream bit `s` is bit `s mod 8` of body byte `⌊s/8⌋`.
-- Neither body has padding: `49·256·319` and `256·95` are both multiples of 8.
+- Neither body has padding: `54·256·319` and `256·95` are both multiples of 8.
 
 | object | body | total |
 |---|---|---|
-| **Share** | 49·256 elements, 319 bits each. Ring element `k` outer, NTT slot `j` inner. Each element is the **canonical** integer `ŝ_{i,k}[j] ∈ [0, q)` (not a Montgomery form). Body 500,192 B | **500,195 B** (488.5 KiB) |
+| **Share** | 54·256 elements, 319 bits each. Ring element `k` outer, NTT slot `j` inner. Each element is the **canonical** integer `ŝ_{i,k}[j] ∈ [0, q)` (not a Montgomery form). Body 551,232 B | **551,235 B** (538.3 KiB) |
 | **Partial** | 256 coefficients `c_m ∈ [0, 2^95)`, 95 bits each, `m = 0..255`. Body **3040 B** | **3043 B** |
-| **Masked opening** | Same body as a share (the value `y_i ∈ R_q^49`, §10.2). Index = old committee slot | **500,195 B** |
+| **Masked opening** | Same body as a share (the value `y_i ∈ R_q^54`, §10.2). Index = old committee slot | **551,235 B** |
 
-The share body (49·256 canonical NTT-domain elements, 319 bits each, 500,192 B, no header) is
+The share body (54·256 canonical NTT-domain elements, 319 bits each, 551,232 B, no header) is
 also called the **module-element body**. §10.5 hashes it on its own.
 
 **Decoders MUST reject:**
@@ -317,7 +334,7 @@ This dealer is for KATs only. Production shares come from DKG/DKR.
 
 1. Squeeze `SHAKE256("ACE-PQPRF-v1/TEST-DEALER" ‖ seed)`.
 2. Rejection-sample it exactly as §2.3. The resulting element stream gives the canonical
-   NTT-domain coefficients of `a_0 = r, a_1, …, a_{t−1} ∈ R_q^49`, in that order. Within
+   NTT-domain coefficients of `a_0 = r, a_1, …, a_{t−1} ∈ R_q^54`, in that order. Within
    each `a_d`: element `k` outer, slot `j` inner.
 3. The share of slot `i` is `s_i = Σ_{d<t} a_d · (X^{16 i})^d`. Per NTT slot `j`:
    `ŝ_{i,k}[j] = Σ_d â_{d,k}[j] · ζ_32^{(i·e_j·d) mod 32}`.
@@ -328,7 +345,7 @@ This dealer is for KATs only. Production shares come from DKG/DKR.
 
 `test-fixtures/pilvi-dprf-kat-v1.json` contains:
 - `params`: `q`, `ψ`, sizes and domain separators.
-- `hash_input`: for 3 inputs, selected `ŷ` elements and the SHA3-256 of all 49·256 elements,
+- `hash_input`: for 3 inputs, selected `ŷ` elements and the SHA3-256 of all 54·256 elements,
   each as 40-byte LE, in §2.2 order.
 - `rounding`: §3.1 `q→p`, §3.2 direct `q→u` and §3.3 `p→u` vectors. They include the `0`,
   `q−1` and `(q±1)/2` edges, rounding boundaries and ties.
@@ -348,8 +365,8 @@ only together with a version bump. Verify it independently with
 `python3 worker-components/pilvi/scripts/kat_reference.py`.
 
 All three KAT files (this one, §10.6 and §11.7) were regenerated in place in Dec 2026 for the
-§1.1 prime, with the same cases, before anything was deployed (see the revision note at the
-top). They supersede every earlier copy.
+§1.1 prime, and again for the module rank 54 (§1), with the same cases, before anything was
+deployed (see the revision note at the top). They supersede every earlier copy.
 
 The DKR Option C vectors are in a separate file, `test-fixtures/pilvi-dkr-c-kat-v1.json`
 (§10.6). The same script checks them. The `pq_vss` dealing vectors are in
@@ -401,7 +418,7 @@ The DKR Option C vectors are in a separate file, `test-fixtures/pilvi-dkr-c-kat-
    - `ξ = 8` is valid for **every** subset of the 32 points with `|T| ≤ 8`, not only for the
      "first t points".
 5. **Sizes.**
-   - A share serializes to 500,195 B, not the ≈ 487 KiB that `49·256·log2 q` bits would take:
+   - A share serializes to 551,235 B, not the ≈ 537 KiB that `54·256·log2 q` bits would take:
      element-wise 319-bit packing cannot reach the fractional 318.24 bits.
    - A partial is a 3040 B body plus a 3 B header.
 6. **Parameter checks.**
@@ -424,14 +441,14 @@ the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §9.4).
 - The old committee is `(n, t, f)` and the new one `(n', t', f')`, both derived as in §1.
 - Each committee indexes its slots from 0 on its own, and slot `i` of either committee uses the
   point `β_i = X^{16 i}` (§1.3).
-- The secret `r ∈ R_q^49` is shared on the old committee by `S` (degree `≤ t−1`, `S(0) = r`):
+- The secret `r ∈ R_q^54` is shared on the old committee by `S` (degree `≤ t−1`, `S(0) = r`):
   old holder `i` holds `s_i = S(β_i)`.
 - `Q_ρ` is the set of the first `t` completed dual dealings. `t = f + 1`, so `Q_ρ` holds at
   least one honest dealer. Late dealings are not merged.
 
 ### 10.1 Dual dealing
 
-1. Dealer `j` samples `t + t' − 1` uniform elements of `R_q^49`, in the **coefficient layout**
+1. Dealer `j` samples `t + t' − 1` uniform elements of `R_q^54`, in the **coefficient layout**
    `[c_0, a_1, …, a_{t−1}, b_1, …, b_{t'−1}]`.
 2. These define
    ```
@@ -460,11 +477,11 @@ the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §9.4).
 
 ### 10.2 Masked opening (old holder `i`)
 
-- `ρ_i = Σ_{j∈Q_ρ} a_j(β_i)`, then `y_i = s_i + ρ_i`, both elementwise mod `q` in `R_q^49`.
+- `ρ_i = Σ_{j∈Q_ρ} a_j(β_i)`, then `y_i = s_i + ρ_i`, both elementwise mod `q` in `R_q^54`.
   The old holder adds its share of the mask to its share, so the `y_i` lie on `Δ = S + A`
   (with `A = Σ_{j∈Q_ρ} a_j`) and open the masked secret `Δ(0) = r + ρ`.
 - `y_i` is sent to every new holder as a **masked opening**: wire kind `0x03`, header index `i`,
-  and the module-element body of `y_i` (§4). That is 500,195 B.
+  and the module-element body of `y_i` (§4). That is 551,235 B.
 - **Erasure rule (normative).**
   - `y_i` is public-safe, so `ρ_i = y_i − s_i` is exactly as sensitive as `s_i`.
   - An old holder MUST therefore erase `ρ_i`, and every individual `a_j(β_i)` it received,
@@ -488,8 +505,8 @@ the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §9.4).
 **Rule (normative).**
 - **Input:** received `y_i` from distinct old slots `i < n`. Missing senders are absent. The
   old parameters must satisfy `1 ≤ t ≤ 7`, `n ≤ 20` and **`n ≥ t + 2f`**.
-- **Output:** `x = Δ(0)`, where `Δ(Z)` has degree `≤ t−1` with coefficients in `R_q^49` and
-  agrees **in full** (all 12,544 coordinates) with at least `t + f` received values. Also
+- **Output:** `x = Δ(0)`, where `Δ(Z)` has degree `≤ t−1` with coefficients in `R_q^54` and
+  agrees **in full** (all 13,824 coordinates) with at least `t + f` received values. Also
   output the **disagreeing** slots `{i received : y_i ≠ Δ(β_i)}`, in ascending order.
 - **Errors:** `NotEnoughResponses` if fewer than `t + f` values were received; `NoConsistentSet`
   if no such `Δ` exists.
@@ -518,7 +535,7 @@ wrong values or nothing.
 
 **Reference algorithm (non-normative).** Any algorithm that implements the rule conforms.
 1. **Local projection `Π`.**
-   - Weights: 49·256 uniform weights `τ[k][j]` from
+   - Weights: 54·256 uniform weights `τ[k][j]` from
      `SHAKE256("ACE-PQPRF-v1/DKR-PI" ‖ pi_seed ‖ attempt)`. `pi_seed` is fresh local
      randomness.
    - Projection: `Π(v)_c = Σ_{(k,j): e_j ≡ 2c+1 (mod 32)} τ[k][j] · v̂_k[j]` for S-slots
@@ -563,8 +580,8 @@ d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x_body)
 - `dkr_session` is exactly **32 bytes**: the account address of the `pq_dkr` session object,
   as its raw 32 address bytes (the big-endian bytes of the `0x…` hex form, which is also its
   BCS encoding).
-- `x_body` is the **module-element body** of `x` (§4): 49·256 canonical NTT-domain elements,
-  319 bits each, LE bit-packed. That is 500,192 B with no header.
+- `x_body` is the **module-element body** of `x` (§4): 54·256 canonical NTT-domain elements,
+  319 bits each, LE bit-packed. That is 551,232 B with no header.
 - All fields have fixed lengths, so there are no length prefixes.
 - The session binding stops ACKs from being replayed across sessions. The chain only compares
   digests, finalizing when `t' + f'` ACKs carry the same `d`. It never recomputes `d`.
@@ -587,7 +604,7 @@ d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x_body)
 - For each dealer:
   - the seed;
   - for each coefficient in layout order, the SHA3-256 of its `pq_rq` export restricted to
-    ring elements 0 and 48 (2 × 1280 u64 limbs, each little-endian);
+    ring elements 0 and 53, the first and the last (2 × 1280 u64 limbs, each little-endian);
   - the SHA3-256 of every old and new evaluation's module-element body.
 - For every old slot `i`, the SHA3-256 of the honest masked-opening wire for `y_i` and its
   first 64 bytes. These are recorded before junk is substituted or missing slots are dropped.
@@ -608,24 +625,24 @@ d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x_body)
 
 **Setup.**
 - Command: `cargo bench -p pilvi --bench pilvi -- dkr`, release profile.
-- Hardware: one core of an Apple-silicon laptop, rustc 1.98, with the §1.1 prime (Dec 2026).
+- Hardware: one core of an Apple-silicon laptop, rustc 1.98, with the §1.1 prime and rank 54 (Dec 2026).
 - Parameters: `n = n' = 20`, `t = 7`, `f = 6`.
 
 | Operation | Time |
 |---|---|
-| One dual dealing: sample `c_0, a_1..a_6, b_1..b_6`, then 20 old + 20 new evaluations | 55 ms |
-| Decode 20 honest openings: 7 interpolated, 13 verified in full | 27 ms |
-| Decode with `f = 6` junk openings among 20: Berlekamp–Welch locates them, 7 verified in full | 22 ms |
-| Decode with `f = 6` missing (14 received) | 17 ms |
+| One dual dealing: sample `c_0, a_1..a_6, b_1..b_6`, then 20 old + 20 new evaluations | 63 ms |
+| Decode 20 honest openings: 7 interpolated, 13 verified in full | 30 ms |
+| Decode with `f = 6` junk openings among 20: Berlekamp–Welch locates them, 7 verified in full | 24 ms |
+| Decode with `f = 6` missing (14 received) | 19 ms |
 
 **What the decode cost covers.**
 - Decode time grows with:
-  - the number of received values, since each is projected (12,544 field multiplications per
+  - the number of received values, since each is projected (13,824 field multiplications per
     value);
   - the number of senders verified in full after interpolating from `t`.
 - The Berlekamp–Welch solve on the 16 projected `Z_q` codes runs only when the projection is
   inconsistent (the junk row). It adds a few milliseconds at most.
-- Every case is small next to receiving 20 × 500 KB of openings.
+- Every case is small next to receiving 20 × 551 KB of openings.
 
 **Constant time.** The decoder is not constant-time. Its inputs `y_i` and its output `x` are
 public-safe (§10.2), so this is acceptable. `OpenedValue` is still zeroized on drop.
@@ -660,7 +677,7 @@ domain (not NTT).
   `scripts/derive_params.py` prints them.
 - BCS of one element is `80 0a` (ULEB128 of 1280) followed by 10,240 bytes: 10,242 B in total.
 - Converting to pilvi: an element's NTT (§1.2) is its pilvi ring element. A recipient's share
-  `e_0..e_48` becomes a pilvi `Share` (NTT domain, §8) by taking the NTT of each element.
+  `e_0..e_53` becomes a pilvi `Share` (NTT domain, §8) by taking the NTT of each element.
 - `β_i = X^{16 i}` evaluated by signed rotations (`pq_rq::eval_at_root`) equals the NTT-domain
   evaluation at slot points `ζ_32^{(i·e_j) mod 32}` (§1.3, §6). Tests check this.
 
@@ -674,23 +691,23 @@ domain (not NTT).
 | Coefficient list (`L` elements) | `[c_0, a_1..a_{t−1}]`, `L = t` | `[c_0, a_1..a_{t−1}, b_1..b_{t'−1}]`, `L = t + t' − 1` |
 | Polynomial evaluated at `p` | columns `0..t` | old: columns `0..t`; new: column `0`, then columns `t..t+t'−1` |
 
-- Each "column" is one coefficient of the list: 49 ring elements for the secret, one for the
+- Each "column" is one coefficient of the list: 54 ring elements for the secret, one for the
   mask `r`.
 - An address that holds two positions (one per segment) verifies and ACKs each position on its
   own.
 
 ### 11.2 What the chain fixes (restated from Move)
 
-**Opening for position `p`.** 50 elements plus a 32-byte salt `γ_p`:
-- `e_m = f^{(m+1)}(β)` for `m < 49`: the secret vector, with `f^{(m+1)}` the ring-element-`m`
+**Opening for position `p`.** 55 elements plus a 32-byte salt `γ_p`:
+- `e_m = f^{(m+1)}(β)` for `m < 54`: the secret vector, with `f^{(m+1)}` the ring-element-`m`
   slice of the coefficient list;
-- `e_49 = r(β)`: the Π_LA mask.
+- `e_54 = r(β)`: the Π_LA mask.
 
 **Leaves and commitments.**
 
 ```
 leaf_m = SHA3-256(BCS(e_m))
-c_p    = SHA3-256("ACE-PQVSS-v1/commit" ‖ session ‖ u64 p ‖ γ_p ‖ leaf_0 ‖ … ‖ leaf_49)
+c_p    = SHA3-256("ACE-PQVSS-v1/commit" ‖ session ‖ u64 p ‖ γ_p ‖ leaf_0 ‖ … ‖ leaf_54)
 ```
 
 `p` is the global position in both modes.
@@ -701,13 +718,13 @@ c_p    = SHA3-256("ACE-PQVSS-v1/commit" ‖ session ‖ u64 p ‖ γ_p ‖ leaf_
 single: seed = SHA3-256("ACE-PQVSS-v1/challenge" ‖ session ‖ c_0 ‖ … ‖ c_{n−1})
 dual:   seed = SHA3-256("ACE-PQVSS-v1/dual-challenge" ‖ session ‖ u64 n ‖ u64 n' ‖ u64 t
                         ‖ u64 t' ‖ c_0 ‖ … ‖ c_{n+n'−1})
-d_m    = SHA3-256(seed ‖ u64 m) read as a little-endian u256, for m < 49;   d_49 = 1
+d_m    = SHA3-256(seed ‖ u64 m) read as a little-endian u256, for m < 54;   d_54 = 1
 ```
 
 **z and z_hash.**
 
 ```
-z_l    = r_l + Σ_{m<49} d_m · f^{(m+1)}_l     coefficient-wise in Z_q, l = 0..L−1
+z_l    = r_l + Σ_{m<54} d_m · f^{(m+1)}_l     coefficient-wise in Z_q, l = 0..L−1
 z_hash = SHA3-256("ACE-PQVSS-v1/z-hash" ‖ session ‖ BCS(z))
 BCS(z) = ULEB128(L) ‖ BCS(z_0) ‖ … ‖ BCS(z_{L−1})
 ```
@@ -715,7 +732,7 @@ BCS(z) = ULEB128(L) ‖ BCS(z_0) ‖ … ‖ BCS(z_{L−1})
 **Relation** (recipient before ACK; chain on reveal):
 
 ```
-e_49 + Σ_{m<49} d_m e_m = P_p(β)
+e_54 + Σ_{m<54} d_m e_m = P_p(β)
 ```
 
 `P_p` is position `p`'s polynomial over z (§11.1 table). The shared `z_0` is what enforces
@@ -782,7 +799,7 @@ erased under the same rule as the dual polynomial (§10.2, dealers).
 | 1 | Layout valid (§11.1); one commitment per position; position in range | `InvalidParameters` / `InvalidIndex` |
 | 2 | `z` has `L` elements, each with 1280 canonical limbs | `Malformed` |
 | 3 | `z` hashes to `z_hash` | `ZHashMismatch` |
-| 4 | The opening has 50 elements, each with 1280 canonical limbs | `Malformed` |
+| 4 | The opening has 55 elements, each with 1280 canonical limbs | `Malformed` |
 | 5 | The opening hashes to `commitments[p]` | `CommitmentMismatch` |
 | 6 | The relation (§11.2) holds in `R_q` | `RelationMismatch` |
 
@@ -792,7 +809,7 @@ erased under the same rule as the dual polynomial (§10.2, dealers).
   including another position's, fails it.
 
 **Output.** `ReceivedShare { segment, share }`:
-- `share` is `e_0..e_48` in pilvi form;
+- `share` is `e_0..e_53` in pilvi form;
 - its index is the index **within the segment's committee**;
 - what it is depends on the segment:
 
@@ -821,10 +838,10 @@ These are the bytes a dealer encrypts to the holder of position `p`. The encrypt
 | 58 | 8 | `u64 n'` (`0` in single mode) |
 | 66 | 8 | `u64 t'` (`0` in single mode) |
 | 74 | 32 | salt `γ_p` |
-| 106 | 1 + 50 · 10,242 | `opening`: BCS `vector<vector<u64>>`, `e_0..e_49` |
-| 512,207 | 1 + L · 10,242 | `z`: BCS `vector<vector<u64>>`, `z_0..z_{L−1}` |
+| 106 | 1 + 55 · 10,242 | `opening`: BCS `vector<vector<u64>>`, `e_0..e_54` |
+| 563,417 | 1 + L · 10,242 | `z`: BCS `vector<vector<u64>>`, `z_0..z_{L−1}` |
 
-**Length.** `108 + (50 + L) · 10,242` bytes: 532,692 B for `(4,2)`, 645,354 B for
+**Length.** `108 + (55 + L) · 10,242` bytes: 583,902 B for `(4,2)`, 696,564 B for
 `(20,7)→(20,7)`.
 
 **Properties of the layout.**
@@ -835,7 +852,7 @@ These are the bytes a dealer encrypts to the holder of position `p`. The encrypt
 - The version must be `0x01` (`UnsupportedVersion` otherwise).
 - The mode must be known, and single mode must have `n' = t' = 0`.
 - The layout must be valid, and the position must be in range.
-- Both ULEB counts must be the exact single bytes `0x32` (50) and `L`.
+- Both ULEB counts must be the exact single bytes `0x37` (55) and `L`.
 - Every element prefix must be `80 0a`.
 - There must be no trailing bytes.
 
@@ -853,7 +870,7 @@ Each list holds the BCS-encoded entry-function arguments after the signer.
 
 **Chunking.**
 - Elements are sent in order, at most `MAX_ELEMENTS_PER_TX = 5` per call.
-- z needs `⌈L/5⌉` calls; one opening needs 10 calls.
+- z needs `⌈L/5⌉` calls; one opening (55 elements) needs 11 calls.
 - The salt is given only on the call with `element_start = 0` (BCS `20 ‖ γ_p`). Later calls
   pass the empty vector (`00`).
 
@@ -871,7 +888,7 @@ Each list holds the BCS-encoded entry-function arguments after the signer.
 Each case records:
 - the session address and the dealing seed, which is `SHA3-256(label)`;
 - all commitments;
-- the challenge seed and `d_0..d_49` (decimal);
+- the challenge seed and `d_0..d_54` (decimal);
 - `z_hash`, and `z` (each element as 10,240 LE bytes);
 - the `on_dealer_upload_z` and `on_dealer_commit` argument lists, using dummy ct digests
   `SHA3-256(BCS(u64 p))` as in `pq_vss::deal_dummy_for_testing`;
@@ -911,14 +928,14 @@ The Rust unit tests pin the same Move known answers.
 ### 11.8 Timing (non-normative)
 
 Measured with `cargo bench -p pilvi --bench pilvi -- vss`, release build, one Apple-silicon core,
-with the §1.1 prime (Dec 2026).
+with the §1.1 prime and rank 54 (Dec 2026).
 
 | Operation (`n = 20`, `t = 7`) | Time |
 |---|---|
-| Single dealing, 20 positions | 40 ms |
-| Dual dealing, `(20,7)→(20,7)`, 40 positions | 79 ms |
-| Verify one plaintext, single mode (decode, `z_hash`, 50 leaves, relation, 49 NTTs) | 2.3 ms |
-| Verify one plaintext, dual new segment (`L = 13`) | 2.4 ms |
+| Single dealing, 20 positions | 44 ms |
+| Dual dealing, `(20,7)→(20,7)`, 40 positions | 87 ms |
+| Verify one plaintext, single mode (decode, `z_hash`, 55 leaves, relation, 54 NTTs) | 2.6 ms |
+| Verify one plaintext, dual new segment (`L = 13`) | 2.7 ms |
 
-A dealing is dominated by hashing the 50 leaves per position (512 KB of SHA3) and by the
+A dealing is dominated by hashing the 55 leaves per position (563 KB of SHA3) and by the
 INTT of the secret coefficients. Each evaluation is just additions (signed rotations).

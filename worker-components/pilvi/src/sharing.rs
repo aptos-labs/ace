@@ -1,9 +1,9 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shamir-sharing helpers over R_q^49 in the NTT domain (shared by the test dealer and DKR).
+//! Shamir-sharing helpers over R_q^54 in the NTT domain (shared by the test dealer and DKR).
 //!
-//! A sharing polynomial F(Z) = Σ_d F_d Z^d has coefficients F_d ∈ R_q^49. Committee slot i
+//! A sharing polynomial F(Z) = Σ_d F_d Z^d has coefficients F_d ∈ R_q^54. Committee slot i
 //! evaluates it at β_i = X^{16 i}; in NTT slot j that point is ζ_32^{(i·e_j) mod 32}
 //! (SPEC.md §1.3). All values are Montgomery form; everything here is constant-time in the
 //! coefficient values.

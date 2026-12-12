@@ -5,7 +5,7 @@
 //!
 //! Every object starts with a 3-byte header `version ‖ kind ‖ idx`. The body is a little-endian
 //! bit stream: value bit b of element e goes to stream bit e·w + b, and stream bit i is bit
-//! (i mod 8) of byte i/8. Neither body has padding bits (49·256·319 and 256·95 are multiples
+//! (i mod 8) of byte i/8. Neither body has padding bits (54·256·319 and 256·95 are multiples
 //! of 8). Decoders are strict: exact length, known version and kind, idx < 20, and every share
 //! element canonical (< q).
 
@@ -27,7 +27,7 @@ pub const KIND_MASKED_OPENING: u8 = 0x03;
 pub const HEADER_LEN: usize = 3;
 /// Bits per packed Z_q element (q < 2^319).
 pub const Q_BITS: usize = 319;
-/// Module-element body length: 49·256·319 / 8 = 500,192.
+/// Module-element body length: 54·256·319 / 8 = 551,232.
 pub const MODULE_BODY_LEN: usize = RANK * PHI * Q_BITS / 8;
 /// Share body length (a module-element body).
 pub const SHARE_BODY_LEN: usize = MODULE_BODY_LEN;
@@ -156,7 +156,7 @@ fn check_header(b: &[u8], kind: u8, len: usize) -> Result<u8, Error> {
     Ok(b[2])
 }
 
-/// Append the module-element body (SPEC.md §4): 49·256 canonical NTT-domain elements of 319
+/// Append the module-element body (SPEC.md §4): 54·256 canonical NTT-domain elements of 319
 /// bits each, ring element k outer, NTT slot j inner.
 fn put_module_body(w: &mut BitWriter, v: &[Poly]) {
     debug_assert_eq!(v.len(), RANK);
@@ -189,7 +189,7 @@ fn get_module_body(b: &[u8]) -> Result<Vec<Poly>, Error> {
     Ok(v)
 }
 
-/// Headerless module-element body of `v` (500,192 bytes). Zeroized on drop.
+/// Headerless module-element body of `v` (551,232 bytes). Zeroized on drop.
 pub(crate) fn module_body(v: &[Poly]) -> Zeroizing<Vec<u8>> {
     let mut w = BitWriter::new(MODULE_BODY_LEN);
     put_module_body(&mut w, v);
@@ -218,8 +218,8 @@ fn deserialize_indexed(kind: u8, b: &[u8]) -> Result<Share, Error> {
     Ok(Share { idx, s })
 }
 
-/// Serialize a share: header ‖ 49·256 canonical NTT-domain elements of 319 bits each,
-/// ring element k outer, NTT slot j inner. 500,195 bytes. The buffer holds secret material
+/// Serialize a share: header ‖ 54·256 canonical NTT-domain elements of 319 bits each,
+/// ring element k outer, NTT slot j inner. 551,235 bytes. The buffer holds secret material
 /// and is zeroized on drop.
 pub fn serialize_share(share: &Share) -> Zeroizing<Vec<u8>> {
     serialize_indexed(KIND_SHARE, share)
@@ -231,7 +231,7 @@ pub fn deserialize_share(b: &[u8]) -> Result<Share, Error> {
 }
 
 /// Serialize a DKR masked opening y_i (SPEC.md §10.2): same layout as a share, kind 0x03,
-/// header index = old committee slot i. 500,195 bytes.
+/// header index = old committee slot i. 551,235 bytes.
 pub fn serialize_masked_opening(y: &Share) -> Vec<u8> {
     serialize_indexed(KIND_MASKED_OPENING, y).to_vec()
 }

@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Input hashing H(x) → y ∈ R_q^49, sampled directly in the NTT domain (SPEC.md §2).
+//! Input hashing H(x) → y ∈ R_q^54, sampled directly in the NTT domain (SPEC.md §2).
 
 use crate::field::{sample_from_40_bytes, Fq, Limbs};
 use crate::ring::{Poly, PHI, ZERO_POLY};
@@ -15,7 +15,7 @@ pub const H_DST: &[u8] = b"ACE-PQPRF-v1/H";
 /// Bytes consumed per candidate element.
 pub(crate) const CHUNK: usize = 40;
 
-/// The hashed input y = H(x) ∈ R_q^49, held in the NTT domain.
+/// The hashed input y = H(x) ∈ R_q^54, held in the NTT domain.
 ///
 /// Element (k, j) is the canonical integer `ŷ_k[j]` ∈ [0, q) of NTT slot j of the k-th ring
 /// element, stored "raw" (not in Montgomery form; see `prf.rs`). `Y` is public: every worker and
@@ -81,7 +81,7 @@ impl<R: XofReader> UniformSampler<R> {
         }
     }
 
-    /// Fill `RANK` polynomials, ring element k = 0..48 outer, NTT slot j = 0..255 inner.
+    /// Fill `RANK` polynomials, ring element k = 0..53 outer, NTT slot j = 0..255 inner.
     /// Values are stored raw (canonical).
     pub(crate) fn fill_raw(&mut self) -> Vec<Poly> {
         let mut out = vec![ZERO_POLY; RANK];
@@ -94,7 +94,7 @@ impl<R: XofReader> UniformSampler<R> {
     }
 }
 
-/// y = H(x): SHAKE256("ACE-PQPRF-v1/H" ‖ x), rejection-sampled into 49·256 NTT-domain
+/// y = H(x): SHAKE256("ACE-PQPRF-v1/H" ‖ x), rejection-sampled into 54·256 NTT-domain
 /// coefficients (SPEC.md §2).
 pub fn hash_input(x: &[u8]) -> Y {
     let y = UniformSampler::new(H_DST, x).fill_raw();

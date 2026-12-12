@@ -38,8 +38,8 @@ const PRIMITIVES: PrimitiveInfo[] = [
         label: 'BFIBE-BLS12381-ShortSig-AEAD-Stream (streaming + seekable)',
     },
     {
-        id: aceNetwork.PRIMITIVE_PILVI_DPRF_12544_Q318,
-        usage: aceNetwork.USAGE_PILVI_DPRF_12544_Q318,
+        id: aceNetwork.PRIMITIVE_PILVI_DPRF_13824_Q318,
+        usage: aceNetwork.USAGE_PILVI_DPRF_13824_Q318,
         groupScheme: aceNetwork.GROUP_SCHEME_NONE,
         label: 'Pilvi dPRF (post-quantum threshold PRF)',
     },
@@ -51,7 +51,7 @@ export const PQ_MAX_COMMITTEE = 20;
 
 /** Whether a usage mask names the post-quantum PRF primitive. */
 export function isPqUsage(expectedUsage: bigint): boolean {
-    return (expectedUsage & aceNetwork.USAGE_PILVI_DPRF_12544_Q318) !== 0n;
+    return (expectedUsage & aceNetwork.USAGE_PILVI_DPRF_13824_Q318) !== 0n;
 }
 
 /** Whether an on-chain secret is a post-quantum (Pilvi dPRF) secret. */

@@ -45,7 +45,7 @@ DEAL_POLY_DST = b"ACE-PQVSS-v1/deal/poly"
 DEAL_MASK_DST = b"ACE-PQVSS-v1/deal/mask"
 DEAL_SALT_DST = b"ACE-PQVSS-v1/deal/salt"
 DEAL_ESEED_DST = b"ACE-PQVSS-v1/deal/xwing-eseed"
-OPENING_ELEMENTS, MAX_PER_TX = 50, 5
+OPENING_ELEMENTS, MAX_PER_TX = RANK + 1, 5
 M64 = 2**64 - 1
 
 

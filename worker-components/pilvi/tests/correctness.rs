@@ -284,7 +284,7 @@ fn serialization_roundtrip_and_strictness() {
     let st = setup(4, 500);
     let sb = serialize_share(&st.shares[1]);
     assert_eq!(sb.len(), SHARE_LEN);
-    assert_eq!(SHARE_LEN, 3 + 500_192);
+    assert_eq!(SHARE_LEN, 3 + 551_232);
     assert_eq!(&sb[..3], &[WIRE_VERSION, KIND_SHARE, 1]);
     let back = deserialize_share(&sb).unwrap();
     assert_eq!(back.index(), 1);

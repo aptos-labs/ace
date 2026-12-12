@@ -24,7 +24,7 @@
 //! handlers read an absent field as "none".
 //!
 //! **PQ shares.** The snapshot also lists the PQ shares this worker holds under
-//! those two labels, for the `PqPrf` request path. A share is ≈ 488 KiB and immutable under its
+//! those two labels, for the `PqPrf` request path. A share is ≈ 538 KiB and immutable under its
 //! `(keypair_id, label)`, so the JSON carries only its SHA3-256; a handler fetches each body once
 //! from `GET {maintainer_url}/pq-share/<keypair_id>/<label>` and caches it while it stays listed
 //! (`docs/auditor/wire-formats.md` §11.9).

@@ -32,7 +32,7 @@ module ace::pq_dkg_tests {
     fun test_dkg_excludes_failing_dealers(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
         let workers = setup(&framework, &ws);
-        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b"pq"), key_set(&workers));
+        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), key_set(&workers));
         touch_n(session, 5);
         let vss = pq_dkg::vss_sessions_for_testing(session);
         assert!(vss.length() == 4, 0);
@@ -71,7 +71,7 @@ module ace::pq_dkg_tests {
     fun test_dkg_rejects_committee_above_20(framework: signer) {
         timestamp::set_time_has_started_for_testing(&framework);
         let workers = range(0, 21).map(|i| aptos_std::from_bcs::to_address(std::bcs::to_bytes(&((i as u256) + 0x1000))));
-        pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b""), pq_vss::empty_key_set(1));
+        pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b""), pq_vss::empty_key_set(1));
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
@@ -84,7 +84,7 @@ module ace::pq_dkg_tests {
         pq_share_key::register(&ws[3], 2, pq_share_key::test_xwing_ek_bytes(2));
         let set = pq_vss::key_set_snapshot(2, workers);
         pq_share_key::register(&ws[1], 2, pq_share_key::test_xwing_ek_bytes(2)); // too late
-        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b"pq"), set);
+        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), set);
         touch_n(session, 5);
         let no_key = pq_vss::no_key_epoch();
         pq_dkg::vss_sessions_for_testing(session).for_each(|v| {
@@ -97,7 +97,7 @@ module ace::pq_dkg_tests {
     fun test_dkg_fails_when_too_few_sessions_can_complete(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
         let workers = setup(&framework, &ws);
-        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b"pq"), key_set(&workers));
+        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), key_set(&workers));
         touch_n(session, 5);
         let vss = pq_dkg::vss_sessions_for_testing(session);
         // Dealers 0, 1, 2 publish a z that does not match z_hash: provably faulty, FAILED.
@@ -111,7 +111,7 @@ module ace::pq_dkg_tests {
     fun test_dkg_two_failed_dealers_not_yet_failed(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
         let workers = setup(&framework, &ws);
-        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b"pq"), key_set(&workers));
+        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), key_set(&workers));
         touch_n(session, 5);
         let vss = pq_dkg::vss_sessions_for_testing(session);
         fail_dealer(&ws[0], vss[0], &ws);
@@ -129,7 +129,7 @@ module ace::pq_dkg_tests {
     fun test_dkg_cancel_cancels_vss(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
         let workers = setup(&framework, &ws);
-        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_12544_q318(), utf8(b"pq"), key_set(&workers));
+        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), key_set(&workers));
         touch_n(session, 5);
         let vss = pq_dkg::vss_sessions_for_testing(session);
         pq_vss::deal_and_ack_for_testing(&ws[0], vss[0], &ws);

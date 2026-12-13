@@ -20,6 +20,7 @@ use super::wire::ed25519_auth_key;
 use anyhow::{anyhow, bail, ensure, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use vss_common::pke_xwing;
 
 struct Vss {
@@ -63,6 +64,33 @@ struct State {
 pub struct FakeWorld {
     st: Mutex<State>,
     vss: Arc<dyn VssBackend>,
+    /// Account → how long its transactions take to commit (none: at once).
+    latency: Mutex<HashMap<Addr, Duration>>,
+    /// Every transaction, in commit order.
+    log: Mutex<Vec<Txn>>,
+}
+
+/// What a transaction called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxnKind {
+    RegisterKey,
+    Touch,
+    Commit,
+    Ack,
+    UploadZ,
+    Reveal,
+    Digest,
+}
+
+/// A transaction as committed (or aborted), at the tokio time it did.
+#[derive(Clone, Debug)]
+pub struct Txn {
+    pub who: Addr,
+    pub kind: TxnKind,
+    /// The session it was sent to (the sender's own account for key registration).
+    pub target: Addr,
+    pub ok: bool,
+    pub at: tokio::time::Instant,
 }
 
 impl State {
@@ -154,7 +182,42 @@ impl State {
 
 impl FakeWorld {
     pub fn new(vss: Arc<dyn VssBackend>) -> Arc<Self> {
-        Arc::new(FakeWorld { st: Mutex::new(State { now: 1_000_000_000, ..Default::default() }), vss })
+        Arc::new(FakeWorld {
+            st: Mutex::new(State { now: 1_000_000_000, ..Default::default() }),
+            vss,
+            latency: Mutex::new(HashMap::new()),
+            log: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// From now on, transactions of `who` take `latency` (tokio time) to commit: the call returns
+    /// after that, and the chain state changes then.
+    pub fn set_latency(&self, who: Addr, latency: Duration) {
+        self.latency.lock().unwrap().insert(who, latency);
+    }
+
+    /// Every transaction so far, in commit order.
+    pub fn txn_log(&self) -> Vec<Txn> {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// Touch `pq_dkg` / `pq_dkr` session `a` until all its VSS sessions exist (state
+    /// VSS_IN_PROGRESS), as its participants' touches would; not logged as transactions.
+    pub fn start_dealing_phase(&self, a: &Addr) {
+        let mut st = self.st.lock().unwrap();
+        loop {
+            if let Some(g) = st.dkgs.get(a) {
+                if g.state != DKG_STATE_START_VSSS {
+                    return;
+                }
+                FakeWorld::dkg_touch(&mut st, a).unwrap();
+            } else {
+                if st.dkrs[a].state_code != DKR_STATE_START_VSSS {
+                    return;
+                }
+                FakeWorld::dkr_touch(&mut st, a).unwrap();
+            }
+        }
     }
 
     pub fn add_account(&self, me: Addr, vk: &ed25519_dalek::VerifyingKey) {
@@ -301,9 +364,7 @@ impl FakeWorld {
         Arc::new(FakeChain { world: self.clone(), me })
     }
 
-    fn dkg_touch(&self, a: &Addr) -> Result<()> {
-        let mut st = self.st.lock().unwrap();
-        st.txns += 1;
+    fn dkg_touch(st: &mut State, a: &Addr) -> Result<()> {
         let mut g = st.dkgs.get(a).cloned().ok_or_else(|| anyhow!("no pq_dkg"))?;
         if g.state == DKG_STATE_START_VSSS {
             let idx = g.vss_sessions.len();
@@ -332,9 +393,7 @@ impl FakeWorld {
         Ok(())
     }
 
-    fn dkr_touch(&self, a: &Addr) -> Result<()> {
-        let mut st = self.st.lock().unwrap();
-        st.txns += 1;
+    fn dkr_touch(st: &mut State, a: &Addr) -> Result<()> {
         let mut d = st.dkrs.get(a).cloned().ok_or_else(|| anyhow!("no pq_dkr"))?;
         if d.state_code == DKR_STATE_START_VSSS {
             let idx = d.vss_sessions.len();
@@ -381,6 +440,25 @@ pub struct FakeChain {
     me: Addr,
 }
 
+impl FakeChain {
+    /// A transaction of this account: commits after the account's latency
+    /// ([`FakeWorld::set_latency`]), by applying `f` to the chain state; logged then.
+    async fn txn<T: Send>(&self, kind: TxnKind, target: Addr, f: impl FnOnce(&mut State) -> Result<T> + Send) -> Result<T> {
+        let latency = self.world.latency.lock().unwrap().get(&self.me).copied().unwrap_or_default();
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
+        let r = {
+            let mut st = self.world.st.lock().unwrap();
+            st.txns += 1;
+            f(&mut st)
+        };
+        let at = tokio::time::Instant::now();
+        self.world.log.lock().unwrap().push(Txn { who: self.me, kind, target, ok: r.is_ok(), at });
+        r
+    }
+}
+
 #[async_trait::async_trait]
 impl PqChain for FakeChain {
     fn me(&self) -> Addr {
@@ -413,24 +491,25 @@ impl PqChain for FakeChain {
     }
 
     async fn register_share_key(&self, key_epoch: u64, ek: &pke_xwing::EncryptionKey) -> Result<()> {
-        let mut st = self.world.st.lock().unwrap();
-        st.txns += 1;
-        let protected = st.protected.clone();
-        let ks = st.keys.entry(self.me).or_default();
-        if let Some((latest, _)) = ks.last() {
-            ensure!(key_epoch > *latest, "E_KEY_EPOCH_NOT_INCREASING");
-        }
-        ks.push((key_epoch, ek.clone()));
-        // MAX_RETAINED_KEYS = 4: prune the oldest unprotected key, never the one just registered.
-        while ks.len() > 4 {
-            match ks.iter().position(|(e, _)| !protected.contains(e)) {
-                Some(i) if i != ks.len() - 1 => {
-                    ks.remove(i);
-                }
-                _ => break,
+        self.txn(TxnKind::RegisterKey, self.me, |st| {
+            let protected = st.protected.clone();
+            let ks = st.keys.entry(self.me).or_default();
+            if let Some((latest, _)) = ks.last() {
+                ensure!(key_epoch > *latest, "E_KEY_EPOCH_NOT_INCREASING");
             }
-        }
-        Ok(())
+            ks.push((key_epoch, ek.clone()));
+            // MAX_RETAINED_KEYS = 4: prune the oldest unprotected key, never the one just registered.
+            while ks.len() > 4 {
+                match ks.iter().position(|(e, _)| !protected.contains(e)) {
+                    Some(i) if i != ks.len() - 1 => {
+                        ks.remove(i);
+                    }
+                    _ => break,
+                }
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn session_kind(&self, addr: &Addr) -> Result<SessionKind> {
@@ -493,160 +572,165 @@ impl PqChain for FakeChain {
     }
 
     async fn touch_pq_dkg(&self, dkg: &Addr) -> Result<()> {
-        self.world.dkg_touch(dkg)
+        self.txn(TxnKind::Touch, *dkg, |st| FakeWorld::dkg_touch(st, dkg)).await
     }
 
     async fn touch_pq_dkr(&self, dkr: &Addr) -> Result<()> {
-        self.world.dkr_touch(dkr)
+        self.txn(TxnKind::Touch, *dkr, |st| FakeWorld::dkr_touch(st, dkr)).await
     }
 
     async fn vss_commit(&self, vss: &Addr, commitments: &[[u8; 32]], ct_digests: &[[u8; 32]], z_hash: &[u8; 32]) -> Result<()> {
-        let mut st = self.world.st.lock().unwrap();
-        st.txns += 1;
-        let now = st.now;
-        let v = st.vss_mut(vss)?;
-        ensure!(v.s.dealer == self.me, "E_ONLY_DEALER_CAN_DO_THIS");
-        ensure!(v.s.state_code == VSS_STATE_DEALER_COMMIT, "E_WRONG_STATE");
-        let n = v.s.share_holders.len();
-        ensure!(commitments.len() == n && ct_digests.len() == n, "E_INVALID_CONTRIBUTION");
-        v.s.commitments = commitments.iter().map(|c| c.to_vec()).collect();
-        v.s.ct_digests = ct_digests.iter().map(|c| c.to_vec()).collect();
-        v.s.z_hash = z_hash.to_vec();
-        v.s.challenge_seed = vec![0x5e; 32];
-        v.s.state_code = VSS_STATE_RECIPIENT_ACK;
-        v.s.deal_time_micros = now;
-        Ok(())
+        self.txn(TxnKind::Commit, *vss, |st| {
+            let now = st.now;
+            let v = st.vss_mut(vss)?;
+            ensure!(v.s.dealer == self.me, "E_ONLY_DEALER_CAN_DO_THIS");
+            ensure!(v.s.state_code == VSS_STATE_DEALER_COMMIT, "E_WRONG_STATE");
+            let n = v.s.share_holders.len();
+            ensure!(commitments.len() == n && ct_digests.len() == n, "E_INVALID_CONTRIBUTION");
+            v.s.commitments = commitments.iter().map(|c| c.to_vec()).collect();
+            v.s.ct_digests = ct_digests.iter().map(|c| c.to_vec()).collect();
+            v.s.z_hash = z_hash.to_vec();
+            v.s.challenge_seed = vec![0x5e; 32];
+            v.s.state_code = VSS_STATE_RECIPIENT_ACK;
+            v.s.deal_time_micros = now;
+            Ok(())
+        })
+        .await
     }
 
     async fn vss_ack(&self, vss: &Addr, position: Option<u64>) -> Result<()> {
-        let mut st = self.world.st.lock().unwrap();
-        st.txns += 1;
-        let me = self.me;
-        let v = st.vss_mut(vss)?;
-        ensure!(v.s.state_code == VSS_STATE_RECIPIENT_ACK, "E_WRONG_STATE");
-        let p = match (position, v.layout) {
-            (None, VssLayout::Dual { .. }) => bail!("E_POSITION_REQUIRED"),
-            (None, _) => v.s.share_holders.iter().position(|h| *h == me).ok_or_else(|| anyhow!("E_RECIPIENT_NOT_FOUND"))?,
-            (Some(p), _) => {
-                let p = p as usize;
-                ensure!(v.s.share_holders.get(p) == Some(&me), "E_RECIPIENT_NOT_FOUND");
-                p
+        self.txn(TxnKind::Ack, *vss, |st| {
+            let me = self.me;
+            let v = st.vss_mut(vss)?;
+            ensure!(v.s.state_code == VSS_STATE_RECIPIENT_ACK, "E_WRONG_STATE");
+            let p = match (position, v.layout) {
+                (None, VssLayout::Dual { .. }) => bail!("E_POSITION_REQUIRED"),
+                (None, _) => v.s.share_holders.iter().position(|h| *h == me).ok_or_else(|| anyhow!("E_RECIPIENT_NOT_FOUND"))?,
+                (Some(p), _) => {
+                    let p = p as usize;
+                    ensure!(v.s.share_holders.get(p) == Some(&me), "E_RECIPIENT_NOT_FOUND");
+                    p
+                }
+            };
+            ensure!(v.s.recipient_key_epochs[p] != NO_KEY_EPOCH, "E_NO_KEY_PINNED");
+            ensure!(!v.s.share_holder_acks[p], "E_ALREADY_ACKED");
+            v.s.share_holder_acks[p] = true;
+            if v.s.share_holder_acks.iter().all(|a| *a) {
+                State::mark_success(v);
             }
-        };
-        ensure!(v.s.recipient_key_epochs[p] != NO_KEY_EPOCH, "E_NO_KEY_PINNED");
-        ensure!(!v.s.share_holder_acks[p], "E_ALREADY_ACKED");
-        v.s.share_holder_acks[p] = true;
-        if v.s.share_holder_acks.iter().all(|a| *a) {
-            State::mark_success(v);
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     async fn vss_upload_z(&self, vss: &Addr, element_start: u64, elements: &[Vec<u64>]) -> Result<()> {
-        let mut st = self.world.st.lock().unwrap();
-        st.txns += 1;
-        let now = st.now;
-        let v = st.vss_mut(vss)?;
-        ensure!(v.s.dealer == self.me, "E_ONLY_DEALER_CAN_DO_THIS");
-        if v.s.state_code == VSS_STATE_RECIPIENT_ACK {
-            ensure!(now - v.s.deal_time_micros > ACK_WINDOW_MICROS, "E_TOO_EARLY_TO_REVEAL");
-            let missing = |a: usize, b: usize| v.s.share_holder_acks[a..b].iter().filter(|x| !**x).count();
-            match v.layout {
-                VssLayout::Single { n, .. } => ensure!(missing(0, n) <= fault_bound(n), "E_NOT_ENOUGH_ACKS"),
-                VssLayout::Dual { n_old, n_new, .. } => {
-                    ensure!(missing(0, n_old) <= fault_bound(n_old), "E_NOT_ENOUGH_ACKS");
-                    ensure!(missing(n_old, n_old + n_new) <= fault_bound(n_new), "E_NOT_ENOUGH_ACKS");
+        self.txn(TxnKind::UploadZ, *vss, |st| {
+            let now = st.now;
+            let v = st.vss_mut(vss)?;
+            ensure!(v.s.dealer == self.me, "E_ONLY_DEALER_CAN_DO_THIS");
+            if v.s.state_code == VSS_STATE_RECIPIENT_ACK {
+                ensure!(now - v.s.deal_time_micros > ACK_WINDOW_MICROS, "E_TOO_EARLY_TO_REVEAL");
+                let missing = |a: usize, b: usize| v.s.share_holder_acks[a..b].iter().filter(|x| !**x).count();
+                match v.layout {
+                    VssLayout::Single { n, .. } => ensure!(missing(0, n) <= fault_bound(n), "E_NOT_ENOUGH_ACKS"),
+                    VssLayout::Dual { n_old, n_new, .. } => {
+                        ensure!(missing(0, n_old) <= fault_bound(n_old), "E_NOT_ENOUGH_ACKS");
+                        ensure!(missing(n_old, n_old + n_new) <= fault_bound(n_new), "E_NOT_ENOUGH_ACKS");
+                    }
                 }
+                v.s.state_code = VSS_STATE_DEALER_REVEAL;
             }
-            v.s.state_code = VSS_STATE_DEALER_REVEAL;
-        }
-        ensure!(v.s.state_code == VSS_STATE_DEALER_REVEAL, "E_WRONG_STATE");
-        let z_len = v.layout.z_len();
-        ensure!(
-            element_start as usize == v.z.len()
-                && !elements.is_empty()
-                && elements.len() <= MAX_ELEMENTS_PER_TX
-                && element_start as usize + elements.len() <= z_len,
-            "E_INVALID_Z_CHUNK"
-        );
-        v.z.extend(elements.iter().cloned());
-        Ok(())
+            ensure!(v.s.state_code == VSS_STATE_DEALER_REVEAL, "E_WRONG_STATE");
+            let z_len = v.layout.z_len();
+            ensure!(
+                element_start as usize == v.z.len()
+                    && !elements.is_empty()
+                    && elements.len() <= MAX_ELEMENTS_PER_TX
+                    && element_start as usize + elements.len() <= z_len,
+                "E_INVALID_Z_CHUNK"
+            );
+            v.z.extend(elements.iter().cloned());
+            Ok(())
+        })
+        .await
     }
 
     async fn vss_reveal(&self, vss: &Addr, position: u64, element_start: u64, salt: &[u8], elements: &[Vec<u64>]) -> Result<()> {
         let backend = self.world.vss.clone();
-        let mut st = self.world.st.lock().unwrap();
-        st.txns += 1;
-        let v = st.vss_mut(vss)?;
-        ensure!(v.s.dealer == self.me, "E_ONLY_DEALER_CAN_DO_THIS");
-        ensure!(v.s.state_code == VSS_STATE_DEALER_REVEAL, "E_WRONG_STATE");
-        ensure!(v.z.len() == v.layout.z_len(), "E_Z_NOT_UPLOADED");
-        let p = position as usize;
-        ensure!(p < v.s.share_holders.len(), "E_RECIPIENT_NOT_FOUND");
-        ensure!(!v.s.share_holder_acks[p] && !v.s.reveal_verified[p], "E_NOTHING_TO_REVEAL");
-        if element_start == 0 {
-            ensure!(!v.reveals.contains_key(&position) && salt.len() == 32, "E_INVALID_REVEAL_CHUNK");
-            v.reveals.insert(position, (salt.try_into().unwrap(), vec![]));
-        } else {
-            ensure!(salt.is_empty(), "E_INVALID_REVEAL_CHUNK");
-        }
-        let (_, got) = v.reveals.get_mut(&position).ok_or_else(|| anyhow!("E_INVALID_REVEAL_CHUNK"))?;
-        ensure!(
-            element_start as usize == got.len()
-                && !elements.is_empty()
-                && elements.len() <= MAX_ELEMENTS_PER_TX
-                && got.len() + elements.len() <= OPENING_ELEMENTS,
-            "E_INVALID_REVEAL_CHUNK"
-        );
-        got.extend(elements.iter().cloned());
-        if got.len() < OPENING_ELEMENTS {
-            return Ok(());
-        }
-        let (salt, els) = v.reveals[&position].clone();
-        let commitments: Vec<[u8; 32]> = v.s.commitments.iter().map(|c| c.as_slice().try_into().unwrap()).collect();
-        let z_hash: [u8; 32] = v.s.z_hash.as_slice().try_into().unwrap();
-        let params = VssParams { session: *vss, layout: v.layout };
-        let ok = backend
-            .share_from_reveal(
-                &params,
-                p,
-                &Reveal { salt, elements: els },
-                &v.z,
-                &CommitView { commitments: &commitments, z_hash: &z_hash },
-            )
-            .is_ok();
-        if !ok {
-            v.s.state_code = VSS_STATE_FAILED;
-            return Ok(());
-        }
-        v.s.reveal_verified[p] = true;
-        if (0..v.s.share_holders.len()).all(|k| v.s.share_holder_acks[k] || v.s.reveal_verified[k]) {
-            State::mark_success(v);
-        }
-        Ok(())
+        self.txn(TxnKind::Reveal, *vss, |st| {
+            let v = st.vss_mut(vss)?;
+            ensure!(v.s.dealer == self.me, "E_ONLY_DEALER_CAN_DO_THIS");
+            ensure!(v.s.state_code == VSS_STATE_DEALER_REVEAL, "E_WRONG_STATE");
+            ensure!(v.z.len() == v.layout.z_len(), "E_Z_NOT_UPLOADED");
+            let p = position as usize;
+            ensure!(p < v.s.share_holders.len(), "E_RECIPIENT_NOT_FOUND");
+            ensure!(!v.s.share_holder_acks[p] && !v.s.reveal_verified[p], "E_NOTHING_TO_REVEAL");
+            if element_start == 0 {
+                ensure!(!v.reveals.contains_key(&position) && salt.len() == 32, "E_INVALID_REVEAL_CHUNK");
+                v.reveals.insert(position, (salt.try_into().unwrap(), vec![]));
+            } else {
+                ensure!(salt.is_empty(), "E_INVALID_REVEAL_CHUNK");
+            }
+            let (_, got) = v.reveals.get_mut(&position).ok_or_else(|| anyhow!("E_INVALID_REVEAL_CHUNK"))?;
+            ensure!(
+                element_start as usize == got.len()
+                    && !elements.is_empty()
+                    && elements.len() <= MAX_ELEMENTS_PER_TX
+                    && got.len() + elements.len() <= OPENING_ELEMENTS,
+                "E_INVALID_REVEAL_CHUNK"
+            );
+            got.extend(elements.iter().cloned());
+            if got.len() < OPENING_ELEMENTS {
+                return Ok(());
+            }
+            let (salt, els) = v.reveals[&position].clone();
+            let commitments: Vec<[u8; 32]> = v.s.commitments.iter().map(|c| c.as_slice().try_into().unwrap()).collect();
+            let z_hash: [u8; 32] = v.s.z_hash.as_slice().try_into().unwrap();
+            let params = VssParams { session: *vss, layout: v.layout };
+            let ok = backend
+                .share_from_reveal(
+                    &params,
+                    p,
+                    &Reveal { salt, elements: els },
+                    &v.z,
+                    &CommitView { commitments: &commitments, z_hash: &z_hash },
+                )
+                .is_ok();
+            if !ok {
+                v.s.state_code = VSS_STATE_FAILED;
+                return Ok(());
+            }
+            v.s.reveal_verified[p] = true;
+            if (0..v.s.share_holders.len()).all(|k| v.s.share_holder_acks[k] || v.s.reveal_verified[k]) {
+                State::mark_success(v);
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn dkr_post_digest(&self, dkr: &Addr, digest: &[u8; 32]) -> Result<()> {
-        let mut st = self.world.st.lock().unwrap();
-        st.txns += 1;
-        let d = st.dkrs.get_mut(dkr).ok_or_else(|| anyhow!("no pq_dkr"))?;
-        ensure!(d.state_code == DKR_STATE_AWAIT_DIGESTS, "E_WRONG_STATE");
-        let k = d.new_nodes.iter().position(|a| *a == self.me).ok_or_else(|| anyhow!("E_NOT_A_NEW_HOLDER"))?;
-        ensure!(d.new_holder_digests[k].is_empty(), "E_ALREADY_POSTED");
-        d.new_holder_digests[k] = digest.to_vec();
-        let quorum = 2 * d.new_threshold as usize - 1;
-        let count = |x: &Vec<u8>| d.new_holder_digests.iter().filter(|e| *e == x).count();
-        if count(&digest.to_vec()) >= quorum {
-            d.agreed_digest = digest.to_vec();
-            d.state_code = DKR_STATE_DONE;
-        } else {
-            let remaining = d.new_holder_digests.iter().filter(|e| e.is_empty()).count();
-            let best = d.new_holder_digests.iter().filter(|e| !e.is_empty()).map(count).max().unwrap_or(0);
-            if best + remaining < quorum {
-                d.state_code = DKR_STATE_FAIL;
+        self.txn(TxnKind::Digest, *dkr, |st| {
+            let d = st.dkrs.get_mut(dkr).ok_or_else(|| anyhow!("no pq_dkr"))?;
+            ensure!(d.state_code == DKR_STATE_AWAIT_DIGESTS, "E_WRONG_STATE");
+            let k = d.new_nodes.iter().position(|a| *a == self.me).ok_or_else(|| anyhow!("E_NOT_A_NEW_HOLDER"))?;
+            ensure!(d.new_holder_digests[k].is_empty(), "E_ALREADY_POSTED");
+            d.new_holder_digests[k] = digest.to_vec();
+            let quorum = 2 * d.new_threshold as usize - 1;
+            let count = |x: &Vec<u8>| d.new_holder_digests.iter().filter(|e| *e == x).count();
+            if count(&digest.to_vec()) >= quorum {
+                d.agreed_digest = digest.to_vec();
+                d.state_code = DKR_STATE_DONE;
+            } else {
+                let remaining = d.new_holder_digests.iter().filter(|e| e.is_empty()).count();
+                let best = d.new_holder_digests.iter().filter(|e| !e.is_empty()).map(count).max().unwrap_or(0);
+                if best + remaining < quorum {
+                    d.state_code = DKR_STATE_FAIL;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 }
 

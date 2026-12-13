@@ -9,8 +9,9 @@
 //! gave.
 
 use super::chain::*;
-use super::fake_chain::{FakeNet, FakeWorld};
+use super::fake_chain::{FakeNet, FakeWorld, KeySet};
 use super::keys::{attempt_prefix, BOOTSTRAP_LABEL};
+use super::limits::ChainLimits;
 use super::maintainer::{attempt_abandoned, publish_view, spawn_tick_loop};
 use super::node::{Faults, PqConfig, PqNode, PqView, TouchPolicy};
 use super::transport::{RateLimit, RetryPolicy, ServeError};
@@ -24,6 +25,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use vss_common::{pke, pke_xwing};
+
+mod concurrency;
 
 /// Simulated chain time per round. The fake chain does not charge time per transaction, so a
 /// round can be long: with the `pq_vss` ACK window of 5 minutes and the dealing phase of 20
@@ -93,6 +96,8 @@ impl Harness {
             max_concurrent_serves: 64,
             reveal_grace_micros: grace,
             faults,
+            max_pulls_per_peer: 1,
+            chain_limits: ChainLimits::default(),
         };
         Arc::new(PqNode::new(self.world.client(addr), store, self.vss.clone(), self.net.clone(), sk.clone(), cfg))
     }
@@ -138,10 +143,13 @@ impl Harness {
         who.iter().map(|&i| self.nodes[i].addr).collect()
     }
 
+    /// Each node of `who` in turn (offline ones skipped) ticks and finishes all the work the tick
+    /// started; then chain time advances by one round.
     async fn round(&self, who: &[usize], view: &PqView) {
         for &i in who {
             if !self.offline.contains(&i) {
                 self.nodes[i].node.tick(view).await;
+                self.nodes[i].node.settled().await;
             }
         }
         self.world.advance(ROUND_MICROS);

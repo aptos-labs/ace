@@ -4,8 +4,10 @@
 //! Maintainer glue for [`PqNode`] (monolith and maintainer modes, only with `--state-store`).
 //!
 //! * builds the node over the Aptos chain ([`AptosPqChain`]), HTTP transport and `pilvi::vss`,
-//!   and runs its tick loop (every [`TICK_INTERVAL`], and whenever the view changes); the tick
-//!   pulls what this node is missing, and the node answers peers' pulls ([`PqMaintainer::serve_target`]);
+//!   and runs its tick loop (every [`TICK_INTERVAL`], and whenever the view changes); a tick
+//!   starts the node's work on every session (concurrent tasks, one per session and role, which
+//!   pull what this node is missing), and the node answers peers' pulls
+//!   ([`PqMaintainer::serve_target`]);
 //! * derives the [`PqView`] from the network state each maintainer iteration
 //!   ([`PqMaintainer::on_state`]): the running attempt's key label
 //!   (`network::pq_key_labels().pending`) if `epoch_change::pq_needs_key` says this node must
@@ -112,6 +114,11 @@ pub struct PqMaintainer {
 /// Spawn `node`'s tick loop: the first tick runs as soon as the first view is published
 /// (whatever it is, including the empty bootstrap view, which registers the bootstrap key);
 /// then it ticks every `interval` and whenever the view changes. Feed it with [`publish_view`].
+///
+/// A tick only starts the node's work and returns (`PqNode::tick`): the loop never waits for a
+/// slow item, so a new session in the view gets its work started on the next tick. An item still
+/// running from an earlier tick is not started again; items of sessions that have left the view
+/// finish and are not restarted.
 pub(crate) fn spawn_tick_loop(node: Arc<PqNode>, interval: Duration) -> watch::Sender<Option<PqView>> {
     let (view_tx, mut view_rx) = watch::channel(None::<PqView>);
     tokio::spawn(async move {

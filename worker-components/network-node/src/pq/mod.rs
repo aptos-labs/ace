@@ -27,18 +27,22 @@
 //!   pull backoff, the per-requester rate limiter and the one HTTP route
 //!   (`POST /pq/v1/fetch`). Nodes accept no unsolicited large uploads.
 //! * [`node`] — [`PqNode`]: the maintainer-side state machine. Each
-//!   [`PqNode::tick`] reads the chain and the state store and performs every
-//!   role this node has (DKG dealer / recipient, DKR dual dealer, recipient in
-//!   both committees, decoder, digest poster), pulling what it is missing;
+//!   [`PqNode::tick`] starts the work of every role this node has (DKG dealer /
+//!   recipient, DKR dual dealer, recipient in both committees, decoder, digest
+//!   poster) as tasks that run concurrently, one per session and role, each
+//!   reading the chain and the state store and pulling what it is missing;
 //!   [`PqNode::serve`] answers peers' pulls (dealings it dealt, its masked
 //!   opening). Nothing authoritative lives in memory, so a restart resumes
 //!   from the store.
+//! * [`limits`] — [`ChainLimits`]: caps on one node's chain reads and
+//!   transactions in flight.
 //! * [`maintainer`] — [`PqMaintainer`]: wires the node into the maintainer
 //!   loop (view from the network state, tick loop, state-store GC by key
 //!   label, epoch decryption keys for the `/secrets` snapshot).
 
 pub mod chain;
 pub mod keys;
+pub mod limits;
 pub mod maintainer;
 pub mod node;
 pub mod transport;
@@ -52,6 +56,7 @@ mod fake_chain;
 mod tests;
 
 pub use chain::{AptosPqChain, PqChain};
+pub use limits::ChainLimits;
 pub use maintainer::{NetworkObservation, PqMaintainer};
 pub use node::{PqConfig, PqNode, PqView, TouchPolicy};
 pub use transport::{pq_router, HttpTransport, PqServe, PqServeTarget, PqTransport};

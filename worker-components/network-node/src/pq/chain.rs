@@ -248,6 +248,9 @@ pub struct AptosPqChain {
     me_hex: String,
     sk: ed25519_dalek::SigningKey,
     kinds: Mutex<HashMap<Addr, SessionKind>>,
+    /// `pq_vss` session → its layout, fixed when the session is created: read once, not on every
+    /// read of the session.
+    layouts: Mutex<HashMap<Addr, VssLayout>>,
 }
 
 impl AptosPqChain {
@@ -260,11 +263,22 @@ impl AptosPqChain {
             me_hex: addr_hex(&me),
             sk,
             kinds: Mutex::new(HashMap::new()),
+            layouts: Mutex::new(HashMap::new()),
         })
     }
 
     fn f(&self, module_fn: &str) -> String {
         format!("{}::{}", self.ace, module_fn)
+    }
+
+    /// The layout of `pq_vss` session `addr` (`s`: the session as read).
+    async fn vss_layout(&self, addr: &Addr, s: &PqVssSessionBcs) -> Result<VssLayout> {
+        if !self.view_bool("pq_vss::is_dual", &[a(addr)]).await? {
+            return Ok(VssLayout::Single { n: s.share_holders.len(), t: s.threshold as usize });
+        }
+        let r = self.view("pq_vss::dual_layout", &[a(addr)]).await?;
+        let g = |i: usize| value_u64(r.get(i)).map(|v| v as usize).ok_or_else(|| anyhow!("dual_layout[{i}]"));
+        Ok(VssLayout::Dual { n_old: g(0)?, t_old: g(1)?, n_new: g(2)?, t_new: g(3)? })
     }
 
     async fn submit(&self, module_fn: &str, args: &[TxnArg<'_>]) -> Result<()> {
@@ -434,12 +448,14 @@ impl PqChain for AptosPqChain {
     async fn pq_vss(&self, addr: &Addr) -> Result<PqVssSession> {
         let b = self.view_bytes("pq_vss::get_session_bcs", &[a(addr)]).await?;
         let s: PqVssSessionBcs = bcs::from_bytes(&b).map_err(|e| anyhow!("pq_vss::Session BCS: {e}"))?;
-        let layout = if self.view_bool("pq_vss::is_dual", &[a(addr)]).await? {
-            let r = self.view("pq_vss::dual_layout", &[a(addr)]).await?;
-            let g = |i: usize| value_u64(r.get(i)).map(|v| v as usize).ok_or_else(|| anyhow!("dual_layout[{i}]"));
-            VssLayout::Dual { n_old: g(0)?, t_old: g(1)?, n_new: g(2)?, t_new: g(3)? }
-        } else {
-            VssLayout::Single { n: s.share_holders.len(), t: s.threshold as usize }
+        let cached = self.layouts.lock().unwrap().get(addr).copied();
+        let layout = match cached {
+            Some(l) => l,
+            None => {
+                let l = self.vss_layout(addr, &s).await?;
+                self.layouts.lock().unwrap().insert(*addr, l);
+                l
+            }
         };
         Ok(PqVssSession { addr: *addr, layout, s })
     }

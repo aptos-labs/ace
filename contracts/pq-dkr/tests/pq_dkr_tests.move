@@ -92,7 +92,7 @@ module ace::pq_dkr_tests {
         range(0, n_pos).for_each(|p| {
             if (p != fail_at) pq_vss::on_share_holder_ack_at(&ws[if (p < n_old) p else p - n_old], vss[j], p);
         });
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         pq_vss::upload_dummy_z_for_testing(&ws[j], vss[j]);
         let chunk = pq_vss::max_elements_per_tx();
         let start = 0;

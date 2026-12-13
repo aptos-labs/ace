@@ -25,8 +25,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use vss_common::{pke, pke_xwing};
 
-/// Simulated chain time per round (the `pq_vss` ACK window is 10 s, the dealing phase 300 s).
-const ROUND_MICROS: u64 = 3_000_000;
+/// Simulated chain time per round. The fake chain does not charge time per transaction, so a
+/// round can be long: with the `pq_vss` ACK window of 5 minutes and the dealing phase of 20
+/// minutes, waiting out the window takes 11 rounds and the dealing phase 40.
+const ROUND_MICROS: u64 = 30_000_000;
 
 /// Rounds that cover a whole dealing phase (`DEALING_PHASE_MICROS`) plus the rest of a DKR.
 const PHASE_ROUNDS: usize = (DEALING_PHASE_MICROS / ROUND_MICROS) as usize + 40;
@@ -816,7 +818,8 @@ async fn dkr_4_to_4_failed_attempt_is_erased_then_retry_succeeds() {
 /// - M does not serve its dealing to honest old holder H = 0, so H cannot ACK M's session, and
 ///   M reveals H's old-segment position as soon as the ACK window allows (no grace);
 /// - M withholds its ACKs from the honest dealers, which therefore take the reveal path, after
-///   their 20 s grace, and finish after M;
+///   their reveal grace (two rounds here; a grace shorter than a round would let them reveal
+///   in the same round as M), and finish after M;
 /// - M withholds its own masked opening.
 ///
 /// Under the old rule (Q_ρ = the first t = 2 sessions to complete) M's session was always in
@@ -837,7 +840,7 @@ async fn dkr_malicious_dealer_revealing_an_honest_holder_cannot_stall() {
     let value = consistent_prf(&old_shares, 2);
 
     for i in honest {
-        h.set_reveal_grace(i, 20_000_000).await;
+        h.set_reveal_grace(i, 2 * ROUND_MICROS).await;
     }
     h.set_faults(
         m,
@@ -928,7 +931,7 @@ async fn pull_serving_rules_and_dealer_restart_serves_identical_bytes() {
     let members = [0, 1, 2, 3];
     let g = start_dkg(&mut h, &members, 1).await;
     // Node 3 stops ticking: it never pulls or ACKs, so node 0's session stays in RECIPIENT_ACK
-    // for the next rounds (the ACK window is 10 s, a round 3 s).
+    // for the next rounds (the ACK window lasts 10 rounds).
     h.set_offline(3);
     let view = PqView { key_label: Some(1), sessions: vec![g] };
     let mut v = None;

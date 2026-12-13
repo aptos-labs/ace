@@ -233,7 +233,7 @@ module ace::pq_vss_kat_tests {
 
         range(0, n).for_each(|p| if (p != SINGLE_REVEAL_POSITION) pq_vss::on_share_holder_ack(&hs[p], session));
         assert!(!pq_vss::completed(session), E_ACKS);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
 
         range(0, SINGLE_Z_CALLS).for_each(|i| replay_upload_z(&dealer, session, single_z_call(i)));
         check_z(session, z_hash);
@@ -275,7 +275,7 @@ module ace::pq_vss_kat_tests {
             }
         });
         assert!(!pq_vss::completed(session), E_ACKS);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
 
         range(0, DUAL_Z_CALLS).for_each(|j| replay_upload_z(&dealer, session, dual_z_call(j)));
         check_z(session, z_hash);

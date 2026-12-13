@@ -25,8 +25,10 @@
 /// its share within `ACK_WINDOW_MICROS` of the dealer's commit, and an honest dealer finishes its
 /// session (commit, then the reveal path for non-ACKers) within `DEALING_PHASE_MICROS` of the
 /// start of `pq_dkg` / `pq_dkr`'s dealing phase. An honest node that misses the ACK window counts
-/// toward the tolerated faults f: its opening may be revealed publicly. Both values here are
-/// localnet values; production must raise them well above node restart and RPC outage times.
+/// toward the tolerated faults f: its opening may be revealed publicly. The window is 5 minutes
+/// and the dealing phase 20 minutes, enough for a node restart or an RPC outage of a few
+/// minutes (reasoning at the constants). They cost time only when a node really is offline or
+/// misbehaving: when everyone ACKs, a session succeeds at once.
 ///
 /// `pq_dkg` and `pq_dkr` use one rule to close their dealing phase over their sessions (one per
 /// dealer of a committee of n, f = floor((n-1)/3)), `dealing_phase_result`:
@@ -168,18 +170,26 @@ module ace::pq_vss {
     const DIGEST_BYTES: u64 = 32;
 
     /// How long recipients have to ACK after the dealer's commit before the dealer may take the
-    /// reveal path: the synchrony bound of the network model (module docs). Same as v5's
-    /// `vss::ACK_WINDOW_MICROS`. Localnet value; production must raise it.
-    const ACK_WINDOW_MICROS: u64 = 10_000_000;
+    /// reveal path: the synchrony bound of the network model (module docs). v5's BLS `vss` keeps
+    /// its own `ACK_WINDOW_MICROS`.
+    ///
+    /// 5 minutes. The worker handles sessions one after another and waits for each transaction
+    /// to commit (about 1-2 s on mainnet). At n = 20 a node in both committees of a DKR sends up
+    /// to 40 ACKs per PQ secret, about a minute of work. The rest covers a node restart or an
+    /// RPC outage of a few minutes. Known limit: with this sequential worker, 5 minutes holds
+    /// for up to about 3 PQ secrets in one transition at n = 20; more would need the worker to
+    /// send its ACKs concurrently.
+    const ACK_WINDOW_MICROS: u64 = 300_000_000;
 
     /// Length of the dealing phase of `pq_dkg` / `pq_dkr`, from the moment all its VSS sessions
-    /// exist (`dealing_phase_result`). Localnet value; production must raise it together with
-    /// `ACK_WINDOW_MICROS`. Budget for an honest dealer: commit within ~30 s, the 10 s ACK
-    /// window, the worker's 20 s reveal grace, then the reveal path: z (at most 3 transactions)
-    /// and up to f reveals per segment of 11 transactions each (135 transactions for a dual
-    /// session at n = n' = 20), which leaves about 1.8 s per transaction. Well inside the epoch
-    /// change's 1-hour overall deadline, after its 10-minute key wait.
-    const DEALING_PHASE_MICROS: u64 = 300_000_000;
+    /// exist (`dealing_phase_result`): 20 minutes. Worst case for an honest dealer: its commit
+    /// delayed by its own restart (up to about 5 minutes), the 5-minute ACK window, the worker's
+    /// 20 s reveal grace, then the reveal path: z (at most 3 transactions) and up to f reveals
+    /// per segment of 11 transactions each (135 transactions for a dual session at
+    /// n = n' = 20, about 4-5 minutes). That is about 15 minutes; the rest is margin. A whole
+    /// transition then takes at worst about 35 minutes (the epoch change's 10-minute key wait,
+    /// this phase, a few minutes for masked openings and digests), inside its 1-hour deadline.
+    const DEALING_PHASE_MICROS: u64 = 1_200_000_000;
 
     const STATE__DEALER_COMMIT: u8 = 0;
     // Code 1 (DEALER_POST_Z) is retired: z is no longer posted on chain in the normal path.
@@ -930,6 +940,15 @@ module ace::pq_vss {
         dealer: &signer, session_addr: address, element_start: u64, elements: vector<vector<u64>>,
     ) acquires Session, PublicPolynomial, SignerStore, DualSegments {
         on_dealer_upload_z(dealer, session_addr, element_start, elements);
+    }
+
+    #[test_only]
+    public fun ack_window_micros(): u64 { ACK_WINDOW_MICROS }
+
+    #[test_only]
+    /// Moves the chain clock just past the ACK window of a session committed now.
+    public fun pass_ack_window_for_testing() {
+        timestamp::fast_forward_seconds(ACK_WINDOW_MICROS / 1_000_000 + 1);
     }
 
     #[test_only]

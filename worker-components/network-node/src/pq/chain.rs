@@ -42,11 +42,11 @@ pub const DKR_STATE_AWAIT_DIGESTS: u8 = 4;
 /// key in the attempt's key set (no ciphertext, no ACK; served by the reveal path).
 pub const NO_KEY_EPOCH: u64 = u64::MAX;
 
-/// `pq_vss::ACK_WINDOW_MICROS` (localnet value).
-pub const ACK_WINDOW_MICROS: u64 = 10_000_000;
-/// `pq_vss::DEALING_PHASE_MICROS` (localnet value): `pq_dkg` / `pq_dkr` close their dealing
-/// phase at the latest this long after `vss_start_micros`.
-pub const DEALING_PHASE_MICROS: u64 = 300_000_000;
+/// `pq_vss::ACK_WINDOW_MICROS` (5 minutes; the reasoning is in `pq_vss`).
+pub const ACK_WINDOW_MICROS: u64 = 300_000_000;
+/// `pq_vss::DEALING_PHASE_MICROS` (20 minutes): `pq_dkg` / `pq_dkr` close their dealing phase
+/// at the latest this long after `vss_start_micros`.
+pub const DEALING_PHASE_MICROS: u64 = 1_200_000_000;
 /// `pq_vss::MAX_ELEMENTS_PER_TX`.
 pub const MAX_ELEMENTS_PER_TX: usize = 5;
 

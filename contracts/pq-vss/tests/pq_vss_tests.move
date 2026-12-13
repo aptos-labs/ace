@@ -224,7 +224,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
         pq_vss::on_share_holder_ack(&hs[3], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         // Recipient 2 (c, evaluation point beta_2 = X^32) did not ACK.
         upload_z(&dealer, session, &z);
         assert!(pq_vss::num_z_uploaded(session) == 2 && pq_vss::get_z_element(session, 1) == z[1], 4);
@@ -245,7 +245,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
         pq_vss::on_share_holder_ack(&hs[3], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         upload_z(&dealer, session, &z);
         let bad = dealing.openings[1];
         let e = &mut bad[17];
@@ -268,7 +268,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         upload_z(&dealer, session, &z);
         reveal_all_chunks(&dealer, session, 3, dealing.salts[3], &commit_openings[3]);
         assert!(pq_vss::failed(session), 0);
@@ -276,6 +276,7 @@ module ace::pq_vss_tests {
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x30009, location = ace::pq_vss)]
+    /// Exactly at the end of the ACK window it is still too early: the window must have passed.
     fun test_reveal_too_early(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
@@ -284,6 +285,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
+        timestamp::fast_forward_seconds(pq_vss::ack_window_micros() / 1_000_000);
         pq_vss::upload_z_for_testing(&dealer, session, 0, vector[z[0]]); // opens the reveal phase
     }
 
@@ -297,7 +299,7 @@ module ace::pq_vss_tests {
         let z = deal(&dealer, session, &dealing, &dealing.openings, 2);
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         pq_vss::upload_z_for_testing(&dealer, session, 0, vector[z[0]]); // opens the reveal phase
     }
 
@@ -311,7 +313,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         upload_z(&dealer, session, &z);
         pq_vss::reveal_for_testing(&dealer, session, 0, 0, dealing.salts[0], vector[dealing.openings[0][0]]);
     }
@@ -326,7 +328,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         upload_z(&dealer, session, &z);
         pq_vss::reveal_for_testing(&dealer, session, 3, 0, dealing.salts[3], vector[dealing.openings[3][0]]);
         pq_vss::reveal_for_testing(&dealer, session, 3, 2, vector[], vector[dealing.openings[3][2]]);
@@ -351,7 +353,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         let e = pq_rq::zero();
         *e.borrow_mut(4) = 0xffffffffffffffff;
         pq_vss::upload_z_for_testing(&dealer, session, 0, vector[e, pq_rq::zero()]);
@@ -370,7 +372,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         let wrong = z;
         let e = &mut wrong[1];
         *e.borrow_mut(0) = e[0] ^ 1;
@@ -388,7 +390,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         let one = pq_rq::zero();
         *one.borrow_mut(0) = 1;
         pq_vss::upload_z_for_testing(&dealer, session, 0, vector[pq_rq::zero(), one]); // dummy z is all zero
@@ -406,7 +408,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         pq_vss::upload_z_for_testing(&dealer, session, 0, vector[pq_rq::zero()]); // 1 of t = 2
         pq_vss::reveal_for_testing(&dealer, session, 3, 0, sha3_256(b"salt"), vector[pq_rq::zero()]);
     }
@@ -420,7 +422,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         pq_vss::upload_z_for_testing(&dealer, session, 1, vector[pq_rq::zero()]);
     }
 
@@ -434,7 +436,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         pq_vss::upload_dummy_z_for_testing(&dealer, session);
         assert!(pq_vss::num_z_uploaded(session) == 2 && !pq_vss::failed(session), 0);
         pq_vss::upload_z_for_testing(&dealer, session, 2, vector[pq_rq::zero()]);
@@ -491,7 +493,7 @@ module ace::pq_vss_tests {
         let dealing = make_dealing(7, 4, 2);
         let z = deal(&dealer, session, &dealing, &dealing.openings, 2);
         pq_vss::on_share_holder_ack(&hs[0], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         assert!(!pq_vss::completed(session), 2);
         assert!(pq_vss::state_code(session) == pq_vss::state_recipient_ack(), 3);
         assert!(z.length() == 2, 4);
@@ -530,7 +532,7 @@ module ace::pq_vss_tests {
         let dealing = make_dealing_revealing(8, 4, 2, vector[2]);
         let z = deal(&dealer, session, &dealing, &dealing.openings, 2);
         pq_vss::ack_for_testing(session, &hs);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         upload_z(&dealer, session, &z);
         reveal_all_chunks(&dealer, session, 2, dealing.salts[2], &dealing.openings[2]);
         assert!(pq_vss::completed(session), 1);
@@ -701,7 +703,7 @@ module ace::pq_vss_tests {
             let w = if (p < 7) p else p - 5;
             pq_vss::on_share_holder_ack_at(&ws[w], session, p);
         });
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         pq_vss::upload_z_for_testing(&dealer, session, 0, range(0, 5).map(|l| z[l]));
         assert!(pq_vss::num_z_uploaded(session) == 5 && pq_vss::state_code(session) == pq_vss::state_dealer_reveal(), 3);
         pq_vss::upload_z_for_testing(&dealer, session, 5, vector[z[5]]);
@@ -719,7 +721,7 @@ module ace::pq_vss_tests {
         let dealing = make_dual_dealing(12, 4, 2, 7, 3, vector[1]);
         let z = deal_dual(&dealer, session, &dealing, &dealing.openings, 4);
         ack_positions(session, &ws, vector[0, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         upload_z(&dealer, session, &z);
         reveal_all_chunks(&dealer, session, 1, dealing.salts[1], &dealing.openings[1]);
         assert!(pq_vss::completed(session), 0);
@@ -737,7 +739,7 @@ module ace::pq_vss_tests {
         let dealing = make_dual_dealing(14, 4, 2, 7, 3, vector[9]);
         let z = deal_dual(&dealer, session, &dealing, &dealing.openings, 4);
         ack_positions(session, &ws, vector[0, 1, 2, 3, 4, 5, 6, 7, 8, 10]);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         upload_z(&dealer, session, &z);
         reveal_all_chunks(&dealer, session, 9, dealing.salts[9], &dealing.openings[9]);
         assert!(pq_vss::completed(session), 0);
@@ -762,7 +764,7 @@ module ace::pq_vss_tests {
         });
         let z = deal_dual(&dealer, session, &dealing, &commit_openings, 4);
         ack_positions(session, &ws, vector[0, 1, 2, 3, 4, 5, 6, 8, 9, 10]);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         upload_z(&dealer, session, &z);
         reveal_all_chunks(&dealer, session, 7, dealing.salts[7], &commit_openings[7]);
         assert!(pq_vss::failed(session), 0);
@@ -778,7 +780,7 @@ module ace::pq_vss_tests {
         let session = setup_dual(&framework, &ws);
         pq_vss::deal_dummy_for_testing(&dealer, session);
         ack_positions(session, &ws, vector[0, 2, 3, 4, 6, 7, 8, 10]);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         pq_vss::upload_dummy_z_for_testing(&dealer, session);
         pq_vss::reveal_for_testing(&dealer, session, 5, 0, sha3_256(b"salt"), vector[pq_rq::zero()]);
         assert!(pq_vss::state_code(session) == pq_vss::state_dealer_reveal(), 0);
@@ -795,7 +797,7 @@ module ace::pq_vss_tests {
         let session = setup_dual(&framework, &ws);
         pq_vss::deal_dummy_for_testing(&dealer, session);
         ack_positions(session, &ws, vector[2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         pq_vss::upload_z_for_testing(&dealer, session, 0, vector[pq_rq::zero()]);
     }
 
@@ -809,7 +811,7 @@ module ace::pq_vss_tests {
         let session = setup_dual(&framework, &ws);
         pq_vss::deal_dummy_for_testing(&dealer, session);
         ack_positions(session, &ws, vector[0, 1, 2, 3, 7, 8, 9, 10]);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         pq_vss::upload_z_for_testing(&dealer, session, 0, vector[pq_rq::zero()]);
     }
 
@@ -899,7 +901,7 @@ module ace::pq_vss_tests {
         pq_vss::cancel(&framework, session);
         assert!(pq_vss::cancelled(session) && pq_vss::state_code(session) == pq_vss::state_cancelled(), 0);
         assert!(!pq_vss::completed(session) && !pq_vss::failed(session), 1);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         pq_vss::upload_z_for_testing(&dealer, session, 0, vector[pq_rq::zero()]);
     }
 
@@ -935,7 +937,7 @@ module ace::pq_vss_tests {
         pq_vss::on_share_holder_ack(&hs[0], session);
         pq_vss::on_share_holder_ack(&hs[1], session);
         pq_vss::on_share_holder_ack(&hs[2], session);
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         pq_vss::upload_dummy_z_for_testing(&dealer, session);
         pq_vss::reveal_for_testing(&dealer, session, 3, 0, sha3_256(b"salt"), vector[pq_rq::zero()]);
         pq_vss::cancel(&framework, session);

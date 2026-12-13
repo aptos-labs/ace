@@ -199,7 +199,7 @@ module ace::pq_dkg_tests {
     fun fail_dealer(dealer: &signer, vss: address, ws: &vector<signer>) {
         pq_vss::deal_dummy_for_testing(dealer, vss);
         range(0, 3).for_each(|i| pq_vss::on_share_holder_ack(&ws[i], vss));
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         let bad = range(0, 2).map(|_| ace::pq_rq::test_element(7));
         pq_vss::upload_z_for_testing(dealer, vss, 0, bad);
         assert!(pq_vss::failed(vss), 99);

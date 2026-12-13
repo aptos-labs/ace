@@ -80,9 +80,10 @@ module ace::epoch_change {
 
     /// Overall deadline of an attempt, from its creation (AWAIT_KEYS included). The slowest
     /// expected transition (n = n' = 20, a few PQ secrets: ~39 MB per old node per DKR, plus up
-    /// to f public reveals of ~11 transactions each per dealing) takes minutes after AWAIT_KEYS
-    /// (a PQ dealing phase lasts at most `pq_vss::dealing_phase_micros()`, 5 minutes);
-    /// one hour leaves a wide margin for restarts and RPC outages while bounding how long a
+    /// to f public reveals of ~11 transactions each per dealing) takes about 35 minutes in the
+    /// worst case: the 10-minute key wait, a PQ dealing phase of at most
+    /// `pq_vss::dealing_phase_micros()` (20 minutes), and a few minutes for masked openings and
+    /// digests. One hour leaves a margin for restarts and RPC outages while bounding how long a
     /// stalled sub-session can hold the network in the old epoch before a retry.
     const TRANSITION_DEADLINE_MICROS: u64 = 3_600_000_000;
 
@@ -559,7 +560,7 @@ module ace::epoch_change {
     fun fail_dealer(dealer: &signer, vss: address, ws: &vector<signer>) {
         pq_vss::deal_dummy_for_testing(dealer, vss);
         range(0, 3).for_each(|i| pq_vss::on_share_holder_ack(&ws[i], vss));
-        timestamp::fast_forward_seconds(11);
+        pq_vss::pass_ack_window_for_testing();
         let bad = range(0, 2).map(|_| ace::pq_rq::test_element(7));
         pq_vss::upload_z_for_testing(dealer, vss, 0, bad);
         assert!(pq_vss::failed(vss), 902);
@@ -876,8 +877,8 @@ module ace::epoch_change {
         let g = Session[ec].dkgs[0];
         range(0, 5).for_each(|_| pq_dkg::touch(g));
         let vss = pq_dkg::vss_sessions_for_testing(g);
-        // One dealing of n - f = 3, and nobody touches the DKG after its dealing phase (5 minutes),
-        // so it never moves to FAIL by itself: the overall deadline catches it.
+        // One dealing of n - f = 3, and nobody touches the DKG after its dealing phase
+        // (20 minutes), so it never moves to FAIL by itself: the overall deadline catches it.
         pq_vss::deal_and_ack_for_testing(&ws[0], vss[0], &ws);
         pq_dkg::touch(g);
         timestamp::fast_forward_seconds(3599);

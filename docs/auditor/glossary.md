@@ -114,7 +114,7 @@ Definitions of terms and symbols used across all ACE specification documents. Wh
 
 - **$t$, $t'$** — Secrecy/reconstruction threshold, current and next epoch. The protocol requires $n < 2t$.
 - **$n$, $n'$** — Committee size, current and next epoch.
-- **$\Delta$** — Synchrony bound between honest parties (paper notation). In ACE realized as `ACK_WINDOW_MICROS = 10s` (the time a dealer waits for ACKs before opening shares publicly).
+- **$\Delta$** — Synchrony bound between honest parties (paper notation). In ACE realized as `ACK_WINDOW_MICROS = 10s` (the time a dealer waits for ACKs before opening shares publicly). The post-quantum `pq_vss` has its own, 5 minutes ([`protocols.md`](./protocols.md) §9).
 - **$\kappa$** — Cryptographic security parameter. ACE's primitives target $\kappa \approx 128$ throughout.
 - **`MIN_RESHARING_INTERVAL_SECS = 30`** — Lower bound on the auto-rotation period (`epoch_duration_micros`).
 - **Per-worker HTTP timeout** — 8 seconds in the SDK's decryption fan-out (`AbortController` per fetch).

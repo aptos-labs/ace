@@ -173,22 +173,26 @@ module ace::pq_vss {
     /// reveal path: the synchrony bound of the network model (module docs). v5's BLS `vss` keeps
     /// its own `ACK_WINDOW_MICROS`.
     ///
-    /// 5 minutes. The worker handles sessions one after another and waits for each transaction
-    /// to commit (about 1-2 s on mainnet). At n = 20 a node in both committees of a DKR sends up
-    /// to 40 ACKs per PQ secret, about a minute of work. The rest covers a node restart or an
-    /// RPC outage of a few minutes. Known limit: with this sequential worker, 5 minutes holds
-    /// for up to about 3 PQ secrets in one transition at n = 20; more would need the worker to
-    /// send its ACKs concurrently.
+    /// 5 minutes. The worker works on all its sessions at once and sends its ACKs concurrently,
+    /// up to 16 transactions in flight, each waiting for its commit (about 1-2 s on mainnet). At
+    /// n = 20 a node in both committees of a DKR sends up to 40 ACKs per PQ secret, so k PQ
+    /// secrets in one transition take ceil(40k / 16) rounds of commits (3 for one secret). A
+    /// dealer's reveal-path transactions have a budget of their own and never hold up its ACKs.
+    /// The rest of the window covers a node restart or an RPC outage of a few minutes.
     const ACK_WINDOW_MICROS: u64 = 300_000_000;
 
     /// Length of the dealing phase of `pq_dkg` / `pq_dkr`, from the moment all its VSS sessions
     /// exist (`dealing_phase_result`): 20 minutes. Worst case for an honest dealer: its commit
     /// delayed by its own restart (up to about 5 minutes), the 5-minute ACK window, the worker's
-    /// 20 s reveal grace, then the reveal path: z (at most 3 transactions) and up to f reveals
-    /// per segment of 11 transactions each (135 transactions for a dual session at
-    /// n = n' = 20, about 4-5 minutes). That is about 15 minutes; the rest is margin. A whole
-    /// transition then takes at worst about 35 minutes (the epoch change's 10-minute key wait,
-    /// this phase, a few minutes for masked openings and digests), inside its 1-hour deadline.
+    /// 20 s reveal grace, then the reveal path: z (at most 3 transactions, in order), then up to
+    /// f reveals per segment of 11 transactions each (each in order, the reveals in parallel).
+    /// A dual session at n = n' = 20 has up to 135 such transactions; with the worker's 8
+    /// reveal-path transactions in flight that is about 3 + ceil(132 / 8) = 20 rounds of commits,
+    /// under a minute at 1-2 s per commit, and about 3 + ceil(132k / 8) rounds when a node
+    /// reveals in k sessions at once. That is about 11 minutes for one session; the rest is
+    /// margin. A whole transition then takes at worst about 35 minutes (the epoch change's
+    /// 10-minute key wait, this phase, a few minutes for masked openings and digests), inside
+    /// its 1-hour deadline.
     const DEALING_PHASE_MICROS: u64 = 1_200_000_000;
 
     const STATE__DEALER_COMMIT: u8 = 0;

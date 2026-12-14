@@ -21,7 +21,6 @@ use hpke::{
     aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, single_shot_open,
     single_shot_seal, Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable,
 };
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 
 type Kem = X25519HkdfSha256;
@@ -113,9 +112,9 @@ impl Ciphertext {
 
 // ── HPKE ops ──────────────────────────────────────────────────────────────────
 
-/// Generate a fresh keypair using OsRng.
+/// Generate a fresh keypair using the OS CSPRNG.
 pub fn keygen() -> (EncryptionKey, DecryptionKey) {
-    let (sk, pk) = Kem::gen_keypair(&mut OsRng);
+    let (sk, pk) = Kem::gen_keypair();
     (
         EncryptionKey { pk: pk.to_bytes().to_vec() },
         DecryptionKey { sk: sk.to_bytes().to_vec() },
@@ -133,14 +132,12 @@ pub fn derive_encryption_key(dk: &DecryptionKey) -> Result<EncryptionKey> {
 pub fn encrypt(ek: &EncryptionKey, plaintext: &[u8], aad: &[u8]) -> Result<Ciphertext> {
     let pk = <Kem as KemTrait>::PublicKey::from_bytes(&ek.pk)
         .map_err(|e| anyhow!("invalid public key bytes: {:?}", e))?;
-    let mut csprng = OsRng;
-    let (encapped, aead_ct) = single_shot_seal::<Aead, Kdf, Kem, _>(
+    let (encapped, aead_ct) = single_shot_seal::<Aead, Kdf, Kem>(
         &OpModeS::Base,
         &pk,
         &[], // info
         plaintext,
         aad,
-        &mut csprng,
     )
     .map_err(|e| anyhow!("HPKE seal: {:?}", e))?;
     Ok(Ciphertext { enc: encapped.to_bytes().to_vec(), aead_ct })

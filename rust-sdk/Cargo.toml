@@ -35,9 +35,9 @@ ark-ec = { version = "0.4", default-features = false }
 ark-ff = { version = "0.4", default-features = false }
 ark-serialize = { version = "0.4", default-features = false }
 ark-std = { version = "0.4", default-features = false }
-curve25519-dalek = { version = "4", features = ["rand_core"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-hpke = { version = "0.12", default-features = false, features = ["std", "x25519"] }
+curve25519-dalek = "5.1"
+ed25519-dalek = "3"
+hpke = { version = "0.15", default-features = false, features = ["alloc", "chacha", "x25519", "getrandom"] }
 num-bigint = "0.4"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false, optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "fs", "sync"], optional = true }
@@ -49,4 +49,4 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 # Worker-parity tests: the workers must be able to adopt ace-sdk without changing any wire byte.
 vss-common = { path = "../worker-components/vss-common" }
 network-node = { path = "../worker-components/network-node" }
-ed25519-dalek = "2"
+ed25519-dalek = "3"

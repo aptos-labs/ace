@@ -5,7 +5,7 @@
 # @aptos-labs/ace-sdk workspace package for the DiscoveryViewV0 decoder).
 # docker build -f discovery-server/Dockerfile -t ace-discovery .
 
-FROM node:20-slim AS builder
+FROM node:22-slim AS builder
 RUN corepack enable
 WORKDIR /repo
 COPY . .
@@ -17,7 +17,7 @@ RUN pnpm --filter @aptos-labs/ace-sdk build
 RUN pnpm --filter @aptos-labs/ace-discovery-server build
 
 # tsup bundles ace-sdk + ts-sdk into dist/index.js, so the runtime image is just node + one file.
-FROM node:20-slim AS runtime
+FROM node:22-slim AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 COPY --from=builder /repo/discovery-server/dist ./dist

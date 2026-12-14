@@ -10,7 +10,7 @@ use ark_ec::{AffineRepr, CurveGroup};
 use ark_ff::{PrimeField, Zero};
 use ark_serialize::CanonicalSerialize;
 use curve25519_dalek::{ristretto::CompressedRistretto, RistrettoPoint, Scalar};
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, RngCore};
 use sha3::{Digest, Sha3_256};
 
 use crate::pke;
@@ -120,9 +120,13 @@ pub fn pke_encrypt(key: &pke::EncryptionKey, plaintext: &[u8]) -> pke::Ciphertex
                 .expect("public_point is not a valid Ristretto point");
 
             // elgamalPtxt = random Ristretto point (the "message" in ElGamal)
-            let ephemeral_pt = RistrettoPoint::random(&mut OsRng);
+            let mut pt_bytes = [0u8; 64];
+            OsRng.fill_bytes(&mut pt_bytes);
+            let ephemeral_pt = RistrettoPoint::from_uniform_bytes(&pt_bytes);
             // elgamalRand = random scalar (ElGamal randomness)
-            let r = Scalar::random(&mut OsRng);
+            let mut scalar_bytes = [0u8; 64];
+            OsRng.fill_bytes(&mut scalar_bytes);
+            let r = Scalar::from_bytes_mod_order_wide(&scalar_bytes);
 
             // c0 = r * enc_base_pt
             let c0 = (r * enc_base_pt).compress().to_bytes();

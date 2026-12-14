@@ -109,10 +109,12 @@ impl SigningKey {
         })
     }
     pub fn random() -> Self {
-        let sk = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let bytes: [u8; 32] = crate::utils::rand_bytes(32)
+            .try_into()
+            .expect("32 random bytes");
         Self {
             scheme: SCHEME_ED25519,
-            bytes: sk.to_bytes(),
+            bytes,
         }
     }
     fn dalek(&self) -> ed25519_dalek::SigningKey {

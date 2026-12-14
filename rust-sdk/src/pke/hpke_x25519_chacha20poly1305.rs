@@ -104,7 +104,7 @@ wire_via_serialize!(Ciphertext);
 
 /// Fresh X25519 keypair from the OS CSPRNG.
 pub fn keygen() -> (EncryptionKey, DecryptionKey) {
-    let (sk, pk) = Kem::gen_keypair(&mut rand::rngs::OsRng);
+    let (sk, pk) = Kem::gen_keypair();
     (
         EncryptionKey {
             pk: pk.to_bytes().into(),
@@ -129,13 +129,12 @@ pub fn derive_encryption_key(dk: &DecryptionKey) -> EncryptionKey {
 pub fn encrypt(ek: &EncryptionKey, plaintext: &[u8], aad: &[u8]) -> Result<Ciphertext> {
     let pk = <Kem as KemTrait>::PublicKey::from_bytes(&ek.pk)
         .map_err(|e| AceError::crypto(format!("hpke: invalid recipient public key: {e}")))?;
-    let (encapped, aead_ct) = single_shot_seal::<Aead, Kdf, Kem, _>(
+    let (encapped, aead_ct) = single_shot_seal::<Aead, Kdf, Kem>(
         &OpModeS::Base,
         &pk,
         &[], // info
         plaintext,
         aad,
-        &mut rand::rngs::OsRng,
     )
     .map_err(|e| AceError::crypto(format!("hpke seal failed: {e}")))?;
     Ciphertext::new(encapped.to_bytes().into(), aead_ct)

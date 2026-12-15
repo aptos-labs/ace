@@ -163,7 +163,6 @@ jobs:
           - test-dkr-protocol
           - test-dkr-protocol-g1
           - test-threshold-vrf-derive-flow
-          - test-pq-code-upgrade
           - test-network-protocol
           - test-network-protocol-shortpk
           - full-happy-path
@@ -179,6 +178,7 @@ jobs:
           - test-access-failures-multi-ed25519
           - test-fault-tolerance
           - test-auto-epoch-change
+          - test-epoch-proposal-upgrade
           - test-epoch-buffer
           - large-committee
           - test-custom-flow-aptos

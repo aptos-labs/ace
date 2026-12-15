@@ -15,7 +15,6 @@ export { NetworkState };
 import { ContractID as AptosContractID, ProofOfPermission as AptosProofOfPermission } from "./aptos";
 import { AceDeployment } from "./deployment";
 import { ChainReader, DiscoveryChainReader, SessionPks } from "./discovery";
-import { VersionedChainReader } from "./versioned-chain-reader";
 import {
     ContractID as SolanaContractID,
     ProofOfPermission as SolanaProofOfPermission,
@@ -1079,21 +1078,17 @@ class FullnodeChainReader implements ChainReader {
 
 /**
  * Resolve the chain reader for a deployment. All ACE chain reads go through this. Precedence:
- *   versioned deployment -> Core and pinned release views
  *   apiKey set        -> authenticated fullnode  (FullnodeChainReader)
  *   else discoveryUrl -> keyless discovery service, aggregated snapshot, no fullnode calls  (DiscoveryChainReader)
  *   else              -> anonymous fullnode  (FullnodeChainReader)
  * An explicit apiKey always wins, so a caller that provides one keeps the plain fullnode path.
  *
- * The fullnode paths use an Aptos client (honoring
+ * The two readers use disjoint transports: the fullnode path builds an Aptos client (honoring
  * `aceDeployment.clientConfig`), the discovery path uses the platform `fetch` (ignores
  * `clientConfig`). So `clientConfig` and `discoveryUrl` never interact — each applies only to its
  * own path.
  */
 export function getChainReader(aceDeployment: AceDeployment): ChainReader {
-    if (aceDeployment.coreAddr !== undefined) {
-        return new VersionedChainReader(createAptos(aceDeployment), aceDeployment.coreAddr);
-    }
     if (!aceDeployment.apiKey && aceDeployment.discoveryUrl) {
         return new DiscoveryChainReader(aceDeployment.discoveryUrl);
     }

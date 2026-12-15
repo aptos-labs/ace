@@ -100,7 +100,7 @@ async function main() {
         // ── Epoch 0→1: new_secret proposal (DKG) ────────────────────────────
 
         log('Node A: propose new_secret(primitive=0); B approves (A self-approves in new_proposal).');
-        const approvers = committee.slice(0, threshold);
+        const approvers = committee;
         await proposeAndApprove(
             approvers[0]!,
             approvers,

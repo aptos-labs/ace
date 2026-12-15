@@ -165,7 +165,9 @@ export function rmContractsPublishScratch(scratch: ContractsPublishScratch): voi
     rmSync(scratch.tmpRoot, { recursive: true, force: true });
 }
 
-export async function publishMovePackage(packageDir: string, privateKeyHex: string, rpcUrl = LOCALNET_URL): Promise<void> {
+export async function publishMovePackage(
+    packageDir: string, privateKeyHex: string, rpcUrl = LOCALNET_URL, senderAccount?: string,
+): Promise<void> {
     const args = [
         'move',
         'publish',
@@ -177,8 +179,9 @@ export async function publishMovePackage(packageDir: string, privateKeyHex: stri
         rpcUrl,
         '--assume-yes',
         '--skip-fetch-latest-git-deps',
+        ...(senderAccount ? ['--sender-account', senderAccount] : []),
     ];
-    console.log(`  $ aptos ${args.join(' ')}`);
+    console.log(`  $ aptos move publish --package-dir ${packageDir}`);
     await spawnExitZero('aptos', args, 'aptos move publish');
 }
 
@@ -198,7 +201,6 @@ export function ed25519PrivateKeyHex(account: Account): string {
 export type DeployContractsOptions = {
     rpcUrl?: string;
     enableVssIssue154FixFlag?: boolean;
-    immutable?: boolean;
 };
 
 export async function deployContracts(
@@ -216,11 +218,8 @@ export async function deployContracts(
     try {
         for (const folder of packageFolders) {
             const packageDir = path.join(scratch.contractsDir, folder);
-            const manifest = path.join(packageDir, 'Move.toml');
-            if (!existsSync(manifest)) throw new Error(`missing Move package at ${packageDir}`);
-            if (typeof options !== 'string' && options.immutable) {
-                const source = readFileSync(manifest, 'utf8');
-                writeFileSync(manifest, source.replace('[package]', '[package]\nupgrade_policy = "immutable"'));
+            if (!existsSync(path.join(packageDir, 'Move.toml'))) {
+                throw new Error(`missing Move package at ${packageDir}`);
             }
             await publishMovePackage(packageDir, adminKeyHex, rpcUrl);
         }
@@ -751,7 +750,7 @@ export async function getDKRSession(aceContractAddr: AccountAddress, sessionAddr
     });
 }
 
-function serializeProposedEpochConfig(state: ace.network.State, override: Partial<{
+export function serializeProposedEpochConfig(state: ace.network.State, override: Partial<{
     nodes: AccountAddress[];
     threshold: number;
     epochDurationMicros: bigint;
@@ -762,7 +761,7 @@ function serializeProposedEpochConfig(state: ace.network.State, override: Partia
     const nodes = override.nodes ?? state.curNodes;
     const threshold = override.threshold ?? state.curThreshold;
     const epochDurationMicros = override.epochDurationMicros ?? state.epochDurationMicros;
-    const secretsToRetain = override.secretsToRetain ?? state.secrets.map(s => s.currentSession);
+    const secretsToRetain = override.secretsToRetain ?? state.secrets.map(s => s.keypairId);
     const newSecrets = override.newSecrets ?? [];
     const description = override.description ?? '';
 
@@ -813,7 +812,7 @@ export function serializeCommitteeChangeProposal(nodes: AccountAddress[], thresh
  * Submit a network proposal and collect threshold votes.
  * `new_proposal` self-votes if the proposer is a cur_node.
  * - approvers: each calls `voting::vote` (entries equal to `proposer` are skipped; they
- *   already voted in `new_proposal`). Pass a superset of cur_nodes to reach `cur_threshold`.
+ *   already voted in `new_proposal`). Pass a superset of cur_nodes to reach the governance quorum `n - f`.
  * - proposalBcs: either a pre-built Uint8Array, or a builder function called with current state.
  */
 export async function proposeAndApprove(
@@ -822,7 +821,7 @@ export async function proposeAndApprove(
     aceContract: string,
     proposalBcs: Uint8Array | ((state: ace.network.State) => Uint8Array),
 ): Promise<void> {
-    const proposerStr = proposer.accountAddress.toString();
+    const proposerStr = proposer.accountAddress.toStringLong();
     let bcs: Uint8Array;
     if (typeof proposalBcs === 'function') {
         const state = (await getNetworkState(AccountAddress.fromString(aceContract)))
@@ -844,12 +843,12 @@ export async function proposeAndApprove(
     const postState = (await getNetworkState(AccountAddress.fromString(aceContract)))
         .unwrapOrThrow('proposeAndApprove: getNetworkState (post-proposal) failed');
     const proposerIdx = postState.curNodes.findIndex(n => n.toStringLong() === proposerStr);
-    const pv = proposerIdx >= 0 ? postState.proposals[proposerIdx] : postState.proposals[postState.proposals.length - 1];
+    const pv = proposerIdx >= 0 ? postState.proposals[proposerIdx] : postState.proposals[postState.curNodes.length];
     if (!pv) throw new Error('proposeAndApprove: proposal slot not found after new_proposal');
     const votingSessionAddr = pv.votingSession.toStringLong();
 
     for (const approver of approvers) {
-        if (approver.accountAddress.toString() === proposerStr) {
+        if (approver.accountAddress.toStringLong() === proposerStr) {
             continue;
         }
         assertTxnSuccess(

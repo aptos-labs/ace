@@ -52,7 +52,7 @@ export function schemeName(scheme: number): string {
 /** Mirrors `ace::network::SecretInfo` from `state_view_v0_bcs`. */
 export class SecretInfo {
     constructor(
-        /** Address of the most recent DKG or DKR session — use this in secrets_to_retain. */
+        /** Address of the most recent DKG or DKR session. Proposals can retain the stable keypairId. */
         readonly currentSession: AccountAddress,
         /** Address of the original DKG session that created this secret lineage. */
         readonly keypairId: AccountAddress,
@@ -186,7 +186,7 @@ export class State {
         readonly curNodes: AccountAddress[],
         readonly curThreshold: number,
         readonly secrets: SecretInfo[],
-        /** proposals[i] is node i's active proposal, last slot is admin's. null = no proposal. */
+        /** Current-member proposal slots, then the admin slot, followed by pending proposals from former members. */
         readonly proposals: (ProposalView | null)[],
         readonly epochChangeInfo: EpochChangeView | null,
     ) {}

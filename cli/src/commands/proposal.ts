@@ -29,12 +29,10 @@ function generateTemplate(state: aceNetwork.State): string {
         .map(n => `    "${n.toStringLong()}",`)
         .join('\n');
 
-    // Note for editors: the address inside the array is the *currentSession* (must use
-    // this for secrets_to_retain on-chain), but we surface keypair_id and expected usage
-    // as comments since keypair_id is what apps recognize and usage prevents key reuse.
+    // Stable keypair IDs survive resharing while a proposal is being reviewed.
     const secretsLines = state.secrets.length > 0
         ? state.secrets
-            .map(s => `    "${s.currentSession.toStringLong()}",  # keypair id ${s.keypairId.toStringLong()}  (${secretInfoLabel(s)})`)
+            .map(s => `    "${s.keypairId.toStringLong()}",  # ${secretInfoLabel(s)}`)
             .join('\n')
         : '';
 
@@ -80,6 +78,11 @@ function generateTemplate(state: aceNetwork.State): string {
         `# every node needs a registered pq_share_key, i.e. runs with --state-store). It cannot share a`,
         `# request with other primitives.`,
         `new_secrets = []`,
+        ``,
+        `# Optional same-address upgrade. Use sealed package digests in publication order.`,
+        `# packages_to_publish = [{ uploader = "0x...", digest = "0x..." }]`,
+        `# publish_before_micros = 0 # Absolute ledger timestamp`,
+        `# features_to_activate = []`,
         ``,
     ].join('\n');
 }
@@ -130,6 +133,21 @@ function tomlToProposalInput(doc: Record<string, unknown>, targetEpoch: number):
         throw new Error('new_secrets: must be an array of primitive ids or SecretRequest objects');
     const newSecrets = rawNew.map((v, i) => parseSecretRequestSpec(v, `new_secrets[${i}]`));
 
+    const rawPackages = doc['packages_to_publish'] ?? [];
+    if (!Array.isArray(rawPackages)) throw new Error('packages_to_publish: expected an array');
+    const upgrade = rawPackages.length === 0 ? undefined : {
+        packages: rawPackages.map((raw, i) => {
+            if (typeof raw !== 'object' || raw === null) throw new Error(`packages_to_publish[${i}]: expected a table`);
+            const { uploader, digest } = raw as Record<string, unknown>;
+            if (typeof digest !== 'string' || !/^(?:0x)?[0-9a-fA-F]{64}$/.test(digest))
+                throw new Error(`packages_to_publish[${i}].digest: expected 32-byte hex`);
+            return { uploader: parseAddr(uploader, `packages_to_publish[${i}].uploader`).toStringLong(), digest };
+        }),
+        features: (Array.isArray(doc['features_to_activate']) ? doc['features_to_activate'] : [])
+            .map((value, i) => parseU64(value, `features_to_activate[${i}]`)),
+        publishBefore: parseU64(doc['publish_before_micros'], 'publish_before_micros'),
+    };
+
     return {
         nodes,
         threshold: Number(threshold),
@@ -138,6 +156,7 @@ function tomlToProposalInput(doc: Record<string, unknown>, targetEpoch: number):
         newSecrets,
         description: description.trim(),
         targetEpoch,
+        ...(upgrade ? { upgrade } : {}),
     };
 }
 
@@ -181,7 +200,9 @@ function parseAndValidate(content: string, state: aceNetwork.State): ProposalInp
     const proposal = tomlToProposalInput(doc, state.epoch);
 
     // Cross-check secrets_to_retain against on-chain active secrets.
-    const activeSessions = new Set(state.secrets.map(s => s.currentSession.toStringLong()));
+    const activeSessions = new Set(state.secrets.flatMap(s => [
+        s.keypairId.toStringLong(), s.currentSession.toStringLong(),
+    ]));
     for (const addr of proposal.secretsToRetain) {
         if (!activeSessions.has(addr.toStringLong()))
             throw new Error(`secrets_to_retain: "${addr.toStringLong()}" is not an active secret`);
@@ -197,7 +218,9 @@ function parseAndValidate(content: string, state: aceNetwork.State): ProposalInp
  * secret, retained or new. The BLS rule on `threshold` is checked separately and still applies.
  */
 export function checkPqCommittee(proposal: ProposalInput, state: aceNetwork.State): void {
-    const bySession = new Map(state.secrets.map(s => [s.currentSession.toStringLong(), s]));
+    const bySession = new Map(state.secrets.flatMap(s => [
+        [s.keypairId.toStringLong(), s] as const, [s.currentSession.toStringLong(), s] as const,
+    ]));
     const retainsPq = proposal.secretsToRetain.some(a => {
         const s = bySession.get(a.toStringLong());
         return s !== undefined && isPqSecret(s);

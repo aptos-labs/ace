@@ -6,8 +6,6 @@ import { AccountAddress, ClientConfig } from "@aptos-labs/ts-sdk";
 export class AceDeployment {
     apiEndpoint: string;
     contractAddr: AccountAddress;
-    /** Fixed governance Core address for deployments with independently published releases. */
-    coreAddr?: AccountAddress;
     apiKey?: string;
     /**
      * Extra configuration for the underlying Aptos client, forwarded verbatim to
@@ -41,13 +39,12 @@ export class AceDeployment {
      */
     discoveryUrl?: string;
 
-    constructor({apiEndpoint, contractAddr, apiKey, clientConfig, discoveryUrl, coreAddr}: {apiEndpoint: string, contractAddr: AccountAddress, apiKey?: string, clientConfig?: ClientConfig, discoveryUrl?: string, coreAddr?: AccountAddress}) {
+    constructor({apiEndpoint, contractAddr, apiKey, clientConfig, discoveryUrl}: {apiEndpoint: string, contractAddr: AccountAddress, apiKey?: string, clientConfig?: ClientConfig, discoveryUrl?: string}) {
         this.apiEndpoint = apiEndpoint;
         this.contractAddr = contractAddr;
         this.apiKey = apiKey;
         this.clientConfig = clientConfig;
         this.discoveryUrl = discoveryUrl;
-        this.coreAddr = coreAddr;
     }
 
     withApiKey(apiKey?: string): AceDeployment {
@@ -57,7 +54,6 @@ export class AceDeployment {
             apiKey,
             clientConfig: this.clientConfig,
             discoveryUrl: this.discoveryUrl,
-            coreAddr: this.coreAddr,
         });
     }
 
@@ -68,7 +64,6 @@ export class AceDeployment {
             apiKey: this.apiKey,
             clientConfig,
             discoveryUrl: this.discoveryUrl,
-            coreAddr: this.coreAddr,
         });
     }
 }

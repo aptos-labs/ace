@@ -86,6 +86,27 @@ module ace::voting {
         session.state_code == STATE__PASSED
     }
 
+    /// Update the electorate with the session owner's signer. A membership change invalidates old
+    /// votes. A resharing with the same members can reorder slots without losing approvals.
+    public fun sync_electorate(owner: &signer, addr: address, voters: vector<address>, threshold: u64) {
+        let session = borrow_global_mut<Session>(addr);
+        assert!(session.owner == address_of(owner), error::permission_denied(E_ONLY_OWNER_CAN_CANCEL));
+        if (session.qualified_voters == voters && session.threshold == threshold) return;
+
+        let same_members = voters.length() == session.qualified_voters.length()
+            && voters.all(|v| session.qualified_voters.contains(v));
+        let votes = voters.map_ref(|v| {
+            if (same_members) {
+                let (_, old_idx) = session.qualified_voters.find(|old| old == v);
+                session.votes[old_idx]
+            } else false
+        });
+        session.qualified_voters = voters;
+        session.threshold = threshold;
+        session.votes = votes;
+        session.state_code = STATE__ACCEPTING_VOTES;
+    }
+
     /// Returns (votes, threshold) for external view composition (e.g. network::state_view_v0_bcs).
     public fun session_votes_and_threshold(session_addr: address): (vector<bool>, u64) acquires Session {
         let session = borrow_global<Session>(session_addr);

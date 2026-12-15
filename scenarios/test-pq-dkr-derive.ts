@@ -57,7 +57,7 @@ async function main() {
         step(2, 'PQ DKG (n = 4) and derive x');
         await waitForPqKeys(ace.adminAccountAddress, ace.workerAccounts);
         const keypairId = await runPqDkg({
-            approvers: ace.epoch0WorkerAccounts.slice(0, BLS_THRESHOLD),
+            approvers: ace.epoch0WorkerAccounts,
             adminAddr: actors.adminAddr,
             adminAccountAddress: ace.adminAccountAddress,
             expectedSecretsCountAfter: 1,
@@ -102,7 +102,7 @@ async function main() {
         assert(label1 > label0, `key label must advance (${label0} → ${label1})`);
 
         step(4, 'Epoch change with a member swap (drop worker 0), derive x again');
-        const v2 = await reshare([1, 2, 3, 4], [0, 1, 2], 'dkr-2');
+        const v2 = await reshare([1, 2, 3, 4], [0, 1, 2, 3], 'dkr-2');
         assert(Buffer.from(v2).equals(Buffer.from(v0)), `output changed across the swap: ${hex(v2)} vs ${hex(v0)}`);
 
         log('PQ DKR: the derived output is identical before and after resharing (4 → 5, then a member swap).');

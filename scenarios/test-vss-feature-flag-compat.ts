@@ -282,7 +282,7 @@ async function main() {
         })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
 
         log('Run first epoch change while feature flag is disabled.');
-        const approvers = workerAccounts.slice(0, threshold);
+        const approvers = workerAccounts;
         await proposeAndApprove(
             approvers[0]!,
             approvers,

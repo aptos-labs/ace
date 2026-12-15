@@ -79,3 +79,23 @@ describe('post-quantum secrets in proposals', () => {
         assert.equal(p!.threshold, 3);
     });
 });
+
+describe('epoch proposal upgrades', () => {
+    it('keeps stable secret IDs and the approved order of staged package references', () => {
+        const uploader = addr(10).toStringLong();
+        const first = "0x" + "12".repeat(32);
+        const second = "0x" + "34".repeat(32);
+        const content = toml({ nodes: 4, threshold: 3, retain: [pqSecret.keypairId] }) + `
+packages_to_publish = [{ uploader = "${uploader}", digest = "${first}" }, { uploader = "${uploader}", digest = "${second}" }]
+publish_before_micros = 200000000
+features_to_activate = [7]
+`;
+        const proposal = validateProposalToml(content, state([pqSecret], 4));
+        assert.deepEqual(proposal?.upgrade, {
+            packages: [{ uploader, digest: first }, { uploader, digest: second }],
+            publishBefore: 200_000_000n,
+            features: [7n],
+        });
+        assert.equal(proposal?.secretsToRetain[0]?.toStringLong(), pqSecret.keypairId.toStringLong());
+    });
+});

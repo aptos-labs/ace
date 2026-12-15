@@ -16,6 +16,12 @@ import { network as aceNetwork } from '@aptos-labs/ace-sdk';
 import type { TrackedNode } from './config.js';
 import { gasStationTransactionSubmitter } from './gas-station.js';
 
+export type ProposalUpgrade = {
+    packages: Array<{ uploader: string; digest: string }>;
+    features: bigint[];
+    publishBefore: bigint;
+};
+
 export type ProposalInput = {
     nodes: AccountAddress[];
     threshold: number;
@@ -24,6 +30,7 @@ export type ProposalInput = {
     newSecrets: aceNetwork.SecretRequest[];
     description: string;
     targetEpoch: number;
+    upgrade?: ProposalUpgrade;
 };
 
 export function serializeProposal(proposal: ProposalInput): number[] {
@@ -166,11 +173,20 @@ export class NetworkClient {
 
     async submitNewProposal(proposal: ProposalInput): Promise<{ hash: string }> {
         const account = this.requireSigner();
+        const upgrade = proposal.upgrade;
+        const func = upgrade ? "new_upgrade_proposal" : "new_proposal";
+        const args = [serializeProposal(proposal)];
         const txn = await this.aptos.transaction.build.simple({
             sender: account.accountAddress,
             data: {
-                function: `${this.aceAddr}::network::new_proposal` as `${string}::${string}::${string}`,
-                functionArguments: [serializeProposal(proposal)],
+                function: `${this.aceAddr}::network::${func}`,
+                functionArguments: upgrade ? [
+                    ...args,
+                    upgrade.packages.map(pkg => pkg.uploader),
+                    upgrade.packages.map(pkg => Array.from(hexToBytes(pkg.digest))),
+                    upgrade.features.map(String),
+                    String(upgrade.publishBefore),
+                ] : args,
             },
             // The ts-sdk default (2,000,000) exceeds the max_transaction_gas_amount some
             // networks configure in their gas schedule (e.g. shelbynet's post-reset genesis
@@ -181,6 +197,24 @@ export class NetworkClient {
         const response = await this.aptos.signAndSubmitTransaction({ signer: account, transaction: txn });
         await this.aptos.waitForTransaction({ transactionHash: response.hash, options: { checkSuccess: true } });
         return { hash: response.hash };
+    }
+
+    async getProposalUpgrade(votingSessionAddr: AccountAddress): Promise<ProposalUpgrade | undefined> {
+        try {
+            const [packages, features, deadline] = await this.aptos.view<[
+                Array<{ uploader: string; digest: string }>, string[], string,
+            ]>({
+                payload: {
+                    function: `${this.aceAddr}::network::proposal_upgrade`,
+                    functionArguments: [votingSessionAddr.toStringLong()],
+                },
+            });
+            if (packages.length === 0) return undefined;
+            return { packages, features: features.map(BigInt), publishBefore: BigInt(deadline) };
+        } catch (error) {
+            if (/FUNCTION_NOT_FOUND|function.*(not found|does not exist)/i.test(String(error))) return undefined;
+            throw error;
+        }
     }
 
     async submitVote(votingSessionAddr: AccountAddress): Promise<string> {

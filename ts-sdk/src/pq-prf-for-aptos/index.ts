@@ -224,9 +224,6 @@ export async function openResponse(args: {
 
 /** `network::pq_key_labels()` → (current, previous, pending). */
 export async function fetchPqKeyLabels(aceDeployment: AceDeployment): Promise<{ current: bigint; previous: bigint; pending: bigint }> {
-    if (aceDeployment.coreAddr !== undefined) {
-        return getChainReader(aceDeployment).pqKeyLabels!();
-    }
     const aptos = createAptos(aceDeployment);
     const out = await aptos.view({
         payload: {
@@ -240,9 +237,6 @@ export async function fetchPqKeyLabels(aceDeployment: AceDeployment): Promise<{ 
 
 /** `pq_share_key::get_key_bcs(worker, label)`: the worker's X-Wing key for that label. */
 export async function fetchWorkerPqKey(aceDeployment: AceDeployment, worker: string, keyLabel: bigint): Promise<pke.EncryptionKey> {
-    if (aceDeployment.coreAddr !== undefined) {
-        return getChainReader(aceDeployment).workerPqKey!(worker, keyLabel);
-    }
     const aptos = createAptos(aceDeployment);
     const [hex] = await aptos.view({
         payload: {
@@ -304,7 +298,7 @@ export class DerivationSession {
         const reader = getChainReader(this.aceDeployment);
         const [networkState, labels] = await Promise.all([
             reader.networkState(),
-            reader.pqKeyLabels?.() ?? fetchPqKeyLabels(this.aceDeployment),
+            fetchPqKeyLabels(this.aceDeployment),
         ]);
         if (labels.current === 0n) {
             throw new Error("ACE.PQPRF_Aptos: the current epoch has no PQ key label (no post-quantum secret yet)");
@@ -426,8 +420,7 @@ export class DerivationSession {
         const { nodeAddr, slot, keyLabel, payload, requestBytes } = args;
         const [endpoint, workerPqKey] = await Promise.all([
             this.reader!.workerEndpoint(nodeAddr),
-            this.reader!.workerPqKey?.(nodeAddr, keyLabel)
-                ?? fetchWorkerPqKey(this.aceDeployment, nodeAddr, keyLabel),
+            fetchWorkerPqKey(this.aceDeployment, nodeAddr, keyLabel),
         ]);
         const body = await encryptRequest({ workerPqKey, keyLabel, requestBytes });
         const ctrl = new AbortController();

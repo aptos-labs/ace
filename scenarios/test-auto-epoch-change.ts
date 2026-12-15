@@ -91,7 +91,7 @@ async function main() {
 
         log('Admin: propose new_secret(primitive=1); A,B approve.');
         {
-            const approvers = committee.slice(0, threshold);
+            const approvers = committee;
             await proposeAndApprove(approvers[0]!, approvers, aceContract, serializeNewSecretProposal(1));
         }
 

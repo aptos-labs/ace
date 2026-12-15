@@ -45,8 +45,6 @@ export interface ChainReader {
     session(addr: string, isDkg: boolean): Promise<SessionPks>;
     workerEndpoint(addr: string): Promise<string>;
     workerEncKey(addr: string): Promise<pke.EncryptionKey>;
-    pqKeyLabels?(): Promise<{ current: bigint; previous: bigint; pending: bigint }>;
-    workerPqKey?(addr: string, label: bigint): Promise<pke.EncryptionKey>;
 }
 
 /** Decoded `ace::network::DiscoveryViewV0` (see contracts/network/sources/network.move). */
@@ -161,17 +159,17 @@ function addrKey(addr: string): string {
     return AccountAddress.fromString(addr).toStringLong();
 }
 
-/** Answers the typed reads from a single lazily-fetched snapshot. */
-export class SnapshotChainReader implements ChainReader {
+/** Answers the typed reads from a single lazily-fetched discovery snapshot. */
+export class DiscoveryChainReader implements ChainReader {
     private snapshot?: Promise<DiscoveryViewV0>;
 
-    constructor(private readonly fetchSnapshot: () => Promise<DiscoveryViewV0>) {}
+    constructor(private readonly discoveryUrl: string) {}
 
     private view0(): Promise<DiscoveryViewV0> {
         // Fetch once per reader instance. One reader is passed through each request from its
         // network-state read to its session and worker lookups. The next request gets a fresh
         // reader, so it can observe an epoch change without mixing snapshots within a request.
-        if (this.snapshot === undefined) this.snapshot = this.fetchSnapshot();
+        if (this.snapshot === undefined) this.snapshot = fetchDiscoveryView(this.discoveryUrl);
         return this.snapshot;
     }
 
@@ -181,26 +179,20 @@ export class SnapshotChainReader implements ChainReader {
 
     async session(addr: string): Promise<SessionPks> {
         const s = (await this.view0()).sessions.get(addrKey(addr));
-        if (s === undefined) throw new Error(`ACE snapshot: session ${addrKey(addr)} not in snapshot`);
+        if (s === undefined) throw new Error(`ACE discovery: session ${addrKey(addr)} not in snapshot`);
         return s;
     }
 
     async workerEndpoint(addr: string): Promise<string> {
         const n = (await this.view0()).nodes.get(addrKey(addr));
-        if (n === undefined) throw new Error(`ACE snapshot: node ${addrKey(addr)} not in snapshot`);
-        if (n.endpoint === undefined) throw new Error(`ACE snapshot: node ${addrKey(addr)} has no registered endpoint`);
+        if (n === undefined) throw new Error(`ACE discovery: node ${addrKey(addr)} not in snapshot`);
+        if (n.endpoint === undefined) throw new Error(`ACE discovery: node ${addrKey(addr)} has no registered endpoint`);
         return n.endpoint;
     }
 
     async workerEncKey(addr: string): Promise<pke.EncryptionKey> {
         const n = (await this.view0()).nodes.get(addrKey(addr));
-        if (n === undefined) throw new Error(`ACE snapshot: node ${addrKey(addr)} not in snapshot`);
+        if (n === undefined) throw new Error(`ACE discovery: node ${addrKey(addr)} not in snapshot`);
         return n.encKey;
-    }
-}
-
-export class DiscoveryChainReader extends SnapshotChainReader {
-    constructor(discoveryUrl: string) {
-        super(() => fetchDiscoveryView(discoveryUrl));
     }
 }

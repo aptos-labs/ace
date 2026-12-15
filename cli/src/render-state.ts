@@ -112,7 +112,7 @@ function proposalChanges(
 
     // Secrets delta.
     const retainSet = new Set(p.secretsToRetain.map(a => a.toStringLong()));
-    const dropped = state.secrets.filter(s => !retainSet.has(s.currentSession.toStringLong()));
+    const dropped = state.secrets.filter(s => !retainSet.has(s.keypairId.toStringLong()) && !retainSet.has(s.currentSession.toStringLong()));
     if (dropped.length > 0) {
         out.push(`  Drop secrets:`);
         for (const s of dropped) {
@@ -171,7 +171,7 @@ export function renderNetworkState(
     // Iterate over the raw `state.proposals` array (with indices) so we can identify the
     // proposer. The contract layout: proposals[0..n-1] are per-committee-member slots,
     // proposals[n] is the admin slot. (See contracts/network/sources/network.move:54.)
-    const adminIdx = state.proposals.length - 1;
+    const adminIdx = state.curNodes.length;
     const activeIdxs = state.proposals
         .map((p, i) => (p ? i : -1))
         .filter(i => i >= 0);
@@ -182,16 +182,16 @@ export function renderNetworkState(
         for (const idx of activeIdxs) {
             const pv = state.proposals[idx]!;
             const sess = pv.votingSession.toStringLong();
-            const proposerLine = idx === adminIdx
-                ? `admin  ${D}(${aceAddr})${R}`
-                : addrLabel(state.curNodes[idx]!.toStringLong(), profiles, rpcUrl, aceAddr);
+            const proposer = state.curNodes[idx];
+            const proposerLine = proposer ? addrLabel(proposer.toStringLong(), profiles, rpcUrl, aceAddr)
+                : idx === adminIdx ? `admin  ${D}(${aceAddr})${R}` : 'former committee member';
             lines.push('');
             lines.push(`  Session  : ${C}${sess}${R}`);
             lines.push(`  Proposer : ${proposerLine}`);
             lines.push(`  Proposal : ${proposalDesc(pv.proposal)}`);
             for (const l of proposalChanges(pv.proposal, state, profiles, rpcUrl, aceAddr)) lines.push(l);
             const passed = pv.votingPassed ? `${G}yes${R}` : 'no';
-            lines.push(`  Votes    : ${pv.voteCount()}/${state.curThreshold}  passed: ${passed}`);
+            lines.push(`  Votes    : ${pv.voteCount()}/${state.curNodes.length - Math.floor((state.curNodes.length - 1) / 3)}  passed: ${passed}`);
             // Per-voter checkmarks (votes[i] aligned with state.curNodes[i]).
             // Pad the visible-width portion to "✗ not voted" (11 cols) BEFORE applying
             // ANSI color codes — otherwise padEnd would count escape bytes as visible chars.

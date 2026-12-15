@@ -20,6 +20,11 @@ module ace::network {
     use ace::voting;
     use std::string::{Self, String};
     use aptos_framework::event;
+    use aptos_framework::account::{Self, SignerCapability};
+    use aptos_framework::code;
+    use aptos_framework::resource_account;
+    use aptos_std::table::{Self, Table};
+    use ace::package_storage::{Self, PackageRef};
 
     const MIN_RESHARING_INTERVAL_SECS: u64 = 30;
     const MAX_DESCRIPTION_BYTES: u64 = 1024;
@@ -49,6 +54,46 @@ module ace::network {
     /// A proposal involving a post-quantum secret before the admin ran `init_pq_label_guard`
     /// (needed to keep the active and in-progress epoch keys from being pruned).
     const E_PQ_LABEL_GUARD_MISSING: u64 = 23;
+    const E_INVALID_PUBLISH_PLAN: u64 = 24;
+    const E_PUBLISHER_NOT_CONFIGURED: u64 = 25;
+    const E_PROPOSAL_EXECUTING: u64 = 26;
+
+    const STATE__PUBLISH_PACKAGES: u8 = 1;
+
+    /// Separate resources preserve the existing Network state and BCS layouts.
+    struct Governance has key {
+        plans: Table<address, ProposalPlan>,
+        publication: Option<Publication>,
+        active_features: vector<u64>,
+    }
+
+    struct ProposalPlan has copy, drop, store {
+        proposer: address,
+        packages: vector<PackageRef>,
+        features: vector<u64>,
+        publish_before: u64,
+    }
+
+    struct Publication has copy, drop, store {
+        proposal_idx: u64,
+        next_package_idx: u64,
+    }
+
+    struct Publisher has key {
+        capability: SignerCapability,
+    }
+
+    #[event]
+    struct PackagePublished has drop, store {
+        proposal: address,
+        index: u64,
+    }
+
+    #[event]
+    struct PublicationExpired has drop, store {
+        proposal: address,
+        packages_published: u64,
+    }
 
     struct ProposalState has store, drop {
         proposal: ProposedEpochConfig,
@@ -101,7 +146,8 @@ module ace::network {
         cur_nodes: vector<address>,
         cur_threshold: u64,
         secrets: vector<address>,
-        /// Stores proposals from nodes and admin, therefore having length n+1. indices 0..<n are for nodes, n is for admin.
+        /// Slots 0..<n belong to current members, slot n to the admin. Retired proposers'
+        /// pending proposals follow these slots until they execute or are superseded.
         proposals: vector<Option<ProposalState>>,
         epoch_change_info: Option<EpochChangeInfo>,
     }
@@ -114,13 +160,13 @@ module ace::network {
         nodes: vector<address>,
         threshold: u64,
         epoch_duration_micros: u64,
-        /// can only be a subset of the currently active secret set.
+        /// Stable keypair IDs. Legacy clients may submit the current session addresses.
         secrets_to_retain: vector<address>,
         /// Each results in a DKG in epoch change.
         new_secrets: vector<secret_usage::SecretRequest>,
         /// limit: 1024 bytes
         description: String,
-        /// Must match state.epoch at submission time; prevents stale proposals from firing.
+        /// Epoch of submission. This field retains its existing wire position.
         target_epoch: u64,
     }
 
@@ -160,13 +206,9 @@ module ace::network {
         cur_nodes: vector<address>,
         cur_threshold: u64,
         secrets: vector<SecretInfo>,
-        /// Length == cur_nodes.length() + 1; index i is node i's proposal, last index is admin's.
+        /// Current member slots, then the admin slot, then pending proposals from former members.
         proposals: vector<Option<ProposalView>>,
         epoch_change_info: Option<EpochChangeView>,
-    }
-
-    public fun serving_committee(): vector<address> {
-        State[@ace].cur_nodes
     }
 
     // Single BCS-encoded snapshot covering network::State plus all sub-protocol data nodes
@@ -180,6 +222,8 @@ module ace::network {
         let state = &State[@ace];
 
         let proposals = vector[];
+        let service = if (exists<SignerStore>(@ace)) service_account_addr() else @0x0;
+        let publication = if (exists<Governance>(service)) Governance[service].publication else option::none();
         let i = 0;
         while (i < state.proposals.length()) {
             let p = &state.proposals[i];
@@ -187,7 +231,8 @@ module ace::network {
                 proposals.push_back(option::none());
             } else {
                 let ps = p.borrow();
-                let (votes, threshold) = voting::session_votes_and_threshold(ps.voting_session);
+                let (votes, _) = voting::session_votes_and_threshold(ps.voting_session);
+                let threshold = quorum(state.cur_nodes.length());
                 let num_votes = 0u64;
                 let j = 0;
                 while (j < votes.length()) {
@@ -198,7 +243,8 @@ module ace::network {
                     proposal: ps.proposal,
                     voting_session: ps.voting_session,
                     votes,
-                    voting_passed: num_votes >= threshold,
+                    voting_passed: (publication.is_some() && publication.borrow().proposal_idx == i)
+                        || (num_votes >= threshold && executable(state, ps, publish_deadline(service, ps.voting_session))),
                 }));
             };
             i += 1;
@@ -346,6 +392,7 @@ module ace::network {
         let t = threshold;
         assert!(t >= 2 && 2*t > n && t <= n, error::invalid_argument(E_INVALID_SECRET_SHARING_PARAMETERS));
         assert!(resharing_interval_secs >= MIN_RESHARING_INTERVAL_SECS, error::invalid_argument(E_INVALID_RESHARING_INTERVAL));
+        assert_distinct_nodes(&nodes);
         nodes.for_each(|node| {
             assert!(worker_config::has_pke_enc_key(node), error::invalid_argument(E_INVALID_NODE));
         });
@@ -450,137 +497,323 @@ module ace::network {
         (labels.current, labels.previous, pending)
     }
 
+    /// One-time handoff for a resource-account deployment. Retrieval also zeroes its auth key.
+    entry fun seal_upgrade_authority(ace: &signer, resource_account_origin: address) {
+        assert!(ace.address_of() == @ace, error::permission_denied(E_ONLY_ADMIN_CAN_DO_THIS));
+        let capability = resource_account::retrieve_resource_account_cap(ace, resource_account_origin);
+        // Aptos resource accounts reserve themselves as the signer-offer recipient.
+        // A bootstrap signer must never leave an offer to a different account.
+        assert!(!account::is_signer_capability_offered(@ace)
+            || account::get_signer_capability_offer_for(@ace) == @ace,
+            error::invalid_state(E_INVALID_PUBLISH_PLAN));
+        move_to(ace, Publisher { capability });
+    }
+
+    fun init_governance(service: &signer) {
+        if (!exists<Governance>(service.address_of())) {
+            move_to(service, Governance {
+                plans: table::new(),
+                publication: option::none(),
+                active_features: vector[],
+            });
+        };
+    }
+
+    fun quorum(n: u64): u64 {
+        n - (n - 1) / 3
+    }
+
+    #[view]
+    public fun publication_progress(): (u8, Option<address>, u64, u64) {
+        let service = service_account_addr();
+        if (!exists<Governance>(service)) return (0, option::none(), 0, 0);
+        let book = &Governance[service];
+        if (book.publication.is_none()) return (0, option::none(), 0, 0);
+        let progress = book.publication.borrow();
+        let session = State[@ace].proposals[progress.proposal_idx].borrow().voting_session;
+        (STATE__PUBLISH_PACKAGES, option::some(session),
+            progress.next_package_idx, book.plans.borrow(session).packages.length())
+    }
+
+    #[view]
+    public fun feature_enabled(feature: u64): bool {
+        let service = service_account_addr();
+        exists<Governance>(service) && Governance[service].active_features.contains(&feature)
+    }
+
+    #[view]
+    public fun proposal_upgrade(voting_session: address): (vector<PackageRef>, vector<u64>, u64) {
+        let service = service_account_addr();
+        if (!exists<Governance>(service) || !Governance[service].plans.contains(voting_session)) {
+            return (vector[], vector[], 0)
+        };
+        let plan = Governance[service].plans.borrow(voting_session);
+        (plan.packages, plan.features, plan.publish_before)
+    }
+
     #[randomness]
-    /// Node should call this only after the current epoch is older than the epoch duration.
-    ///
-    /// With an epoch change running: at DONE, switch to the new epoch; at FAILED (including the
-    /// epoch change's overall deadline, applied here), roll back: stay in the current epoch with
-    /// its committee, threshold and secrets, do not record the attempt's key label, drop the
-    /// triggering proposal (its proposer may propose again), and clear the epoch change so a new
-    /// attempt can start (a new proposal, or the scheduled resharing on a later `touch`).
+    /// Progresses at most one publish request per transaction. DKG/DKR starts on a later touch.
     entry fun touch() {
         let state = &mut State[@ace];
-        let now_micros = timestamp::now_microseconds();
+        let service = SignerStore[@ace].extend_ref.generate_signer_for_extending();
+        init_governance(&service);
+        let book = &mut Governance[service.address_of()];
+
         if (state.epoch_change_info.is_some()) {
             let session = state.epoch_change_info.borrow().session_addr;
             if (epoch_change::completed(session)) {
-                let (nodes, threshold, secrets, epoch_duration_micros) = epoch_change::results(session);
+                let triggering = state.epoch_change_info.extract().triggering_proposal_idx;
+                let (nodes, threshold, secrets, duration) = epoch_change::results(session);
                 record_pq_key_label(epoch_change::pq_key_epoch_of(session));
+                if (triggering.is_some()) {
+                    let idx = *triggering.borrow();
+                    let vote = state.proposals[idx].borrow().voting_session;
+                    if (book.plans.contains(vote)) {
+                        let plan = book.plans.remove(vote);
+                        plan.features.for_each(|id| {
+                            if (!book.active_features.contains(&id)) book.active_features.push_back(id);
+                        });
+                    };
+                    state.proposals[idx] = option::none();
+                };
+                retain_pending_proposals(state, book, &service, &nodes);
                 state.epoch += 1;
-                state.epoch_start_time_micros = now_micros;
+                state.epoch_start_time_micros = timestamp::now_microseconds();
                 state.cur_nodes = nodes;
                 state.cur_threshold = threshold;
                 state.secrets = secrets;
-                state.epoch_duration_micros = epoch_duration_micros;
-                state.proposals = range(0, nodes.length()+1).map(|_| option::none());
-                state.epoch_change_info = option::none();
+                state.epoch_duration_micros = duration;
                 sync_protected_labels(0);
             } else if (epoch_change::check_failed(session)) {
                 let EpochChangeInfo { triggering_proposal_idx, session_addr } = state.epoch_change_info.extract();
                 if (triggering_proposal_idx.is_some()) {
-                    state.proposals[*triggering_proposal_idx.borrow()] = option::none();
+                    drop_proposal(state, book, *triggering_proposal_idx.borrow());
                 };
                 event::emit(EpochChangeAbandoned {
-                    epoch: state.epoch,
-                    session_addr,
-                    key_label: epoch_change::pq_key_epoch_of(session_addr),
+                    epoch: state.epoch, session_addr, key_label: epoch_change::pq_key_epoch_of(session_addr),
                     triggering_proposal_idx,
                 });
                 sync_protected_labels(0);
-            }
-        } else {
-            // Touch all voting sessions.
-            state.proposals.for_each_ref(|proposal: &Option<ProposalState>|{
-                if (proposal.is_some()) {
-                    let session = proposal.borrow().voting_session;
-                    voting::touch(session);
-                }
-            });
-
-            // Try find an approved proposal.
-            let approved_proposal_found = false;
-            let approved_proposal_idx = 0;
-            let i = 0;
-            while (i < state.proposals.length()) {
-                let proposal = &state.proposals[i];
-                if (proposal.is_some() && voting::completed(proposal.borrow().voting_session)) {
-                    approved_proposal_found = true;
-                    approved_proposal_idx = i;
-                    break;
-                };
-                i += 1;
             };
-            if (approved_proposal_found) {
-                let proposed_epoch_config = state.proposals[approved_proposal_idx].borrow().proposal;                 
-                // Create a new epoch change session.
-                let signer_store = &SignerStore[@ace];
-                let service_account = signer_store.extend_ref.generate_signer_for_extending();
-                let session = epoch_change::new_session_with_key_epoch(
-                    &service_account,
-                    next_pq_key_label(&service_account),
-                    state.cur_nodes,
-                    state.cur_threshold,
-                    proposed_epoch_config.nodes,
-                    proposed_epoch_config.threshold,
-                    proposed_epoch_config.epoch_duration_micros,
-                    proposed_epoch_config.secrets_to_retain,
-                    proposed_epoch_config.new_secrets,
-                );
-                state.epoch_change_info = option::some(EpochChangeInfo {
-                    triggering_proposal_idx: option::some(approved_proposal_idx),
-                    session_addr: session,
-                });
-                sync_protected_labels(epoch_change::pq_key_epoch_of(session));
+            return
+        };
 
+        if (book.publication.is_some()) {
+            advance_publication(state, book, &service);
+            return
+        };
 
-            } else if (now_micros - state.epoch_start_time_micros >= state.epoch_duration_micros) {
-                let signer_store = &SignerStore[@ace];
-                let service_account = signer_store.extend_ref.generate_signer_for_extending();
-                let epoch_change_session = epoch_change::new_session_with_key_epoch(
-                    &service_account,
-                    next_pq_key_label(&service_account),
-                    state.cur_nodes,
-                    state.cur_threshold,
-                    state.cur_nodes, // nxt_nodes
-                    state.cur_threshold, // nxt_threshold
-                    state.epoch_duration_micros, // nxt_epoch_duration_micros
-                    state.secrets, // secrets_to_reshare
-                    vector[], // new_secret_scheme
-                );
-                state.epoch_change_info = option::some(EpochChangeInfo {
-                    triggering_proposal_idx: option::none(),
-                    session_addr: epoch_change_session,
-                });
-                sync_protected_labels(epoch_change::pq_key_epoch_of(epoch_change_session));
-            }
+        let i = 0;
+        while (i < state.proposals.length()) {
+            let slot = &state.proposals[i];
+            if (slot.is_some()) {
+                let proposal = slot.borrow();
+                let vote = proposal.voting_session;
+                voting::sync_electorate(&service, vote, state.cur_nodes, quorum(state.cur_nodes.length()));
+                let (votes, _) = voting::session_votes_and_threshold(vote);
+                let deadline = if (book.plans.contains(vote)) book.plans.borrow(vote).publish_before else 0;
+                if (votes.filter(|approved| *approved).length() >= quorum(state.cur_nodes.length())
+                    && executable(state, proposal, deadline)) {
+                    if (book.plans.contains(vote) && !book.plans.borrow(vote).packages.is_empty()) {
+                        book.publication = option::some(Publication { proposal_idx: i, next_package_idx: 0 });
+                        advance_publication(state, book, &service);
+                    } else {
+                        start_proposed_epoch(state, &service, i);
+                    };
+                    return
+                };
+            };
+            i += 1;
+        };
+
+        if (timestamp::now_microseconds() - state.epoch_start_time_micros >= state.epoch_duration_micros) {
+            let session = epoch_change::new_session_with_key_epoch(
+                &service, next_pq_key_label(&service), state.cur_nodes, state.cur_threshold,
+                state.cur_nodes, state.cur_threshold, state.epoch_duration_micros, state.secrets, vector[],
+            );
+            state.epoch_change_info = option::some(EpochChangeInfo {
+                triggering_proposal_idx: option::none(), session_addr: session,
+            });
+            sync_protected_labels(epoch_change::pq_key_epoch_of(session));
         }
+    }
+
+    fun advance_publication(state: &mut State, book: &mut Governance, service: &signer) {
+        let progress = *book.publication.borrow();
+        let idx = progress.proposal_idx;
+        let vote = state.proposals[idx].borrow().voting_session;
+        let plan = book.plans.borrow(vote);
+        if (timestamp::now_microseconds() >= plan.publish_before) {
+            book.publication = option::none();
+            drop_proposal(state, book, idx);
+            event::emit(PublicationExpired { proposal: vote, packages_published: progress.next_package_idx });
+            return
+        };
+
+        if (progress.next_package_idx == plan.packages.length()) {
+            book.publication = option::none();
+            start_proposed_epoch(state, service, idx);
+            return
+        };
+
+        let publisher = account::create_signer_with_capability(&Publisher[@ace].capability);
+        let (metadata, modules) = package_storage::payload(&plan.packages[progress.next_package_idx]);
+        code::publish_package_txn(&publisher, metadata, modules);
+        book.publication.borrow_mut().next_package_idx += 1;
+        event::emit(PackagePublished { proposal: vote, index: progress.next_package_idx });
+    }
+
+    fun start_proposed_epoch(state: &mut State, service: &signer, idx: u64) {
+        let proposal = state.proposals[idx].borrow().proposal;
+        let retained = resolve_retained(state, &proposal.secrets_to_retain);
+        let session = epoch_change::new_session_with_key_epoch(
+            service, next_pq_key_label(service), state.cur_nodes, state.cur_threshold,
+            proposal.nodes, proposal.threshold, proposal.epoch_duration_micros,
+            retained.destroy_some(), proposal.new_secrets,
+        );
+        state.epoch_change_info = option::some(EpochChangeInfo {
+            triggering_proposal_idx: option::some(idx), session_addr: session,
+        });
+        sync_protected_labels(epoch_change::pq_key_epoch_of(session));
+    }
+
+    fun drop_proposal(state: &mut State, book: &mut Governance, idx: u64) {
+        let vote = state.proposals[idx].extract().voting_session;
+        if (book.plans.contains(vote)) {
+            book.plans.remove(vote);
+        };
+    }
+
+    fun retain_pending_proposals(state: &mut State, book: &mut Governance, service: &signer, next: &vector<address>) {
+        let old_slots = std::mem::replace(&mut state.proposals, vector[]);
+        let slots = range(0, next.length()+1).map(|_| option::none());
+        let idx = 0;
+        old_slots.for_each(|slot| {
+            if (slot.is_some()) {
+                let draft = slot.destroy_some();
+                let legacy_proposer = if (idx < state.cur_nodes.length()) state.cur_nodes[idx] else @ace;
+                if (!book.plans.contains(draft.voting_session)) {
+                    book.plans.add(draft.voting_session, empty_plan(legacy_proposer));
+                    normalize_retain_ids(state, &mut draft.proposal);
+                };
+                let proposer = book.plans.borrow(draft.voting_session).proposer;
+                voting::sync_electorate(service, draft.voting_session, *next, quorum(next.length()));
+                let (member, new_idx) = next.find(|node| *node == proposer);
+                if (member) {
+                    slots[new_idx] = option::some(draft);
+                } else if (proposer == @ace) {
+                    slots[next.length()] = option::some(draft);
+                } else {
+                    slots.push_back(option::some(draft));
+                };
+            };
+            idx += 1;
+        });
+        state.proposals = slots;
+    }
+
+    fun empty_plan(proposer: address): ProposalPlan {
+        ProposalPlan { proposer, packages: vector[], features: vector[], publish_before: 0 }
     }
 
     #[randomness]
     entry fun new_proposal(proposer: &signer, proposal_bcs: vector<u8>) {
+        record_proposal(proposer, proposal_bcs, empty_plan(proposer.address_of()));
+    }
+
+    #[randomness]
+    entry fun new_upgrade_proposal(
+        proposer: &signer, proposal_bcs: vector<u8>, uploaders: vector<address>,
+        package_digests: vector<vector<u8>>, features: vector<u64>, publish_before: u64,
+    ) {
+        assert!(exists<Publisher>(@ace), error::invalid_state(E_PUBLISHER_NOT_CONFIGURED));
+        assert!(!uploaders.is_empty() && uploaders.length() == package_digests.length()
+            && timestamp::now_microseconds() < publish_before, E_INVALID_PUBLISH_PLAN);
+        let packages = range(0, uploaders.length()).map(|i| {
+            package_storage::sealed_ref(uploaders[i], package_digests[i])
+        });
+        record_proposal(proposer, proposal_bcs, ProposalPlan {
+            proposer: proposer.address_of(), packages, features, publish_before,
+        });
+    }
+
+    #[lint::allow_unsafe_randomness]
+    fun record_proposal(proposer: &signer, proposal_bcs: vector<u8>, plan: ProposalPlan) {
         let state = &mut State[@ace];
         let proposer_addr = proposer.address_of();
-        let (proposed_by_node, node_idx) = state.cur_nodes.find(|node| *node == proposer_addr);
-        assert!(@ace == proposer_addr || proposed_by_node, error::permission_denied(E_ONLY_ADMIN_OR_CURRENT_NODE_CAN_PROPOSE));
-        assert!(state.epoch_change_info.is_none(), error::invalid_state(E_EPOCH_CHANGE_ALREADY_IN_PROGRESS));
+        let (member, node_idx) = state.cur_nodes.find(|node| *node == proposer_addr);
+        assert!(@ace == proposer_addr || member, error::permission_denied(E_ONLY_ADMIN_OR_CURRENT_NODE_CAN_PROPOSE));
         let proposal = proposal_from_bcs(proposal_bcs);
+        proposal.target_epoch = state.epoch;
         validate_proposal(state, &proposal);
+        normalize_retain_ids(state, &mut proposal);
 
-        let signer_store = &SignerStore[@ace];
-        let service_account = signer_store.extend_ref.generate_signer_for_extending();
-        let voting_session = voting::new_session(&service_account, state.cur_nodes, state.cur_threshold);
-        let proposal_state = ProposalState {
-            proposal,
-            voting_session,
+        let service = SignerStore[@ace].extend_ref.generate_signer_for_extending();
+        init_governance(&service);
+        let book = &mut Governance[service.address_of()];
+        let idx = if (member) node_idx else state.cur_nodes.length();
+        if (state.proposals[idx].is_some()) {
+            assert!(book.publication.is_none() || book.publication.borrow().proposal_idx != idx,
+                E_PROPOSAL_EXECUTING);
+            if (state.epoch_change_info.is_some()) {
+                let locked = &state.epoch_change_info.borrow().triggering_proposal_idx;
+                assert!(locked.is_none() || *locked.borrow() != idx, E_PROPOSAL_EXECUTING);
+            };
+            drop_proposal(state, book, idx);
         };
-        let proposer_idx = if (@ace == proposer_addr) { state.cur_nodes.length() } else { node_idx };
-        assert!(state.proposals[proposer_idx].is_none(), error::invalid_state(E_YOU_ALREADY_PROPOSED_IN_THIS_EPOCH));
-        state.proposals[proposer_idx] = option::some(proposal_state);
+        let voting_session = voting::new_session(&service, state.cur_nodes, quorum(state.cur_nodes.length()));
+        book.plans.add(voting_session, plan);
+        state.proposals[idx] = option::some(ProposalState { proposal, voting_session });
+        if (member) voting::vote(proposer, voting_session);
+    }
 
-        // Self-approve.
-        if (proposed_by_node) {
-            voting::vote(proposer, voting_session);
+    fun publish_deadline(service: address, voting_session: address): u64 {
+        if (exists<Governance>(service) && Governance[service].plans.contains(voting_session)) {
+            Governance[service].plans.borrow(voting_session).publish_before
+        } else {
+            0
         }
+    }
+
+    fun executable(state: &State, draft: &ProposalState, deadline: u64): bool {
+        (deadline == 0 || timestamp::now_microseconds() < deadline)
+            && resolve_retained(state, &draft.proposal.secrets_to_retain).is_some()
+    }
+
+    fun assert_distinct_nodes(nodes: &vector<address>) {
+        let seen = vector[];
+        nodes.for_each_ref(|node| {
+            assert!(!seen.contains(node), error::invalid_argument(E_INVALID_NODE));
+            seen.push_back(*node);
+        });
+    }
+
+    fun resolve_retained(state: &State, ids: &vector<address>): Option<vector<address>> {
+        let resolved = vector[];
+        let i = 0;
+        while (i < ids.length()) {
+            let requested = ids[i];
+            let (found, idx) = state.secrets.find(|session| {
+                if (*session == requested) true else {
+                    let (id, _, _, _) = secret_keypair_id_scheme_usage_and_note(*session);
+                    id == requested
+                }
+            });
+            if (!found || resolved.contains(&state.secrets[idx])) return option::none();
+            resolved.push_back(state.secrets[idx]);
+            i += 1;
+        };
+        option::some(resolved)
+    }
+
+    fun normalize_retain_ids(state: &State, proposal: &mut ProposedEpochConfig) {
+        let resolved = resolve_retained(state, &proposal.secrets_to_retain);
+        if (resolved.is_some()) {
+            proposal.secrets_to_retain = resolved.destroy_some().map(|session| {
+                let (id, _, _, _) = secret_keypair_id_scheme_usage_and_note(session);
+                id
+            });
+        };
     }
 
     fun proposal_from_bcs(proposal_bcs: vector<u8>): ProposedEpochConfig {
@@ -604,8 +837,6 @@ module ace::network {
     }
 
     fun validate_proposal(state: &State, proposal: &ProposedEpochConfig) {
-        // Validate target epoch — reject stale proposals.
-        assert!(proposal.target_epoch == state.epoch, error::invalid_argument(E_PROPOSAL_IS_NOT_CURRENT));
         assert!(string::length(&proposal.description) <= MAX_DESCRIPTION_BYTES, error::invalid_argument(E_DESCRIPTION_TOO_LONG));
 
         // Validate nodes and threshold.
@@ -613,10 +844,14 @@ module ace::network {
         let t = proposal.threshold;
         assert!(t >= 2 && 2*t > n && t <= n, error::invalid_argument(E_INVALID_SECRET_SHARING_PARAMETERS));
 
+        assert_distinct_nodes(&proposal.nodes);
+        let retained = resolve_retained(state, &proposal.secrets_to_retain);
+        assert!(retained.is_some(), error::invalid_argument(E_CAN_ONLY_RETAIN_ACTIVE_SECRET));
+
         // Post-quantum secrets: the threshold is derived from n (pq_dkg / pq_dkr ignore
         // `proposal.threshold`), the committee must be in [4, 20], and every node needs a
         // per-epoch share key to receive PQ shares.
-        let involves_pq = proposal.secrets_to_retain.any(|secret| epoch_change::is_pq_secret(*secret))
+        let involves_pq = retained.destroy_some().any(|secret| epoch_change::is_pq_secret(*secret))
             || proposal.new_secrets.any(|request| secret_usage::request_is_pq(request));
         if (involves_pq) {
             assert!(pq_vss::committee_size_supported(n), error::invalid_argument(E_PQ_COMMITTEE_SIZE_UNSUPPORTED));
@@ -638,10 +873,6 @@ module ace::network {
             secret_usage::validate_request(request);
         });
 
-        // Validate secrets.
-        proposal.secrets_to_retain.for_each_ref(|secret_addr| {
-            assert!(state.secrets.contains(secret_addr), error::invalid_argument(E_CAN_ONLY_RETAIN_ACTIVE_SECRET));
-        });
     }
 
     // ── Tests ────────────────────────────────────────────────────────────────
@@ -759,7 +990,7 @@ module ace::network {
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// State and discovery views dispatch over PQ sessions: SecretInfo carries the pseudo
     /// scheme, and PQ secrets get no SessionDiscoveryV0 entry.
-    fun test_views_cover_pq_secrets(framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer) acquires State {
+    fun test_views_cover_pq_secrets(framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer) {
         aptos_framework::timestamp::set_time_has_started_for_testing(&framework);
         let ws = vector[a, b, c, d];
         ws.for_each_ref(|w| register_worker(w, true));

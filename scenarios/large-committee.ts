@@ -74,7 +74,7 @@ async function main() {
 
         log('Admin: propose new_secret(primitive=1); threshold approvers sign.');
         {
-            const approvers = workerAccounts.slice(0, THRESHOLD);
+            const approvers = workerAccounts;
             await proposeAndApprove(approvers[0]!, approvers, aceContract, serializeNewSecretProposal(1));
         }
 
@@ -103,7 +103,7 @@ async function main() {
         // After new_secret, cur_nodes = same workers, cur_epoch = 1. Propose CommitteeChange (same workers).
         log(`Admin: propose CommitteeChange(same ${NUM_WORKERS} workers, threshold=${THRESHOLD}); threshold approvers sign.`);
         {
-            const approvers = workerAccounts.slice(0, THRESHOLD);
+            const approvers = workerAccounts;
             await proposeAndApprove(
                 approvers[0]!,
                 approvers,

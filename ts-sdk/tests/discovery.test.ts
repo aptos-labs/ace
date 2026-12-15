@@ -3,14 +3,20 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AccountAddress, Ed25519PublicKey, Ed25519Signature, Serializer } from "@aptos-labs/ts-sdk";
+import * as aptosSdk from "@aptos-labs/ts-sdk";
 import { bytesToHex } from "@noble/hashes/utils";
 import * as group from "../src/group";
 import * as pke from "../src/pke";
 import { DiscoveryViewV0, DiscoveryChainReader } from "../src/_internal/discovery";
-import { AceDeployment, ContractID } from "../src/_internal/common";
+import { AceDeployment, ContractID, getChainReader } from "../src/_internal/common";
 import { fetchIdentityKeySharesCustomFlow } from "../src/ibe-for-aptos/decrypt-custom-flow";
 import { BasicDecryptionSession } from "../src/ibe-for-aptos/basic-decryption-session";
 import { DerivationSession } from "../src/vrf-for-aptos";
+
+vi.mock("@aptos-labs/ts-sdk", async (importOriginal) => ({
+    ...await importOriginal<typeof aptosSdk>(),
+    postAptosFullNode: vi.fn(),
+}));
 
 // Encryption key derived from a golden ElGamal Ristretto255 decryption key (see tests/pke.test.ts).
 const GOLDEN_ENC_KEY_HEX =
@@ -300,5 +306,47 @@ describe("SDK discovery reads across a simulated epoch change", () => {
 
         expect(reads.discoveryReads()).toBe(1);
         expect(reads.workerReads()).toBe(1);
+    });
+});
+
+describe("versioned Core reader", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it("uses two views at one ledger version for concurrent worker, PQ and session reads", async () => {
+        const core = "0x" + "11".padStart(64, "0");
+        const release = "0x" + "12".padStart(64, "0");
+        const data = buildBlob(fixtureNodes, fixtureSessions, {
+            epoch: 7, curNodes: [NODE_A, NODE_B], threshold: 2, secrets: [],
+        });
+        const reply = (data: unknown[], headers: Record<string, string> = {}) => ({
+            data, headers, status: 200, statusText: "OK", url: "https://fullnode.example/v1/view",
+        });
+        const post = vi.mocked(aptosSdk.postAptosFullNode).mockReset()
+            .mockResolvedValueOnce(reply(["7", release], { "x-aptos-ledger-version": "123456789" }))
+            .mockResolvedValueOnce(reply(["0x" + bytesToHex(data), "9", "8", "0", ["0x" + ENC_KEY.toHex().replace(/^0x/, ""), "0x"]]));
+        const deployment = new AceDeployment({
+            apiEndpoint: "https://fullnode.example/v1",
+            contractAddr: AccountAddress.fromString(core),
+            versioned: true,
+        }).withApiKey("test");
+        const reader = getChainReader(deployment);
+        const [state, endpoint, labels, session, key] = await Promise.all([
+            reader.networkState(), reader.workerEndpoint(NODE_A), reader.pqKeyLabels!(),
+            reader.session(SESSION, true), reader.workerPqKey!(NODE_A, 9n),
+        ]);
+        expect(state.epoch).toBe(7);
+        expect(endpoint).toBe("https://node-a.example/");
+        expect(labels.current).toBe(9n);
+        expect(session.sharePks).toHaveLength(2);
+        expect(key.toHex()).toBe(ENC_KEY.toHex());
+        await expect(reader.workerPqKey!(NODE_B, 9n)).rejects.toThrow(/no release snapshot PQ key/);
+        expect(post).toHaveBeenCalledTimes(2);
+        expect(post).toHaveBeenNthCalledWith(1, expect.objectContaining({
+            body: expect.objectContaining({ function: `${core}::core::active_version` }),
+        }));
+        expect(post).toHaveBeenNthCalledWith(2, expect.objectContaining({
+            body: expect.objectContaining({ function: `${release}::client_view::snapshot_v1` }),
+            params: { ledger_version: "123456789" },
+        }));
     });
 });

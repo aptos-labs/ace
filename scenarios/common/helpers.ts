@@ -198,6 +198,7 @@ export function ed25519PrivateKeyHex(account: Account): string {
 export type DeployContractsOptions = {
     rpcUrl?: string;
     enableVssIssue154FixFlag?: boolean;
+    immutable?: boolean;
 };
 
 export async function deployContracts(
@@ -215,8 +216,11 @@ export async function deployContracts(
     try {
         for (const folder of packageFolders) {
             const packageDir = path.join(scratch.contractsDir, folder);
-            if (!existsSync(path.join(packageDir, 'Move.toml'))) {
-                throw new Error(`missing Move package at ${packageDir}`);
+            const manifest = path.join(packageDir, 'Move.toml');
+            if (!existsSync(manifest)) throw new Error(`missing Move package at ${packageDir}`);
+            if (typeof options !== 'string' && options.immutable) {
+                const source = readFileSync(manifest, 'utf8');
+                writeFileSync(manifest, source.replace('[package]', '[package]\nupgrade_policy = "immutable"'));
             }
             await publishMovePackage(packageDir, adminKeyHex, rpcUrl);
         }

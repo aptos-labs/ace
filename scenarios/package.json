@@ -13,6 +13,7 @@
     "test-dkr-protocol": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-dkr-protocol.ts",
     "test-dkr-protocol-g1": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-dkr-protocol-g1.ts",
     "test-threshold-vrf-derive-flow": "pnpm --filter @aptos-labs/ace-sdk build && pnpm --filter @aptos-labs/ace-discovery-server build && tsx test-threshold-vrf-derive-flow.ts",
+    "test-pq-code-upgrade": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-code-upgrade.ts",
     "test-pq-dkg-derive": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-dkg-derive.ts",
     "test-pq-dkr-derive": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-dkr-derive.ts",
     "test-pq-fault-tolerance": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-fault-tolerance.ts",

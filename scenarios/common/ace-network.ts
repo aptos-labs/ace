@@ -65,6 +65,8 @@ export interface AceNetworkOptions {
     /** Optional root directory for per-worker `file://` state stores. When set, worker `i` runs
      *  with `--state-store file://<dir>/worker-<i>`, which enables the post-quantum node agent. */
     stateStoreDir?: string;
+    /** Bootstrap Core with this already-published immutable release. */
+    initialRelease?: { addr: AccountAddress; manifestDigest: Uint8Array };
 }
 
 export interface AceNetworkState {
@@ -148,13 +150,18 @@ export async function setupAceNetworkAndWorkers(
     const epoch0Addrs = epoch0WorkerIndices.map(
         (i) => workerAccounts[i]!.accountAddress.toStringLong(),
     );
+    const epochArgs: unknown[] = [epoch0Addrs, epoch0Threshold, reshareIntervalSecs];
+    if (opts.initialRelease) {
+        epochArgs.push(opts.initialRelease.addr.toStringLong(), Array.from(opts.initialRelease.manifestDigest));
+    }
+    const startModule = opts.initialRelease ? 'core' : 'network';
     assertTxnSuccess(
         await submitTxn({
             signer: adminAccount,
-            entryFunction: `${adminAddr}::network::start_initial_epoch`,
-            args: [epoch0Addrs, epoch0Threshold, reshareIntervalSecs],
+            entryFunction: `${adminAddr}::${startModule}::start_initial_epoch`,
+            args: epochArgs,
         }),
-        'network::start_initial_epoch',
+        `${startModule}::start_initial_epoch`,
     );
 
     // ── Build + spawn worker processes ──────────────────────────────────────
@@ -182,6 +189,7 @@ export async function setupAceNetworkAndWorkers(
     await sleep(2000);
 
     const aceDeployment = new ACE.AceDeployment({
+        versioned: opts.initialRelease !== undefined,
         apiEndpoint: LOCALNET_URL,
         contractAddr: adminAccountAddress,
     });

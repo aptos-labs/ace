@@ -163,6 +163,7 @@ jobs:
           - test-dkr-protocol
           - test-dkr-protocol-g1
           - test-threshold-vrf-derive-flow
+          - test-pq-code-upgrade
           - test-network-protocol
           - test-network-protocol-shortpk
           - full-happy-path

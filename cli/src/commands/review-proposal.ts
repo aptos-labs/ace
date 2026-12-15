@@ -5,7 +5,7 @@ import { AccountAddress } from '@aptos-labs/ts-sdk';
 import { network as aceNetwork } from '@aptos-labs/ace-sdk';
 import { input } from '@inquirer/prompts';
 import { resolveProfile } from '../resolve-profile.js';
-import { NetworkClient, type ProposalUpgrade } from '../network-client.js';
+import { NetworkClient } from '../network-client.js';
 import { formatError } from '../format-error.js';
 import { fmtSecs } from '../render-state.js';
 import { isPqSecret, isPqUsage, pqThreshold, secretInfoLabel, secretRequestLabel } from '../secret-usage.js';
@@ -23,14 +23,14 @@ function fmtMicros(us: bigint): string {
 }
 
 function fmtCountdown(state: aceNetwork.State): string {
-    if (state.isEpochChanging()) return `${Y}epoch change in progress${R}`;
+    if (state.isEpochChanging()) return `${Y}epoch change in progress — proposal is now moot${R}`;
     const remainingMs = Number(state.epochDurationMicros / 1000n) - (Date.now() - Number(state.epochStartTimeMicros / 1000n));
     if (remainingMs <= 0) return `${Y}epoch overdue — will rotate on next touch()${R}`;
     const s = Math.ceil(remainingMs / 1000);
     const hh = String(Math.floor(s / 3600)).padStart(2, '0');
     const mm = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
     const ss = String(s % 60).padStart(2, '0');
-    return `${hh}:${mm}:${ss} until scheduled resharing`;
+    return `${hh}:${mm}:${ss} until epoch rotates (proposal becomes moot)`;
 }
 
 function proposalDiff(p: aceNetwork.ProposedEpochConfig, state: aceNetwork.State): string[] {
@@ -47,7 +47,7 @@ function proposalDiff(p: aceNetwork.ProposedEpochConfig, state: aceNetwork.State
     lines.push(`  Committee   : ${p.nodes.length} nodes, threshold ${p.threshold}` +
         (thresholdSame ? '' : `  ${Y}(was ${state.curThreshold})${R}`));
     const retained = new Set(p.secretsToRetain.map(a => a.toStringLong()));
-    const pqInvolved = state.secrets.some(s => (retained.has(s.keypairId.toStringLong()) || retained.has(s.currentSession.toStringLong())) && isPqSecret(s))
+    const pqInvolved = state.secrets.some(s => retained.has(s.currentSession.toStringLong()) && isPqSecret(s))
         || p.newSecrets.some(r => isPqUsage(r.expectedUsage));
     if (pqInvolved) {
         const { t, f } = pqThreshold(p.nodes.length);
@@ -76,13 +76,13 @@ function proposalDiff(p: aceNetwork.ProposedEpochConfig, state: aceNetwork.State
 
     // Secrets diff
     const retainSet = new Set(p.secretsToRetain.map(a => a.toStringLong()));
-    const droppedSecrets = state.secrets.filter(s => !(retainSet.has(s.keypairId.toStringLong()) || retainSet.has(s.currentSession.toStringLong())));
+    const droppedSecrets = state.secrets.filter(s => !retainSet.has(s.currentSession.toStringLong()));
     const hasSecretChanges = droppedSecrets.length > 0 || p.newSecrets.length > 0;
 
     if (hasSecretChanges) {
         lines.push('  Secrets');
         for (const s of state.secrets) {
-            const kept = (retainSet.has(s.keypairId.toStringLong()) || retainSet.has(s.currentSession.toStringLong()));
+            const kept = retainSet.has(s.currentSession.toStringLong());
             lines.push(`    ${kept ? EQ : REM} keypair ${shortAddr(s.keypairId.toStringLong())}  ${D}(${secretInfoLabel(s)})${R}${kept ? '' : `  ${E}(deactivating)${R}`}`);
         }
         for (const request of p.newSecrets) {
@@ -98,7 +98,6 @@ function render(
     state: aceNetwork.State,
     proposalIdx: number,
     pv: aceNetwork.ProposalView,
-    upgrade: ProposalUpgrade | undefined,
     myAddr: string,
     canVote: boolean,
     status: string,
@@ -111,7 +110,7 @@ function render(
         : false;
     const proposerLabel = proposalIdx < state.curNodes.length
         ? state.curNodes[proposalIdx]!.toStringLong()
-        : proposalIdx === state.curNodes.length ? 'admin' : 'former committee member';
+        : 'admin';
 
     lines.push(`${B}  Proposal Review${R}`);
     lines.push('');
@@ -123,15 +122,8 @@ function render(
     lines.push('');
 
     // Proposed changes (diff view)
-    lines.push(`  ${B}Proposed changes${R}  ${D}(submitted in epoch ${pv.proposal.targetEpoch})${R}`);
+    lines.push(`  ${B}Proposed changes${R}  ${D}(epoch ${pv.proposal.targetEpoch} → ${pv.proposal.targetEpoch + 1})${R}`);
     lines.push(...proposalDiff(pv.proposal, state));
-    if (upgrade) {
-        lines.push('  Packages in publication order');
-        for (const pkg of upgrade.packages) lines.push(`    ${pkg.uploader}  ${pkg.digest}`);
-        lines.push(`  Publish before ${upgrade.publishBefore} ledger µs`);
-        if (upgrade.features.length) lines.push(`  Features at handoff: ${upgrade.features.join(', ')}`);
-        lines.push('');
-    }
 
     lines.push(`  Proposer  : ${proposerLabel}${isProposer ? `  ${C}(you)${R}` : ''}`);
     lines.push('');
@@ -140,7 +132,7 @@ function render(
     const voteCount = pv.voteCount();
     const passed = pv.votingPassed;
     const tallyColor = passed ? G : '';
-    lines.push(`  Votes     : ${tallyColor}${voteCount} / ${state.curNodes.length - Math.floor((state.curNodes.length - 1) / 3)}${R}  (${state.curNodes.length} committee members)`);
+    lines.push(`  Votes     : ${tallyColor}${voteCount} / ${state.curThreshold}${R}  (${state.curNodes.length} committee members)`);
     lines.push('');
     for (let i = 0; i < state.curNodes.length; i++) {
         const addr = state.curNodes[i]!.toStringLong();
@@ -206,7 +198,6 @@ export async function reviewProposalCommand(opts: { session?: string; profile?: 
     let state: aceNetwork.State | null = null;
     let proposalIdx = -1;
     let pv: aceNetwork.ProposalView | null = null;
-    let upgrade: ProposalUpgrade | undefined;
     let fetchError = '';
     let lastAction = '';
     let lastFetch = 0;
@@ -224,9 +215,7 @@ export async function reviewProposalCommand(opts: { session?: string; profile?: 
             } else {
                 state = s;
                 proposalIdx = idx;
-                const proposal = s.proposals[idx]!;
-                upgrade = await client.getProposalUpgrade(proposal.votingSession);
-                pv = proposal;
+                pv = s.proposals[idx]!;
                 fetchError = '';
             }
         } catch (e) {
@@ -256,10 +245,12 @@ export async function reviewProposalCommand(opts: { session?: string; profile?: 
     });
 
     const canVoteNow = (): boolean => {
-        if (!state || !pv || fetchError) return false;
+        if (!state || !pv) return false;
         if (pv.votingPassed) return false;
+        if (state.isEpochChanging()) return false;
         const myIdx = state.curNodes.findIndex(n => n.toStringLong() === myAddr);
         if (myIdx === -1) return false;
+        if (myIdx === proposalIdx) return false;
         if (pv.votes[myIdx]) return false;
         return true;
     };
@@ -268,8 +259,10 @@ export async function reviewProposalCommand(opts: { session?: string; profile?: 
         if (fetchError) return fetchError;
         if (!state || !pv) return `${D}Loading...${R}`;
         if (pv.votingPassed) return `${G}✓ Proposal passed${R}`;
+        if (state.isEpochChanging()) return `${Y}Epoch change in progress${R}`;
         const myIdx = state.curNodes.findIndex(n => n.toStringLong() === myAddr);
         if (myIdx === -1) return `${D}You are not a committee member — observer only${R}`;
+        if (myIdx === proposalIdx) return `${C}You are the proposer (auto-voted)${R}`;
         if (pv.votes[myIdx]) return `${G}You already voted${R}`;
         return '';
     };
@@ -281,7 +274,7 @@ export async function reviewProposalCommand(opts: { session?: string; profile?: 
             if (Date.now() - lastFetch >= 3000) await fetchState();
 
             const content = (state && pv)
-                ? render(state, proposalIdx, pv, upgrade, myAddr, canVoteNow(), statusLine(), lastAction)
+                ? render(state, proposalIdx, pv, myAddr, canVoteNow(), statusLine(), lastAction)
                 : `  ${fetchError || `${D}Loading...${R}`}\n\n  ${D}[Q] Quit${R}`;
 
             process.stdout.write('\x1b[H\x1b[2J');

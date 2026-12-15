@@ -188,7 +188,7 @@ async function main() {
         const stateBeforeEpochChange = (await getNetworkState(ace.adminAccountAddress))
             .unwrapOrThrow('state read failed before epoch change');
         const targetEpoch = stateBeforeEpochChange.epoch + 1;
-        const approvers = COMMITTEE.map(i => ace.workerAccounts[i]!);
+        const approvers = COMMITTEE.slice(0, THRESHOLD).map(i => ace.workerAccounts[i]!);
         await proposeAndApprove(
             approvers[0]!,
             approvers,

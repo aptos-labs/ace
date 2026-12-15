@@ -52,7 +52,7 @@ async function main() {
         const contractId = await deployOriginContract(actors.admin);
         await waitForPqKeys(ace.adminAccountAddress, ace.workerAccounts);
         const keypairId = await runPqDkg({
-            approvers: ace.epoch0WorkerAccounts,
+            approvers: ace.epoch0WorkerAccounts.slice(0, BLS_THRESHOLD),
             adminAddr: actors.adminAddr,
             adminAccountAddress: ace.adminAccountAddress,
             expectedSecretsCountAfter: 1,

@@ -187,7 +187,7 @@ async function startInitialEpochAndRunDkg(
     })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
     log('Admin: propose new_secret; workers 0,1 approve...');
     await proposeAndApprove(
-        workers[0]!, workers, aceContract,
+        workers[0]!, workers.slice(0, THRESHOLD), aceContract,
         serializeNewSecretProposal(dkgPrimitive),
     );
     log('Waiting for DKG to complete...');

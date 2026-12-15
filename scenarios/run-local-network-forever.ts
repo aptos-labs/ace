@@ -151,7 +151,7 @@ async function main() {
     // ── Propose new_secret ───────────────────────────────────────────────────
     log('Admin: propose new_secret(primitive=1); A,B approve...');
     {
-        const approvers = workerAccounts;
+        const approvers = workerAccounts.slice(0, threshold);
         await proposeAndApprove(approvers[0]!, approvers, aceContract, serializeNewSecretProposal(1));
     }
 

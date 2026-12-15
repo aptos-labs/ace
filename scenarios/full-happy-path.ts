@@ -203,7 +203,7 @@ async function main() {
         // ── Step 7: Worker 0 proposes keypair-0 (new_secret, epoch 0→1) ──────
         // Proposer and approvers are all from committee A (workers 0,1,2; threshold=2).
         step(7, `Worker 0 proposes keypair-0 (primitive=1, BFIBE shortsig/G2); workers 0,1 approve`);
-        const committeeAApprovers = COMMITTEE_A_INDICES.map(i => workerAccounts[i]);
+        const committeeAApprovers = COMMITTEE_A_INDICES.slice(0, COMMITTEE_A_THRESHOLD).map(i => workerAccounts[i]);
         await proposeAndApprove(
             committeeAApprovers[0]!,
             committeeAApprovers,
@@ -355,7 +355,7 @@ async function main() {
         // ── Step 14: Worker 1 proposes keypair-1 (epoch 3→4) ─────────────────
         // Proposer and approvers are from committee B (workers 1,2,3,4; threshold=3).
         step(14, 'Worker 1 proposes keypair-1 in epoch 3; workers 1,2,3 approve');
-        const committeeBApprovers = COMMITTEE_B_INDICES.map(i => workerAccounts[i]);
+        const committeeBApprovers = COMMITTEE_B_INDICES.slice(0, COMMITTEE_B_THRESHOLD).map(i => workerAccounts[i]);
         await proposeAndApprove(
             committeeBApprovers[0]!,
             committeeBApprovers,

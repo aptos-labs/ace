@@ -80,7 +80,7 @@ async function main() {
         // ── Epoch 0→1: new_secret(primitive=1) — DKG over G2, t-IBE = shortsig-aead ─
 
         log('Propose new_secret(primitive=1) — DKG over BLS12-381 G2 → t-IBE = shortsig-aead.');
-        const approvers = committee;
+        const approvers = committee.slice(0, threshold);
         await proposeAndApprove(
             approvers[0]!,
             approvers,

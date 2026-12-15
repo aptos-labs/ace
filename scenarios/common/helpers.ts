@@ -165,9 +165,7 @@ export function rmContractsPublishScratch(scratch: ContractsPublishScratch): voi
     rmSync(scratch.tmpRoot, { recursive: true, force: true });
 }
 
-export async function publishMovePackage(
-    packageDir: string, privateKeyHex: string, rpcUrl = LOCALNET_URL, senderAccount?: string,
-): Promise<void> {
+export async function publishMovePackage(packageDir: string, privateKeyHex: string, rpcUrl = LOCALNET_URL): Promise<void> {
     const args = [
         'move',
         'publish',
@@ -179,9 +177,8 @@ export async function publishMovePackage(
         rpcUrl,
         '--assume-yes',
         '--skip-fetch-latest-git-deps',
-        ...(senderAccount ? ['--sender-account', senderAccount] : []),
     ];
-    console.log(`  $ aptos move publish --package-dir ${packageDir}`);
+    console.log(`  $ aptos ${args.join(' ')}`);
     await spawnExitZero('aptos', args, 'aptos move publish');
 }
 
@@ -750,7 +747,7 @@ export async function getDKRSession(aceContractAddr: AccountAddress, sessionAddr
     });
 }
 
-export function serializeProposedEpochConfig(state: ace.network.State, override: Partial<{
+function serializeProposedEpochConfig(state: ace.network.State, override: Partial<{
     nodes: AccountAddress[];
     threshold: number;
     epochDurationMicros: bigint;
@@ -761,7 +758,7 @@ export function serializeProposedEpochConfig(state: ace.network.State, override:
     const nodes = override.nodes ?? state.curNodes;
     const threshold = override.threshold ?? state.curThreshold;
     const epochDurationMicros = override.epochDurationMicros ?? state.epochDurationMicros;
-    const secretsToRetain = override.secretsToRetain ?? state.secrets.map(s => s.keypairId);
+    const secretsToRetain = override.secretsToRetain ?? state.secrets.map(s => s.currentSession);
     const newSecrets = override.newSecrets ?? [];
     const description = override.description ?? '';
 
@@ -812,7 +809,7 @@ export function serializeCommitteeChangeProposal(nodes: AccountAddress[], thresh
  * Submit a network proposal and collect threshold votes.
  * `new_proposal` self-votes if the proposer is a cur_node.
  * - approvers: each calls `voting::vote` (entries equal to `proposer` are skipped; they
- *   already voted in `new_proposal`). Pass a superset of cur_nodes to reach the governance quorum `n - f`.
+ *   already voted in `new_proposal`). Pass a superset of cur_nodes to reach `cur_threshold`.
  * - proposalBcs: either a pre-built Uint8Array, or a builder function called with current state.
  */
 export async function proposeAndApprove(
@@ -821,7 +818,7 @@ export async function proposeAndApprove(
     aceContract: string,
     proposalBcs: Uint8Array | ((state: ace.network.State) => Uint8Array),
 ): Promise<void> {
-    const proposerStr = proposer.accountAddress.toStringLong();
+    const proposerStr = proposer.accountAddress.toString();
     let bcs: Uint8Array;
     if (typeof proposalBcs === 'function') {
         const state = (await getNetworkState(AccountAddress.fromString(aceContract)))
@@ -843,12 +840,12 @@ export async function proposeAndApprove(
     const postState = (await getNetworkState(AccountAddress.fromString(aceContract)))
         .unwrapOrThrow('proposeAndApprove: getNetworkState (post-proposal) failed');
     const proposerIdx = postState.curNodes.findIndex(n => n.toStringLong() === proposerStr);
-    const pv = proposerIdx >= 0 ? postState.proposals[proposerIdx] : postState.proposals[postState.curNodes.length];
+    const pv = proposerIdx >= 0 ? postState.proposals[proposerIdx] : postState.proposals[postState.proposals.length - 1];
     if (!pv) throw new Error('proposeAndApprove: proposal slot not found after new_proposal');
     const votingSessionAddr = pv.votingSession.toStringLong();
 
     for (const approver of approvers) {
-        if (approver.accountAddress.toStringLong() === proposerStr) {
+        if (approver.accountAddress.toString() === proposerStr) {
             continue;
         }
         assertTxnSuccess(

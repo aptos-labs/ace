@@ -277,7 +277,7 @@ export async function setupAceOnLocalnet(
         reconstructorPk: opts.reconstructorPk,
         stateStoreDir: opts.stateStoreDir,
     });
-    const approvers = ace.epoch0WorkerAccounts;
+    const approvers = ace.epoch0WorkerAccounts.slice(0, opts.epoch0Threshold);
     const keypairIds: AccountAddress[] = [];
     for (let i = 0; i < opts.numKeypairs; i++) {
         const id = await runDkg({

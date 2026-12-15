@@ -2,13 +2,17 @@
 
 An epoch proposal specifies the next committee, BLS threshold, epoch duration,
 retained keypair IDs, and any new secret requests. Its voting session remains
-valid across resharing with the same committee members. When membership changes,
-pending proposals and their voting sessions are cancelled. Each proposal specifies
-a complete next committee, including proposals primarily for package upgrades.
-Submit a new proposal with the intended membership after the handoff.
-Governance quorum is `n - floor((n - 1) / 3)`. Use
-`voting::vote` to approve a specific session. `network::touch` executes an
-eligible proposal after quorum.
+valid across automatic resharing. Each manual proposal records the current
+accepted count at submission. Governance quorum is `n - floor((n - 1) / 3)`.
+Use `voting::vote` to approve a specific session. When `network::touch` first
+executes a quorum-approved manual proposal with a matching count, it accepts
+that proposal, increments the count, and cancels every competing proposal.
+This happens in the same transaction that publishes the first package or
+starts the epoch change. Later touches for the same proposal leave the count
+as is. An accepted proposal consumes its count even if the handoff later
+fails. Submit the next proposal once the ongoing manual execution has ended.
+Inspect the current count and a proposal's base count with
+`network::manual_proposal_sequence(voting_session)`.
 
 ## Set up package publishing
 

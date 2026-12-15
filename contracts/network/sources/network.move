@@ -57,6 +57,7 @@ module ace::network {
     const E_INVALID_PUBLISH_PLAN: u64 = 24;
     const E_PUBLISHER_NOT_CONFIGURED: u64 = 25;
     const E_PROPOSAL_EXECUTING: u64 = 26;
+    const E_STALE_PROPOSAL: u64 = 27;
 
     const STATE__PUBLISH_PACKAGES: u8 = 1;
 
@@ -65,6 +66,18 @@ module ace::network {
         plans: Table<address, ProposalPlan>,
         publication: Option<Publication>,
         active_features: vector<u64>,
+    }
+
+    /// Separate from the existing proposal and governance layouts for same-address upgrades.
+    struct ManualProposalSequence has key {
+        accepted: u64,
+        bases: Table<address, u64>,
+    }
+
+    #[event]
+    struct ManualProposalAccepted has drop, store {
+        voting_session: address,
+        sequence: u64,
     }
 
     struct ProposalPlan has copy, drop, store {
@@ -518,6 +531,32 @@ module ace::network {
         };
     }
 
+    fun init_manual_proposal_sequence(service: &signer): bool {
+        if (exists<ManualProposalSequence>(service.address_of())) return false;
+        move_to(service, ManualProposalSequence { accepted: 0, bases: table::new() });
+        true
+    }
+
+    #[view]
+    /// Returns the accepted count (A) and the pending proposal's base count (B), if recorded.
+    public fun manual_proposal_sequence(voting_session: address): (u64, Option<u64>) {
+        let service = service_account_addr();
+        if (!exists<ManualProposalSequence>(service)) return (0, option::none());
+        let sequence = &ManualProposalSequence[service];
+        let base = if (sequence.bases.contains(voting_session)) {
+            option::some(*sequence.bases.borrow(voting_session))
+        } else option::none();
+        (sequence.accepted, base)
+    }
+
+    fun executing_manual_proposal(state: &State, book: &Governance): Option<u64> {
+        if (book.publication.is_some()) {
+            option::some(book.publication.borrow().proposal_idx)
+        } else if (state.epoch_change_info.is_some()) {
+            state.epoch_change_info.borrow().triggering_proposal_idx
+        } else option::none()
+    }
+
     fun quorum(n: u64): u64 {
         n - (n - 1) / 3
     }
@@ -557,6 +596,15 @@ module ace::network {
         let service = SignerStore[@ace].extend_ref.generate_signer_for_extending();
         init_governance(&service);
         let book = &mut Governance[service.address_of()];
+        let upgraded = init_manual_proposal_sequence(&service);
+        let sequence = &mut ManualProposalSequence[service.address_of()];
+        if (upgraded) {
+            // An in-flight proposal can itself have published this version of Network.
+            let executing = executing_manual_proposal(state, book);
+            if (executing.is_some()) {
+                accept_manual_proposal(state, book, sequence, &service, *executing.borrow());
+            };
+        };
 
         if (state.epoch_change_info.is_some()) {
             let session = state.epoch_change_info.borrow().session_addr;
@@ -573,9 +621,10 @@ module ace::network {
                             if (!book.active_features.contains(&id)) book.active_features.push_back(id);
                         });
                     };
+                    forget_proposal_base(sequence, vote);
                     state.proposals[idx] = option::none();
                 };
-                retain_pending_proposals(state, book, &service, &nodes);
+                retain_pending_proposals(state, book, sequence, &service, &nodes);
                 state.epoch += 1;
                 state.epoch_start_time_micros = timestamp::now_microseconds();
                 state.cur_nodes = nodes;
@@ -586,7 +635,7 @@ module ace::network {
             } else if (epoch_change::check_failed(session)) {
                 let EpochChangeInfo { triggering_proposal_idx, session_addr } = state.epoch_change_info.extract();
                 if (triggering_proposal_idx.is_some()) {
-                    drop_proposal(state, book, *triggering_proposal_idx.borrow());
+                    discard_proposal(state, book, sequence, &service, *triggering_proposal_idx.borrow());
                 };
                 event::emit(EpochChangeAbandoned {
                     epoch: state.epoch, session_addr, key_label: epoch_change::pq_key_epoch_of(session_addr),
@@ -598,7 +647,7 @@ module ace::network {
         };
 
         if (book.publication.is_some()) {
-            advance_publication(state, book, &service);
+            advance_publication(state, book, sequence, &service);
             return
         };
 
@@ -612,10 +661,12 @@ module ace::network {
                 let (votes, _) = voting::session_votes_and_threshold(vote);
                 let deadline = if (book.plans.contains(vote)) book.plans.borrow(vote).publish_before else 0;
                 if (votes.filter(|approved| *approved).length() >= quorum(state.cur_nodes.length())
-                    && executable(state, proposal, deadline)) {
+                    && executable(state, proposal, deadline)
+                    && proposal_base(sequence, vote) == sequence.accepted) {
+                    accept_manual_proposal(state, book, sequence, &service, i);
                     if (book.plans.contains(vote) && !book.plans.borrow(vote).packages.is_empty()) {
                         book.publication = option::some(Publication { proposal_idx: i, next_package_idx: 0 });
-                        advance_publication(state, book, &service);
+                        advance_publication(state, book, sequence, &service);
                     } else {
                         start_proposed_epoch(state, &service, i);
                     };
@@ -637,14 +688,37 @@ module ace::network {
         }
     }
 
-    fun advance_publication(state: &mut State, book: &mut Governance, service: &signer) {
+    fun proposal_base(sequence: &ManualProposalSequence, vote: address): u64 {
+        // Proposals submitted before this package introduced the counter belong to round zero.
+        *sequence.bases.borrow_with_default(vote, &0)
+    }
+
+    fun accept_manual_proposal(
+        state: &mut State, book: &mut Governance, sequence: &mut ManualProposalSequence, service: &signer, winner: u64,
+    ) {
+        let vote = state.proposals[winner].borrow().voting_session;
+        let base = proposal_base(sequence, vote);
+        assert!(base == sequence.accepted, error::invalid_state(E_STALE_PROPOSAL));
+        sequence.bases.upsert(vote, base);
+        sequence.accepted += 1;
+        range(0, state.proposals.length()).for_each(|idx| {
+            if (idx != winner && state.proposals[idx].is_some()) {
+                discard_proposal(state, book, sequence, service, idx);
+            };
+        });
+        event::emit(ManualProposalAccepted { voting_session: vote, sequence: sequence.accepted });
+    }
+
+    fun advance_publication(
+        state: &mut State, book: &mut Governance, sequence: &mut ManualProposalSequence, service: &signer,
+    ) {
         let progress = *book.publication.borrow();
         let idx = progress.proposal_idx;
         let vote = state.proposals[idx].borrow().voting_session;
         let plan = book.plans.borrow(vote);
         if (timestamp::now_microseconds() >= plan.publish_before) {
             book.publication = option::none();
-            drop_proposal(state, book, idx);
+            discard_proposal(state, book, sequence, service, idx);
             event::emit(PublicationExpired { proposal: vote, packages_published: progress.next_package_idx });
             return
         };
@@ -676,14 +750,30 @@ module ace::network {
         sync_protected_labels(epoch_change::pq_key_epoch_of(session));
     }
 
-    fun drop_proposal(state: &mut State, book: &mut Governance, idx: u64) {
-        let vote = state.proposals[idx].extract().voting_session;
-        if (book.plans.contains(vote)) {
-            book.plans.remove(vote);
+    fun forget_proposal_base(sequence: &mut ManualProposalSequence, vote: address) {
+        if (sequence.bases.contains(vote)) {
+            sequence.bases.remove(vote);
         };
     }
 
-    fun retain_pending_proposals(state: &mut State, book: &mut Governance, service: &signer, next: &vector<address>) {
+    fun cancel_proposal(book: &mut Governance, sequence: &mut ManualProposalSequence, service: &signer, vote: address) {
+        if (book.plans.contains(vote)) {
+            book.plans.remove(vote);
+        };
+        forget_proposal_base(sequence, vote);
+        voting::cancel(service, vote);
+    }
+
+    fun discard_proposal(
+        state: &mut State, book: &mut Governance, sequence: &mut ManualProposalSequence, service: &signer, idx: u64,
+    ) {
+        cancel_proposal(book, sequence, service, state.proposals[idx].extract().voting_session);
+    }
+
+    fun retain_pending_proposals(
+        state: &mut State, book: &mut Governance, sequence: &mut ManualProposalSequence, service: &signer,
+        next: &vector<address>,
+    ) {
         let old_slots = std::mem::replace(&mut state.proposals, vector[]);
         let slots = range(0, next.length()+1).map(|_| option::none());
         // A proposal is a complete next configuration, including an explicit committee.
@@ -714,10 +804,7 @@ module ace::network {
                         continue
                     };
                 };
-                if (book.plans.contains(vote)) {
-                    book.plans.remove(vote);
-                };
-                voting::cancel(service, vote);
+                cancel_proposal(book, sequence, service, vote);
             };
         };
         state.proposals = slots;
@@ -754,26 +841,25 @@ module ace::network {
         let proposer_addr = proposer.address_of();
         let (member, node_idx) = state.cur_nodes.find(|node| *node == proposer_addr);
         assert!(@ace == proposer_addr || member, error::permission_denied(E_ONLY_ADMIN_OR_CURRENT_NODE_CAN_PROPOSE));
+        let service = SignerStore[@ace].extend_ref.generate_signer_for_extending();
+        init_governance(&service);
+        let book = &mut Governance[service.address_of()];
+        // The next round must be proposed against the configuration after this handoff.
+        assert!(executing_manual_proposal(state, book).is_none(), error::invalid_state(E_PROPOSAL_EXECUTING));
+        init_manual_proposal_sequence(&service);
+        let sequence = &mut ManualProposalSequence[service.address_of()];
         let proposal = proposal_from_bcs(proposal_bcs);
         proposal.target_epoch = state.epoch;
         validate_proposal(state, &proposal);
         normalize_retain_ids(state, &mut proposal);
 
-        let service = SignerStore[@ace].extend_ref.generate_signer_for_extending();
-        init_governance(&service);
-        let book = &mut Governance[service.address_of()];
         let idx = if (member) node_idx else state.cur_nodes.length();
         if (state.proposals[idx].is_some()) {
-            assert!(book.publication.is_none() || book.publication.borrow().proposal_idx != idx,
-                E_PROPOSAL_EXECUTING);
-            if (state.epoch_change_info.is_some()) {
-                let locked = &state.epoch_change_info.borrow().triggering_proposal_idx;
-                assert!(locked.is_none() || *locked.borrow() != idx, E_PROPOSAL_EXECUTING);
-            };
-            drop_proposal(state, book, idx);
+            discard_proposal(state, book, sequence, &service, idx);
         };
         let voting_session = voting::new_session(&service, state.cur_nodes, quorum(state.cur_nodes.length()));
         book.plans.add(voting_session, plan);
+        sequence.bases.add(voting_session, sequence.accepted);
         state.proposals[idx] = option::some(ProposalState { proposal, voting_session });
         if (member) voting::vote(proposer, voting_session);
     }
@@ -1115,7 +1201,12 @@ module ace::network {
 
         // 1. Attempt 1 fails at the AWAIT_KEYS deadline.
         propose_and_pass(&ace, &ws, proposal);
+        let first_vote = State[@ace].proposals[4].borrow().voting_session;
+        let (accepted, base) = manual_proposal_sequence(first_vote);
+        assert!(accepted == 0 && base == option::some(0), 30);
         touch();
+        let (accepted, base) = manual_proposal_sequence(first_vote);
+        assert!(accepted == 1 && base == option::some(0), 31);
         let ec1 = running_epoch_change();
         assert!(epoch_change::pq_key_epoch_of(ec1) == 1, 0);
         let (_, _, pending) = pq_key_labels();
@@ -1134,8 +1225,15 @@ module ace::network {
         assert!(pq_share_key::protected_labels().is_empty(), 7);
 
         // 2. Retry: a new proposal, attempt 2 with label 2, reaches DONE.
+        let (accepted, base) = manual_proposal_sequence(first_vote);
+        assert!(accepted == 1 && base == option::none(), 32);
         propose_and_pass(&ace, &ws, proposal);
+        let second_vote = State[@ace].proposals[4].borrow().voting_session;
+        let (accepted, base) = manual_proposal_sequence(second_vote);
+        assert!(accepted == 1 && base == option::some(1), 33);
         touch();
+        let (accepted, base) = manual_proposal_sequence(second_vote);
+        assert!(accepted == 2 && base == option::some(1), 34);
         let ec2 = running_epoch_change();
         assert!(ec2 != ec1 && epoch_change::pq_key_epoch_of(ec2) == 2, 10);
         assert!(pq_share_key::protected_labels() == vector[2], 11);

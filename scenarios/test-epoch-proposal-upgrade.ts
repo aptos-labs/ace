@@ -131,14 +131,21 @@ async function main() {
         const reshared = await state();
         assert(reshared.epoch === 1 && reshared.proposals[0]!.votingSession.toStringLong() === id
             && reshared.proposals[0]!.voteCount() === 3, 'automatic resharing preserves the proposal and votes');
+        const acceptedCount = async () => (await view('network::manual_proposal_sequence', [id]))[0];
+        assert(await acceptedCount() === '0', 'automatic resharing leaves the manual counter unchanged');
 
-        // A second proposal pins the old roster, even though it requests no roster changes.
+        // Both proposals can reach quorum before a touch picks the winning slot.
         await ok(workers[1]!, 'network::new_proposal', [
             Array.from(serializeProposedEpochConfig(reshared, { description: 'Other pending proposal' })),
         ]);
         const pending = (await state()).proposals[1]!.votingSession.toStringLong();
         await ok(workers[0]!, 'voting::vote', [pending]);
+        await ok(workers[2]!, 'voting::vote', [pending]);
+        await ok(workers[4]!, 'voting::vote', [pending]);
         await ok(workers[3]!, 'voting::vote', [id]);
+        const approved = await state();
+        assert(approved.proposals[0]!.votingPassed && approved.proposals[1]!.votingPassed,
+            'both proposals have reached governance quorum');
 
         const checkPublication = async (expected: string) => {
             const [phase, , next, count] = await view('network::publication_progress');
@@ -148,9 +155,12 @@ async function main() {
         };
         await touch();
         await checkPublication('1');
+        assert(await acceptedCount() === '1', 'the first published package accepts the proposal');
+        assert((await state()).proposals[1] === null, 'the competing proposal expires before any roster change');
         await aptos.getAccountModule({ accountAddress: address, moduleName: 'upgrade_base' });
         await touch();
         await checkPublication('2');
+        assert(await acceptedCount() === '1', 'publishing the second package leaves the count unchanged');
         assert((await view('upgrade_consumer::value'))[0] === '42', 'the dependency shipped first');
 
         await touch();
@@ -159,8 +169,9 @@ async function main() {
         const result = await state();
         assert(result.epoch === 2 && result.curNodes[0]!.toStringLong() === workers[2]!.accountAddress.toStringLong(),
             'the approved committee becomes active');
-        assert(result.activeProposals().length === 0, 'the pending proposal expires on membership change');
-        const remainingWorker = workers[2]!;
+        assert(result.activeProposals().length === 0 && await acceptedCount() === '1',
+            'completing the handoff clears the winner without counting it again');
+        const remainingWorker = workers[3]!;
         const staleVote = await aptos.transaction.build.simple({
             sender: remainingWorker.accountAddress,
             data: { function: `${addr}::voting::vote`, functionArguments: [pending] },
@@ -172,7 +183,7 @@ async function main() {
         assert(simulation?.success === false && simulation.vm_status.includes('E_SESSION_NOT_ACCEPTING_VOTES'),
             'an overlapping member cannot vote on the cancelled proposal');
         assert((await view('network::feature_enabled', [1]))[0] === true, 'handoff activates the feature');
-        console.log('Cross-epoch retention, membership-change cancellation, n-f approval, and staged publication passed.');
+        console.log('Cross-epoch retention, competing proposal cancellation, n-f approval, and staged publication passed.');
     } finally {
         cleanupScenario([], localnet);
         rmContractsPublishScratch(scratch);

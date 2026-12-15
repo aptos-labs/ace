@@ -106,9 +106,6 @@ module ace::network {
         epoch_change_info: Option<EpochChangeInfo>,
     }
 
-    /// Marks a fresh network whose committee also governs the active release.
-    struct ReleaseGoverned has key {}
-
     struct SignerStore has key {
         extend_ref: ExtendRef,
     }
@@ -166,6 +163,10 @@ module ace::network {
         /// Length == cur_nodes.length() + 1; index i is node i's proposal, last index is admin's.
         proposals: vector<Option<ProposalView>>,
         epoch_change_info: Option<EpochChangeView>,
+    }
+
+    public fun serving_committee(): vector<address> {
+        State[@ace].cur_nodes
     }
 
     // Single BCS-encoded snapshot covering network::State plus all sub-protocol data nodes
@@ -340,41 +341,6 @@ module ace::network {
     }
 
     entry fun start_initial_epoch(ace: &signer, nodes: vector<address>, threshold: u64, resharing_interval_secs: u64) {
-        initialize_epoch(ace, nodes, threshold, resharing_interval_secs);
-    }
-
-    public(package) fun start_release_governed_epoch(
-        ace: &signer, nodes: vector<address>, threshold: u64, resharing_interval_secs: u64,
-    ) {
-        validate_release_committee(&nodes, threshold);
-        initialize_epoch(ace, nodes, threshold, resharing_interval_secs);
-        move_to(ace, ReleaseGoverned {});
-    }
-
-    public fun serving_committee(): vector<address> {
-        State[@ace].cur_nodes
-    }
-
-    public(package) fun governance_state(): (u64, vector<address>, bool) {
-        let state = &State[@ace];
-        (state.epoch, state.cur_nodes, state.epoch_change_info.is_some())
-    }
-
-    public(package) fun governance_quorum(n: u64): u64 {
-        n - (n - 1) / 3
-    }
-
-    fun validate_release_committee(nodes: &vector<address>, threshold: u64) {
-        assert!(!nodes.is_empty() && threshold <= governance_quorum(nodes.length()),
-            error::invalid_argument(E_INVALID_SECRET_SHARING_PARAMETERS));
-        let seen = vector[];
-        nodes.for_each_ref(|node| {
-            assert!(!seen.contains(node), error::invalid_argument(E_INVALID_NODE));
-            seen.push_back(*node);
-        });
-    }
-
-    fun initialize_epoch(ace: &signer, nodes: vector<address>, threshold: u64, resharing_interval_secs: u64) {
         assert!(@ace == ace.address_of(), error::invalid_argument(E_ONLY_ADMIN_CAN_DO_THIS));
         let n = nodes.length();
         let t = threshold;
@@ -602,12 +568,7 @@ module ace::network {
 
         let signer_store = &SignerStore[@ace];
         let service_account = signer_store.extend_ref.generate_signer_for_extending();
-        let quorum = if (exists<ReleaseGoverned>(@ace)) {
-            governance_quorum(state.cur_nodes.length())
-        } else {
-            state.cur_threshold
-        };
-        let voting_session = voting::new_session(&service_account, state.cur_nodes, quorum);
+        let voting_session = voting::new_session(&service_account, state.cur_nodes, state.cur_threshold);
         let proposal_state = ProposalState {
             proposal,
             voting_session,
@@ -651,8 +612,6 @@ module ace::network {
         let n = proposal.nodes.length();
         let t = proposal.threshold;
         assert!(t >= 2 && 2*t > n && t <= n, error::invalid_argument(E_INVALID_SECRET_SHARING_PARAMETERS));
-
-        if (exists<ReleaseGoverned>(@ace)) validate_release_committee(&proposal.nodes, t);
 
         // Post-quantum secrets: the threshold is derived from n (pq_dkg / pq_dkr ignore
         // `proposal.threshold`), the committee must be in [4, 20], and every node needs a

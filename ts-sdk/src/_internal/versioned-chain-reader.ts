@@ -25,19 +25,17 @@ async function getVersionedSnapshot(aptos: Aptos, core: AccountAddress): Promise
         });
 
     const coreFunction = `${core.toStringLong()}::core::active_version`;
-    let route = await read(coreFunction);
-    let ledgerVersion: unknown = route.headers["x-aptos-ledger-version"];
+    // Browser fullnodes may omit the CORS exposure for X-APTOS-LEDGER-VERSION.
+    // In that environment, obtain the version up front and still make just two view calls.
+    const browserVersion = typeof window === "undefined" ? undefined : (await aptos.getLedgerInfo()).ledger_version;
+    const route = await read(coreFunction, browserVersion);
+    const ledgerVersion: unknown = browserVersion ?? route.headers["x-aptos-ledger-version"];
     if (typeof ledgerVersion !== "string" || !/^\d+$/.test(ledgerVersion)) {
-        // Some browser RPC proxies do not expose the response header to JavaScript.
-        const version = (await aptos.getLedgerInfo()).ledger_version;
-        route = await read(coreFunction, version);
-        ledgerVersion = version;
+        throw new Error("ACE: Core view response is missing its ledger version");
     }
 
-    const [epoch, address] = route.data;
-    if (typeof epoch !== "string" || typeof address !== "string" || typeof ledgerVersion !== "string") {
-        throw new Error("ACE: malformed Core active_version result");
-    }
+    const [address] = route.data;
+    if (typeof address !== "string") throw new Error("ACE: malformed Core active_version result");
     const versionAddr = AccountAddress.fromString(address);
     const response = await read(`${versionAddr.toStringLong()}::client_view::snapshot_v1`, ledgerVersion);
     const [bytes, current, previous, pending, rawKeys] = response.data;
@@ -47,9 +45,6 @@ async function getVersionedSnapshot(aptos: Aptos, core: AccountAddress): Promise
     }
 
     const discovery = DiscoveryViewV0.fromBytes(hexToBytes(bytes.replace(/^0x/, "")));
-    if (BigInt(discovery.state.epoch) !== BigInt(epoch)) {
-        throw new Error("ACE: active release snapshot has a different epoch from Core");
-    }
     const labels = { current: BigInt(current), previous: BigInt(previous), pending: BigInt(pending) };
     const nodes = discovery.state.curNodes;
     if (rawKeys.length !== (labels.current === 0n ? 0 : nodes.length)) {

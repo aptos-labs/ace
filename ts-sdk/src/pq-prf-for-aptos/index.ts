@@ -224,7 +224,7 @@ export async function openResponse(args: {
 
 /** `network::pq_key_labels()` → (current, previous, pending). */
 export async function fetchPqKeyLabels(aceDeployment: AceDeployment): Promise<{ current: bigint; previous: bigint; pending: bigint }> {
-    if (aceDeployment.versioned) {
+    if (aceDeployment.coreAddr !== undefined) {
         return getChainReader(aceDeployment).pqKeyLabels!();
     }
     const aptos = createAptos(aceDeployment);
@@ -240,7 +240,7 @@ export async function fetchPqKeyLabels(aceDeployment: AceDeployment): Promise<{ 
 
 /** `pq_share_key::get_key_bcs(worker, label)`: the worker's X-Wing key for that label. */
 export async function fetchWorkerPqKey(aceDeployment: AceDeployment, worker: string, keyLabel: bigint): Promise<pke.EncryptionKey> {
-    if (aceDeployment.versioned) {
+    if (aceDeployment.coreAddr !== undefined) {
         return getChainReader(aceDeployment).workerPqKey!(worker, keyLabel);
     }
     const aptos = createAptos(aceDeployment);

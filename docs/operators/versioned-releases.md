@@ -1,50 +1,61 @@
 # Committee-governed code releases
 
-Use a fresh fixed address for Core and the shared network state. The first release
-profile switches the client-facing contract code independently of epoch changes
-and keeps the existing DKG, DKR, worker endpoints, and share stores at the fixed
-address. ACE's normal deployment flow continues to use the legacy profile.
+Core is a standalone immutable Move package. Its only dependency is the Aptos
+Framework. Core stores its own governance committee and the active release
+address. ACE and its client view have their own deployments and can be
+published before or after Core. The SDK connects the two with separate views.
 
 ## Bootstrap
 
-1. In a working copy of the Move manifests, replace the ACE address placeholder
-   with the fixed Core address. Set `upgrade_policy = "immutable"` on all 16
-   fixed packages and publish them in the order in
-   [the deployment helper](../../cli/src/deploy-contracts.ts). The immutable
-   client view depends on these immutable packages.
-2. Publish [ClientView](../../contracts/client-view/Move.toml) at a separate
-   address, binding its `ace_version` named address to the publisher. Keep the
-   package policy immutable. Record the address and the 32-byte digest of a
-   manifest identifying the deployed modules and their bytecode. Verify the
-   actual published packages, including their dependencies.
-3. Register the workers' endpoints and keys at the fixed Core address using
-   the normal worker configuration entry functions. At that same address
-   call `core::start_initial_epoch(nodes, threshold, resharing_interval_secs,
-   version_addr, manifest_digest)` from the bootstrap signer.
-4. Configure workers with the fixed network address. Configure the TypeScript
-   SDK with `new AceDeployment({ apiEndpoint, contractAddr: coreAddress,
-   versioned: true })`.
+1. Publish ACE's packages at the network state address in the order in
+   [the deployment helper](../../cli/src/deploy-contracts.ts). For this release
+   profile, set `upgrade_policy = "immutable"` on the ACE packages in the
+   dependency tree of the client view. Register workers and initialize that
+   network using the existing ACE entry functions.
+2. Publish [ClientView](../../contracts/client-view/Move.toml) at a release
+   address with its immutable package policy. Bind `ace_version` to the
+   release address and `ace` to the ACE network state address. Record a
+   32-byte digest of the manifest describing the deployed code and
+   dependencies. Committee members verify the published code before voting.
+3. Publish [Core](../../contracts/core/Move.toml) at a separate fixed address,
+   binding `ace_core` to that address. Call
+   `core::initialize(members, version_addr, manifest_digest)` once with the
+   Core publisher signer. Core records its initial committee without
+   reading ACE.
+4. Configure the TypeScript SDK with
+   `new AceDeployment({ apiEndpoint, contractAddr: aceAddress, coreAddr })`.
+   Continue configuring the workers with the ACE network address.
 
 ## Activate a release
 
-Publish and independently verify the candidate at a new immutable address.
-A current committee member calls `core::propose_release` with the address,
-manifest digest, and expiration as an absolute Aptos ledger timestamp in
-microseconds. The proposer casts the first vote. Other members call
-`core::approve_release(proposer, proposal_id)`. The proposal ID is available
-via `core::proposal_id(proposer)` and the `ReleaseProposed` event.
+A Core committee member publishes a proposal with
+`core::propose_release(version_addr, manifest_digest, expires_at_micros)`.
+The expiration is an absolute Aptos ledger timestamp in microseconds.
+The proposer casts the first vote. Other Core committee members call
+`core::approve_proposal(proposer, proposal_id)`. Find the proposal ID through
+`core::proposal_id(proposer)` or the `ProposalCreated` event.
 
 After `n − f` approvals, anyone can call
-`core::activate_release(proposer, proposal_id)` while no epoch transition is
-in progress. Votes are scoped to the exact proposal, epoch, and active
-release generation. A new activation or epoch invalidates old votes.
-`core::clear_stale_release` discards stale proposals without consulting the
-candidate. To recover from a broken release, propose a known-good immutable
-address and follow the same approval process.
+`core::execute_proposal(proposer, proposal_id)`. Activation changes Core's
+release generation. The same flow can restore a known-good release if the
+current one fails. Core checks every proposal against its committee epoch
+and release generation. Use `core::clear_stale_proposal` to drop an expired
+or superseded proposal.
 
-Core's fixed address serves `core::active_version()`. The SDK reads
-`client_view::snapshot_v1()` at the returned address using the same ledger
-version. Keep that view compatible with existing SDKs. Its payload includes
-the normal discovery snapshot, the PQ labels, and the current PQ keys in
-committee order. A missing PQ key is represented by an empty byte vector
-in the original worker slot.
+## Rotate the Core committee
+
+A Core committee member calls `core::propose_committee(members, expires_at_micros)`.
+The current Core committee approves through the same `n − f` workflow. Execution
+advances Core's committee epoch and invalidates prior votes. If Core membership
+should track the ACE service committee, operators coordinate this proposal with
+the ACE handoff. ACE resharing and its service epoch do not update Core state.
+
+## SDK reads
+
+The SDK calls `core::active_version()` at the fixed Core address, then
+`client_view::snapshot_v1()` at the returned release address. Both views use the
+same ledger version. Browser clients obtain the ledger version first when
+response headers may be hidden by CORS. The second view returns the ACE
+discovery snapshot, PQ labels, and current PQ keys in committee order. An empty
+byte vector preserves the slot of a worker without a PQ key. Keep this view's ABI
+compatible for existing client SDKs.

@@ -1091,8 +1091,8 @@ class FullnodeChainReader implements ChainReader {
  * own path.
  */
 export function getChainReader(aceDeployment: AceDeployment): ChainReader {
-    if (aceDeployment.versioned) {
-        return new VersionedChainReader(createAptos(aceDeployment), aceDeployment.contractAddr);
+    if (aceDeployment.coreAddr !== undefined) {
+        return new VersionedChainReader(createAptos(aceDeployment), aceDeployment.coreAddr);
     }
     if (!aceDeployment.apiKey && aceDeployment.discoveryUrl) {
         return new DiscoveryChainReader(aceDeployment.discoveryUrl);

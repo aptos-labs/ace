@@ -6,8 +6,8 @@ import { AccountAddress, ClientConfig } from "@aptos-labs/ts-sdk";
 export class AceDeployment {
     apiEndpoint: string;
     contractAddr: AccountAddress;
-    /** Treat contractAddr as the fixed Core and resolve the active release on chain. */
-    versioned?: boolean;
+    /** Fixed governance Core address for deployments with independently published releases. */
+    coreAddr?: AccountAddress;
     apiKey?: string;
     /**
      * Extra configuration for the underlying Aptos client, forwarded verbatim to
@@ -41,13 +41,13 @@ export class AceDeployment {
      */
     discoveryUrl?: string;
 
-    constructor({apiEndpoint, contractAddr, apiKey, clientConfig, discoveryUrl, versioned}: {apiEndpoint: string, contractAddr: AccountAddress, apiKey?: string, clientConfig?: ClientConfig, discoveryUrl?: string, versioned?: boolean}) {
+    constructor({apiEndpoint, contractAddr, apiKey, clientConfig, discoveryUrl, coreAddr}: {apiEndpoint: string, contractAddr: AccountAddress, apiKey?: string, clientConfig?: ClientConfig, discoveryUrl?: string, coreAddr?: AccountAddress}) {
         this.apiEndpoint = apiEndpoint;
         this.contractAddr = contractAddr;
         this.apiKey = apiKey;
         this.clientConfig = clientConfig;
         this.discoveryUrl = discoveryUrl;
-        this.versioned = versioned;
+        this.coreAddr = coreAddr;
     }
 
     withApiKey(apiKey?: string): AceDeployment {
@@ -57,7 +57,7 @@ export class AceDeployment {
             apiKey,
             clientConfig: this.clientConfig,
             discoveryUrl: this.discoveryUrl,
-            versioned: this.versioned,
+            coreAddr: this.coreAddr,
         });
     }
 
@@ -68,7 +68,7 @@ export class AceDeployment {
             apiKey: this.apiKey,
             clientConfig,
             discoveryUrl: this.discoveryUrl,
-            versioned: this.versioned,
+            coreAddr: this.coreAddr,
         });
     }
 }

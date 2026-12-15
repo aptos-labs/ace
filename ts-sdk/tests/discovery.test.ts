@@ -310,7 +310,10 @@ describe("SDK discovery reads across a simulated epoch change", () => {
 });
 
 describe("versioned Core reader", () => {
-    afterEach(() => vi.restoreAllMocks());
+    afterEach(() => {
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+    });
 
     it("uses two views at one ledger version for concurrent worker, PQ and session reads", async () => {
         const core = "0x" + "11".padStart(64, "0");
@@ -322,12 +325,12 @@ describe("versioned Core reader", () => {
             data, headers, status: 200, statusText: "OK", url: "https://fullnode.example/v1/view",
         });
         const post = vi.mocked(aptosSdk.postAptosFullNode).mockReset()
-            .mockResolvedValueOnce(reply(["7", release], { "x-aptos-ledger-version": "123456789" }))
+            .mockResolvedValueOnce(reply([release], { "x-aptos-ledger-version": "123456789" }))
             .mockResolvedValueOnce(reply(["0x" + bytesToHex(data), "9", "8", "0", ["0x" + ENC_KEY.toHex().replace(/^0x/, ""), "0x"]]));
         const deployment = new AceDeployment({
             apiEndpoint: "https://fullnode.example/v1",
-            contractAddr: AccountAddress.fromString(core),
-            versioned: true,
+            contractAddr: AccountAddress.fromString(SESSION),
+            coreAddr: AccountAddress.fromString(core),
         }).withApiKey("test");
         const reader = getChainReader(deployment);
         const [state, endpoint, labels, session, key] = await Promise.all([
@@ -349,4 +352,30 @@ describe("versioned Core reader", () => {
             params: { ledger_version: "123456789" },
         }));
     });
+    it("pins both browser views when response headers are hidden", async () => {
+        vi.stubGlobal("window", {});
+        const ledger = vi.spyOn(aptosSdk.Aptos.prototype, "getLedgerInfo")
+            .mockResolvedValue({ ledger_version: "77" } as aptosSdk.LedgerInfo);
+        const core = "0x" + "11".padStart(64, "0");
+        const release = "0x" + "12".padStart(64, "0");
+        const reply = (data: unknown[]) => ({
+            data, headers: {}, status: 200, statusText: "OK", url: "https://fullnode.example/v1/view",
+        });
+        const post = vi.mocked(aptosSdk.postAptosFullNode).mockReset()
+            .mockResolvedValueOnce(reply([release]))
+            .mockResolvedValueOnce(reply(["0x" + bytesToHex(blob()), "0", "0", "0", []]));
+        const reader = getChainReader(new AceDeployment({
+            apiEndpoint: "https://fullnode.example/v1",
+            contractAddr: AccountAddress.fromString(SESSION),
+            coreAddr: AccountAddress.fromString(core),
+        }));
+
+        expect((await reader.networkState()).epoch).toBe(0);
+        expect(ledger).toHaveBeenCalledTimes(1);
+        expect(post).toHaveBeenCalledTimes(2);
+        for (const [request] of post.mock.calls) {
+            expect(request.params).toEqual({ ledger_version: "77" });
+        }
+    });
+
 });

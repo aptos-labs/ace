@@ -66,8 +66,9 @@ module ace::voting {
     public fun cancel(owner: &signer, proposal_addr: address) {
         let session = borrow_global_mut<Session>(proposal_addr);
         assert!(session.owner == address_of(owner), error::permission_denied(E_ONLY_OWNER_CAN_CANCEL));
-        assert!(session.state_code == STATE__ACCEPTING_VOTES, error::invalid_state(E_SESSION_NOT_ACCEPTING_VOTES));
+        if (session.state_code == STATE__CANCELLED) return;
         session.state_code = STATE__CANCELLED;
+        event::emit(SessionCancelled { session_addr: proposal_addr });
     }
 
     public fun touch(proposal_addr: address) {

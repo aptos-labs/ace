@@ -132,7 +132,7 @@ async function main() {
         assert(reshared.epoch === 1 && reshared.proposals[0]!.votingSession.toStringLong() === id
             && reshared.proposals[0]!.voteCount() === 3, 'automatic resharing preserves the proposal and votes');
 
-        // Keep a second proposal with votes from the old committee and a departing proposer.
+        // A second proposal pins the old roster, even though it requests no roster changes.
         await ok(workers[1]!, 'network::new_proposal', [
             Array.from(serializeProposedEpochConfig(reshared, { description: 'Other pending proposal' })),
         ]);
@@ -159,10 +159,20 @@ async function main() {
         const result = await state();
         assert(result.epoch === 2 && result.curNodes[0]!.toStringLong() === workers[2]!.accountAddress.toStringLong(),
             'the approved committee becomes active');
-        const next = result.activeProposals().find(p => p.votingSession.toStringLong() === pending);
-        assert(next?.voteCount() === 0, 'the pending proposal survives with votes cleared after membership changes');
+        assert(result.activeProposals().length === 0, 'the pending proposal expires on membership change');
+        const remainingWorker = workers[2]!;
+        const staleVote = await aptos.transaction.build.simple({
+            sender: remainingWorker.accountAddress,
+            data: { function: `${addr}::voting::vote`, functionArguments: [pending] },
+        });
+        const [simulation] = await aptos.transaction.simulate.simple({
+            signerPublicKey: remainingWorker.publicKey,
+            transaction: staleVote,
+        });
+        assert(simulation?.success === false && simulation.vm_status.includes('E_SESSION_NOT_ACCEPTING_VOTES'),
+            'an overlapping member cannot vote on the cancelled proposal');
         assert((await view('network::feature_enabled', [1]))[0] === true, 'handoff activates the feature');
-        console.log('Cross-epoch proposal, n-f approval, staged same-address publication, and activation passed.');
+        console.log('Cross-epoch retention, membership-change cancellation, n-f approval, and staged publication passed.');
     } finally {
         cleanupScenario([], localnet);
         rmContractsPublishScratch(scratch);

@@ -2,9 +2,11 @@
 
 An epoch proposal specifies the next committee, BLS threshold, epoch duration,
 retained keypair IDs, and any new secret requests. Its voting session remains
-valid across routine resharing. A committee membership change resets the votes
-on pending proposals and assigns the new electorate to the existing voting
-session. Governance quorum is `n - floor((n - 1) / 3)`. Use
+valid across resharing with the same committee members. When membership changes,
+pending proposals and their voting sessions are cancelled. Each proposal specifies
+a complete next committee, including proposals primarily for package upgrades.
+Submit a new proposal with the intended membership after the handoff.
+Governance quorum is `n - floor((n - 1) / 3)`. Use
 `voting::vote` to approve a specific session. `network::touch` executes an
 eligible proposal after quorum.
 

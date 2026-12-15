@@ -186,7 +186,7 @@ export class State {
         readonly curNodes: AccountAddress[],
         readonly curThreshold: number,
         readonly secrets: SecretInfo[],
-        /** Current-member proposal slots, then the admin slot, followed by pending proposals from former members. */
+        /** Current-member proposal slots, then the admin slot. */
         readonly proposals: (ProposalView | null)[],
         readonly epochChangeInfo: EpochChangeView | null,
     ) {}

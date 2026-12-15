@@ -146,8 +146,7 @@ module ace::network {
         cur_nodes: vector<address>,
         cur_threshold: u64,
         secrets: vector<address>,
-        /// Slots 0..<n belong to current members, slot n to the admin. Retired proposers'
-        /// pending proposals follow these slots until they execute or are superseded.
+        /// Slots 0..<n belong to current members, slot n to the admin.
         proposals: vector<Option<ProposalState>>,
         epoch_change_info: Option<EpochChangeInfo>,
     }
@@ -206,7 +205,7 @@ module ace::network {
         cur_nodes: vector<address>,
         cur_threshold: u64,
         secrets: vector<SecretInfo>,
-        /// Current member slots, then the admin slot, then pending proposals from former members.
+        /// Current member slots, then the admin slot.
         proposals: vector<Option<ProposalView>>,
         epoch_change_info: Option<EpochChangeView>,
     }
@@ -687,28 +686,40 @@ module ace::network {
     fun retain_pending_proposals(state: &mut State, book: &mut Governance, service: &signer, next: &vector<address>) {
         let old_slots = std::mem::replace(&mut state.proposals, vector[]);
         let slots = range(0, next.length()+1).map(|_| option::none());
+        // A proposal is a complete next configuration, including an explicit committee.
+        // Carrying it past a membership change could restore the previous committee.
+        let same_committee = next.length() == state.cur_nodes.length()
+            && next.all(|node| state.cur_nodes.contains(node));
         let idx = 0;
-        old_slots.for_each(|slot| {
-            if (slot.is_some()) {
-                let draft = slot.destroy_some();
-                let legacy_proposer = if (idx < state.cur_nodes.length()) state.cur_nodes[idx] else @ace;
-                if (!book.plans.contains(draft.voting_session)) {
-                    book.plans.add(draft.voting_session, empty_plan(legacy_proposer));
-                    normalize_retain_ids(state, &mut draft.proposal);
-                };
-                let proposer = book.plans.borrow(draft.voting_session).proposer;
-                voting::sync_electorate(service, draft.voting_session, *next, quorum(next.length()));
-                let (member, new_idx) = next.find(|node| *node == proposer);
-                if (member) {
-                    slots[new_idx] = option::some(draft);
-                } else if (proposer == @ace) {
-                    slots[next.length()] = option::some(draft);
-                } else {
-                    slots.push_back(option::some(draft));
-                };
-            };
+        while (idx < old_slots.length()) {
+            let previous_idx = idx;
             idx += 1;
-        });
+            let slot = &mut old_slots[previous_idx];
+            if (slot.is_some()) {
+                let draft = slot.extract();
+                let vote = draft.voting_session;
+                if (same_committee) {
+                    if (!book.plans.contains(vote)) {
+                        let legacy_proposer = if (previous_idx < state.cur_nodes.length()) {
+                            state.cur_nodes[previous_idx]
+                        } else @ace;
+                        book.plans.add(vote, empty_plan(legacy_proposer));
+                        normalize_retain_ids(state, &mut draft.proposal);
+                    };
+                    let proposer = book.plans.borrow(vote).proposer;
+                    let (member, new_idx) = next.find(|node| *node == proposer);
+                    if (member || proposer == @ace) {
+                        voting::sync_electorate(service, vote, *next, quorum(next.length()));
+                        slots[if (member) new_idx else next.length()] = option::some(draft);
+                        continue
+                    };
+                };
+                if (book.plans.contains(vote)) {
+                    book.plans.remove(vote);
+                };
+                voting::cancel(service, vote);
+            };
+        };
         state.proposals = slots;
     }
 

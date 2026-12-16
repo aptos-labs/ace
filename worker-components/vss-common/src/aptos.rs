@@ -737,11 +737,12 @@ impl AptosRpc {
     }
 
     /// [`AptosRpc::call_view`], plus the ledger version the view was evaluated at (the
-    /// `X-Aptos-Ledger-Version` response header). Reads through a load balancer may hit
-    /// fullnodes at different versions; the version tells which of two results is newer.
-    pub async fn call_view_with_ledger_version(&self, function: &str, args: &[Value]) -> Result<(Vec<Value>, u64)> {
+    /// `X-Aptos-Ledger-Version` response header; `None` if it is missing or unparsable). Reads
+    /// through a load balancer may hit fullnodes at different versions; the version tells which
+    /// of two results is newer.
+    pub async fn call_view_with_ledger_version(&self, function: &str, args: &[Value]) -> Result<(Vec<Value>, Option<u64>)> {
         let resp = self.post_view(function, args).await?;
-        let version = ledger_version_header(resp.headers())?;
+        let version = ledger_version_header(resp.headers()).ok();
         Ok((resp.json::<Vec<Value>>().await?, version))
     }
 

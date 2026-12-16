@@ -67,8 +67,9 @@ pub struct RunningEpochChange {
 
 /// What the maintainer loop read from `network::state_view_v1_bcs` this iteration.
 pub struct NetworkObservation {
-    /// Ledger version the snapshot was read at.
-    pub ledger_version: u64,
+    /// Ledger version the snapshot was read at; `None` if the response had no usable header
+    /// (then nothing is erased on it and no version is recorded from it).
+    pub ledger_version: Option<u64>,
     pub cur_nodes: Vec<Addr>,
     pub epoch_change: Option<RunningEpochChange>,
     /// The epoch change that set up the current epoch, and the one before it.
@@ -198,21 +199,21 @@ impl PqMaintainer {
     /// One maintainer iteration on one network snapshot: unless the snapshot is older than one
     /// already used, store its ledger version for the epoch changes it hands to the node, update
     /// the node's view, erase what is no longer needed, publish the epoch decryption keys and PQ
-    /// shares into `local` (the `/secrets` snapshot).
+    /// shares into `local` (the `/secrets` snapshot). A snapshot without a ledger version is
+    /// used the same way, except that nothing is recorded or erased.
     pub async fn on_state(&self, obs: &NetworkObservation, local: &LocalSecrets) {
-        if let Err(newest) = self.guard.accept(obs.ledger_version) {
+        if let Err(newest) = self.guard.admit(obs.ledger_version) {
             wlog!(
                 "network-node: [pq] snapshot at ledger version {} is older than one already used ({}): skipped",
-                obs.ledger_version,
+                obs.ledger_version.unwrap_or_default(),
                 newest
             );
             return;
         }
-        for ec in obs.handed_epoch_changes(&self.chain.me()) {
-            if let Err(e) = self.guard.record(&self.store, &ec, obs.ledger_version).await {
-                wlog!("network-node: [pq] store ledger version of epoch change {}: {:#}", addr_hex(&ec), e);
-                return;
-            }
+        let handed = obs.handed_epoch_changes(&self.chain.me());
+        if let Err(e) = self.guard.record_all(&self.store, &handed, obs.ledger_version).await {
+            wlog!("network-node: [pq] {:#}", e);
+            return;
         }
         let epoch_change = self.key_target(obs).await;
         let sessions = self.sessions(obs).await;

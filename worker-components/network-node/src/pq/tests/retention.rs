@@ -4,7 +4,8 @@
 //! Erasure decided locally from one network snapshot, guarded by ledger versions
 //! (`pq/retention.rs`, protocols.md §9.5): a snapshot older than the one a node learned of an
 //! epoch change from never erases it, also after a restart; a FAILED attempt and the previous
-//! epoch change after the buffer window are erased.
+//! epoch change after the buffer window are erased; a snapshot without a ledger version erases
+//! nothing.
 
 use super::super::maintainer::{NetworkObservation, RunningEpochChange};
 use super::*;
@@ -55,11 +56,11 @@ async fn previous_is_erased_after_the_buffer_window() {
     let shown = snapshot(Some(cur), Some(prev), None, false);
     let node = &h.nodes[0].node;
     let store = node.store_for_testing();
-    assert!(erase_unneeded(node, store, &shown, 300, false).await.is_empty(), "within the window");
-    assert_eq!(erase_unneeded(node, store, &shown, 300, true).await, vec![prev]);
+    assert!(erase_unneeded(node, store, &shown, Some(300), false).await.is_empty(), "within the window");
+    assert_eq!(erase_unneeded(node, store, &shown, Some(300), true).await, vec![prev]);
     assert!(!holds_attempt(&h, 0, &prev).await && holds_attempt(&h, 0, &cur).await);
     // Two epochs later (BLS-only) `cur` is neither current nor previous: erased.
-    assert_eq!(erase_unneeded(node, store, &ShownEpochChanges::default(), 400, false).await, vec![cur]);
+    assert_eq!(erase_unneeded(node, store, &ShownEpochChanges::default(), Some(400), false).await, vec![cur]);
 }
 
 /// The stored ledger version survives a restart: a stale first snapshot after the restart keeps
@@ -87,10 +88,32 @@ async fn material_without_a_ledger_version_is_decided_by_any_snapshot() {
     assert_eq!(erase_pass(&h, 0, &ShownEpochChanges::default(), 0).await, vec![ec]);
 }
 
+/// A snapshot without a ledger version (no usable `X-Aptos-Ledger-Version` header) is used, but
+/// records no version and erases nothing, not even what it shows FAILED; the next versioned
+/// snapshot records and decides as usual.
+#[tokio::test]
+async fn snapshot_without_a_ledger_version_erases_and_records_nothing() {
+    let (h, ec) = holding(100).await;
+    let (node, guard) = (&h.nodes[0].node, SnapshotGuard::default());
+    let store = node.store_for_testing();
+    assert_eq!(guard.admit(Some(100)), Ok(()));
+    assert_eq!(guard.admit(None), Ok(()), "used");
+    assert_eq!(guard.admit(None), Ok(()), "used (logged once)");
+    let next = h.world.new_epoch_change();
+    guard.record_all(store, &[next], None).await.unwrap();
+    assert_eq!(store.get_ledger_version(&next).await.unwrap(), None, "no version recorded");
+    let failed = snapshot(None, None, Some(ec), true);
+    assert!(erase_unneeded(node, store, &failed, None, true).await.is_empty(), "nothing erased");
+    assert!(holds_attempt(&h, 0, &ec).await);
+    guard.record_all(store, &[next], Some(160)).await.unwrap();
+    assert_eq!(store.get_ledger_version(&next).await.unwrap(), Some(160));
+    assert_eq!(erase_unneeded(node, store, &failed, Some(150), false).await, vec![ec]);
+}
+
 /// A snapshot whose committee is `cur_node` alone.
 fn observation(cur_node: Addr, running: Option<RunningEpochChange>, current: Option<Addr>, pq_secrets: bool) -> NetworkObservation {
     NetworkObservation {
-        ledger_version: 7,
+        ledger_version: Some(7),
         cur_nodes: vec![cur_node],
         epoch_change: running,
         pq_current: current,

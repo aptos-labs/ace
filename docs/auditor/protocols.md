@@ -795,6 +795,7 @@ Two further questions apply to PQ secrets in general and are also open. Pilvi's 
   **Stale snapshots.** An epoch change's life is one-way: running → FAILED (final), or running → DONE → current → previous → not shown. A snapshot therefore decides correctly about an epoch change if it is not older than the snapshot in which the node first saw it. Reads may be served by different fullnodes, so a later read can return an older snapshot. Each view response carries its ledger version (`X-Aptos-Ledger-Version`), and the node uses it twice:
   - Before it stores anything for an epoch change (the running attempt it takes part in, or the current one it holds a share of), it persists the ledger version of the snapshot that showed it, in the state store next to that material (`v1/ec/<ec>/ledger-version`, written once). It erases the epoch change only on a snapshot whose ledger version is at least the stored one; an older snapshot keeps it, and so does a failed read of the stored version. This holds across restarts.
   - It never acts on a snapshot older than the newest one it has already used: it skips it and logs. This guard is per process.
+  - A response without a usable ledger version cannot be ordered: the node uses the snapshot, but erases nothing on it and records no version from it.
 
   Material stored without a ledger version is decided by any snapshot the second check lets through; the version is stored on the first snapshot that shows its epoch change as running or current for this node.
 

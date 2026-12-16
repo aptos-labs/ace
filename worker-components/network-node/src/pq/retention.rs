@@ -11,11 +11,14 @@
 //! carries its ledger version, and the node uses it twice:
 //!
 //! - it never acts on a snapshot older than the newest one it has already used
-//!   ([`SnapshotGuard::accept`]);
+//!   ([`SnapshotGuard::admit`]);
 //! - before it stores any material for an epoch change, it stores the ledger version of the
 //!   snapshot that showed it, next to that material ([`SnapshotGuard::record`]); it erases the
 //!   epoch change only on a snapshot at least that new ([`erase_unneeded`]), also after a
 //!   restart.
+//!
+//! A response without a usable ledger version cannot be ordered: the node still uses the
+//! snapshot, but erases nothing on it and records no version from it ([`SnapshotGuard::admit`]).
 
 use super::keys::BOOTSTRAP_EPOCH_CHANGE;
 use super::node::PqNode;
@@ -24,6 +27,7 @@ use crate::wlog;
 use ace_state_store::PqState;
 use anyhow::Result;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// The PQ epoch changes one snapshot shows.
@@ -72,12 +76,28 @@ pub struct SnapshotGuard {
     newest: Mutex<Option<u64>>,
     /// Epoch changes whose stored ledger version this process has written or read back.
     recorded: Mutex<HashSet<Addr>>,
+    /// A snapshot without a ledger version has been logged.
+    warned_unversioned: AtomicBool,
 }
 
 impl SnapshotGuard {
-    /// Accept a snapshot at `version` unless it is older than the newest one accepted so far;
-    /// `Err(newest)` otherwise.
-    pub fn accept(&self, version: u64) -> Result<(), u64> {
+    /// Admit a snapshot read at `version`: `Err(newest)` if it is older than the newest one
+    /// admitted so far. A snapshot without a version (`None`) is admitted, logged once per
+    /// process; it erases nothing ([`erase_unneeded`]) and records nothing
+    /// ([`SnapshotGuard::record_all`]).
+    pub fn admit(&self, version: Option<u64>) -> Result<(), u64> {
+        match version {
+            Some(v) => self.accept(v),
+            None => {
+                if !self.warned_unversioned.swap(true, Ordering::Relaxed) {
+                    wlog!("network-node: [pq] a state view response has no usable X-Aptos-Ledger-Version header: nothing is erased on such snapshots");
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn accept(&self, version: u64) -> Result<(), u64> {
         let mut newest = self.newest.lock().unwrap();
         match *newest {
             Some(n) if version < n => Err(n),
@@ -98,6 +118,18 @@ impl SnapshotGuard {
             store.put_ledger_version(ec, version).await?;
         }
         self.recorded.lock().unwrap().insert(*ec);
+        Ok(())
+    }
+
+    /// [`SnapshotGuard::record`] for each of the `handed` epoch changes; nothing for a snapshot
+    /// without a version.
+    pub async fn record_all(&self, store: &PqState, handed: &[Addr], version: Option<u64>) -> Result<()> {
+        let Some(version) = version else { return Ok(()) };
+        for ec in handed {
+            self.record(store, ec, version)
+                .await
+                .map_err(|e| e.context(format!("store ledger version of epoch change {}", addr_hex(ec))))?;
+        }
         Ok(())
     }
 
@@ -134,14 +166,16 @@ async fn snapshot_covers(store: &PqState, ec: &Addr, ledger_version: u64) -> boo
 
 /// Erase the material of every epoch change `node` holds that is not [`needed`] according to
 /// `shown`, read at `ledger_version`, provided that snapshot is not older than the one from which
-/// the node learned of the epoch change. Returns the epoch changes erased.
+/// the node learned of the epoch change. Nothing on a snapshot without a ledger version. Returns
+/// the epoch changes erased.
 pub async fn erase_unneeded(
     node: &PqNode,
     store: &PqState,
     shown: &ShownEpochChanges,
-    ledger_version: u64,
+    ledger_version: Option<u64>,
     buffer_passed: bool,
 ) -> Vec<Addr> {
+    let Some(ledger_version) = ledger_version else { return Vec::new() };
     let mut erased = Vec::new();
     for ec in node.held_epoch_changes().await {
         if needed(&ec, shown, buffer_passed) || !snapshot_covers(store, &ec, ledger_version).await {
@@ -217,10 +251,12 @@ mod tests {
     #[test]
     fn guard_rejects_snapshots_older_than_the_newest_used() {
         let g = SnapshotGuard::default();
-        assert_eq!(g.accept(10), Ok(()));
-        assert_eq!(g.accept(12), Ok(()));
-        assert_eq!(g.accept(11), Err(12));
-        assert_eq!(g.accept(12), Ok(()), "the same version again");
-        assert_eq!(g.accept(13), Ok(()));
+        assert_eq!(g.admit(Some(10)), Ok(()));
+        assert_eq!(g.admit(Some(12)), Ok(()));
+        assert_eq!(g.admit(Some(11)), Err(12));
+        assert_eq!(g.admit(Some(12)), Ok(()), "the same version again");
+        assert_eq!(g.admit(None), Ok(()), "no version: admitted, cannot be ordered");
+        assert_eq!(g.admit(Some(11)), Err(12), "an unversioned snapshot does not move the guard");
+        assert_eq!(g.admit(Some(13)), Ok(()));
     }
 }

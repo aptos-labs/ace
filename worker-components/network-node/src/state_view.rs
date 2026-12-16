@@ -87,10 +87,11 @@ pub(crate) struct BcsStateViewV1 {
     pub epoch_change_failed: bool,
 }
 
-/// One `network::state_view_v1_bcs` snapshot and the ledger version it was read at.
+/// One `network::state_view_v1_bcs` snapshot and the ledger version it was read at (`None` if
+/// the response had no usable `X-Aptos-Ledger-Version` header).
 pub(crate) struct Snapshot {
     pub view: BcsStateViewV1,
-    pub ledger_version: u64,
+    pub ledger_version: Option<u64>,
 }
 
 pub(crate) async fn fetch_state_view_v1(rpc: &AptosRpc, ace: &str) -> Result<Snapshot> {
@@ -161,8 +162,8 @@ mod tests {
         bytes.extend_from_slice(&[0u8; 32]);
         bytes.extend_from_slice(&[1, 0]);
         let view: BcsStateViewV1 = bcs::from_bytes(&bytes).unwrap();
-        let obs = Snapshot { view, ledger_version: 42 }.pq_observation();
-        assert_eq!((obs.ledger_version, obs.pq_current, obs.pq_previous), (42, Some([0xc1; 32]), None));
+        let obs = Snapshot { view, ledger_version: Some(42) }.pq_observation();
+        assert_eq!((obs.ledger_version, obs.pq_current, obs.pq_previous), (Some(42), Some([0xc1; 32]), None));
         let ec = obs.epoch_change.unwrap();
         assert_eq!((ec.session, ec.nxt_nodes, ec.requires_pq_keys, ec.failed), ([0xec; 32], vec![[1; 32], [3; 32]], true, false));
         assert_eq!((obs.pq_secret_sessions, obs.pq_secrets), (vec![[5; 32]], vec![([6; 32], 16)]));

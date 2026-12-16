@@ -282,7 +282,7 @@ async fn run_dkg(h: &mut Harness, members: &[usize], restart: Option<usize>) -> 
 /// version `version` that shows `shown`, within the buffer window.
 async fn erase_pass(h: &Harness, i: usize, shown: &ShownEpochChanges, version: u64) -> Vec<Addr> {
     let node = &h.nodes[i].node;
-    erase_unneeded(node, node.store_for_testing(), shown, version, false).await
+    erase_unneeded(node, node.store_for_testing(), shown, Some(version), false).await
 }
 
 /// A snapshot that shows only `current`.

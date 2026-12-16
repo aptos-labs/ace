@@ -278,9 +278,9 @@ async function main() {
         log('Start initial epoch.');
         (await submitTxn({
             signer: adminAccount,
-            entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
+            entryFunction: `${aceContract}::network::start_initial_epoch`,
             args: [workerAccounts.map(w => w.accountAddress), 600],
-        })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
+        })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
 
         log('Run first epoch change while feature flag is disabled.');
         await proposeAndApprove(

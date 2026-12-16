@@ -3,7 +3,7 @@
 
 /**
  * ACE-network bring-up helpers shared by access-failure scenarios. Splits the
- * scaffolding (fund worker accounts → register PKE / endpoints → start_initial_epoch_v1
+ * scaffolding (fund worker accounts → register PKE / endpoints → start_initial_epoch
  * → spawn worker processes) from the test-specific bits (which Bob signs,
  * which keypair is used, etc.).
  *
@@ -52,7 +52,7 @@ export interface AceNetworkOptions {
     /** Per-worker funding callback. Use the scenario's `fundAccount` so the
      *  faucet config (network/url) is consistent. */
     fundAccount: (address: AccountAddress) => Promise<void>;
-    /** `resharing_interval_secs` arg to `network::start_initial_epoch_v1`. Must
+    /** `resharing_interval_secs` arg to `network::start_initial_epoch`. Must
      *  be >= 30 (Move-side `MIN_RESHARING_INTERVAL_SECS`). Defaults to 600
      *  (10 minutes) — long enough that auto-rotation doesn't fire during
      *  normal access-failure tests. Set lower (e.g., 30) for scenarios that
@@ -79,7 +79,7 @@ export interface AceNetworkState {
 
 /**
  * Funds `totalWorkers` deterministic worker accounts, registers their PKE
- * encryption keys + endpoints, calls `network::start_initial_epoch_v1` with the
+ * encryption keys + endpoints, calls `network::start_initial_epoch` with the
  * configured committee, builds the rust workspace, and spawns one
  * worker process per index (split into maintainer + handler subprocesses per
  * `spawnNetworkNodeMaybeSplit`).
@@ -150,10 +150,10 @@ export async function setupAceNetworkAndWorkers(
     assertTxnSuccess(
         await submitTxn({
             signer: adminAccount,
-            entryFunction: `${adminAddr}::network::start_initial_epoch_v1`,
+            entryFunction: `${adminAddr}::network::start_initial_epoch`,
             args: [epoch0Addrs, reshareIntervalSecs],
         }),
-        'network::start_initial_epoch_v1',
+        'network::start_initial_epoch',
     );
 
     // ── Build + spawn worker processes ──────────────────────────────────────

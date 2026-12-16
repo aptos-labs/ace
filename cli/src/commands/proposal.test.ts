@@ -90,7 +90,7 @@ describe('derived thresholds', () => {
         assert.throws(() => validateProposalToml(toml({ nodes: 1 }), state()), /at least 2 nodes \(got 1\)/);
     });
 
-    it('serializes the v1 proposal bytes (no threshold field)', () => {
+    it('serializes the proposal bytes (no threshold field)', () => {
         const p = validateProposalToml(toml({ nodes: 2 }), state())!;
         const bytes = serializeProposal(p);
         // ULEB128(2) + 2 addresses, then epoch_duration_micros (u64 LE) right after.

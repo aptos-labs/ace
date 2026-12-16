@@ -748,7 +748,7 @@ export async function getDKRSession(aceContractAddr: AccountAddress, sessionAddr
 }
 
 /**
- * v1 proposal bytes for `network::new_proposal_v1`: the BCS of `ProposedEpochConfig`'s fields in
+ * Proposal bytes for `network::new_proposal`: the BCS of `ProposedEpochConfig`'s fields in
  * order, without `threshold` (the contract derives it from the committee size).
  */
 function serializeProposedEpochConfig(state: ace.network.State, override: Partial<{
@@ -820,12 +820,12 @@ export function blsThreshold(n: number): number {
 }
 
 /**
- * Submit a network proposal (`new_proposal_v1`) and collect exactly the votes it needs:
+ * Submit a network proposal (`new_proposal`) and collect exactly the votes it needs:
  * `proposalQuorum(n)` of the current committee of n. A proposer in the committee has voted by
  * proposing.
  * - committee: accounts of current committee members, in the order they vote; pass at least
  *   the quorum (the proposer may be among them). Throws if they are too few.
- * - proposalBcs: either pre-built v1 bytes, or a builder function called with current state.
+ * - proposalBcs: either pre-built bytes, or a builder function called with current state.
  */
 export async function proposeAndApprove(
     proposer: Account,
@@ -845,10 +845,10 @@ export async function proposeAndApprove(
     assertTxnSuccess(
         await submitTxn({
             signer: proposer,
-            entryFunction: `${aceContract}::network::new_proposal_v1`,
+            entryFunction: `${aceContract}::network::new_proposal`,
             args: [Array.from(bcs)],
         }),
-        'new_proposal_v1',
+        'new_proposal',
     );
 
     // Read state to find the proposer's voting session address.
@@ -856,7 +856,7 @@ export async function proposeAndApprove(
         .unwrapOrThrow('proposeAndApprove: getNetworkState (post-proposal) failed');
     const proposerIdx = postState.curNodes.findIndex(n => n.toStringLong() === proposerStr);
     const pv = proposerIdx >= 0 ? postState.proposals[proposerIdx] : postState.proposals[postState.proposals.length - 1];
-    if (!pv) throw new Error('proposeAndApprove: proposal slot not found after new_proposal_v1');
+    if (!pv) throw new Error('proposeAndApprove: proposal slot not found after new_proposal');
     const votingSessionAddr = pv.votingSession.toStringLong();
 
     const quorum = proposalQuorum(postState.curNodes.length);

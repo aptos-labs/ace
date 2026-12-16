@@ -144,15 +144,15 @@ async function main() {
 
         console.log(`\n  Fault injection: workers ${[...OFFLINE_WORKERS].join(',')} never spawned`);
 
-        step(5, `Admin: start_initial_epoch_v1 (workers ${EPOCH0_WORKER_INDICES})`);
+        step(5, `Admin: start_initial_epoch (workers ${EPOCH0_WORKER_INDICES})`);
         const epoch0Addrs = EPOCH0_WORKER_INDICES.map(i => workerAccounts[i].accountAddress.toStringLong());
         assertTxnSuccess(
             await submitTxn({
                 signer: adminAccount,
-                entryFunction: `${adminAddr}::network::start_initial_epoch_v1`,
+                entryFunction: `${adminAddr}::network::start_initial_epoch`,
                 args: [epoch0Addrs, 600],
             }),
-            'network::start_initial_epoch_v1',
+            'network::start_initial_epoch',
         );
 
         step(6, 'Build and spawn online worker processes (workers 1,2,3 only)');

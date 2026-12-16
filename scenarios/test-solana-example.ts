@@ -152,7 +152,7 @@ function spawnAceWorkers(
     return nodeProcs;
 }
 
-/** Drive the on-chain ACE state machine through `start_initial_epoch_v1` →
+/** Drive the on-chain ACE state machine through `start_initial_epoch` →
  *  propose `primitives.length` new secrets in one epoch change → wait for both
  *  DKGs to complete. Polls every 5s up to `timeoutMs`. Returns the
  *  network-state snapshot at the moment all DKGs are done. */
@@ -161,12 +161,12 @@ async function startInitialEpochAndDkgSecrets(args: {
     reshareIntervalSecs: number;
     primitives: number[]; timeoutMs: number;
 }): Promise<ace.network.State> {
-    log(`Admin: start_initial_epoch_v1 (resharing_interval_secs=${args.reshareIntervalSecs})...`);
+    log(`Admin: start_initial_epoch (resharing_interval_secs=${args.reshareIntervalSecs})...`);
     (await submitTxn({
         signer: args.admin,
-        entryFunction: `${args.aceContract}::network::start_initial_epoch_v1`,
+        entryFunction: `${args.aceContract}::network::start_initial_epoch`,
         args: [args.workers.map(w => w.accountAddress), args.reshareIntervalSecs],
-    })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
+    })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
     log(`Worker 0: propose ${args.primitives.length} new_secret entries; the committee approves...`);
     await proposeAndApprove(
         args.workers[0]!, args.workers,

@@ -10,7 +10,7 @@
  * Flow:
  *   1. Deploy pke, worker_config, group, vss, dkg, dkr, network.
  *   2. Register PKE enc keys for all 3 workers.
- *   3. Admin calls start_initial_epoch_v1([A,B,C], resharing_interval_secs=30).
+ *   3. Admin calls start_initial_epoch([A,B,C], resharing_interval_secs=30).
  *   4. Start network-node for each of A–C.
  *   5. Node A proposes new_secret(1); A,B,C approve; workers drive epoch change (DKG).
  *   6. Poll until epoch advances to 1 (DKG complete, secrets.length==1).
@@ -79,15 +79,15 @@ async function main() {
             }));
         }
 
-        log('Admin: start_initial_epoch_v1([A,B,C], resharing_interval_secs=30).');
+        log('Admin: start_initial_epoch([A,B,C], resharing_interval_secs=30).');
         (await submitTxn({
             signer: adminAccount,
-            entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
+            entryFunction: `${aceContract}::network::start_initial_epoch`,
             args: [
                 committee.map(w => w.accountAddress),
                 30,
             ],
-        })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
+        })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
 
         log('Node A: propose new_secret(primitive=1); A,B,C approve.');
         await proposeAndApprove(committee[0]!, committee, aceContract, serializeNewSecretProposal(1));

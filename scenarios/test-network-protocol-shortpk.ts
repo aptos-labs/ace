@@ -16,7 +16,7 @@
  *   1. Deploy pke, worker_config, group, vss, dkg, dkr, epoch-change, network.
  *   2. Register PKE enc keys for A, B, C.
  *   3. Start network-node for each of A, B, C.
- *   4. Admin calls start_initial_epoch_v1([A,B,C], resharing_interval_secs=60).
+ *   4. Admin calls start_initial_epoch([A,B,C], resharing_interval_secs=60).
  *   5. Node A proposes new_secret(0); B and C approve → DKG → epoch 0→1.
  *   6. Poll until epoch=1. Record baseline PK from the DKG session.
  *   7. Epoch 1 times out (≈60 s) → auto reshare (DKR) → epoch 1→2.
@@ -87,19 +87,19 @@ async function main() {
             }));
         }
 
-        log('Admin: start_initial_epoch_v1([A,B,C], resharing_interval_secs=60).');
+        log('Admin: start_initial_epoch([A,B,C], resharing_interval_secs=60).');
         (await submitTxn({
             signer: adminAccount,
-            entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
+            entryFunction: `${aceContract}::network::start_initial_epoch`,
             args: [
                 committee.map(w => w.accountAddress),
                 60,
             ],
-        })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
+        })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
 
         // ── Epoch 0→1: new_secret proposal (DKG) ────────────────────────────
 
-        log('Node A: propose new_secret(primitive=0); B and C approve (A self-approves in new_proposal_v1).');
+        log('Node A: propose new_secret(primitive=0); B and C approve (A self-approves in new_proposal).');
         await proposeAndApprove(
             committee[0]!,
             committee,

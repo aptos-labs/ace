@@ -12,7 +12,7 @@
  *   5. Optional Geomi inputs (shared-node API key, gas-station API key).
  *   6. Deploy all ACE Move packages at the version from `<repo>/NEXT_RELEASE`.
  *   7. Print operator-onboarding blob; wait for operators to register.
- *   8. Collect committee + epoch duration; call `network::start_initial_epoch_v1` (thresholds
+ *   8. Collect committee + epoch duration; call `network::start_initial_epoch` (thresholds
  *      are derived from the committee size).
  *   9. Persist the deployment profile to `~/.ace/config.json`.
  *
@@ -374,12 +374,12 @@ export async function deploymentNewCommand(): Promise<void> {
     rl.close();
     console.log();
 
-    console.log(`Calling network::start_initial_epoch_v1(nodes=${n}, epoch_duration=${epochDuration}s)...`);
+    console.log(`Calling network::start_initial_epoch(nodes=${n}, epoch_duration=${epochDuration}s)...`);
     const aptos = makeAptos(rpcUrl, faucet, sharedNodeApiKey);
     const txn = await aptos.transaction.build.simple({
         sender: adminAccount.accountAddress,
         data: {
-            function: `${adminAddr}::network::start_initial_epoch_v1` as `${string}::${string}::${string}`,
+            function: `${adminAddr}::network::start_initial_epoch` as `${string}::${string}::${string}`,
             functionArguments: [
                 nodeAddresses.map(a => a.toStringLong()),
                 epochDuration,

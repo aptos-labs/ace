@@ -12,7 +12,7 @@
  *      (that wizard registers PKE enc keys and endpoints on-chain).
  *   4. Prompt for the initial committee (space-separated addresses) and the
  *      epoch duration. Thresholds are derived from the committee size.
- *   5. Call network::start_initial_epoch_v1.
+ *   5. Call network::start_initial_epoch.
  *   6. Print a heartbeat (epoch, secrets, epoch-change status) every 30 s
  *      and block until Ctrl+C.
  *
@@ -107,13 +107,13 @@ async function main() {
 
     rl.close();
 
-    // ── 5. start_initial_epoch_v1 ────────────────────────────────────────────
-    log(`Calling start_initial_epoch_v1(nodes=${nodeAddresses.length}, duration=${epochDuration}s)...`);
+    // ── 5. start_initial_epoch ────────────────────────────────────────────
+    log(`Calling start_initial_epoch(nodes=${nodeAddresses.length}, duration=${epochDuration}s)...`);
     (await submitTxn({
         signer: adminAccount,
-        entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
+        entryFunction: `${aceContract}::network::start_initial_epoch`,
         args: [nodeAddresses, epochDuration],
-    })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
+    })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
 
     // ── 6. Ready ─────────────────────────────────────────────────────────────
     log('');

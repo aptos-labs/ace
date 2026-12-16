@@ -137,7 +137,7 @@ async function main() {
         }
 
         // ── Step 4: Register all workers on-chain ────────────────────────────
-        step(4, 'Register all worker PKE keys and endpoints on-chain (before start_initial_epoch_v1)');
+        step(4, 'Register all worker PKE keys and endpoints on-chain (before start_initial_epoch)');
         const encKeypairs = await Promise.all(Array.from({ length: TOTAL_WORKERS }, () => pke.keygen()));
         for (let i = 0; i < TOTAL_WORKERS; i++) {
             const endpoint = `http://localhost:${WORKER_BASE_PORT + i}`;
@@ -160,16 +160,16 @@ async function main() {
             );
         }
 
-        // ── Step 5: Admin calls start_initial_epoch_v1 (epoch 0) ─────────────
-        step(5, `Admin: start_initial_epoch_v1 (committee A = workers ${COMMITTEE_A_INDICES})`);
+        // ── Step 5: Admin calls start_initial_epoch (epoch 0) ─────────────
+        step(5, `Admin: start_initial_epoch (committee A = workers ${COMMITTEE_A_INDICES})`);
         const committeeAAddrs = COMMITTEE_A_INDICES.map(i => workerAccounts[i].accountAddress.toStringLong());
         assertTxnSuccess(
             await submitTxn({
                 signer: adminAccount,
-                entryFunction: `${adminAddr}::network::start_initial_epoch_v1`,
+                entryFunction: `${adminAddr}::network::start_initial_epoch`,
                 args: [committeeAAddrs, EPOCH_DURATION_SECS],
             }),
-            'network::start_initial_epoch_v1',
+            'network::start_initial_epoch',
         );
         console.log(`  Epoch 0 started (committee A = workers ${COMMITTEE_A_INDICES}, duration=${EPOCH_DURATION_SECS}s)`);
 

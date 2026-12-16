@@ -16,7 +16,7 @@
  *   5. Build Rust workspace.
  *   6. Spawn one network-node per worker; each writes to its own tmp log file.
  *      Log paths are printed so you can `tail -f` them.
- *   7. Admin calls start_initial_epoch_v1([A,B,C], resharing_interval_secs=120).
+ *   7. Admin calls start_initial_epoch([A,B,C], resharing_interval_secs=120).
  *   8. Node A proposes new_secret(1); A,B,C approve.
  *   9. Wait for epoch to advance to 1 (DKG complete).
  *  10. Print heartbeat (epoch / secrets / epoch_change) every 30 s — run until Ctrl+C.
@@ -136,15 +136,15 @@ async function main() {
     keepFunded(accounts.map(a => a.accountAddress));
 
     // ── Start initial epoch ──────────────────────────────────────────────────
-    log('Admin: start_initial_epoch_v1([A,B,C], resharing_interval_secs=120)...');
+    log('Admin: start_initial_epoch([A,B,C], resharing_interval_secs=120)...');
     (await submitTxn({
         signer: adminAccount,
-        entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
+        entryFunction: `${aceContract}::network::start_initial_epoch`,
         args: [
             workerAccounts.map(w => w.accountAddress),
             120,
         ],
-    })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
+    })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
 
     // ── Propose new_secret ───────────────────────────────────────────────────
     log('Node A: propose new_secret(primitive=1); A,B,C approve...');

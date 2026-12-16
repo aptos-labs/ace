@@ -129,7 +129,7 @@ export type NetworkNodeSpawnInput = {
  * The network-node binary watches the chain for DKG and DKR sessions it is
  * part of, then handles user decryption requests on `--port`.
  *
- * Workers should be spawned BEFORE admin calls `start_initial_epoch_v1` so they are
+ * Workers should be spawned BEFORE admin calls `start_initial_epoch` so they are
  * already watching when sessions appear on-chain.
  */
 export function spawnNetworkNode(opts: NetworkNodeSpawnInput): ChildProcess {

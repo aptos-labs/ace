@@ -168,7 +168,7 @@ function spawnAceWorkers(
     return nodeProcs;
 }
 
-/** Admin calls `start_initial_epoch_v1` (reshare interval 3600s - no
+/** Admin calls `start_initial_epoch` (reshare interval 3600s - no
  *  auto-rotation during this test), then worker 0 proposes one new_secret;
  *  the committee approves; poll until DKG completes. Returns the
  *  DKG'd keypair_id. */
@@ -178,12 +178,12 @@ async function startInitialEpochAndRunDkg(
     aceContract: string,
     dkgPrimitive: number = 1,
 ): Promise<AccountAddress> {
-    log('Admin: start_initial_epoch_v1 (resharing_interval_secs=3600)...');
+    log('Admin: start_initial_epoch (resharing_interval_secs=3600)...');
     (await submitTxn({
         signer: admin,
-        entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
+        entryFunction: `${aceContract}::network::start_initial_epoch`,
         args: [workers.map(w => w.accountAddress), 3600],
-    })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
+    })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
     log('Worker 0: propose new_secret; the committee approves...');
     await proposeAndApprove(
         workers[0]!, workers, aceContract,

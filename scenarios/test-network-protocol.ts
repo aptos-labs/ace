@@ -70,12 +70,12 @@ async function main() {
             }));
         }
 
-        log('start_initial_epoch_v1.');
+        log('start_initial_epoch.');
         (await submitTxn({
             signer: adminAccount,
-            entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
+            entryFunction: `${aceContract}::network::start_initial_epoch`,
             args: [committee.map(w => w.accountAddress), 60],
-        })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
+        })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
 
         // ── Epoch 0→1: new_secret(primitive=1) — DKG over G2, t-IBE = shortsig-aead ─
 

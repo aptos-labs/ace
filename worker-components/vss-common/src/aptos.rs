@@ -794,35 +794,6 @@ impl AptosRpc {
         }
     }
 
-    /// A worker's X-Wing key registered for `epoch_change` (`pq_share_key::get_key_bcs`).
-    pub async fn get_pq_share_key(
-        &self,
-        ace: &str,
-        worker_addr: &str,
-        epoch_change: &[u8; 32],
-    ) -> Result<crate::pke_xwing::EncryptionKey> {
-        let result = self
-            .call_view(
-                &format!("{}::pq_share_key::get_key_bcs", ace),
-                &[json!(worker_addr), json!(format!("0x{}", hex::encode(epoch_change)))],
-            )
-            .await?;
-        let hex = result
-            .first()
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("expected string in view result"))?;
-        let bytes = hex::decode(hex.trim_start_matches("0x"))?;
-        match bcs::from_bytes::<crate::pke::EncryptionKey>(&bytes)
-            .map_err(|e| anyhow!("EncryptionKey BCS decode: {}", e))?
-        {
-            crate::pke::EncryptionKey::XWing(ek) => {
-                ek.validate()?;
-                Ok(ek)
-            }
-            _ => Err(anyhow!("pq_share_key entry is not X-Wing")),
-        }
-    }
-
     pub async fn wait_for_txn(&self, hash: &str) -> Result<()> {
         let url = format!(
             "{}/transactions/by_hash/{}",

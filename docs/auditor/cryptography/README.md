@@ -12,7 +12,7 @@ Protocols: [`../protocols.md`](../protocols.md). Byte layouts: [`../wire-formats
 | SHA3-256 KDF and HMAC | [`symmetric.md`](./symmetric.md) | Epoch-key and dealing-seed derivation (KDF) |
 | Pilvi distributed PRF over $R_q$ | `worker-components/pilvi/SPEC.md` (normative) | Secrets, shares, partials, robust decoding, DKR opening and digest |
 | `pq_vss` dealing (hash commitments, Π_LA) | `worker-components/pilvi/SPEC.md` §11, [`../protocols.md`](../protocols.md) §6.1–§6.2, [`../wire-formats.md`](../wire-formats.md) §5 | DKG and DKR dealings |
-| Ed25519 and Aptos account schemes | RFC 8032; `worker-components/network-node/src/verify/shared/aptos/` | Proofs of permission; signed pull requests and masked openings |
+| Ed25519 | RFC 8032; `worker-components/network-node/src/pq/wire.rs` | Nodes' signed pull requests and masked openings |
 
 ## Notation
 

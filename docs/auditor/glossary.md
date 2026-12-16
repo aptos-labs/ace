@@ -30,13 +30,13 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **`epoch`** — A `u64` counter on the network state, incremented each time an epoch change reaches DONE.
 
-- **`contract_id`** — The app module that decides who may derive: `(chain_id: u8, module_addr: address, module_name: string)` on Aptos. The node calls its `on_ace_vrf_request(label, account, origin)` view.
+- **`contract_id`** — The app module that decides which requests are served: `(chain_id: u8, module_addr: address, module_name: string)` on Aptos. The node calls its `on_ace_prf_request(label, response_enc_key, proof)` view.
 
-- **`label`** — Application-chosen bytes that scope a derivation within `(keypair_id, contract_id, account)`. The app's view receives it.
+- **`label`** — Application-chosen bytes that scope a derivation within `(keypair_id, contract_id)`. The app's view receives it; the app puts in it whatever must separate outputs (a user, an object).
 
-- **Derivation input `x`** — `BCS("ace.threshold-vrf.input.v1") ‖ keypair_id ‖ BCS(contract_id) ‖ account_address ‖ BCS(label)`, computed by both client and node from the signed payload ([`wire-formats.md`](./wire-formats.md) §3.4).
+- **Derivation input `x`** — `BCS("ACE-PQPRF-v1/input") ‖ keypair_id ‖ BCS(contract_id) ‖ BCS(label)`, computed by both client and node from the request payload ([`wire-formats.md`](./wire-formats.md) §3.3).
 
-- **Response key** — A fresh X-Wing key pair the client generates per derivation session. Nodes encrypt their partials to it; it is part of the signed payload.
+- **Response key** — A fresh X-Wing key pair the client generates per derivation session. Nodes encrypt their partials to it. The app's view receives its BCS as `response_enc_key`, and the app's proof must bind it ([`wire-formats.md`](./wire-formats.md) §3.4).
 
 ---
 
@@ -44,7 +44,7 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **App developer** — A team using ACE. Deploys the Aptos module with the access policy and integrates the SDK. Not a protocol participant.
 
-- **Requester** — The end user who signs a derivation request with their Aptos account.
+- **Requester** — The end user who asks for a derivation with a proof the app's view accepts. ACE does not authenticate them.
 
 - **Node / worker / operator** — Runs one `network-node` process; holds an Ed25519 account key, one X-Wing key per epoch change, and Shamir shares of every current secret. Deals and receives shares in epoch changes and serves requests. "Worker" and "node" are used interchangeably.
 
@@ -104,7 +104,7 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 ## Proofs
 
-- **Proof of permission** — An `AptosProofOfPermission`: the requester's signature over the request payload (wallet message or passkey challenge), checked against the account's current authentication key, plus the app's view returning `true` ([`wire-formats.md`](./wire-formats.md) §3.3).
+- **Proof** — The opaque `proof` bytes of a PQ PRF request. ACE passes them, with the label and the response key, to the app's `on_ace_prf_request` view, which alone decides; the proof must bind the response key ([`wire-formats.md`](./wire-formats.md) §3.4).
 
 - **Opening digest** ($d_k$) — The 32-byte hash a new holder posts after a DKR; the DKR is DONE when $t' + f'$ new holders posted the same one.
 

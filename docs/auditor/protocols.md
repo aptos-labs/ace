@@ -11,7 +11,7 @@ This document describes the network: the core and its versions, the committee an
 ### 1.1 What the network does
 
 - A **committee** of 4 to 20 nodes holds **secrets**. Every secret is a key of the Pilvi distributed PRF over $R_q$ (`worker-components/pilvi/SPEC.md`), Shamir-shared among the committee with threshold $t = f + 1$, $f = \lfloor (n-1)/3 \rfloor$. Nobody ever holds a secret in the clear.
-- A **client** asks every node for a partial evaluation at an input bound to `(secret, app contract, account, label)`. A node answers only if the account signed the request and the app's contract approves it. The client robust-decodes the partials into one 32-byte output (§7).
+- A **client** asks every node for a partial evaluation at an input bound to `(secret, app contract, label)`. A node answers only if the app's contract approves the request's proof; ACE does not authenticate the requester. The client robust-decodes the partials into one 32-byte output (§7).
 - The network runs in **epochs**. An **epoch change** reshares every retained secret to the next committee (`pq_dkr`) and creates new secrets (`pq_dkg`). It runs when the committee passes a proposal, or when the epoch's duration is over (same committee, every secret).
 - The code that runs all this is a **version**: a set of immutable Move packages at one address. A fixed **core** records which version runs the network. The committee moves the network to another version by passing a proposal that names it (§2).
 
@@ -19,8 +19,8 @@ This document describes the network: the core and its versions, the committee an
 
 | Role | Who | What they do |
 |------|-----|--------------|
-| **App developer** | A team using ACE | Deploys an Aptos module with the `on_ace_vrf_request` view (the access policy); integrates the SDK. No protocol participation. |
-| **Requester** | An end user (or their app) | Signs a request with their Aptos account; runs the request path (§7). No on-chain action. |
+| **App developer** | A team using ACE | Deploys an Aptos module with the `on_ace_prf_request` view (the access policy), which must bind the request's response key (§7); integrates the SDK. No protocol participation. |
+| **Requester** | An end user (or their app) | Obtains a proof the app's view accepts, over the session's response key; runs the request path (§7). No on-chain action. |
 | **Node operator** | Runs one node of the committee | Holds an Ed25519 account key, a state store and an endpoint. Deals and receives shares in epoch changes, registers one X-Wing key per epoch change, serves requests, proposes and votes. |
 | **Deployment operator** | Whoever starts a deployment | Publishes the core at their account, deploys the first version and runs genesis (§2.9). Has no power over the network after genesis. |
 | **Version deployer** | Anyone (usually a node operator) | Deploys a version at a resource account of their own (§2.6). Has no power over it after the deployment. |
@@ -608,20 +608,20 @@ Nothing is pushed: the party that is missing something asks for it and drives th
 
 ## 7. PQ PRF request path
 
-A client derives a 32-byte value for `(keypair_id, app contract, account, label)`. Bytes: [`wire-formats.md`](./wire-formats.md) §3.
+A client derives a 32-byte value for `(keypair_id, app contract, label)`. ACE does not authenticate the requester: the app's view decides, from an opaque proof, whether a request is served. Bytes: [`wire-formats.md`](./wire-formats.md) §3.
 
 | Step | Who | What |
 |---|---|---|
 | 1. Read | Client | Reading rule (§2.5): `C::core::current()` → $X$, then `X::network::state_view_bcs()` (or the core's handoff while $X$ is not activated). From that one snapshot: the committee (`nodes`, each with `endpoint` and `epoch_key`), the secret (`secrets`, with usage bit 16) and `epoch_change` $E$ (must not be `@0x0`). $n$ = committee size, $f = \lfloor (n-1)/3 \rfloor$, $t = f + 1$. |
-| 2. Sign | Requester | Builds `PqPrfRequestPayload { keypair_id, epoch_change: E, contract_id (Aptos), label, account_address, response_enc_key }` with a fresh X-Wing response key, and signs it with their Aptos account (wallet message containing `0x‖hex(BCS(payload))`, or a passkey challenge). |
-| 3. Send | Client | To every node $k$: `POST <endpoint_k>` with the hex of an X-Wing ciphertext of `BCS(WorkerRequest::PqPrf)` to `epoch_key_k`, associated data `"ACE-PQPRF-v1/request" ‖ E`. All nodes at once, 8 s timeout each. |
+| 2. Prove | Requester | The client makes a fresh X-Wing response key. The requester builds, or gets from the app's backend, a `proof` the app's view accepts for `(label, BCS(response_enc_key))`, for example a signature over both by a key the app trusts. |
+| 3. Send | Client | Builds `PqPrfRequestPayload { keypair_id, epoch_change: E, contract_id (Aptos), label, response_enc_key, proof }`. To every node $k$: `POST <endpoint_k>` with the hex of an X-Wing ciphertext of `BCS(WorkerRequest::PqPrf)` to `epoch_key_k`, associated data `"ACE-PQPRF-v1/request" ‖ E`. All nodes at once, 8 s timeout each. |
 | 4. Open | Node | Tries its epoch keys, current epoch change first, then the previous one during the buffer window. None opens it: 503. Any envelope that is not X-Wing, or a variant other than 4: 400. `payload.epoch_change` must be the epoch change of the key that opened it (400). |
 | 5. Preflight | Node | Holds a share of `(keypair_id, E)` (else 404, "sits out until the next resharing"); the secret's usage allows bit 16; `response_enc_key` is X-Wing; the contract is on Aptos (else 400). |
-| 6. Verify | Node | The proof's account is `account_address`; the signature covers the payload and the key is the account's current authentication key; the app's view `<contract>::on_ace_vrf_request(label, account, origin)` returns `true` (origin: the signing wallet's application or the passkey's origin). Else 403. |
+| 6. Check | Node | The app's view `<contract>::on_ace_prf_request(label, BCS(response_enc_key), proof)` returns `true`. Else 403. |
 | 7. Answer | Node | Computes $x$ from the payload, $y = H(x)$, the partial $c_i$ = `ParEval(s_i, y)` and returns it X-Wing-encrypted to `response_enc_key` with associated data `"ACE-PQPRF-v1/response" ‖ SHA3-256(BCS(payload))`. |
 | 8. Decode | Client | A response from node $k$ counts only if it decrypts under that associated data, parses as a partial and carries slot $k$. As soon as some $t + f$ responders have every $t$-subset reconstructing to the same $V$, outputs SHA3-256(`"ACE-PQPRF-v1/KDF"` ‖ $V$ ‖ $x$). Otherwise it fails; it never returns a value that up to $f$ faulty nodes could have chosen. |
 
-- The node never takes $x$ from the client: it recomputes it from the signed payload, which names the secret, contract, account and label.
-- The response key is in the signed payload, so a node that sees a request cannot replay the proof to other nodes with a key of its own.
-- The associated data of the response binds the exact payload (epoch change, $x$ and response key), so a partial from another request or another epoch change cannot be mixed in.
+- **The app's view must bind the response key.** Every node sees the proof of every request it serves. If the view accepted a proof with any `response_enc_key`, a node could send the same label and proof to the other nodes with a key of its own, decrypt their partials and compute the output. ACE cannot tell such a request from a genuine one; only the app's check can stop it ([`wire-formats.md`](./wire-formats.md) §3.4).
+- The node never takes $x$ from the client: it recomputes it from the payload as `BCS("ACE-PQPRF-v1/input") ‖ keypair_id ‖ BCS(contract_id) ‖ BCS(label)`. $x$ names no requester; per-user separation is the app's, through the label.
+- The associated data of the response binds the exact payload (epoch change, $x$, response key and proof), so a partial from another request or another epoch change cannot be mixed in.
 - Requests keep working across an epoch change and a version switch: a client that read the previous epoch change is still served during the 30-second buffer window, and a switch changes neither epoch-change ids nor keys (§2.8).

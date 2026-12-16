@@ -1,6 +1,6 @@
 # ACE Wire Formats
 
-Byte-level reference for every format the network reads or writes: PKE keys and ciphertexts, the request envelope and `PqPrfRequest`, the core's views, `Handoff`, `EpochSpec`, `StateView`, and the PQ session and message formats. Every Rust type below is `#[derive(Serialize, Deserialize)]`, every Move type is BCS-encoded with `std::bcs` or decoded with `aptos_std::bcs_stream`, and the TS SDK mirrors both; this document restates those derivations.
+Byte-level reference for every format the network reads or writes: PKE keys and ciphertexts, the request envelope and `PqPrfRequestPayload`, the core's views, `Handoff`, `EpochSpec`, `StateView`, and the PQ session and message formats. Every Rust type below is `#[derive(Serialize, Deserialize)]`, every Move type is BCS-encoded with `std::bcs` or decoded with `aptos_std::bcs_stream`, and the TS SDK mirrors both; this document restates those derivations.
 
 Protocol context: [`protocols.md`](./protocols.md). Cryptographic operations: [`cryptography/`](./cryptography/). Terms: [`glossary.md`](./glossary.md).
 
@@ -92,7 +92,7 @@ Never on the wire; kept by the node (the X-Wing epoch keys in its state store) a
 |---|---|---|
 | A node's epoch key (`pq_share_key`, §5.7) | X-Wing only | `pq_share_key::register` / `seed` (`0x10001`) |
 | Request envelope (§3.1) | X-Wing only | the node (400) |
-| `response_enc_key` (§3.4) | X-Wing only | the node (400) |
+| `response_enc_key` (§3.3) | X-Wing only | the node (400) |
 | Point-to-point PQ messages (§5.8) | X-Wing only | the node |
 
 Schemes 0 and 1 remain in the `pke` package and the libraries; the SDK uses them for flows served by release-v5 networks.
@@ -107,6 +107,8 @@ Schemes 0 and 1 remain in the `pke` package and the libraries; the SDK uses them
 
 Defined in `worker-components/network-node/src/verify/`, mirrored in `ts-sdk/src/pq-prf-for-aptos/` and `ts-sdk/src/_internal/common.ts`.
 
+ACE does not authenticate the requester. The request carries an opaque `proof`; the app's Aptos view `on_ace_prf_request` alone decides whether it is served (§3.4).
+
 ### 3.1 Outer envelope
 
 `POST /` at the node's endpoint. The body is the **hex string** of a BCS `pke::Ciphertext` that must be X-Wing (scheme 2): the request encrypted to the node's epoch key for epoch change $E$ (§5.7), with associated data `ad_req = "ACE-PQPRF-v1/request" ‖ E` (20 + 32 = 52 B). The plaintext is BCS of:
@@ -115,7 +117,7 @@ Defined in `worker-components/network-node/src/verify/`, mirrored in `ts-sdk/src
 enum WorkerRequest {
     // 0 DecryptionBasicFlow, 1 DecryptionCustomFlow, 2 ThresholdVrf, 3 Reconstruction:
     //   SDK flows served by release-v5 networks; this network's node rejects them
-    PqPrf(PqPrfRequest),   // variant 4
+    PqPrf(PqPrfRequestPayload),   // variant 4
 }
 ```
 
@@ -145,36 +147,7 @@ struct SolanaContractId { known_chain_name: String, program_id: Vec<u8> }
 
 A PQ PRF request must name an Aptos contract (400 otherwise). The node calls the contract's view on the chain given by `chain_id`.
 
-### 3.3 `AptosProofOfPermission`
-
-```rust
-struct AptosProofOfPermission {
-    user_addr:          [u8; 32],
-    public_key_payload: AptosPublicKeyMaterial,   // BCS enum; the tag is pk_scheme
-    signature_payload:  AptosSignatureMaterial,   // BCS enum; the tag is sig_scheme
-    full_message:       String,
-}
-```
-
-Wire: `32B user_addr | pk_scheme | public key bytes | sig_scheme | signature bytes | ULEB | full_message`. Inner bytes per scheme: `worker-components/network-node/src/verify/shared/aptos/`.
-
-| `pk_scheme` | `sig_scheme` | Account type |
-|-------------|--------------|--------------|
-| 0 | 0 | Legacy Ed25519 |
-| 1 | 1 | `AnyPublicKey` / `AnySignature` (SingleKey): `Ed25519`, `Secp256k1Ecdsa`, `Secp256r1Ecdsa`+`WebAuthn` (passkeys), `Keyless`, `FederatedKeyless` |
-| 2 | 2 | Legacy K-of-N `MultiEd25519` (flat-concat `pk_1‖…‖pk_N‖threshold`, `sig_1‖…‖sig_K‖bitmap[4]`) |
-| 3 | 3 | `MultiKey` / `MultiKeyAuthenticator` (K-of-N over all five `AnyPublicKey` variants) |
-| 4 | 4 | Bare `KeylessPublicKey` / `KeylessSignature` |
-| 5 | 4 | `FederatedKeylessPublicKey` with `KeylessSignature` |
-
-**Signature binding.** The signed payload is `PqPrfRequestPayload` (§3.4):
-
-- Wallet signatures: `full_message` (the UTF-8 message the wallet signed, or its hex form for AptosConnect wallets) must contain `"0x" ‖ hex(BCS(payload))`, or the lowercase hex of that string.
-- Passkeys (`WebAuthn`): the challenge is `SHA3-256( SHA3-256("ACE::PqPrfRequestPayload") ‖ BCS(payload) )`; `full_message` is `hex(authenticator_data ‖ SHA-256(clientDataJSON))`. In a MultiKey proof with a WebAuthn position, that position binds through `clientDataJSON.challenge`.
-- The key must be the account's current on-chain authentication key, and `user_addr` must equal the payload's `account_address`.
-- **Origin** passed to the app's view: the `application` of the signed wallet message, or the WebAuthn origin.
-
-### 3.4 `PqPrfRequest` (variant 4)
+### 3.3 `PqPrfRequestPayload` (variant 4)
 
 ```rust
 struct PqPrfRequestPayload {
@@ -182,44 +155,56 @@ struct PqPrfRequestPayload {
     epoch_change:     [u8; 32],             // E: StateView.epoch_change (§4.5); ≠ 0x0
     contract_id:      ContractId,           // must be Aptos (§3.2)
     label:            Vec<u8>,
-    account_address:  [u8; 32],
     response_enc_key: pke::EncryptionKey,   // must be X-Wing; fresh per derivation session
-}
-
-struct PqPrfRequest {
-    payload:    PqPrfRequestPayload,
-    auth_proof: AptosProofOfPermission,     // §3.3
+    proof:            Vec<u8>,              // opaque to ACE; passed to the app's hook (§3.4)
 }
 ```
 
-Wire layout: `04 | 32B keypair_id | 32B epoch_change | ContractId | ULEB | label | 32B account_address | 02 c0 09 1216B pk | AptosProofOfPermission`.
+Wire layout: `04 | 32B keypair_id | 32B epoch_change | ContractId | ULEB | label | 02 c0 09 1216B pk | ULEB | proof`.
 
 **Envelope** (one per node $k$ of the committee):
 
 ```
 ek_k    = StateView.nodes[k].epoch_key                 // BCS pke::EncryptionKey, X-Wing (1219 B)
 ad_req  = "ACE-PQPRF-v1/request" ‖ E                   // 52 B
-ct_req  = X-Wing PKE encrypt(ek_k, BCS(WorkerRequest::PqPrf(req)), ad_req)   // randomized
+ct_req  = X-Wing PKE encrypt(ek_k, BCS(WorkerRequest::PqPrf(payload)), ad_req)   // randomized
 body    = hex( BCS(pke::Ciphertext::XWing(ct_req)) )
 ```
 
 **Derivation input `x`.** Not a field: both sides compute it from the payload, so the node never takes `x` or `y` from the client.
 
 ```
-x = BCS(String "ace.threshold-vrf.input.v1") ‖ keypair_id ‖ BCS(contract_id) ‖ account_address ‖ BCS(label)
+x = BCS(String "ACE-PQPRF-v1/input") ‖ keypair_id ‖ BCS(contract_id) ‖ BCS(label)
 ```
 
-The prefix is the threshold-VRF input's. `H` and the output KDF carry their own `ACE-PQPRF-v1/…` separators, and `keypair_id` names a PRF secret, so sharing it is safe.
+`BCS("ACE-PQPRF-v1/input")` is `12 ‖ 18 ASCII bytes`. `x` names the secret, the app and the label, and nothing else: the output does not depend on who asks, on the response key or on the proof. Separating users is the app's job; it puts what it needs (a user id, an object id) in the label and checks it in the hook.
 
-**Binding the response key** in the signed payload stops a node that saw a request from replaying its proof to the others with its own key.
+### 3.4 The app's hook
+
+```move
+#[view]
+public fun on_ace_prf_request(label: vector<u8>, response_enc_key: vector<u8>, proof: vector<u8>): bool
+```
+
+At `<module_addr>::<module_name>` of the payload's `contract_id`. The node calls it as a view function through its RPC for `chain_id` (the RPC client's 30 s request timeout bounds the call) and serves the request only if it returns exactly `true`; anything else, an abort or a failed call is 403. The arguments, each a `0x`-hex `vector<u8>`:
+
+| Argument | Bytes |
+|---|---|
+| `label` | `payload.label` |
+| `response_enc_key` | `BCS(payload.response_enc_key)`: `02 c0 09 ‖ 1216 B` (1219 B) |
+| `proof` | `payload.proof` |
+
+> **The hook must bind `response_enc_key`.** A node sees every request it serves, proof included. If the hook accepts a proof regardless of `response_enc_key`, a node that saw a request can send the same `label` and `proof` to the other nodes with a response key of its own, decrypt their partials and compute the output. ACE cannot detect that: the request is well formed and the hook says yes. The proof must therefore cover the response key, for example a signature or a zero-knowledge proof over `(label, response_enc_key)`. The SDK exposes the key for this (`DerivationSession.getResponseEncKey()`). The example app `scenarios/prf-label-keys` checks an Ed25519 signature over `BCS(label) ‖ response_enc_key` by a key the app stores for the label.
+
+The proof is the app's format; ACE neither parses it nor limits its size beyond the request body cap (1 MiB of hex).
 
 ### 3.5 Node processing and response
 
-Source: `worker-components/network-node/src/http_server/` (`request/parse.rs`, `flows/pq_prf.rs`) and `verify/pq_prf_aptos/`. Math and the partial format are frozen in `worker-components/pilvi/SPEC.md` §2–§5.
+Source: `worker-components/network-node/src/http_server/` (`request/parse.rs`, `flows/pq_prf.rs`) and `verify/`. Math and the partial format are frozen in `worker-components/pilvi/SPEC.md` §2–§5.
 
 1. **Open.** Decrypt the envelope with the key of epoch change $E'$, for $E'$ in (current, then previous while in the buffer window), each with its own `ad_req`. None opens it: 503. The plaintext must be variant 4 and `payload.epoch_change = E'` (else 400).
 2. **Preflight.** This node's share of `(keypair_id, E')`; none: 404 (body: the node sits out of this secret until the next resharing; see [`../operators/state-store.md`](../operators/state-store.md#what-happens-on-state-loss)). The secret's usage must allow bit 16, `response_enc_key` must be X-Wing and `contract_id` Aptos (else 400).
-3. **Verify.** The proof (§3.3) and the app's view `<module_addr>::<module_name>::on_ace_vrf_request(label: vector<u8>, account: address, origin: String): bool`, which must return `true`. Failure: 403.
+3. **Check.** The app's hook (§3.4) returns `true`. Otherwise 403.
 4. **Evaluate.** `y = H(x)` (SPEC.md §2), `c_i = ParEval(s_i, y)` (SPEC.md §3.1), `P` = the partial's wire bytes (SPEC.md §4: `01 02 i ‖ 3040 B`, 3043 B), `i` = the node's committee slot.
 5. **Respond.**
 
@@ -229,13 +214,13 @@ ct_resp = X-Wing PKE encrypt(response_enc_key, P, ad_resp)     // randomized
 body    = hex( BCS(pke::Ciphertext::XWing(ct_resp)) )          // 02 e0 08 | 1120 B | f3 17 | 3059 B: 4184 B, 8368 hex chars
 ```
 
-`ad_resp` ties a response to the exact request (epoch change, `x` and response key), so a partial from another request or another epoch change cannot be mixed in.
+`ad_resp` ties a response to the exact request (epoch change, `x`, response key and proof), so a partial from another request or another epoch change cannot be mixed in.
 
 | Status | Meaning |
 |---|---|
 | 200 | `body` above |
 | 400 | malformed, not X-Wing, wrong variant, epoch-change mismatch, wrong key scheme, usage, non-Aptos contract |
-| 403 | proof or policy |
+| 403 | the app's hook did not return `true` (or the call failed) |
 | 404 | no share (text body) |
 | 429 | rate limit |
 | 503 | no epoch key opens the envelope (text body), or the maintainer's `/secrets` is unavailable |
@@ -406,8 +391,9 @@ EpochChangeView  (00 | 01 ‖ 8B idx) ‖ 32B session_addr ‖ ULEB(n') ‖ n' �
 | Envelope key of node $k$ | `nodes[k].epoch_key` (none: the node is skipped) |
 | `payload.epoch_change`, `ad_req` | `StateView.epoch_change` (must be ≠ `0x0`) |
 | `payload.keypair_id` | the app's secret; must be some `secrets[j].keypair_id` with `expected_usage & 16 ≠ 0` |
-| `contract_id`, `label`, `account_address` | the app and the requester |
+| `contract_id`, `label` | the app |
 | `response_enc_key` | fresh X-Wing key per derivation session |
+| `proof` | the app, built over `label` and `BCS(response_enc_key)` (§3.4) |
 
 All of it comes from one read, so the committee, keys and epoch change are consistent with each other.
 
@@ -686,8 +672,10 @@ Source: `worker-components/network-node/src/pq/wire.rs` (`pull_signing_message`,
 | `state_view::tests::{view,handoff,reader}` (Rust) | `worker-components/network-node/src/state_view/tests/` | §4.5 decoded in Move field order; handoff fallback; reading rule |
 | Move `network_activation_tests`, `network_handover_tests` | `contracts/network/tests/` | Activation from a handoff; the handoff written at a switch |
 | `proposal.test.ts` (CLI) | `cli/src/commands/` | §4.3 written from the proposal file |
-| `http_server::tests::{routing,preflight,client_decoding,wire_fixture}` (Rust) | `worker-components/network-node/src/http_server/tests/` | §3: envelope routing, epoch-change AD and payload match, variant rejection, 503/404 bodies, response layout (4184 B), robust decoding; `pq-prf-wire-v1.json` regenerates identically |
-| `pq-prf-aptos.test.ts` (TS) | `ts-sdk/tests/` | §3 from the TS side: payload, challenge, `x`, both ADs, variant 4 and the derandomized envelope byte-identical to Rust; opens the Rust responses; the session against fake nodes (≤ f faulty: same output; > f: error) |
+| `verify::tests::{payload_layout,worker_request,hook}` (Rust) | `worker-components/network-node/src/verify/tests/` | §3.3: payload BCS and `x` against literal hex; variant 4 round trip, other variants rejected by index. §3.4: the hook's function name and argument bytes; only `[true]` serves; a Solana contract is refused before any call |
+| `http_server::tests::{routing,preflight,client_decoding,wire_fixture}` (Rust) | `worker-components/network-node/src/http_server/tests/` | §3: envelope routing, epoch-change AD and payload match, variant rejection, 503/404 bodies, a request that reaches the hook, response layout (4184 B), robust decoding; `pq-prf-wire-v1.json` regenerates identically |
+| `pq-prf-aptos.test.ts` (TS) | `ts-sdk/tests/` | §3 from the TS side: payload, `x`, both ADs, variant 4 and the derandomized envelope byte-identical to Rust; opens the Rust responses; the session against fake nodes behind a hook that binds the response key (the proof is built over `getResponseEncKey()`; a proof over another key is refused; ≤ f faulty: same output; > f: error) |
+| Move `prf_label_keys_tests` | `scenarios/prf-label-keys/contract/tests/` | §3.4 for the example app: the label key's signature over `BCS(label) ‖ response_enc_key` is accepted; the same proof with another response key, another key's signature, a malformed proof and an unregistered label are refused |
 | `pilvi.test.ts` (TS) | `ts-sdk/tests/` | Client reconstruction and robust decoding reproduce `test-fixtures/pilvi-dprf-kat-v1.json` |
 | Move `pq_rq::test_*_known_answers`, `test_eval_at_root_split` | `contracts/pq-vss/sources/pq_rq.move` | $R_q$ multiply-accumulate and evaluation against Python reference values |
 | Move `pq_vss_tests`, `pq_vss_kat_tests` | `contracts/pq-vss/tests/` | §5.2–§5.5: dual layout, per-segment caps and evaluation, dual challenge preimage, `z_hash` known answer, z upload, cancellation; dealing KAT `test-fixtures/pq-vss-dealing-kat-v1.json` |

@@ -21,9 +21,9 @@ The network is **permissioned**. The committee admits and removes nodes, creates
 
 | Actor | What they hold | What they're trusted for |
 |-------|----------------|--------------------------|
-| **App developer** | The Aptos module with the `on_ace_vrf_request` view | A view that returns `true` only for legitimate requests. **Their module is the access gate; the network enforces what it says.** |
-| **Requester** | An Aptos account | Nothing; requests are verified. |
-| **Node operator** | An Ed25519 account key; one X-Wing key per epoch change; a Shamir share of every current secret; the state store holding seeds and shares | Running a node that (a) deals and receives honestly in epoch changes, (b) releases a partial only for requests that pass verification, (c) erases what the protocol says to erase, (d) vets a version before voting for it. |
+| **App developer** | The Aptos module with the `on_ace_prf_request` view | A view that returns `true` only for legitimate requests, and only for proofs that bind the request's response key (§7). **Their module is the access gate; the network enforces what it says.** |
+| **Requester** | Whatever proof the app accepts | Nothing; the app's view checks every request. ACE does not authenticate requesters. |
+| **Node operator** | An Ed25519 account key; one X-Wing key per epoch change; a Shamir share of every current secret; the state store holding seeds and shares | Running a node that (a) deals and receives honestly in epoch changes, (b) releases a partial only for requests the app's view accepts, (c) erases what the protocol says to erase, (d) vets a version before voting for it. |
 | **Deployment operator** | The core account's key | Publishing the core and running a correct genesis. No power afterwards: `core::initialize` runs once, and the core is immutable. |
 | **Version deployer** | Nothing after the deployment | Nothing; vetting shows the version's account has no key and its code matches the sources ([`protocols.md`](./protocols.md) §2.7). |
 | **RPC provider** | The fullnode API a node or client reads | **Trusted to return correct view results and chain state.** The weakest link; see §3. |
@@ -41,15 +41,15 @@ This rests on Pilvi's security (LWR/LWE over the rank-54 module lattice; `worker
 
 ### Claim 2: Permission-gated partials
 
-> **A node releases a partial for `(keypair_id, contract_id, account, label)` only if the account signed that exact payload with its current authentication key and the app's view `on_ace_vrf_request(label, account, origin)` returned `true`.**
+> **A node releases a partial for `(keypair_id, contract_id, label)` only if the app's view `on_ace_prf_request(label, response_enc_key, proof)` returned `true` for that request.**
 
-Enforced by `worker-components/network-node/src/verify/` ([`wire-formats.md`](./wire-formats.md) §3.5). The node recomputes the derivation input from the signed payload; it never takes it from the client.
+Enforced by `worker-components/network-node/src/verify/` ([`wire-formats.md`](./wire-formats.md) §3.5). The node recomputes the derivation input from the payload; it never takes it from the client. Who may derive is entirely the app's decision; the network does not authenticate requesters.
 
 ### Claim 3: No replay or redirection
 
-> **A captured request cannot be replayed to obtain partials encrypted to another key, for another input, or under another epoch change.**
+> **A partial is useful only to the holder of the request's response key, for that request's input and epoch change. A captured request can be sent again with another response key only if the app's view accepts its proof with that key.**
 
-The signature covers the whole payload, including `epoch_change` and `response_enc_key`. Responses are encrypted to `response_enc_key` with associated data binding SHA3-256 of the payload.
+Responses are encrypted to `response_enc_key` with associated data binding SHA3-256 of the payload (epoch change, input, response key and proof); the envelope binds the epoch change. Binding the response key into the proof is the app's part ([`wire-formats.md`](./wire-formats.md) §3.4): if the view accepts a proof with any response key, a node that served a request can replay its label and proof to the other nodes with a key of its own and learn the output. The network cannot detect this.
 
 ### Claim 4: Robust output
 
@@ -75,14 +75,14 @@ The core and every package of a version are immutable; a version's account key i
 
 | Adversary | Can | Cannot |
 |-----------|-----|--------|
-| **Requester** | Send any request to every node; choose any response key. | Obtain a partial for a request the app's view rejects. Obtain a partial for another account (the proof's account must be the payload's). Reuse a signature for another payload. |
-| **Single malicious node** | Refuse to serve; return a wrong partial (robust decoding absorbs it); withhold its dealing (the dealing phase completes with $n - f$ dealers); see the metadata of requests it handles. | Compute an output alone. Corrupt a secret (dealings are checked; DKR digests must agree). Make other nodes accept a request (each verifies on its own). |
-| **Coalition of at most $f$ nodes** | All of the above together. Make a DKG or DKR phase run to its deadline. | Learn a secret or an output. Make the client accept a wrong output. Make an epoch change succeed with inconsistent shares. Block a proposal ($n - f$ honest votes pass it). |
+| **Requester** | Send any request to every node; choose any label, response key and proof. | Obtain a partial for a request the app's view rejects. |
+| **Single malicious node** | Refuse to serve; return a wrong partial (robust decoding absorbs it); withhold its dealing (the dealing phase completes with $n - f$ dealers); see the metadata and proofs of requests it handles. If an app's view does not bind the response key: replay a request it served with its own key and learn that output (§7). | Compute an output alone for a request whose proof binds its response key. Corrupt a secret (dealings are checked; DKR digests must agree). Make other nodes accept a request the app's view rejects (each node asks the view on its own). |
+| **Coalition of at most $f$ nodes** | All of the above together. Make a DKG or DKR phase run to its deadline. | Learn a secret, or an output of a request whose proof binds its response key. Make the client accept a wrong output. Make an epoch change succeed with inconsistent shares. Block a proposal ($n - f$ honest votes pass it). |
 | **Coalition of $f + 1$ or more** | **Trust assumption broken.** Reconstruct any secret they hold shares of and compute any output. Block every proposal (fewer than $n - f$ votes remain). | — *(no protocol defense; mitigated by committee composition)* |
 | **Coalition reaching the quorum $n - f$** | Pass any proposal: admit colluders, drop secrets, switch to a version of their choice (vetting by honest nodes does not stop a quorum). | — |
 | **Deployment operator** | Write a bad genesis (a committee of their choice, or a handoff `activate` rejects, which leaves the core unusable). | Anything after genesis. |
 | **Version deployer** | Deploy a version with different code at an address of their choice. | Have it voted in without vetting flagging it (non-zero key, extra or upgradable packages, modules that differ from the sources). Change it after deployment. |
-| **RPC provider** | Return arbitrary view results and chain state to the node or client that queries it: forged authentication keys, a forged `true` from the app's view, a forged state view (wrong committee or keys to a client). | — *(defense: run your own fullnode or use one you trust; light-client verification and multi-RPC quorum are out of scope)* |
+| **RPC provider** | Return arbitrary view results and chain state to the node or client that queries it: a forged `true` from the app's view, a forged state view (wrong committee or keys to a client). | — *(defense: run your own fullnode or use one you trust; light-client verification and multi-RPC quorum are out of scope)* |
 
 A client that reads a forged state view sends requests to the wrong endpoints and keys; robust decoding still refuses any output that fewer than $t + f$ consistent responders support, but a forged committee of the attacker's choosing can make it fail or answer with partials of a key the attacker controls. Clients must read from a fullnode they trust.
 
@@ -92,7 +92,7 @@ A client that reads a forged state view sends requests to the wrong endpoints an
 
 ### 4.1 Metadata privacy
 
-Every node sees, in each request it opens: the account, the app contract, the label, the secret, the origin and the response key. A node that logs requests can build a per-account access pattern. There is no mixing layer; the client sends the same request to every node.
+Every node sees, in each request it opens: the app contract, the label, the secret, the proof and the response key. A node that logs requests can build an access pattern per label, and per user if the label or the proof identifies one. There is no mixing layer; the client sends the same request to every node.
 
 ### 4.2 Front-running and timing
 
@@ -127,7 +127,7 @@ Vetting shows that a version runs given sources; it does not show those sources 
 | Pilvi distributed PRF | LWR/LWE hardness at the SPEC.md parameters; ROM for $H$ and the KDF | Secrets and partials |
 | X-Wing (ML-KEM-768 + X25519), HKDF-SHA256, ChaCha20-Poly1305 | IND-CCA of the hybrid KEM if either component holds; AEAD security | Dealings, masked openings, requests, responses |
 | SHA3-256 | Collision resistance; ROM for Fiat–Shamir | Commitments, `z_hash`, challenges, digests |
-| Ed25519 and the Aptos account schemes | EUF-CMA | Proofs of permission; pull and opening signatures |
+| Ed25519 | EUF-CMA | Nodes' pull and opening signatures |
 | Synchrony | Honest recipients ACK within 5 minutes; honest dealers finish within the 20-minute dealing phase | `pq_vss`, `pq_dkg`, `pq_dkr` ([`protocols.md`](./protocols.md) §6) |
 | Aptos chain | BFT with an honest 2/3 supermajority | Ordering, clock, truth of view results |
 
@@ -149,9 +149,11 @@ Vetting shows that a version runs given sources; it does not show those sources 
 
 ## 7. The app's module is the truth
 
-The node calls `<module_addr>::<module_name>::on_ace_vrf_request(label, account, origin)` through its configured RPC and serves the request only on `true`. It does not inspect the view's logic.
+The node calls `<module_addr>::<module_name>::on_ace_prf_request(label, response_enc_key, proof)` through its configured RPC and serves the request only on `true`. It does not inspect the view's logic or the proof.
 
 - A buggy view is a hole the network cannot close.
+- **A view that does not bind `response_enc_key` in its proof check lets any node that served a request learn its output**, by replaying the label and proof to the other nodes with its own response key. The proof must cover the response key, for example a signature or zero-knowledge proof over `(label, response_enc_key)` ([`wire-formats.md`](./wire-formats.md) §3.4).
+- A view that accepts proofs anyone can produce makes the outputs for those labels public.
 - An upgrade that broadens the view applies to every future request.
 
 Apps should publish the module holding the view as immutable or under governance they trust; auditors of an app must check that module's upgrade policy.

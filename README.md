@@ -12,7 +12,7 @@ With ACE, dApps can support privacy scenarios like these — without any single 
 
 This monorepo provides the contracts, the node binary (`network-node`), the operator CLI, SDKs and examples.
 
-**What a network deployed from this repository serves:** a post-quantum threshold PRF for Aptos apps. A user asks the network for a value derived from `(secret, contract, account, label)`; the nodes release their partials only if the app's Aptos module approves the request, and the client combines them. The SDK also contains threshold-IBE encryption and threshold-VRF flows (Aptos and Solana); release-v5 ACE networks serve those.
+**What a network deployed from this repository serves:** a post-quantum threshold PRF for Aptos apps. A client asks the network for a value derived from `(secret, contract, label)` and attaches a proof; the nodes release their partials only if the app's Aptos module accepts the proof, and the client combines them. The network does not authenticate users: the app decides. The SDK also contains threshold-IBE encryption and threshold-VRF flows (Aptos and Solana); release-v5 ACE networks serve those.
 
 ## Design Overview
 
@@ -20,8 +20,8 @@ This monorepo provides the contracts, the node binary (`network-node`), the oper
 
 | Role | Responsibility |
 |------|---------------|
-| **App developer** | Deploys an Aptos module whose view `on_ace_vrf_request(label, account, origin)` decides who may derive what; integrates the SDK |
-| **End user** | Satisfies the access condition; signs a request |
+| **App developer** | Deploys an Aptos module whose view `on_ace_prf_request(label, response_enc_key, proof)` decides which requests are served; integrates the SDK |
+| **End user** | Gets a proof the app accepts, over the request's response key |
 | **Node operator** | Runs a node for a committee member: holds a share of every secret and answers permitted requests |
 | **Committee** | The current nodes. Admits and removes nodes, creates and drops secrets, and switches the network to a new version, by proposals that need `n − f` votes |
 | **Deployment operator** | Publishes the core contract and runs genesis once. Holds no power afterwards |
@@ -29,7 +29,7 @@ This monorepo provides the contracts, the node binary (`network-node`), the oper
 ### Trust Assumptions
 
 - **Threshold:** a committee of `n` (4 to 20) tolerates `f = ⌊(n−1)/3⌋` faulty nodes. A secret's threshold is `t = f + 1`: no `f` nodes learn it or can answer a request on their own, and a client accepts a value only if `t + f` responses agree on it.
-- **The app module is truth:** nodes trust the app's view result. The security of an app reduces to the correctness of its module and the integrity of the chain.
+- **The app module is truth:** nodes trust the app's view result. The security of an app reduces to the correctness of its module and the integrity of the chain. The module must bind the request's response key in its proof check; otherwise a node that served a request can replay the proof to the others with its own key and learn the output.
 - **Nodes run their own fullnodes** (in production): a node that relies on a shared RPC endpoint inherits the trust assumptions of that provider.
 - **Nobody else controls the contracts:** the core and every version are immutable; switching versions is a committee vote ([`docs/operators/deployment.md`](./docs/operators/deployment.md)).
 
@@ -41,18 +41,20 @@ Details: [`docs/auditor/trust-model.md`](./docs/auditor/trust-model.md).
 App developer                 End user                      Nodes (committee of n)
 ─────────────────────         ─────────────────────         ─────────────────────
 (1) Deploy the app module
-    with on_ace_vrf_request
-                              (2) Satisfy the access
-                                  condition
+    with on_ace_prf_request
+                              (2) Get a proof the app
+                                  accepts, over the SDK
+                                  session's response key
 
-                              (3) Sign a request; the SDK
-                                  encrypts it to each node's
+                              (3) The SDK encrypts the
+                                  request (label, response
+                                  key, proof) to each node's
                                   epoch key
-                                                            (4) Each node verifies the
-                                                                signature and simulates
-                                                                the app's view; if true,
-                                                                returns an encrypted
-                                                                partial
+                                                            (4) Each node calls the
+                                                                app's view; if true,
+                                                                returns a partial
+                                                                encrypted to the
+                                                                response key
 
                               (5) SDK collects partials,
                                   robust-decodes the value
@@ -84,9 +86,30 @@ A deployment is one **core** (at the deployment operator's account) and a chain 
 
 ## App Developer Guide
 
-App developers write the on-chain policy that ACE checks before decrypting data or deriving values scoped to a contract, account, and label, then use the TypeScript SDK from the client. The guides below cover the threshold-IBE and threshold-VRF flows, which release-v5 networks serve.
+App developers write the on-chain policy that ACE checks, then use the TypeScript SDK from the client.
 
-Start with the guide that matches your flow:
+### Post-quantum PRF
+
+An app gates the PQ PRF with one Aptos view:
+
+```move
+#[view]
+public fun on_ace_prf_request(label: vector<u8>, response_enc_key: vector<u8>, proof: vector<u8>): bool
+```
+
+Every node calls it for every request and serves only on `true`. `proof` is whatever the app defines. **The proof must bind `response_enc_key`**: a node sees every request it serves, so if the view accepted the proof with any response key, a node could replay it to the other nodes with its own key and learn the output. The SDK hands the app the response key to sign over:
+
+```typescript
+const session = await ACE.PQPRF_Aptos.DerivationSession.create({ aceDeployment, keypairId, contractId, label });
+const proof = await buildProof(label, session.getResponseEncKey()); // the app's proof, bound to the response key
+const out = await session.derive(proof);                             // 32 bytes
+```
+
+The output depends only on `(secret, contract, label)`; to separate users, put the user in the label and check it in the view. [`scenarios/prf-label-keys`](./scenarios/prf-label-keys) is an example app: it stores an Ed25519 public key per label, and the proof is that key's signature over `BCS(label) ‖ response_enc_key`. [`scenarios/test-pq-dkg-derive.ts`](./scenarios/test-pq-dkg-derive.ts) runs it end to end, including a proof replayed with another response key, which every node refuses. Bytes and rules: [`docs/auditor/wire-formats.md`](./docs/auditor/wire-formats.md) §3.
+
+### Flows served by release-v5 networks
+
+The guides below cover the threshold-IBE and threshold-VRF flows, scoped to a contract, account and label. Start with the guide that matches your flow:
 
 | Guide | What it covers |
 |-------|----------------|
@@ -219,7 +242,7 @@ All three examples use flows that release-v5 networks serve; their localnet setu
 | [presigned-access-aptos](./examples/presigned-access-aptos) | Custom + VRF | Aptos | release-v5 | Pre-signed access grants backed by ACE VRF-derived per-blob keys |
 | [pay-to-download-solana](./examples/pay-to-download-solana) | Basic | Solana | release-v5 | Pay-to-download with Anchor programs |
 
-The post-quantum PRF flow is exercised end to end by [`scenarios/test-pq-dkg-derive.ts`](./scenarios/test-pq-dkg-derive.ts) (SDK: `ACE.PQPRF_Aptos`).
+The example app for this repository's post-quantum PRF is [`scenarios/prf-label-keys`](./scenarios/prf-label-keys) (see [Post-quantum PRF](#post-quantum-prf)).
 
 ## License
 

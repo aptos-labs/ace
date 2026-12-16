@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Typed layer over a [`StateStore`]: per-epoch-change seeds, PQ shares,
-//! scratch, pending dealing metadata, and garbage collection.
+//! scratch, ledger versions, pending dealing metadata, and garbage collection.
 //!
 //! Everything except pending dealings is scoped to an **epoch change**: the
 //! 32-byte address of an `epoch_change` session on chain (written below as
@@ -17,6 +17,7 @@
 //! | seed | `v1/ec/<ec>/seed` |
 //! | share | `v1/ec/<ec>/share/<secret_id>` |
 //! | scratch | `v1/ec/<ec>/x/<name>` |
+//! | ledger version | `v1/ec/<ec>/ledger-version` |
 //! | pending dealing | `v1/pending/<key>` |
 //!
 //! The raw interface has no `list`, so this layer keeps a **manifest** of the
@@ -40,6 +41,7 @@ const MANIFEST_KEY: &str = "v1/manifest";
 const EPOCH_CHANGE_PREFIX: &str = "v1/ec/";
 const PENDING_PREFIX: &str = "v1/pending/";
 pub const EPOCH_SEED_LEN: usize = 32;
+const LEDGER_VERSION_LEAF: &str = "ledger-version";
 
 /// Epoch-change id: the address of an `epoch_change` session.
 type Ec = [u8; 32];
@@ -62,6 +64,10 @@ fn parse_epoch_change_hex(s: &str) -> Option<Ec> {
 
 fn seed_key(ec: &Ec) -> String {
     format!("{EPOCH_CHANGE_PREFIX}{}/seed", epoch_change_hex(ec))
+}
+
+fn ledger_version_key(ec: &Ec) -> String {
+    format!("{EPOCH_CHANGE_PREFIX}{}/{LEDGER_VERSION_LEAF}", epoch_change_hex(ec))
 }
 
 fn share_key(secret_id: &str, ec: &Ec) -> Result<String> {
@@ -95,6 +101,7 @@ enum Parsed<'a> {
     Seed { ec: Ec },
     Share { ec: Ec, secret_id: &'a str },
     Scratch { ec: Ec, name: &'a str },
+    LedgerVersion { ec: Ec },
     Pending { key: &'a str },
     Unknown,
 }
@@ -102,7 +109,10 @@ enum Parsed<'a> {
 impl Parsed<'_> {
     fn epoch_change(&self) -> Option<Ec> {
         match self {
-            Parsed::Seed { ec } | Parsed::Share { ec, .. } | Parsed::Scratch { ec, .. } => Some(*ec),
+            Parsed::Seed { ec }
+            | Parsed::Share { ec, .. }
+            | Parsed::Scratch { ec, .. }
+            | Parsed::LedgerVersion { ec } => Some(*ec),
             Parsed::Pending { .. } | Parsed::Unknown => None,
         }
     }
@@ -117,6 +127,8 @@ fn parse_key(k: &str) -> Parsed<'_> {
     let Some(ec) = parse_epoch_change_hex(ec_s) else { return Parsed::Unknown };
     if tail == "seed" {
         Parsed::Seed { ec }
+    } else if tail == LEDGER_VERSION_LEAF {
+        Parsed::LedgerVersion { ec }
     } else if let Some(id) = tail.strip_prefix("share/") {
         Parsed::Share { ec, secret_id: id }
     } else if let Some(name) = tail.strip_prefix("x/") {
@@ -134,6 +146,8 @@ pub struct GcReport {
     pub shares_deleted: Vec<(String, [u8; 32])>,
     /// `(epoch change, name)` of deleted scratch entries.
     pub scratch_deleted: Vec<([u8; 32], String)>,
+    /// Epoch changes whose ledger version was deleted.
+    pub ledger_versions_deleted: Vec<[u8; 32]>,
 }
 
 impl GcReport {
@@ -141,6 +155,7 @@ impl GcReport {
         self.seeds_deleted.is_empty()
             && self.shares_deleted.is_empty()
             && self.scratch_deleted.is_empty()
+            && self.ledger_versions_deleted.is_empty()
     }
 }
 
@@ -240,6 +255,21 @@ impl PqState {
         self.delete_tracked(&share_key(secret_id, ec)?).await
     }
 
+    /// Ledger version of the network snapshot from which this node learned of epoch change
+    /// `ec`, written before the node stores any material for `ec`. Deleted with `ec`'s other
+    /// entries. An epoch change may be erased only on a snapshot at least this new.
+    pub async fn put_ledger_version(&self, ec: &[u8; 32], version: u64) -> Result<()> {
+        self.put_tracked(&ledger_version_key(ec), &version.to_le_bytes()).await
+    }
+
+    pub async fn get_ledger_version(&self, ec: &[u8; 32]) -> Result<Option<u64>> {
+        let Some(v) = self.store.get(&ledger_version_key(ec)).await? else { return Ok(None) };
+        let Ok(b) = <[u8; 8]>::try_from(v.as_slice()) else {
+            bail!("epoch change {} ledger version has length {}, expected 8", epoch_change_hex(ec), v.len());
+        };
+        Ok(Some(u64::from_le_bytes(b)))
+    }
+
     /// Opaque pending-dealing metadata, not scoped to an epoch change.
     pub async fn put_pending(&self, key: &str, blob: &[u8]) -> Result<()> {
         self.put_tracked(&pending_key(key)?, blob).await
@@ -319,7 +349,8 @@ impl PqState {
         self.delete_locked(&mut m, &keys).await
     }
 
-    /// Epoch changes that have a seed, a share or a scratch entry recorded, ascending by id.
+    /// Epoch changes that have a seed, a share, a scratch entry or a ledger version recorded,
+    /// ascending by id.
     pub async fn epoch_changes(&self) -> Vec<[u8; 32]> {
         let m = self.manifest.lock().await;
         let set: BTreeSet<Ec> = m.iter().filter_map(|k| parse_key(k).epoch_change()).collect();
@@ -348,8 +379,8 @@ impl PqState {
             .collect()
     }
 
-    /// Delete every seed, share and scratch entry whose epoch change fails
-    /// `keep`. Pending-dealing blobs are left alone.
+    /// Delete every seed, share, scratch entry and ledger version whose epoch
+    /// change fails `keep`. Pending-dealing blobs are left alone.
     pub async fn gc_where(&self, keep: impl Fn(&[u8; 32]) -> bool) -> Result<GcReport> {
         let mut m = self.manifest.lock().await;
         let mut report = GcReport::default();
@@ -363,6 +394,7 @@ impl PqState {
                 Parsed::Scratch { ec, name } if !keep(&ec) => {
                     report.scratch_deleted.push((ec, name.to_string()))
                 }
+                Parsed::LedgerVersion { ec } if !keep(&ec) => report.ledger_versions_deleted.push(ec),
                 _ => continue,
             }
             doomed.push(k.clone());
@@ -404,6 +436,8 @@ mod tests {
         assert_eq!(parse_key(&k), Parsed::Scratch { ec: ec(3), name: "vss/0xab/2" });
         assert!(scratch_key(&ec(3), "").is_err());
         assert!(scratch_key(&ec(3), "a//b").is_err());
+        assert_eq!(ledger_version_key(&ec(7)), format!("v1/ec/{h7}/ledger-version"));
+        assert_eq!(parse_key(&ledger_version_key(&ec(7))), Parsed::LedgerVersion { ec: ec(7) });
         assert_eq!(parse_key(MANIFEST_KEY), Parsed::Unknown);
         assert_eq!(parse_key(&format!("v1/ec/{}/seed", "AB".repeat(32))), Parsed::Unknown);
         assert_eq!(parse_key("v1/ec/07/seed"), Parsed::Unknown);
@@ -491,6 +525,25 @@ mod tests {
         drop(st);
         let st = PqState::open_encrypted(mem, &SK).await.unwrap();
         assert_eq!(st.epoch_changes().await, vec![ec(7), ec(9)]);
+    }
+
+    /// A ledger version is part of its epoch change: listed by `epoch_changes`, kept across
+    /// reopen, deleted by `gc_where` with the rest.
+    #[tokio::test]
+    async fn ledger_version_round_trip() {
+        let (mem, st) = fresh().await;
+        assert_eq!(st.get_ledger_version(&ec(4)).await.unwrap(), None);
+        st.put_ledger_version(&ec(4), 1_234_567_890_123).await.unwrap();
+        st.put_epoch_seed(&ec(5), &[5u8; 32]).await.unwrap();
+        st.put_ledger_version(&ec(5), 7).await.unwrap();
+        assert_eq!(st.epoch_changes().await, vec![ec(4), ec(5)]);
+        drop(st);
+        let st = PqState::open_encrypted(mem, &SK).await.unwrap();
+        assert_eq!(st.get_ledger_version(&ec(4)).await.unwrap(), Some(1_234_567_890_123));
+        let r = st.gc_where(|e| *e != ec(5)).await.unwrap();
+        assert_eq!((r.seeds_deleted, r.ledger_versions_deleted), (vec![ec(5)], vec![ec(5)]));
+        assert_eq!(st.get_ledger_version(&ec(5)).await.unwrap(), None);
+        assert_eq!(st.epoch_changes().await, vec![ec(4)]);
     }
 
     #[tokio::test]

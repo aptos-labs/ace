@@ -126,7 +126,7 @@ There are two envelopes. The worker tells them apart by the outer ciphertext's s
 | Envelope | Outer ciphertext | Key | AD | Allowed plaintext tags |
 |---|---|---|---|---|
 | v1 | scheme 0 or 1 | the worker's long-term `worker_config::PkeEncryptionKey` (never scheme 2, §1.4) | none | 0, 1, 2, 3 |
-| PQ | scheme 2 (`02 e0 08 …`) | the worker's per-epoch X-Wing key `pq_share_key` under label `L` (§11.7) | `"ACE-PQPRF-v1/request" ‖ u64 L` | 4 only |
+| PQ | scheme 2 (`02 e0 08 …`) | the worker's per-epoch X-Wing key `pq_share_key` for epoch change `E` (§11.7) | `"ACE-PQPRF-v1/request" ‖ E` (52 B) | 4 only |
 
 A tag-4 request inside a v1 envelope, or any other tag inside a PQ envelope, is rejected (400). Tags 0–3 are handled exactly as before; the PQ envelope is only tried for scheme-2 ciphertexts, which no v1 key can open.
 
@@ -286,14 +286,14 @@ and segment count are recovered from the total length. The scheme-tagged `Master
 
 ### 2.9 `PqPrfRequest` (tag 4): post-quantum threshold PRF derive
 
-Derives a 32-byte value from a PQ secret (usage `USAGE__PILVI_DPRF_13824_Q318 = 16`, `SecretInfo.scheme = 254`) for `(contract, account, label)`. Aptos only. Math and the partial format are frozen in `worker-components/pilvi/SPEC.md` (§2–§5); this section fixes the bytes around them. All strings are ASCII without a terminator, `‖` is concatenation, `u64` is 8 bytes LE.
+Derives a 32-byte value from a PQ secret (usage `USAGE__PILVI_DPRF_13824_Q318 = 16`, `SecretInfo.scheme = 254`) for `(contract, account, label)`. Aptos only. Math and the partial format are frozen in `worker-components/pilvi/SPEC.md` (§2–§5); this section fixes the bytes around them. All strings are ASCII without a terminator, `‖` is concatenation, addresses are 32 raw bytes.
 
 **Request envelope.** The client sends one request per worker of `cur_nodes`:
 
 ```
-L       = network::pq_key_labels().current          // must be ≠ 0
-ek_w    = pq_share_key::get_key_bcs(worker, L)      // BCS pke::EncryptionKey, scheme 2 (1219 B)
-ad_req  = "ACE-PQPRF-v1/request" ‖ u64 L            // 20 + 8 = 28 B
+E       = network::pq_epoch_changes().current       // epoch-change id (32 B address); must be ≠ 0x0
+ek_w    = pq_share_key::get_key_bcs(worker, E)      // BCS pke::EncryptionKey, scheme 2 (1219 B)
+ad_req  = "ACE-PQPRF-v1/request" ‖ E                // 20 + 32 = 52 B
 ct_req  = X-Wing PKE encrypt(ek_w, BCS(WorkerRequest::PqPrf(req)), ad_req)   // randomized (§1.4)
 body    = hex( BCS(pke::Ciphertext::XWing(ct_req)) )
 ```
@@ -301,7 +301,7 @@ body    = hex( BCS(pke::Ciphertext::XWing(ct_req)) )
 ```rust
 struct PqPrfRequestPayload {
     keypair_id:       [u8; 32],             // the PQ secret (address of its pq_dkg session)
-    key_label:        u64,                  // L (replaces the v1 `epoch`: PQ shares and keys are indexed by label)
+    epoch_change:     [u8; 32],             // E (where v1 has `epoch`: PQ keys and shares are indexed by epoch change)
     contract_id:      ContractId,           // must be Aptos (§2.4)
     label:            Vec<u8>,
     account_address:  [u8; 32],
@@ -314,7 +314,7 @@ struct PqPrfRequest {                       // tag 4
 }
 ```
 
-Wire layout: `04 | 32B keypair_id | 8B key_label LE | ContractId | ULEB | label | 32B account_address | 02 c0 09 1216B pk | AptosProofOfPermission`.
+Wire layout: `04 | 32B keypair_id | 32B epoch_change | ContractId | ULEB | label | 32B account_address | 02 c0 09 1216B pk | AptosProofOfPermission`.
 
 - **Signature binding.** As for `ThresholdVrf`: the wallet's `fullMessage` must contain `"0x" ‖ hex(BCS(payload))`; passkeys sign the challenge `SHA3-256( SHA3-256("ACE::PqPrfRequestPayload") ‖ BCS(payload) )`. The payload has the same field shapes as `ThresholdVrfRequestPayload`, but a signature only authorizes the flow its `keypair_id` supports: the worker serves `PqPrf` only for keys with usage bit 16, and `ThresholdVrf` only for keys with bit 4, and no secret has both.
 - **Binding the response key** in the signed payload stops a worker that saw a request from replaying its proof to the others with its own key.
@@ -328,8 +328,8 @@ Wire layout: `04 | 32B keypair_id | 8B key_label LE | ContractId | ULEB | label 
 
 **Worker** (`network-node/src/http_server/flows/pq_prf.rs`):
 
-1. Decrypt the envelope with the epoch key of label `L'` for `L'` in (current, previous while in the buffer window), each with its own `ad_req`. None opens it: **503** (body names the labels it holds; e.g. the node lost its epoch seed and sits out, see [`operators/state-store.md`](../operators/state-store.md#what-happens-on-state-loss)). The plaintext must be tag 4 and `payload.key_label = L'` (else 400).
-2. Look up this node's share of `(keypair_id, L')`; none: **404** (body: the node sits out until the next DKR, see [`operators/state-store.md`](../operators/state-store.md#what-happens-on-state-loss)). The secret's usage must allow bit 16 (else 400). `response_enc_key` must be scheme 2 and `contract_id` Aptos (else 400).
+1. Decrypt the envelope with the epoch key of epoch change `E'` for `E'` in (current, then previous while in the buffer window), each with its own `ad_req`. None opens it: **503** (body lists the epoch changes it holds keys for; e.g. the node lost its epoch seed and sits out, see [`operators/state-store.md`](../operators/state-store.md#what-happens-on-state-loss)). The plaintext must be tag 4 and `payload.epoch_change = E'` (else 400).
+2. Look up this node's share of `(keypair_id, E')`; none: **404** (body: the node sits out until the next DKR, see [`operators/state-store.md`](../operators/state-store.md#what-happens-on-state-loss)). The secret's usage must allow bit 16 (else 400). `response_enc_key` must be scheme 2 and `contract_id` Aptos (else 400).
 3. Policy: the account proof (as `ThresholdVrf`) and the app's `on_ace_vrf_request(label, account, origin)` view (the tVRF hook). Failure: 403.
 4. `y = H(x)` (SPEC.md §2), `c_i = ParEval(s_i, y)` (SPEC.md §3.1), `P` = the partial's wire bytes (SPEC.md §4: `01 02 i ‖ 3040 B`, 3043 B), `i` = the node's committee slot.
 5. Respond (below).
@@ -342,7 +342,7 @@ ct_resp = X-Wing PKE encrypt(response_enc_key, P, ad_resp)     // randomized
 body    = hex( BCS(pke::Ciphertext::XWing(ct_resp)) )          // 02 e0 08 | 1120 B | f3 17 | 3059 B: 4184 B, 8368 hex chars
 ```
 
-`ad_resp` ties a response to the exact request (label, `x` and response key), so a partial from another request or another epoch cannot be mixed in.
+`ad_resp` ties a response to the exact request (epoch change, `x` and response key), so a partial from another request or another epoch change cannot be mixed in.
 
 **Client** (`ts-sdk/src/pq-prf-for-aptos`):
 
@@ -350,7 +350,7 @@ body    = hex( BCS(pke::Ciphertext::XWing(ct_resp)) )          // 02 e0 08 | 112
 - A response from `cur_nodes[k]` counts only if it decrypts under `ad_resp`, parses as a partial (SPEC.md §4) and its header slot is `k`.
 - Output `V` by robust decoding (SPEC.md §5: some set of ≥ `t+f` responders whose **every** t-subset reconstructs to `V`), then `out = SHA3-256("ACE-PQPRF-v1/KDF" ‖ V ‖ x)` (SPEC.md §3.5). No such set: error, never a value.
 
-Statuses: 400 malformed / wrong tag / label mismatch / wrong key scheme / usage; 403 proof or policy; 404 no share (text body); 503 no epoch key opens the envelope (text body), or `/secrets` unavailable; 429; 500. Fixture: `test-fixtures/pq-prf-wire-v1.json` (a deterministic request and response, checked by Rust and TS).
+Statuses: 400 malformed / wrong tag / epoch-change mismatch / wrong key scheme / usage; 403 proof or policy; 404 no share (text body); 503 no epoch key opens the envelope (text body), or `/secrets` unavailable; 429; 500. Fixture: `test-fixtures/pq-prf-wire-v1.json` (a deterministic request and response, checked by Rust and TS).
 
 ---
 
@@ -652,7 +652,7 @@ Round-trip / cross-implementation tests that gate wire-format changes:
 | Move `pq_vss_tests::test_dual_*`, `test_cancel*` | `contracts/pq-vss/tests/` | Dual layout, per-segment caps and evaluation, dual challenge preimage, cancellation |
 | pilvi `test-fixtures/pilvi-dkr-c-kat-v1.json` | pilvi crate (normative for §11.6) | DKR opening digest `d_k`; the Move side only compares opaque digests |
 | Move `pq_vss_tests::test_z_hash_known_answer`, `test_*z*` | `contracts/pq-vss/tests/` | §11.2 `z_hash` preimage against a Python-computed value; z upload (chunked, in order, once), mismatch → FAILED |
-| `http_server::tests_pq_prf::*` (Rust) | `worker-components/network-node/src/http_server/tests_pq_prf.rs` | §2.9: envelope routing by scheme, label AD, tag/envelope pairing, 503/404 sit-out bodies, response layout (4184 B), robust decoding of all responses; `pq-prf-wire-v1.json` regenerates identically |
+| `http_server::tests_pq_prf::*` (Rust) | `worker-components/network-node/src/http_server/tests_pq_prf.rs` | §2.9: envelope routing by scheme, epoch-change AD and payload match, tag/envelope pairing, 503/404 sit-out bodies, response layout (4184 B), robust decoding of all responses; `pq-prf-wire-v1.json` regenerates identically |
 | `tests/pq-prf-aptos.test.ts` (TS) | `ts-sdk/tests/` | §2.9 from the TS side: payload, challenge, `x`, both ADs, tag 4 and the derand envelope byte-identical to Rust; opens the Rust responses; the session against fake workers (≤ f faulty: same output; > f: error) |
 | `tests/pilvi.test.ts` (TS) | `ts-sdk/tests/` | Client reconstruction and robust decoding reproduce `test-fixtures/pilvi-dprf-kat-v1.json` |
 
@@ -740,7 +740,7 @@ struct PqVssSession {
     dealer:               [u8; 32],
     share_holders:        Vec<[u8; 32]>,   // dual: old ++ new (n + n')
     threshold:            u64,             // dual: t of the old segment
-    recipient_key_epochs: Vec<u64>,        // pq_share_key label pinned per position; u64::MAX = NO_KEY (§11.7)
+    recipient_keys:       Vec<Option<[u8; 32]>>, // pinned pq_share_key per position: Some(epoch change) or None = no key (§11.7)
     state_code:           u8,              // 0 COMMIT, 2 ACK, 3 REVEAL, 4 SUCCESS, 5 FAILED, 6 CANCELLED (1 retired)
     deal_time_micros:     u64,             // commit time = ACK window start
     commitments:          Vec<Vec<u8>>,    // c_p, 32 B each
@@ -788,22 +788,23 @@ struct PqDkrSession {
     q_rho:              Vec<u64>,      // every successful dual session, ascending; empty until frozen, then ≥ n − f entries
     new_holder_digests: Vec<Vec<u8>>,  // empty until frozen, then n' entries (empty = not posted)
     agreed_digest:      Vec<u8>,       // 32 B once DONE
-    key_epoch:          u64,           // transition attempt label (§11.7)
-    old_key_epochs:     Vec<u64>,      // [j] pin of current_nodes[j] from the attempt's key set
-    new_key_epochs:     Vec<u64>,      // [k] pin of new_nodes[k]
+    epoch_change:       [u8; 32],      // the transition attempt's epoch-change id (§11.7)
+    old_keys:           Vec<Option<[u8; 32]>>, // [j] pin of current_nodes[j] from the attempt's key set
+    new_keys:           Vec<Option<[u8; 32]>>, // [k] pin of new_nodes[k]
     vss_start_micros:   u64,           // start of the dealing phase (move to VSS_IN_PROGRESS); 0 before
 }
 ```
 
-`pq_dkg::get_session_bcs(session)` likewise ends with `key_epoch: u64, worker_key_epochs: Vec<u64>, vss_start_micros: u64` after `qualified: Vec<bool>` (`worker_key_epochs[i]` = pin of `workers[i]`; `qualified[j]`: session $j$ succeeded, at least $n - f$ of them once DONE). The dealing phase of either module ends at the latest at `vss_start_micros + pq_vss::dealing_phase_micros()` (protocols.md §9.3). A pin is `key_epoch` or `NO_KEY_EPOCH`. Both modules take the attempt's `pq_vss::KeySet` in `new_session` (abort `E_INVALID_KEY_EPOCH` if its label is `u64::MAX`) and create every VSS session with `pq_vss::new_session_with_pins` / `new_dual_session_with_pins` (old segment first) from these pins. `pq_dkg::cancel` / `pq_dkr::cancel` (creator only; `epoch_change` on FAILED) cancel every open VSS session and move the DKG/DKR to its FAIL state.
+`pq_dkg::get_session_bcs(session)` likewise ends with `epoch_change: [u8; 32], worker_keys: Vec<Option<[u8; 32]>>, vss_start_micros: u64` after `qualified: Vec<bool>` (`worker_keys[i]` = pin of `workers[i]`; `qualified[j]`: session $j$ succeeded, at least $n - f$ of them once DONE). The dealing phase of either module ends at the latest at `vss_start_micros + pq_vss::dealing_phase_micros()` (protocols.md §9.3). A pin is `Some(epoch_change)` or `None` (no key). Both modules take the attempt's `pq_vss::KeySet` in `new_session` and create every VSS session with `pq_vss::new_session_with_pins` / `new_dual_session_with_pins` (old segment first) from these pins. `pq_dkg::cancel` / `pq_dkr::cancel` (creator only; `epoch_change` on FAILED) cancel every open VSS session and move the DKG/DKR to its FAIL state.
 
-### 11.7 Per-epoch worker keys and key labels
+### 11.7 Per-epoch worker keys and epoch-change ids
 
-- **`pq_share_key`** (`contracts/worker_config/sources/pq_share_key.move`). `register(worker, key_epoch, ek_bytes)` with `ek_bytes` = BCS(`pke::EncryptionKey`) = `02 | c0 09 | 1216 B` (1219 B, X-Wing only). Labels must strictly increase per worker; at most 4 keys are retained, oldest pruned first, but never a protected label (view `protected_labels()`, at `@ace`; written only through the `LabelGuard` capability that `network` keeps in `PqLabelGuard`), so a worker may temporarily hold more than 4. `u64::MAX` is reserved (`E_RESERVED_KEY_EPOCH`). Views: `get_key_bcs(worker, key_epoch)`, `get_all_keys_bcs(worker)` (ascending `(key_epoch, ek)` pairs), `latest_key_epoch(worker)`.
-- **Key label** (`key_epoch`). One per epoch-change attempt, from a monotonic counter in `network` (`PqKeyLabels.last_assigned`, starting at 1, at the service account). It is not the epoch number: a retried transition gets a new label. Label 0 is a node's bootstrap key (never pinned, never protected). `epoch_change` stores the attempt's label in the `Attempt { key_epoch, start_micros, reshares_pq, key_set, failure }` resource next to its `Session` (`key_epoch = 0` for BLS-only transitions). Views: `pq_key_epoch_of(session)` (0 if none), `awaiting_keys(session)`, `pq_needs_key(session, node)` (in `nxt_nodes`, or in `cur_nodes` and a PQ secret is reshared), `key_set_of(session) → (label, nodes, key_epochs)` (empty until AWAIT_KEYS ends), `failed(session)`, `failure_reason(session)` (0 none, 1 keys, 2 sub-session, 3 deadline), `deadlines_micros(session) → (AWAIT_KEYS deadline, overall deadline)`. Epoch-change `state_code`: 0 START_DKRS, 1 START_DKGS, 2 AWAIT_SUBSESSION_COMPLETION, 3 DONE, 4 AWAIT_KEYS, 5 FAILED.
-- **`network::pq_key_labels() → (current, previous, pending)`**. `current` is the label of the attempt that started the current epoch (0 if the epoch was entered without a PQ secret); each worker's key under it is its request-envelope key for the epoch. Clients must look up this label, not the worker's latest key, which may already belong to the next transition. `previous` is the previous epoch's `current`. `pending` is the running epoch change's label (0 if none, BLS-only, or FAILED). A FAILED attempt is rolled back by `network::touch` (event `EpochChangeAbandoned { epoch, session_addr, key_label, triggering_proposal_idx }`); its label is never recorded.
-- **Pins.** `pq_vss::KeySet { label, nodes, key_epochs }` is built by `key_set_snapshot(label, nodes)`: `key_epochs[i]` = `label` if `nodes[i]` has a key registered under exactly `label`, else `NO_KEY_EPOCH = u64::MAX` (view `no_key_epoch()`). `key_set_pins(set, holders)` maps holders to pins (`NO_KEY_EPOCH` for holders not in the set). A `NO_KEY_EPOCH` position gets no ciphertext (the dealer commits an all-zero `ct_digest`, which the chain ignores) and cannot ACK (`E_NO_KEY_PINNED`, `0x30012` via `error::invalid_state(18)`); it is served by the reveal path. Wrong pin count: `E_INVALID_PINS` (`0x10013`).
-- **Key derivation** (off chain, [`protocols.md`](./protocols.md) §9.5): `epoch_seed` is 32 random bytes persisted in the state store under the label; the X-Wing key pair is `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))`. The dealing seed of VSS session `s` (32 raw address bytes) is `KDF(epoch_seed, s)` for a DKG dealer (seed of the session's `key_epoch`) and `KDF(dkr_seed, s)` for a DKR dealer, where `dkr_seed` is 32 random bytes per attempt, persisted under the DKR's old label (`previous_session.key_epoch`) before the first dual dealing is committed. `KDF` is `vss_common::crypto::kdf`.
+- **Epoch-change id.** The address of the attempt's `epoch_change` session (32 B). Every attempt is a session of its own, so a retried transition has a new id; it is not the epoch number. `@0x0` means "none" in the views below. It is also the id of a node's bootstrap key, registered so that the node has some key before any PQ epoch change exists; no session has that address, so the bootstrap key is never pinned and never protected. `epoch_change` keeps the attempt's data in the `Attempt { involves_pq, start_micros, reshares_pq, key_set, failure }` resource next to its `Session`. Views: `requires_pq_keys(session)`, `awaiting_keys(session)`, `pq_needs_key(session, node)` (in `nxt_nodes`, or in `cur_nodes` and a PQ secret is reshared), `key_set_of(session) → (nodes, has_key)` (empty until AWAIT_KEYS ends), `failed(session)`, `failure_reason(session)` (0 none, 1 keys, 2 sub-session, 3 deadline), `deadlines_micros(session) → (AWAIT_KEYS deadline, overall deadline)`. Epoch-change `state_code`: 0 START_DKRS, 1 START_DKGS, 2 AWAIT_SUBSESSION_COMPLETION, 3 DONE, 4 AWAIT_KEYS, 5 FAILED.
+- **`pq_share_key`** (`contracts/worker_config/sources/pq_share_key.move`). `register(worker, epoch_change, ek_bytes)` with `ek_bytes` = BCS(`pke::EncryptionKey`) = `02 | c0 09 | 1216 B` (1219 B, X-Wing only). A (worker, epoch change) pair can be registered once (`E_ALREADY_REGISTERED`, `0x10002`). A worker's keys are kept in registration order, at most 4: a registration that goes over prunes the oldest key whose epoch change is not protected (never the newest key; none if every older key is protected), so a worker may temporarily hold more than 4. The protected set is the view `protected_epoch_changes()` (`ProtectedEpochChanges` at `@ace`), written only through the `RetentionGuard` capability that `network` keeps in `PqRetentionGuard`; `@0x0` is never in it. Views: `has_key(worker)`, `has_key_for(worker, epoch_change)`, `latest_epoch_change(worker)`, `get_key` / `get_key_bcs(worker, epoch_change)`, `get_all_keys_bcs(worker)` (BCS `vector<ShareKey { epoch_change: address, ek: pke::EncryptionKey }>` in registration order).
+- **`network::pq_epoch_changes() → (current, previous, pending)`**. `current` is the epoch change that set up the current epoch (`@0x0` if the epoch was entered without a PQ secret); each worker's key for it is its request-envelope key for the epoch. Clients must look up this key, not the worker's latest key, which may already belong to the next transition. `previous` is the previous epoch's `current`. Both are stored in `PqEpochChanges { current, previous }` at the service account and written at DONE. `pending` is the running epoch change (`@0x0` if none, BLS-only, or FAILED). A FAILED attempt is rolled back by `network::touch` (event `EpochChangeAbandoned { epoch, session_addr, triggering_proposal_idx }`) and never recorded.
+- **`network::pq_attempt_erasable(epoch_change) → bool`**. One atomic view for the workers' cleanup ([`protocols.md`](./protocols.md) §9.5): `true` iff `epoch_change` is an `epoch_change` session that FAILED, or that reached DONE and is none of current, previous and pending; `false` for any other address, `@0x0` included. Once `true` it stays `true`.
+- **Pins.** `pq_vss::KeySet { epoch_change, nodes, has_key }` is built by `key_set_snapshot(epoch_change, nodes)` (`@0x0` is rejected): `has_key[i]` is whether `nodes[i]` has a key registered for exactly `epoch_change`. `key_set_pins(set, holders)` maps holders to pins: `Some(epoch_change)` for a holder with a key, `None` otherwise (also for holders not in the set). A pin is BCS `00` (`None`) or `01 ‖ 32 B` (`Some`). A `None` position gets no ciphertext (the dealer commits an all-zero `ct_digest`, which the chain ignores) and cannot ACK (`E_NO_KEY_PINNED`, `0x30012` via `error::invalid_state(18)`); it is served by the reveal path. Wrong pin count: `E_INVALID_PINS` (`0x10013`).
+- **Key derivation** (off chain, [`protocols.md`](./protocols.md) §9.5): `epoch_seed` is 32 random bytes persisted in the state store under the epoch change its key is registered for; the X-Wing key pair is `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))`. The dealing seed of VSS session `s` (32 raw address bytes) is `KDF(epoch_seed, s)` for a DKG dealer (seed of the session's `epoch_change`) and `KDF(dkr_seed, s)` for a DKR dealer, where `dkr_seed` is 32 random bytes per attempt, persisted under the DKR's old epoch change (the `epoch_change` of `previous_session`) before the first dual dealing is committed. `KDF` is `vss_common::crypto::kdf`.
 
 ### 11.8 Point-to-point PQ messages (pulled by the recipient)
 
@@ -838,9 +839,9 @@ struct SignedPullRequest {
 //         "ACE-PQ-PULL-v1" ‖ session ‖ u64 requester_pos ‖ SHA3-256(BCS(request))
 //   served only if SHA3-256(requester_pk ‖ 0x00) is the requester's on-chain authentication key, and
 //     dealing: responder = dealer, share_holders[requester_pos] = requester, state RECIPIENT_ACK or DEALER_REVEAL,
-//              recipient_key_epochs[requester_pos] ≠ NO_KEY_EPOCH;
+//              recipient_keys[requester_pos] is Some;
 //     opening: responder = current_nodes[i], new_nodes[requester_pos] = requester, Q_rho frozen,
-//              new_key_epochs[requester_pos] ≠ NO_KEY_EPOCH, responder still holds its old share,
+//              new_keys[requester_pos] is Some, responder still holds its old share,
 //              and position i ACKed at least f + 1 of the Q_rho sessions (protocols.md §9.4 step 3)
 //   rate-limited per requester (token bucket; default 120 at once, 4 per second)
 
@@ -852,24 +853,24 @@ struct DealingMsg { version: u8 /* 1 */, vss_session: [u8; 32], position: u64, c
 
 struct OpeningMsg {
     version: u8 /* 1 */, dkr_session: [u8; 32], sender: [u8; 32], sender_pos: u64,
-    recipient: [u8; 32], recipient_pos: u64, recipient_key_epoch: u64,
+    recipient: [u8; 32], recipient_pos: u64, recipient_epoch_change: [u8; 32],
     ct: Vec<u8>, sender_pk: Vec<u8> /* 32 B Ed25519 */, sig: Vec<u8> /* 64 B */,
 }
 //   ct  = BCS(pke::Ciphertext::XWing) of the pilvi masked opening (wire kind 0x03) to the recipient's key
-//         `recipient_key_epoch` (its pin in the attempt's key set, `new_key_epochs[k]`),
+//         for `recipient_epoch_change` (its pin in the attempt's key set, `new_keys[k]`),
 //         AD = "ACE-PQ-DKR-OPENING-v1/ct" ‖ dkr_session ‖ u64 sender_pos ‖ u64 recipient_pos
 //   sig = Ed25519 by the sender's account key over
 //         "ACE-PQ-DKR-OPENING-v1" ‖ dkr_session ‖ u64 sender_pos ‖ recipient ‖ SHA3-256(ct)
 //   accepted only if (dkr_session, sender_pos, recipient, recipient_pos) is what was asked,
 //   SHA3-256(sender_pk ‖ 0x00) is the sender's on-chain authentication key,
 //   sender = current_nodes[sender_pos], recipient = new_nodes[recipient_pos] = this node,
-//   and recipient_key_epoch equals that pin
+//   and recipient_epoch_change equals that pin
 ```
 
 Source: `worker-components/network-node/src/pq/wire.rs` (`pull_signing_message`, `opening_signing_message`, `opening_ad`), `pq/transport.rs` (route, status codes, limits) and `pq/keys.rs` (`dealing_ad`).
 
 ### 11.9 Epoch decryption keys in the maintainer's `/secrets` snapshot
 
-`GET /secrets` (maintainer → handler, private channel) returns `{"schema":"v1","shares":[…]}`. With a state store, a maintainer adds `"pq_epoch_keys":[{"label":<u64>,"xwing_dk_hex":"0x<64 hex>"}]`: the 32-byte X-Wing decapsulation key of this worker's key under `network::pq_key_labels().current`, and under `previous` while the previous label is still retained (buffer window). The field is omitted when empty; handlers read an absent field as "no PQ keys", and older handlers ignore it. Handler-side accessor: `Snapshot::pq_epoch_dk(label)` (`worker-components/network-node/src/secrets.rs`).
+`GET /secrets` (maintainer → handler, private channel) returns `{"schema":"v1","shares":[…]}`. With a state store, a maintainer adds `"pq_epoch_keys":[{"epoch_change":"0x<64 hex>","xwing_dk_hex":"0x<64 hex>"}]`: the 32-byte X-Wing decapsulation key of this worker's key for `network::pq_epoch_changes().current`, then the one for `previous` while the previous epoch change is still retained (buffer window). The order is meaningful: the request path tries the keys in it, current first. The field is omitted when empty; handlers read an absent field as "no PQ keys", and older handlers ignore it. Handler-side accessors: `Snapshot::pq_epoch_dk(epoch_change)` and `Snapshot::pq_epoch_changes()` (`worker-components/network-node/src/secrets.rs`).
 
-**PQ shares.** The same maintainer also lists the PQ shares it holds under those two labels, for the `PqPrf` request path (§2.9), as `"pq_shares":[{"keypair_id":"0x<64 hex>","label":<u64>,"slot":<u8>,"expected_usage":<u64>,"sha3_256":"0x<64 hex>"}]` (omitted when empty). A share is ≈ 538 KiB and never changes under a given `(keypair_id, label)`, so the snapshot carries only its digest. The handler fetches the body once per `(keypair_id, label, sha3_256)` from `GET {maintainer_url}/pq-share/<keypair_id>/<label>` (e.g. `/secrets/pq-share/0x…/7`): `200` with the pilvi share wire bytes (SPEC.md §4, kind `0x01`, 551,235 B, `application/octet-stream`), or `404`. The handler rejects a body whose SHA3-256 or header slot does not match the listing, and caches parsed shares until they leave the listing. `slot` is the share's committee slot (0-based); `expected_usage` is the secret's on-chain usage mask (16 for every PQ secret).
+**PQ shares.** The same maintainer also lists the PQ shares it holds under those two epoch changes, for the `PqPrf` request path (§2.9), as `"pq_shares":[{"keypair_id":"0x<64 hex>","epoch_change":"0x<64 hex>","slot":<u8>,"expected_usage":<u64>,"sha3_256":"0x<64 hex>"}]` (omitted when empty). A share is ≈ 538 KiB and never changes under a given `(keypair_id, epoch_change)`, so the snapshot carries only its digest. The handler fetches the body once per `(keypair_id, epoch_change, sha3_256)` from `GET {maintainer_url}/pq-share/<keypair_id>/<epoch_change>` (both `0x` + 64 hex, e.g. `/secrets/pq-share/0x…/0x…`): `200` with the pilvi share wire bytes (SPEC.md §4, kind `0x01`, 551,235 B, `application/octet-stream`), or `404` (also for an id that is not 64 hex digits). The handler rejects a body whose SHA3-256 or header slot does not match the listing, and caches parsed shares until they leave the listing. `slot` is the share's committee slot (0-based); `expected_usage` is the secret's on-chain usage mask (16 for every PQ secret).

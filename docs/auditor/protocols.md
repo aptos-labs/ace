@@ -48,7 +48,7 @@ The cost: a small per-transaction gas footprint for every protocol step, and a d
 
 | Module | File | Purpose |
 |--------|------|---------|
-| `ace::worker_config` | `contracts/worker_config/sources/worker_config.move` | Each worker registers `(endpoint, pke_enc_key)` (v1 key, PKE schemes 0/1 only). Read by `vss::new_session`, `network::start_initial_epoch`, etc. |
+| `ace::worker_config` | `contracts/worker_config/sources/worker_config.move` | Each worker registers `(endpoint, pke_enc_key)` (v1 key, PKE schemes 0/1 only). Read by `vss::new_session`, `network::start_initial_epoch_v1`, etc. |
 | `ace::vss` | `contracts/vss/sources/vss.move` | Single-dealer Verifiable Secret Sharing session. |
 | `ace::dkg` | `contracts/dkg/sources/dkg.move` | Distributed Key Generation: composes `n` parallel VSS sessions. |
 | `ace::dkr` | `contracts/dkr/sources/dkr.move` | Distributed Key Resharing: hands a secret from an old committee to a new one via `n_old` resharing-VSS sessions + Lagrange. |
@@ -315,7 +315,7 @@ Same three roles as DKG (dealer / recipient / touch) but each old-committee work
 
 ## 5. Voting
 
-`contracts/voting/sources/voting.move`. Generic `t-of-n` boolean voting primitive used by `network::new_proposal`. Trivial:
+`contracts/voting/sources/voting.move`. Generic `t-of-n` boolean voting primitive used by `network::new_proposal_v1` and `network::new_proposal`, which open every proposal's session with $t = n - f$ of the current committee of $n$ (§7.5). Trivial:
 
 ```
    STATE__ACCEPTING_VOTES → (touch passes when count(votes) ≥ threshold)
@@ -394,7 +394,7 @@ struct Attempt {
 
 ### 7.1 State
 
-`network.move:47-57`
+`network::State`
 
 ```move
 struct State {
@@ -402,18 +402,18 @@ struct State {
     epoch_start_time_micros: u64,
     epoch_duration_micros: u64,
     cur_nodes: vector<address>,
-    cur_threshold: u64,
+    cur_threshold: u64,                       // BLS threshold of the current secrets (§7.5)
     secrets: vector<address>,                 // active DKG/DKR sessions
     proposals: vector<Option<ProposalState>>, // length = n+1 (admin slot at index n)
     epoch_change_info: Option<EpochChangeInfo>,
 }
 ```
 
-A `ProposalState` carries a `ProposedEpochConfig` (next nodes, next threshold, fresh secret schemes, secrets to retain, target epoch) and the address of its `voting::Session`.
+A `ProposalState` carries a `ProposedEpochConfig` (next nodes, next BLS threshold `bls_threshold(next n)`, fresh secret schemes, secrets to retain, target epoch) and the address of its `voting::Session`.
 
 ### 7.2 Driver: `network::touch`
 
-`network.move:230-308`
+`network::touch` and `network::start_epoch_change`
 
 ```
 if epoch_change_info.is_some():
@@ -442,9 +442,9 @@ else:
         if voting::completed(proposal.voting_session):
             epoch_change_info = epoch_change::new_attempt(
                 cur_nodes, cur_threshold,
-                proposal.proposal.nodes, proposal.proposal.threshold,
+                proposal.proposal.nodes, bls_threshold(len(proposal.proposal.nodes)),
                 proposal.proposal.epoch_duration,
-                secrets that aren't in secrets_to_retain → reshare,
+                proposal.proposal.secrets_to_retain → reshare,
                 proposal.proposal.new_secrets schemes,
             )
             return
@@ -452,7 +452,7 @@ else:
     if now() ≥ epoch_start_time_micros + epoch_duration_micros:
         epoch_change_info = epoch_change::new_attempt(
             cur_nodes, cur_threshold,
-            cur_nodes, cur_threshold,           # identity committee change
+            cur_nodes, bls_threshold(len(cur_nodes)),   # same committee
             epoch_duration_micros,
             all current secrets → reshare,
             no new secrets,
@@ -467,14 +467,14 @@ Key invariants:
 
 ### 7.3 Proposal validation
 
-`network.move:352-376` checks:
+`network::validate_proposal` checks:
 - `target_epoch == current epoch`
-- `2t > n`, `t ≥ 2`, `t ≤ n` (Byzantine threshold preconditions)
+- $n \ge 2$, so that $t = \lfloor n/2 \rfloor + 1$ meets $t \ge 2$, $2t > n$, $t \le n$ (`E_INVALID_SECRET_SHARING_PARAMETERS`); v0 proposal bytes must carry exactly that $t$ (`E_THRESHOLD_NOT_DERIVED`, §7.5)
 - All next nodes are in `worker_config`
 - `epoch_duration_micros ≥ MIN_RESHARING_INTERVAL_SECS = 30s`
 - All `new_secrets` schemes are recognized by `group::`
 - `secrets_to_retain ⊆ current secrets`
-- If a PQ secret is involved (retained or new): $4 \le n \le 20$, every node has some `pq_share_key` (the bootstrap key suffices, §9.5), and the `PqRetentionGuard` exists (`start_initial_epoch` creates it; a network upgraded from an earlier release needs the admin's one-time `init_pq_retention_guard`, error `E_PQ_RETENTION_GUARD_MISSING`)
+- If a PQ secret is involved (retained or new): $4 \le n \le 20$, every node has some `pq_share_key` (the bootstrap key suffices, §9.5), and the `PqRetentionGuard` exists (`start_initial_epoch_v1` creates it; a network upgraded from an earlier release needs the admin's one-time `init_pq_retention_guard`, error `E_PQ_RETENTION_GUARD_MISSING`)
 
 ### 7.4 View functions
 
@@ -483,6 +483,28 @@ Key invariants:
 - `state_view_v1_bcs() → Vec<u8>`: the `state_view_v0_bcs()` bytes followed by the PQ epoch changes in effect (`PqEpochChanges { current, previous }`, `@0x0` for none) and, for the running epoch change, `epoch_change::requires_pq_keys` and `epoch_change::failed` (wire-formats §7). The network node reads it once per maintainer iteration and makes every network-level decision of that iteration from it, PQ key registration and erasure included (§9.5); the PQ client reads the current epoch change from it. On a contract that does not have this view yet, the network node reads `state_view_v0_bcs` instead and runs as v5, with no PQ work (no key registration, no erasure, nothing served), and looks for v1 again every 60 s.
 
 `state_view_v0_bcs` is the SDK's primary read path (`ts-sdk/src/network/index.ts`).
+
+### 7.5 Committee size and thresholds
+
+Nobody chooses a threshold. Every threshold is a function of a committee size $n$, with $f = \lfloor (n-1)/3 \rfloor$ the number of faulty nodes the committee tolerates:
+
+| Threshold | Value | Computed in | Applied to |
+|-----------|-------|-------------|------------|
+| Proposal quorum | $n - f$ of the current committee | `network::proposal_quorum` | the `voting::Session` of every proposal (`network::submit_proposal`) |
+| BLS secret threshold | $\lfloor n/2 \rfloor + 1$ | `network::bls_threshold` | `cur_threshold` at `start_initial_epoch_v1`; `nxt_threshold` of every epoch change, proposed or scheduled (`network::start_epoch_change`) |
+| PQ secret threshold | $f + 1$ ($4 \le n \le 20$) | `pq_vss::derived_threshold` | every `pq_dkg` / `pq_dkr` session (§9) |
+
+For example $n = 4$: quorum 3, BLS 3, PQ 2; $n = 5$: quorum 4, BLS 3, PQ 2; $n = 7$: quorum 5, BLS 4, PQ 3. A committee of 3 or fewer has $f = 0$, so a proposal needs every node's vote.
+
+$\lfloor n/2 \rfloor + 1$ is the smallest $t$ the BLS sessions accept ($t \ge 2$, $2t > n$, $t \le n$), so every committee needs $n \ge 2$ (`E_INVALID_SECRET_SHARING_PARAMETERS`). The proposal quorum is independent of both secret thresholds.
+
+**Entry points.**
+
+- `start_initial_epoch_v1(ace, nodes, resharing_interval_secs)`: admin; starts epoch 0 with `cur_threshold = bls_threshold(n)`.
+- `new_proposal_v1(proposer, proposal_bcs)`: admin or a current node; `proposal_bcs` is the v1 proposal byte format, which has no threshold (wire-formats §7). The stored `ProposedEpochConfig.threshold` is `bls_threshold(len(nodes))`.
+- `start_initial_epoch(ace, nodes, threshold, resharing_interval_secs)` and `new_proposal(proposer, proposal_bcs)` (v0 bytes, with a `threshold` field) take a threshold and abort with `E_THRESHOLD_NOT_DERIVED` (24) unless it equals `bls_threshold(n)`; otherwise they behave exactly like the v1 entry points.
+
+**Existing BLS secrets.** An epoch change's `nxt_threshold` is always `bls_threshold(len(nxt_nodes))`, whatever `cur_threshold` is. On a network whose `cur_threshold` is another value, the next epoch change (proposed or scheduled) reshares every BLS secret from `cur_threshold` to the derived value: each DKR session reconstructs from `current_threshold` old dealers and deals new shares with `new_threshold` (§4). A proposal's voting session keeps the quorum it was created with.
 
 ---
 
@@ -783,7 +805,7 @@ Two further questions apply to PQ secrets in general and are also open. Pilvi's 
 - **AWAIT_KEYS** (first state of a transition with a PQ secret, §6.2). The nodes that must register are `epoch_change::pq_needs_key`: `nxt_nodes`, plus `cur_nodes` only if a PQ secret is reshared (a DKG-only transition needs no old-committee keys). When such a node sees the attempt (the running epoch change of `network::state_view_v1_bcs()`, with `epoch_change_requires_pq_keys` set and `epoch_change_failed` not), its maintainer samples a fresh 32-byte `epoch_seed`, persists it in its state store, and registers `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))` for exactly the attempt's epoch-change id (store before chain, so a crash in between re-registers the same seed). `pq_share_key` accepts each (worker, epoch change) pair once (`E_ALREADY_REGISTERED`). The epoch change proceeds once every required node has a key for the attempt, or at `KEY_WAIT_DEADLINE_MICROS` = 600 s once at least $n' - f'$ of the new committee (and, if a PQ secret is reshared, $n - f$ of the old) have one ($f = \lfloor (n-1)/3 \rfloor$). Below that at the deadline the attempt FAILS. BLS-only transitions skip AWAIT_KEYS.
 - **Key set.** When AWAIT_KEYS ends, the chain records the keys registered at that moment as the attempt's key set (`Attempt.key_set` = `pq_vss::key_set_snapshot(<session address>, holders)`, view `key_set_of`): for each holder, whether it has a key for this epoch change. Every PQ sub-session of the attempt pins exactly those keys (§9.1); keys registered later are ignored; a node without a key in the set has no key in every sub-session (no ciphertext, its share is revealed, counting toward $f$). Success still needs every position ACKed or revealed.
 - **After DONE.** `network::touch` records the successful attempt in `PqEpochChanges { current, previous }` at the service account: `current` = the finished session's address (`@0x0` if the transition involved no PQ secret), `previous` = the old `current`. `network::state_view_v1_bcs()` shows both (`pq_current_epoch_change`, `pq_previous_epoch_change`) together with the running epoch change and whether it requires PQ keys and has FAILED (§7.4). Each worker's key for `current` is its request-envelope key for the whole epoch (clients look up that key, not the worker's latest one). The maintainer passes this key's decryption key (and the previous epoch change's, during the buffer window) to its handlers in the `/secrets` snapshot (wire-formats §11.9). The transition out of the epoch does not use this key: every node registers its next key first.
-- **Key retention.** `pq_share_key` keeps each worker's keys in registration order, at most 4: when a registration goes over, it prunes the oldest key whose epoch change is not protected. The newest key is never pruned, and if every older key is protected all are kept, so a worker may briefly hold more than 4. The protected set is the network's current, previous and pending epoch change (`ProtectedEpochChanges` at `@ace`, view `protected_epoch_changes()`; `@0x0` is never in it). `network` writes it through the `RetentionGuard` capability it keeps in `PqRetentionGuard` at `@ace`: (current, previous, the new session) when an attempt starts, (current, previous) at DONE and at FAILED. So the active key, the previous one and the running attempt's key are never pruned; keys of failed attempts and the bootstrap key may be. The capability exists because `pq_share_key` is in a package that `network` depends on and cannot read `network`'s state, so `network` pushes the set. The resource and the capability live at `@ace`, which takes `@ace`'s signer: `start_initial_epoch` creates them, and a network upgraded from an earlier release calls `network::init_pq_retention_guard` once (§7.3).
+- **Key retention.** `pq_share_key` keeps each worker's keys in registration order, at most 4: when a registration goes over, it prunes the oldest key whose epoch change is not protected. The newest key is never pruned, and if every older key is protected all are kept, so a worker may briefly hold more than 4. The protected set is the network's current, previous and pending epoch change (`ProtectedEpochChanges` at `@ace`, view `protected_epoch_changes()`; `@0x0` is never in it). `network` writes it through the `RetentionGuard` capability it keeps in `PqRetentionGuard` at `@ace`: (current, previous, the new session) when an attempt starts, (current, previous) at DONE and at FAILED. So the active key, the previous one and the running attempt's key are never pruned; keys of failed attempts and the bootstrap key may be. The capability exists because `pq_share_key` is in a package that `network` depends on and cannot read `network`'s state, so `network` pushes the set. The resource and the capability live at `@ace`, which takes `@ace`'s signer: `start_initial_epoch_v1` creates them, and a network upgraded from an earlier release calls `network::init_pq_retention_guard` once (§7.3).
 - **FAILED** (§6.2). `network` stays in the old epoch (old committee, old shares, old secrets; new secrets of the attempt are not created), records nothing (the attempt is no longer pending, so its keys lose protection), drops the triggering proposal, and allows a new attempt (a new session, so a new epoch-change id). Until `network::touch` rolls back, `state_view_v1_bcs()` still shows the attempt as the running epoch change, with `epoch_change_failed` set; afterwards it does not show it at all.
 - **Seeds and erasure.** A DKG dealing derives from `KDF(epoch_seed, vss_session)`, a DKR dual dealing from `KDF(dkr_seed, vss_session)` (§9.4). The maintainer stores every share and scratch value under an epoch-change id: a DKG/DKR output share, received $f_j(\beta_k)$ / $b_j(\beta'_k)$, openings and the epoch seed under the attempt's id; a DKR old share under the old epoch change, and with it, named after the attempt, the received old-segment values $a_j(\beta_i)$ and the `dkr_seed`. For each epoch change it holds material of, the maintainer decides locally from one `network::state_view_v1_bcs()` snapshot (`retention::needed`, `worker-components/network-node/src/pq/retention.rs`):
   - `pq_current_epoch_change`: kept.

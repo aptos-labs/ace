@@ -554,7 +554,7 @@ struct StateViewV0 {
     epoch_start_time_micros: u64,
     epoch_duration_micros:  u64,
     cur_nodes:              Vec<[u8; 32]>,
-    cur_threshold:          u64,
+    cur_threshold:          u64,                // BLS threshold of the current secrets
     secrets:                Vec<SecretInfo>,
     proposals:              Vec<Option<ProposalView>>,
     epoch_change_info:      Option<EpochChangeView>,
@@ -564,30 +564,37 @@ struct SecretInfo {
     current_session: [u8; 32],
     keypair_id:      [u8; 32],
     scheme:          u8,
+    expected_usage:  u64,
+    note:            String,
 }
 
 struct ProposalView {
     proposal:        ProposedEpochConfig,
     voting_session:  [u8; 32],
-    votes:           Vec<bool>,
-    voting_threshold: u64,
+    votes:           Vec<bool>,             // votes[i]: cur_nodes[i] voted
+    voting_passed:   bool,
 }
 
 struct ProposedEpochConfig {
     nodes:                 Vec<[u8; 32]>,
-    threshold:             u64,
+    threshold:             u64,             // ⌊|nodes|/2⌋ + 1
     epoch_duration_micros: u64,
     secrets_to_retain:     Vec<[u8; 32]>,
-    new_secrets:           Vec<u8>,         // group-scheme bytes
+    new_secrets:           Vec<SecretRequest>,
     description:           String,
     target_epoch:          u64,
+}
+
+struct SecretRequest {
+    expected_usage: u64,
+    note:           String,
 }
 
 struct EpochChangeView {
     triggering_proposal_idx: Option<u64>,
     session_addr:           [u8; 32],
     nxt_nodes:              Vec<[u8; 32]>,
-    nxt_threshold:          u64,
+    nxt_threshold:          u64,            // ⌊|nxt_nodes|/2⌋ + 1
 }
 ```
 
@@ -609,6 +616,25 @@ struct StateViewV1 {
 `StateViewV0` keeps its layout: v5 workers decode it strictly, and `DiscoveryViewV0` embeds it. The network node (one read per maintainer iteration) and the TS SDK's PQ client (`pq-prf-for-aptos`) read v1; v5 workers and the other SDK, CLI and Rust SDK reads use v0. On a network contract without `state_view_v1_bcs` (the fullnode answers HTTP 400 with `{"message":"could not find view function by <ace>::network::state_view_v1_bcs","error_code":"invalid_input",…}`), the network node reads v0, runs as v5 and does no PQ work; it looks for v1 again every 60 s. Any other error of the v1 read skips that iteration. Every view response carries the ledger version it was read at (HTTP header `X-Aptos-Ledger-Version`); the network node uses it to tell older snapshots from newer ones ([`protocols.md`](./protocols.md) §9.5). A response without a usable header is still used, but nothing is erased on it.
 
 Source of truth: `contracts/network/sources/network.move` (`StateViewV0`, `StateViewV1`, `build_state_view_v0`, `build_state_view_v1`; the producer), the consumers `ts-sdk/src/network/index.ts` (`StateViewV0`, `StateViewV1`) and `worker-components/network-node/src/state_view.rs`.
+
+### 7.1 Proposal bytes
+
+`network::new_proposal_v1(proposer, proposal_bcs)` takes the v1 proposal format: the BCS of `ProposedEpochConfig`'s fields in order, without `threshold`.
+
+```rust
+struct ProposalBytesV1 {
+    nodes:                 Vec<[u8; 32]>,
+    epoch_duration_micros: u64,
+    secrets_to_retain:     Vec<[u8; 32]>,
+    new_secrets:           Vec<SecretRequest>,
+    description:           String,      // ≤ 1024 bytes
+    target_epoch:          u64,
+}
+```
+
+`network::new_proposal(proposer, proposal_bcs)` takes the v0 format: the same fields with `threshold: u64` between `nodes` and `epoch_duration_micros`. It aborts with `E_THRESHOLD_NOT_DERIVED` (24) unless `threshold` is $\lfloor n/2 \rfloor + 1$ for $n$ = `nodes.len()`. In both formats, bytes after `target_epoch` abort with `E_PROPOSAL_DESERIALIZATION_FAILED` (13), and the stored `ProposedEpochConfig` (shown in the snapshot above) has `threshold` $= \lfloor n/2 \rfloor + 1$ ([`protocols.md`](./protocols.md) §7.5).
+
+Source of truth: `network::proposal_from_bcs` (the consumer); producers `cli/src/network-client.ts` (`serializeProposal`) and `scenarios/common/helpers.ts` (`serializeProposedEpochConfig`), both v1.
 
 ---
 
@@ -664,6 +690,8 @@ Round-trip / cross-implementation tests that gate wire-format changes:
 | `tests/pke_xwing.test.ts` (TS) | `ts-sdk/tests/` | Same KATs and fixtures from the TS side; outer `02` enum dispatch; legacy schemes reject AD |
 | Move `pke_xwing::test_*`, `pke::test_xwing_*`, `worker_config::test_v*` | `contracts/pke/sources/`, `contracts/worker_config/sources/` | Scheme-2 decoder on fixture goldens; V2 key register/rotate/view; v1 rejects scheme 2 |
 | `pnpm vitest` (TS) | `ts-sdk/tests/` | t-IBE schemes 0 and 1 round-trip; AEAD tamper rejection; wire-shape size assertions |
+| Move `network_threshold_tests::test_new_proposal_*` | `contracts/network/tests/` | §7.1: v1 bytes parse with the derived threshold; trailing bytes abort; v0 bytes accepted only with the derived threshold |
+| `proposal.test.ts` (CLI) | `cli/src/commands/` | §7.1: `serializeProposal` emits the v1 field order with no threshold |
 | Scenarios (`pnpm full-happy-path`, etc.) | `scenarios/` | End-to-end: encrypt → DKG → decrypt across TS / Rust / Move |
 | Move `pq_rq::test_*_known_answers`, `test_eval_at_root_split` | `contracts/pq-vss/sources/pq_rq.move` | $R_q$ multiply-accumulate and evaluation against Python reference values |
 | Move `pq_vss_tests::test_dual_*`, `test_cancel*` | `contracts/pq-vss/tests/` | Dual layout, per-segment caps and evaluation, dual challenge preimage, cancellation |

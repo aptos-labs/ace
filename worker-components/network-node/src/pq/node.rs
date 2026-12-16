@@ -425,7 +425,11 @@ impl PqNode {
         let entries = self.store.scratch_entries(&keys::attempt_prefix(ec)).await;
         self.store.delete_scratch_entries(&entries).await?;
         let r = self.store.gc_where(|e| e != ec).await?;
-        Ok(entries.len() + r.seeds_deleted.len() + r.shares_deleted.len() + r.scratch_deleted.len())
+        Ok(entries.len()
+            + r.seeds_deleted.len()
+            + r.shares_deleted.len()
+            + r.scratch_deleted.len()
+            + r.ledger_versions_deleted.len())
     }
 
     /// Drop the in-memory caches of every session of attempt `ec`.

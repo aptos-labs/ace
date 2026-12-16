@@ -2,12 +2,15 @@
 name = "EpochChange"
 version = "1.0.0"
 authors = []
+upgrade_policy = "immutable"
 
 [addresses]
-ace = "0xcafe"
+ace = "_"
+ace_core = "_"
 
-[dependencies.Group]
-local = "../group"
+[dev-addresses]
+ace = "0xcafe"
+ace_core = "0xc0"
 
 [dependencies.SecretUsage]
 local = "../secret-usage"
@@ -15,23 +18,14 @@ local = "../secret-usage"
 [dependencies.WorkerConfig]
 local = "../worker_config"
 
-[dependencies.VSS]
-local = '../vss'
-
-[dependencies.DKG]
-local = '../dkg'
-
-[dependencies.DKR]
-local = '../dkr'
-
 [dependencies.PqVSS]
-local = '../pq-vss'
+local = "../pq-vss"
 
 [dependencies.PqDKG]
-local = '../pq-dkg'
+local = "../pq-dkg"
 
 [dependencies.PqDKR]
-local = '../pq-dkr'
+local = "../pq-dkr"
 
 [dependencies.AptosFramework]
 git = "https://github.com/aptos-labs/aptos-framework.git"

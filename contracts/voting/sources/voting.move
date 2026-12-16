@@ -1,9 +1,11 @@
+/// Approval voting among a fixed set of voters: a session passes once `threshold` of them voted.
 module ace::voting {
     use std::signer::address_of;
     use std::vector::range;
     use std::error;
     use aptos_framework::object;
     use aptos_framework::event;
+    use ace::live;
 
     const E_SESSION_NOT_ACCEPTING_VOTES: u64 = 1;
     const E_NOT_A_QUALIFIED_VOTER: u64 = 2;
@@ -55,6 +57,7 @@ module ace::voting {
     }
 
     public entry fun vote(voter: &signer, proposal_addr: address) {
+        live::assert_live();
         let session = borrow_global_mut<Session>(proposal_addr);
         assert!(session.state_code == STATE__ACCEPTING_VOTES, error::invalid_state(E_SESSION_NOT_ACCEPTING_VOTES));
         let (voter_found, voter_idx) = session.qualified_voters.find(|qv| *qv == address_of(voter));
@@ -86,7 +89,7 @@ module ace::voting {
         session.state_code == STATE__PASSED
     }
 
-    /// Returns (votes, threshold) for external view composition (e.g. network::state_view_v0_bcs).
+    /// Returns (votes, threshold) for external view composition (`network::state_view_bcs`).
     public fun session_votes_and_threshold(session_addr: address): (vector<bool>, u64) acquires Session {
         let session = borrow_global<Session>(session_addr);
         (session.votes, session.threshold)

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Post-quantum DKR (resharing) for Pilvi dPRF secrets, by mask-and-open resharing ("Option C";
-/// see docs/auditor/protocols.md §9.4). It replaces the constant-term check of v5's `ace::dkr`:
-/// no old holder deals its own share, so there is no constant to check.
+/// see docs/auditor/protocols.md §9.4). No old holder deals its own share, so there is no
+/// constant term to check.
 ///
 /// Flow (n, t, f: old committee; n', t', f': new committee; all thresholds derived, f = t - 1):
 /// 1. Double dealing. Old holder j (`current_nodes[j]`) deals one dual `pq_vss` session
@@ -65,11 +65,10 @@ module ace::pq_dkr {
     use aptos_framework::event;
     use aptos_framework::object::{Self, ExtendRef};
     use aptos_framework::timestamp;
-    use ace::pq_dkg;
+    use ace::live;
     use ace::pq_vss;
-    use ace::secret_usage;
+    use ace::secret_usage::{Self, Secret};
 
-    const E_SECRET_SRC_NOT_COMPLETED: u64 = 1;
     const E_SESSION_NOT_COMPLETED: u64 = 2;
     const E_WRONG_STATE: u64 = 3;
     const E_NOT_A_NEW_HOLDER: u64 = 4;
@@ -84,7 +83,7 @@ module ace::pq_dkr {
     const STATE__DONE: u8 = 2;
     const STATE__FAIL: u8 = 3;
     /// Q_rho is frozen; waiting for t' + f' matching new-holder digests. (Numbered after DONE and
-    /// FAIL so those keep the codes they have in dkg / dkr / pq_dkg.)
+    /// FAIL so those keep the codes they have in pq_dkg.)
     const STATE__AWAIT_DIGESTS: u8 = 4;
 
     const DIGEST_BYTES: u64 = 32;
@@ -93,11 +92,15 @@ module ace::pq_dkr {
         caller: address,
         /// The pq_dkg session that created this secret lineage (its keypair_id).
         original_session: address,
-        /// A completed pq_dkg or pq_dkr session.
+        /// The pq_dkg or pq_dkr session whose output `current_nodes` hold (possibly in an earlier
+        /// version of the contracts).
         previous_session: address,
+        /// The epoch-change id under which `current_nodes` store their shares of the secret.
+        old_epoch_change: address,
         expected_usage: u64,
         note: String,
         current_nodes: vector<address>,
+        /// Derived from current_nodes.length(); never configured.
         current_threshold: u64,
         new_nodes: vector<address>,
         /// Derived from new_nodes.length(); never configured.
@@ -147,33 +150,20 @@ module ace::pq_dkr {
         session_addr: address,
     }
 
-    /// Reshare the secret held after `previous_session` (a completed `pq_dkg` or `pq_dkr`
-    /// session) to `new_nodes`. The new threshold is derived from `new_nodes.length()`. The dual
-    /// sessions pin the keys `key_set` records for both committees (see module docs).
+    /// Reshare `secret` from `current_nodes`, which store their shares of it under
+    /// `old_epoch_change`, to `new_nodes`. Both thresholds are derived from the committee sizes.
+    /// The dual sessions pin the keys `key_set` records for both committees (see module docs).
     public fun new_session(
         caller: &signer,
-        previous_session: address,
+        secret: Secret,
+        old_epoch_change: address,
+        current_nodes: vector<address>,
         new_nodes: vector<address>,
         key_set: pq_vss::KeySet,
-    ): address acquires Session {
+    ): address {
         let epoch_change = pq_vss::key_set_epoch_change(&key_set);
-        let is_dkg = pq_dkg::completed(previous_session);
-        let is_dkr = completed(previous_session);
-        assert!(is_dkg || is_dkr, error::invalid_argument(E_SECRET_SRC_NOT_COMPLETED));
+        let current_threshold = pq_vss::derived_threshold(current_nodes.length());
         let new_threshold = pq_vss::derived_threshold(new_nodes.length());
-        let (original_session, current_nodes, current_threshold) = if (is_dkr) {
-            let prev = &Session[previous_session];
-            (prev.original_session, prev.new_nodes, prev.new_threshold)
-        } else {
-            let (nodes, threshold) = pq_dkg::params_for_resharing(previous_session);
-            (previous_session, nodes, threshold)
-        };
-        let (expected_usage, note) = if (is_dkr) {
-            usage_and_note(previous_session)
-        } else {
-            pq_dkg::usage_and_note(previous_session)
-        };
-        secret_usage::validate_metadata(expected_usage, &note);
         let old_keys = pq_vss::key_set_pins(&key_set, &current_nodes);
         let new_keys = pq_vss::key_set_pins(&key_set, &new_nodes);
 
@@ -184,10 +174,11 @@ module ace::pq_dkr {
         let session_addr = object_ref.address_from_constructor_ref();
         move_to(&object_signer, Session {
             caller: caller_addr,
-            original_session,
-            previous_session,
-            expected_usage,
-            note,
+            original_session: secret_usage::secret_keypair_id(&secret),
+            previous_session: secret_usage::secret_session(&secret),
+            old_epoch_change,
+            expected_usage: secret_usage::secret_expected_usage(&secret),
+            note: secret_usage::secret_note(&secret),
             current_nodes,
             current_threshold,
             new_nodes,
@@ -249,6 +240,7 @@ module ace::pq_dkr {
     /// opening digest of pilvi SPEC.md §10.5 (see module docs). One post per new holder.
     /// Finalizes the session at t' + f' matching digests.
     public entry fun on_new_holder_digest(new_holder: &signer, session_addr: address, digest: vector<u8>) acquires Session {
+        live::assert_live();
         let session = &mut Session[session_addr];
         assert!(session.state_code == STATE__AWAIT_DIGESTS, error::invalid_state(E_WRONG_STATE));
         assert!(digest.length() == DIGEST_BYTES, error::invalid_argument(E_INVALID_DIGEST));
@@ -300,25 +292,9 @@ module ace::pq_dkr {
     }
 
     entry fun touch_entry(session_addr: address) acquires Session, SignerStore {
+        live::assert_live();
         touch(session_addr);
     }
-
-    /// Standalone DKR (outside an epoch change): snapshots both committees' keys registered for
-    /// `epoch_change` now.
-    entry fun new_session_entry(
-        caller: &signer, previous_session: address, new_nodes: vector<address>, epoch_change: address
-    ) acquires Session {
-        let nodes = new_nodes;
-        if (completed(previous_session)) {
-            nodes.append(Session[previous_session].new_nodes);
-        } else if (pq_dkg::completed(previous_session)) {
-            let (old, _) = pq_dkg::params_for_resharing(previous_session);
-            nodes.append(old);
-        };
-        new_session(caller, previous_session, new_nodes, pq_vss::key_set_snapshot(epoch_change, nodes));
-    }
-
-    // ── Read API ─────────────────────────────────────────────────────────────
 
     public fun is_session(addr: address): bool {
         exists<Session>(addr)
@@ -334,11 +310,12 @@ module ace::pq_dkr {
         Session[session_addr].state_code == STATE__FAIL
     }
 
-    /// (original_session, new_nodes, new_threshold) of a completed session.
-    public fun params_for_resharing(session_addr: address): (address, vector<address>, u64) acquires Session {
+    /// The secret a completed session holds: keypair_id `original_session`, produced by this
+    /// session.
+    public fun secret_of(session_addr: address): Secret acquires Session {
         let s = &Session[session_addr];
         assert!(s.state_code == STATE__DONE, error::invalid_state(E_SESSION_NOT_COMPLETED));
-        (s.original_session, s.new_nodes, s.new_threshold)
+        secret_usage::new_secret(s.original_session, session_addr, s.expected_usage, s.note)
     }
 
     /// (vss_sessions, Q_rho (ascending dealer indices), agreed digest) of a completed session.
@@ -355,24 +332,10 @@ module ace::pq_dkr {
         Session[session_addr].q_rho
     }
 
-    /// (keypair_id, scheme, usage, note) for `network::StateViewV0` annotations. keypair_id is the
-    /// original pq_dkg session; scheme is `secret_usage::group_scheme_none()`.
-    public fun keypair_id_scheme_usage_and_note(addr: address): (address, u8, u64, String) acquires Session {
-        let s = &Session[addr];
-        (s.original_session, secret_usage::group_scheme_none(), s.expected_usage, s.note)
-    }
-
-    public fun usage_and_note(addr: address): (u64, String) acquires Session {
-        let s = &Session[addr];
-        (s.expected_usage, s.note)
-    }
-
     #[view]
     public fun get_session_bcs(session_addr: address): vector<u8> acquires Session {
         bcs::to_bytes(&Session[session_addr])
     }
-
-    // ── Test-only API ────────────────────────────────────────────────────────
 
     #[test_only]
     public fun vss_sessions_for_testing(session_addr: address): vector<address> acquires Session {

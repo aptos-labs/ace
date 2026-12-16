@@ -109,8 +109,8 @@
 ///   verified.
 /// - `cancel` (creator only) moves an unfinished session to CANCELLED; it then accepts nothing.
 ///   `pq_dkr` cancels the dual sessions still open when its dealing phase closes.
-/// Single-mode sessions (`new_session`, used by `pq_dkg`) have no `DualSegments`; their
-/// commitments, challenge, ACK and reveal checks are as described above.
+/// Single-mode sessions (`new_session`, used by `pq_dkg`) have `old_size = new_threshold = 0`;
+/// their commitments, challenge, ACK and reveal checks are as described above.
 module ace::pq_vss {
     use std::bcs;
     use std::error;
@@ -123,6 +123,7 @@ module ace::pq_vss {
     use aptos_framework::timestamp;
     use aptos_std::from_bcs;
     use aptos_std::table::{Self, Table};
+    use ace::live;
     use ace::pq_rq;
     use ace::pq_share_key;
 
@@ -167,8 +168,7 @@ module ace::pq_vss {
     const DIGEST_BYTES: u64 = 32;
 
     /// How long recipients have to ACK after the dealer's commit before the dealer may take the
-    /// reveal path: the synchrony bound of the network model (module docs). v5's BLS `vss` keeps
-    /// its own `ACK_WINDOW_MICROS`.
+    /// reveal path: the synchrony bound of the network model (module docs).
     ///
     /// 5 minutes. The worker works on all its sessions at once and sends its ACKs concurrently,
     /// up to 16 transactions in flight, each waiting for its commit (about 1-2 s on mainnet). At
@@ -235,6 +235,11 @@ module ace::pq_vss {
         share_holder_acks: vector<bool>,
         /// reveal_verified[k]: the opening for k was publicly revealed and verified.
         reveal_verified: vector<bool>,
+        /// Dual sessions: n, so positions [0, n) are the old segment and [n, n + n') the new
+        /// segment. Single sessions: 0.
+        old_size: u64,
+        /// Dual sessions: t' = derived_threshold(n') (`threshold` holds t). Single sessions: 0.
+        new_threshold: u64,
     }
 
     /// The public Π_LA polynomial z (t R_q elements, or t + t' - 1 in a dual session, ~10 KB
@@ -247,14 +252,6 @@ module ace::pq_vss {
 
     struct SignerStore has key {
         extend_ref: ExtendRef,
-    }
-
-    /// Present only on dual sessions, next to `Session`.
-    struct DualSegments has key {
-        /// n: positions [0, n) are the old segment, [n, n + n') the new segment.
-        old_size: u64,
-        /// t' = derived_threshold(n'). (`Session.threshold` holds t.)
-        new_threshold: u64,
     }
 
     /// Verification progress of one recipient's reveal.
@@ -338,7 +335,7 @@ module ace::pq_vss {
         let threshold = derived_threshold(share_holders.length());
         assert_no_duplicates(&share_holders);
         assert!(pins.length() == share_holders.length(), error::invalid_argument(E_INVALID_PINS));
-        let (session_addr, _) = create_session(caller, dealer, share_holders, threshold, pins);
+        let (session_addr, _) = create_session(caller, dealer, share_holders, threshold, pins, 0, 0);
         session_addr
     }
 
@@ -432,8 +429,7 @@ module ace::pq_vss {
         assert_no_duplicates(&new_holders);
         let share_holders = old_holders;
         share_holders.append(new_holders);
-        let (session_addr, object_signer) = create_session(caller, dealer, share_holders, threshold, pins);
-        move_to(&object_signer, DualSegments { old_size, new_threshold });
+        let (session_addr, _) = create_session(caller, dealer, share_holders, threshold, pins, old_size, new_threshold);
         session_addr
     }
 
@@ -452,6 +448,8 @@ module ace::pq_vss {
         share_holders: vector<address>,
         threshold: u64,
         recipient_keys: vector<Option<address>>,
+        old_size: u64,
+        new_threshold: u64,
     ): (address, signer) {
         let n = share_holders.length();
         let object_ref = object::create_sticky_object(address_of(caller));
@@ -471,6 +469,8 @@ module ace::pq_vss {
             z_hash: vector[],
             share_holder_acks: range(0, n).map(|_| false),
             reveal_verified: range(0, n).map(|_| false),
+            old_size,
+            new_threshold,
         });
         move_to(&object_signer, PublicPolynomial { z: vector[] });
         move_to(&object_signer, SignerStore { extend_ref });
@@ -502,7 +502,8 @@ module ace::pq_vss {
         commitments: vector<vector<u8>>,
         ct_digests: vector<vector<u8>>,
         z_hash: vector<u8>,
-    ) acquires Session, DualSegments {
+    ) acquires Session {
+        live::assert_live();
         let session = &mut Session[session_addr];
         assert!(address_of(dealer) == session.dealer, error::permission_denied(E_ONLY_DEALER_CAN_DO_THIS));
         assert!(session.state_code == STATE__DEALER_COMMIT, error::invalid_state(E_WRONG_STATE));
@@ -511,9 +512,9 @@ module ace::pq_vss {
         assert!(commitments.all(|c| c.length() == DIGEST_BYTES), error::invalid_argument(E_INVALID_CONTRIBUTION));
         assert!(ct_digests.all(|c| c.length() == DIGEST_BYTES), error::invalid_argument(E_INVALID_CONTRIBUTION));
         assert!(z_hash.length() == DIGEST_BYTES, error::invalid_argument(E_INVALID_CONTRIBUTION));
-        session.challenge_seed = if (exists<DualSegments>(session_addr)) {
-            let dual = &DualSegments[session_addr];
-            compute_dual_challenge_seed(session_addr, dual.old_size, n - dual.old_size, session.threshold, dual.new_threshold, &commitments)
+        session.challenge_seed = if (session.old_size > 0) {
+            let (old_size, new_threshold) = (session.old_size, session.new_threshold);
+            compute_dual_challenge_seed(session_addr, old_size, n - old_size, session.threshold, new_threshold, &commitments)
         } else {
             compute_challenge_seed(session_addr, &commitments)
         };
@@ -531,8 +532,9 @@ module ace::pq_vss {
     /// after persisting.
     /// Single sessions only (a dual-session address may hold two positions).
     public entry fun on_share_holder_ack(recipient: &signer, session_addr: address) acquires Session {
-        assert!(!exists<DualSegments>(session_addr), error::invalid_argument(E_POSITION_REQUIRED));
+        live::assert_live();
         let session = &mut Session[session_addr];
+        assert!(session.old_size == 0, error::invalid_argument(E_POSITION_REQUIRED));
         assert!(session.state_code == STATE__RECIPIENT_ACK, error::invalid_state(E_WRONG_STATE));
         let (found, idx) = session.share_holders.index_of(&address_of(recipient));
         assert!(found, error::permission_denied(E_RECIPIENT_NOT_FOUND));
@@ -548,6 +550,7 @@ module ace::pq_vss {
     /// required in dual sessions, where old holder i is position i and new holder k is
     /// position n + k.
     public entry fun on_share_holder_ack_at(recipient: &signer, session_addr: address, position: u64) acquires Session {
+        live::assert_live();
         let session = &mut Session[session_addr];
         assert!(session.state_code == STATE__RECIPIENT_ACK, error::invalid_state(E_WRONG_STATE));
         assert!(
@@ -583,7 +586,8 @@ module ace::pq_vss {
         session_addr: address,
         element_start: u64,
         elements: vector<vector<u64>>,
-    ) acquires Session, PublicPolynomial, SignerStore, DualSegments {
+    ) acquires Session, PublicPolynomial, SignerStore {
+        live::assert_live();
         let z_len = z_length(session_addr);
         let session = &mut Session[session_addr];
         assert!(address_of(dealer) == session.dealer, error::permission_denied(E_ONLY_DEALER_CAN_DO_THIS));
@@ -607,17 +611,16 @@ module ace::pq_vss {
     }
 
     /// Closes the ACK window (see `on_dealer_upload_z`) and creates the RevealStore.
-    fun open_reveal_phase(session: &mut Session, session_addr: address) acquires SignerStore, DualSegments {
+    fun open_reveal_phase(session: &mut Session, session_addr: address) acquires SignerStore {
         let n = session.share_holders.length();
         assert!(
             timestamp::now_microseconds() - session.deal_time_micros > ACK_WINDOW_MICROS,
             error::invalid_state(E_TOO_EARLY_TO_REVEAL),
         );
-        if (exists<DualSegments>(session_addr)) {
-            let dual = &DualSegments[session_addr];
-            let n_old = dual.old_size;
+        if (session.old_size > 0) {
+            let n_old = session.old_size;
             let f_old = session.threshold - 1;
-            let f_new = dual.new_threshold - 1;
+            let f_new = session.new_threshold - 1;
             assert!(count_acks(session, 0, n_old) + f_old >= n_old, error::invalid_state(E_NOT_ENOUGH_ACKS));
             assert!(count_acks(session, n_old, n) + f_new >= n - n_old, error::invalid_state(E_NOT_ENOUGH_ACKS));
         } else {
@@ -653,8 +656,8 @@ module ace::pq_vss {
         element_start: u64,
         salt: vector<u8>,
         elements: vector<vector<u64>>,
-    ) acquires Session, PublicPolynomial, RevealStore, DualSegments {
-        let is_dual = exists<DualSegments>(session_addr);
+    ) acquires Session, PublicPolynomial, RevealStore {
+        live::assert_live();
         let z_len = z_length(session_addr);
         let session = &mut Session[session_addr];
         assert!(address_of(dealer) == session.dealer, error::permission_denied(E_ONLY_DEALER_CAN_DO_THIS));
@@ -717,9 +720,8 @@ module ace::pq_vss {
         preimage.append(salt);
         preimage.append(leaves);
         let commitment_ok = sha3_256(preimage) == session.commitments[recipient_idx];
-        let relation_ok = commitment_ok && if (is_dual) {
-            let dual = &DualSegments[session_addr];
-            acc == eval_dual_z(&PublicPolynomial[session_addr].z, dual.old_size, session.threshold, dual.new_threshold, recipient_idx)
+        let relation_ok = commitment_ok && if (session.old_size > 0) {
+            acc == eval_dual_z(&PublicPolynomial[session_addr].z, session.old_size, session.threshold, session.new_threshold, recipient_idx)
         } else {
             acc == pq_rq::eval_at_root(&PublicPolynomial[session_addr].z, recipient_idx)
         };
@@ -739,9 +741,9 @@ module ace::pq_vss {
     }
 
     /// Number of z elements: t, or t + t' - 1 in a dual session.
-    fun z_length(session_addr: address): u64 acquires Session, DualSegments {
-        let t = Session[session_addr].threshold;
-        if (exists<DualSegments>(session_addr)) t + DualSegments[session_addr].new_threshold - 1 else t
+    fun z_length(session_addr: address): u64 acquires Session {
+        let session = &Session[session_addr];
+        if (session.old_size > 0) session.threshold + session.new_threshold - 1 else session.threshold
     }
 
     /// Dual layout z = [z_0, za_1..za_{t-1}, zb_1..zb_{t'-1}]: position p < n evaluates
@@ -853,16 +855,16 @@ module ace::pq_vss {
     }
 
     #[view]
-    public fun is_dual(session_addr: address): bool {
-        exists<DualSegments>(session_addr)
+    public fun is_dual(session_addr: address): bool acquires Session {
+        Session[session_addr].old_size > 0
     }
 
     #[view]
     /// (n, t, n', t') of a dual session.
-    public fun dual_layout(session_addr: address): (u64, u64, u64, u64) acquires Session, DualSegments {
+    public fun dual_layout(session_addr: address): (u64, u64, u64, u64) acquires Session {
         let session = &Session[session_addr];
-        let dual = &DualSegments[session_addr];
-        (dual.old_size, session.threshold, session.share_holders.length() - dual.old_size, dual.new_threshold)
+        assert!(session.old_size > 0, error::invalid_argument(E_POSITION_REQUIRED));
+        (session.old_size, session.threshold, session.share_holders.length() - session.old_size, session.new_threshold)
     }
 
     #[view]
@@ -928,14 +930,14 @@ module ace::pq_vss {
     #[test_only]
     public fun commit_for_testing(
         dealer: &signer, session_addr: address, commitments: vector<vector<u8>>, ct_digests: vector<vector<u8>>, z_hash: vector<u8>,
-    ) acquires Session, DualSegments {
+    ) acquires Session {
         on_dealer_commit(dealer, session_addr, commitments, ct_digests, z_hash);
     }
 
     #[test_only]
     public fun upload_z_for_testing(
         dealer: &signer, session_addr: address, element_start: u64, elements: vector<vector<u64>>,
-    ) acquires Session, PublicPolynomial, SignerStore, DualSegments {
+    ) acquires Session, PublicPolynomial, SignerStore {
         on_dealer_upload_z(dealer, session_addr, element_start, elements);
     }
 
@@ -956,7 +958,7 @@ module ace::pq_vss {
 
     #[test_only]
     /// Number of z elements of the session: t, or t + t' - 1 in a dual session.
-    public fun z_length_for_testing(session_addr: address): u64 acquires Session, DualSegments {
+    public fun z_length_for_testing(session_addr: address): u64 acquires Session {
         z_length(session_addr)
     }
 
@@ -964,14 +966,14 @@ module ace::pq_vss {
     public fun reveal_for_testing(
         dealer: &signer, session_addr: address, recipient_idx: u64, element_start: u64,
         salt: vector<u8>, elements: vector<vector<u64>>,
-    ) acquires Session, PublicPolynomial, RevealStore, DualSegments {
+    ) acquires Session, PublicPolynomial, RevealStore {
         on_dealer_reveal(dealer, session_addr, recipient_idx, element_start, salt, elements);
     }
 
     #[test_only]
     /// Commit dummy digests and the hash of an all-zero z: enough for flows that never verify a
     /// reveal (`upload_dummy_z_for_testing` uploads the matching z).
-    public fun deal_dummy_for_testing(dealer: &signer, session_addr: address) acquires Session, DualSegments {
+    public fun deal_dummy_for_testing(dealer: &signer, session_addr: address) acquires Session {
         let n = Session[session_addr].share_holders.length();
         let z_len = z_length(session_addr);
         let digests = range(0, n).map(|k| sha3_256(bcs::to_bytes(&k)));
@@ -981,7 +983,7 @@ module ace::pq_vss {
 
     #[test_only]
     /// Upload the all-zero z committed by `deal_dummy_for_testing`, in chunks.
-    public fun upload_dummy_z_for_testing(dealer: &signer, session_addr: address) acquires Session, PublicPolynomial, SignerStore, DualSegments {
+    public fun upload_dummy_z_for_testing(dealer: &signer, session_addr: address) acquires Session, PublicPolynomial, SignerStore {
         let z_len = z_length(session_addr);
         let posted = 0;
         while (posted < z_len) {
@@ -994,7 +996,7 @@ module ace::pq_vss {
     #[test_only]
     /// Dummy deal, then ACKs from every signer in `ackers` that is a share holder (in a dual
     /// session: for every position it holds).
-    public fun deal_and_ack_for_testing(dealer: &signer, session_addr: address, ackers: &vector<signer>) acquires Session, DualSegments {
+    public fun deal_and_ack_for_testing(dealer: &signer, session_addr: address, ackers: &vector<signer>) acquires Session {
         deal_dummy_for_testing(dealer, session_addr);
         ack_for_testing(session_addr, ackers);
     }
@@ -1003,7 +1005,7 @@ module ace::pq_vss {
     /// ACKs from every signer in `ackers` for every position it holds (skipping positions with
     /// no pinned key, which cannot ACK).
     public fun ack_for_testing(session_addr: address, ackers: &vector<signer>) acquires Session {
-        let dual = exists<DualSegments>(session_addr);
+        let dual = is_dual(session_addr);
         ackers.for_each_ref(|a| {
             let holders = Session[session_addr].share_holders;
             let pins = Session[session_addr].recipient_keys;

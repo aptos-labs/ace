@@ -16,11 +16,12 @@ module ace::pq_dkr_tests {
     use ace::pq_dkr;
     use ace::pq_rq;
     use ace::pq_share_key;
-    use ace::pq_vss;
-    use ace::secret_usage;
+    use ace::pq_vss::{Self, KeySet};
+    use ace::secret_usage::{Self, Secret};
 
     /// Workers w_0..w_{num-1} at 0xa00 + i, each with a registered PQ share key.
     fun setup(framework: &signer, num: u64): vector<signer> {
+        pq_share_key::setup_for_testing();
         timestamp::set_time_has_started_for_testing(framework);
         let ws = range(0, num).map(|i| account::create_signer_for_test(worker_addr(i)));
         ws.for_each_ref(|w| pq_share_key::register(w, @0xec1, pq_share_key::test_xwing_ek_bytes(1)));
@@ -51,10 +52,15 @@ module ace::pq_dkr_tests {
         dkg
     }
 
-    /// pq_dkr from `previous` (whose holders are ws[0..n_old)) to ws[new_from..new_to), with every
-    /// dual session created (state VSS_IN_PROGRESS). Returns (dkr, vss_sessions).
-    fun started_dkr(framework: &signer, previous: address, ws: &vector<signer>, n_old: u64, new_from: u64, new_to: u64): (address, vector<address>) {
-        let dkr = pq_dkr::new_session(framework, previous, addrs(ws, new_from, new_to), all_keys(ws));
+    /// pq_dkr resharing `secret` from `current` (shares stored under 0xec1) to `new_nodes`.
+    fun new_dkr(framework: &signer, secret: Secret, current: vector<address>, new_nodes: vector<address>, set: KeySet): address {
+        pq_dkr::new_session(framework, secret, @0xec1, current, new_nodes, set)
+    }
+
+    /// pq_dkr from pq_dkg `dkg` (whose holders are ws[0..n_old)) to ws[new_from..new_to), with
+    /// every dual session created (state VSS_IN_PROGRESS). Returns (dkr, vss_sessions).
+    fun started_dkr(framework: &signer, dkg: address, ws: &vector<signer>, n_old: u64, new_from: u64, new_to: u64): (address, vector<address>) {
+        let dkr = new_dkr(framework, pq_dkg::secret_of(dkg), addrs(ws, 0, n_old), addrs(ws, new_from, new_to), all_keys(ws));
         range(0, n_old + 1).for_each(|_| pq_dkr::touch(dkr));
         let vss = pq_dkr::vss_sessions_for_testing(dkr);
         assert!(vss.length() == n_old, 1001);
@@ -115,7 +121,6 @@ module ace::pq_dkr_tests {
 
     fun digest_b(): vector<u8> { sha3_256(b"x = B") }
 
-    // ── Happy paths ──────────────────────────────────────────────────────────
 
     #[test(framework = @0x1)]
     /// Old n = 4 (t = 2, f = 1, n - f = 3) -> new n' = 7 (t' = 3, f' = 2), committees overlapping
@@ -159,10 +164,9 @@ module ace::pq_dkr_tests {
         assert!(pq_dkr::completed(dkr), 10);
         let (sessions, q_rho, digest) = pq_dkr::result(dkr);
         assert!(sessions == vss && q_rho == vector[0, 2, 3] && digest == digest_a(), 11);
-        let (original, nodes, t) = pq_dkr::params_for_resharing(dkr);
-        assert!(original == dkg && nodes == addrs(&ws, 0, 7) && t == 3, 12);
-        let (kid, scheme, _, _) = pq_dkr::keypair_id_scheme_usage_and_note(dkr);
-        assert!(kid == dkg && scheme == secret_usage::group_scheme_none(), 13);
+        let secret = pq_dkr::secret_of(dkr);
+        assert!(secret_usage::secret_keypair_id(&secret) == dkg && secret_usage::secret_session(&secret) == dkr, 12);
+        assert!(secret_usage::secret_expected_usage(&secret) == 16 && secret_usage::secret_note(&secret) == utf8(b"pq"), 13);
     }
 
     #[test(framework = @0x1)]
@@ -195,17 +199,15 @@ module ace::pq_dkr_tests {
         assert!(!pq_dkr::completed(dkr), 5);
         post_digests(dkr, &ws, vector[7], digest_a());
         assert!(pq_dkr::completed(dkr), 6);
-        let (_, nodes, t2) = pq_dkr::params_for_resharing(dkr);
-        assert!(nodes == addrs(&ws, 5, 9) && t2 == 2, 7);
 
         // Chain: reshare from the 4 holders of `dkr` back to ws[0..4).
-        let dkr2 = pq_dkr::new_session(&framework, dkr, addrs(&ws, 0, 4), all_keys(&ws));
+        let dkr2 = new_dkr(&framework, pq_dkr::secret_of(dkr), addrs(&ws, 5, 9), addrs(&ws, 0, 4), all_keys(&ws));
         range(0, 5).for_each(|_| pq_dkr::touch(dkr2));
         let vss2 = pq_dkr::vss_sessions_for_testing(dkr2);
         assert!(vss2.length() == 4, 8);
         assert!(pq_vss::dealer_of(vss2[0]) == worker_addr(5), 9);
-        let (kid2, _, _, _) = pq_dkr::keypair_id_scheme_usage_and_note(dkr2);
-        assert!(kid2 == dkg, 10);
+        let (n2, t2, _, _) = pq_vss::dual_layout(vss2[0]);
+        assert!(n2 == 4 && t2 == 2, 10);
     }
 
     #[test(framework = @0x1)]
@@ -235,7 +237,6 @@ module ace::pq_dkr_tests {
         assert!(vss.all(|v| pq_vss::completed(*v)), 4);
     }
 
-    // ── Cheating dealer ──────────────────────────────────────────────────────
 
     #[test(framework = @0x1)]
     /// Dealer 0 is the first to reach the reveal phase, but its reveal for a non-ACKing new
@@ -260,7 +261,6 @@ module ace::pq_dkr_tests {
         assert!(pq_vss::failed(vss[0]) && !pq_vss::cancelled(vss[0]), 4);
     }
 
-    // ── Q_rho freeze and cancellation ────────────────────────────────────────
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x30005, location = ace::pq_vss)]
@@ -354,7 +354,6 @@ module ace::pq_dkr_tests {
         assert!(pq_vss::cancelled(vss[2]) && pq_vss::cancelled(vss[3]), 3);
     }
 
-    // ── New-holder digests ───────────────────────────────────────────────────
 
     #[test(framework = @0x1)]
     /// n' = 7: quorum t' + f' = 5. Four A and two B do not finalize (A can still reach 5);
@@ -431,15 +430,15 @@ module ace::pq_dkr_tests {
         post_digests(dkr, &ws, vector[0], b"short");
     }
 
-    // ── Creation ─────────────────────────────────────────────────────────────
 
     #[test(framework = @0x1)]
-    #[expected_failure(abort_code = 0x10001, location = ace::pq_dkr)]
-    fun test_dkr_requires_completed_source(framework: signer) {
+    #[expected_failure(abort_code = 0x30002, location = ace::pq_dkr)]
+    /// `secret_of` needs a completed session.
+    fun test_secret_of_requires_done(framework: signer) {
         let ws = setup(&framework, 4);
-        let nodes = addrs(&ws, 0, 4);
-        let dkg = pq_dkg::new_session(&framework, nodes, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b""), all_keys(&ws));
-        pq_dkr::new_session(&framework, dkg, nodes, all_keys(&ws));
+        let dkg = completed_dkg(&framework, &ws, 4);
+        let (dkr, _) = started_dkr(&framework, dkg, &ws, 4, 0, 4);
+        pq_dkr::secret_of(dkr);
     }
 
     #[test(framework = @0x1)]
@@ -449,7 +448,7 @@ module ace::pq_dkr_tests {
         let ws = setup(&framework, 4);
         let dkg = completed_dkg(&framework, &ws, 4);
         let nodes = range(0, 21).map(|i| from_bcs::to_address(bcs::to_bytes(&((i as u256) + 0x1000))));
-        pq_dkr::new_session(&framework, dkg, nodes, all_keys(&ws));
+        new_dkr(&framework, pq_dkg::secret_of(dkg), addrs(&ws, 0, 4), nodes, all_keys(&ws));
     }
 
     #[test(framework = @0x1)]
@@ -463,7 +462,7 @@ module ace::pq_dkr_tests {
             if (i != 1 && i != 6) pq_share_key::register(&ws[i], @0xec2, pq_share_key::test_xwing_ek_bytes(2));
         });
         let set = pq_vss::key_set_snapshot(@0xec2, addrs(&ws, 0, 7));
-        let dkr = pq_dkr::new_session(&framework, dkg, addrs(&ws, 0, 7), set);
+        let dkr = new_dkr(&framework, pq_dkg::secret_of(dkg), addrs(&ws, 0, 4), addrs(&ws, 0, 7), set);
         range(0, 5).for_each(|_| pq_dkr::touch(dkr));
         let k = some(@0xec2);
         let want = vector[k, none(), k, k, k, none(), k, k, k, k, none()];

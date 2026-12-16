@@ -3,128 +3,68 @@
 
 #[test_only]
 module ace::secret_usage_tests {
-    use ace::group;
     use ace::secret_usage;
     use std::string;
-
-    #[test]
-    fun test_secret_usage_group_mapping() {
-        assert!(
-            secret_usage::usage_for_primitive(secret_usage::primitive_bfibe_bls12381_shortpk_otp_hmac())
-                == secret_usage::usage_bfibe_bls12381_shortpk_otp_hmac(),
-            0,
-        );
-        assert!(
-            secret_usage::primitive_group_scheme(secret_usage::primitive_bfibe_bls12381_shortpk_otp_hmac())
-                == group::scheme_bls12381_g1(),
-            1,
-        );
-        assert!(
-            secret_usage::usage_group_scheme(secret_usage::usage_bfibe_bls12381_shortpk_otp_hmac())
-                == group::scheme_bls12381_g1(),
-            2,
-        );
-        assert!(
-            secret_usage::usage_group_scheme(secret_usage::usage_bfibe_bls12381_shortsig_aead())
-                == group::scheme_bls12381_g2(),
-            3,
-        );
-        assert!(
-            secret_usage::usage_group_scheme(secret_usage::usage_bls12381_threshold_vrf())
-                == group::scheme_bls12381_g2(),
-            4,
-        );
-        assert!(
-            secret_usage::usage_for_primitive(secret_usage::primitive_bfibe_bls12381_shortsig_aeadstream())
-                == secret_usage::usage_bfibe_bls12381_shortsig_aeadstream(),
-            5,
-        );
-        assert!(
-            secret_usage::usage_group_scheme(secret_usage::usage_bfibe_bls12381_shortsig_aeadstream())
-                == group::scheme_bls12381_g2(),
-            6,
-        );
-    }
-
-    #[test]
-    fun test_secret_usage_allows_same_group_multi_usage() {
-        let usage = secret_usage::usage_bfibe_bls12381_shortsig_aead()
-            | secret_usage::usage_bls12381_threshold_vrf();
-        assert!(secret_usage::usage_group_scheme(usage) == group::scheme_bls12381_g2(), 10);
-    }
-
-    #[test]
-    fun test_secret_usage_allows_block_and_stream_on_one_keypair() {
-        // Block (bit 2) and stream (bit 8) shortsig-aead share the G2 group, so one keypair may
-        // carry both — reusing a single DKG for encrypt-block and encrypt-stream.
-        let usage = secret_usage::usage_bfibe_bls12381_shortsig_aead()
-            | secret_usage::usage_bfibe_bls12381_shortsig_aeadstream();
-        assert!(secret_usage::usage_group_scheme(usage) == group::scheme_bls12381_g2(), 11);
-    }
-
-    #[test]
-    #[expected_failure]
-    fun test_secret_usage_rejects_empty_usage() {
-        secret_usage::usage_group_scheme(0);
-    }
-
-    #[test]
-    #[expected_failure]
-    fun test_secret_usage_rejects_unsupported_usage() {
-        // Bit 32 is above the supported mask (16 is now the Pilvi dPRF usage and is supported).
-        secret_usage::usage_group_scheme(secret_usage::supported_usage_mask() | 32);
-    }
-
-    #[test]
-    #[expected_failure]
-    fun test_secret_usage_rejects_cross_group_multi_usage() {
-        secret_usage::usage_group_scheme(
-            secret_usage::usage_bfibe_bls12381_shortpk_otp_hmac()
-                | secret_usage::usage_bfibe_bls12381_shortsig_aead(),
-        );
-    }
 
     #[test]
     fun test_pilvi_dprf_13824_q318_usage() {
         assert!(secret_usage::primitive_pilvi_dprf_13824_q318() == 4, 0);
         assert!(secret_usage::usage_pilvi_dprf_13824_q318() == 16, 1);
-        assert!(secret_usage::supported_usage_mask() == 31, 2);
-        assert!(
-            secret_usage::usage_for_primitive(secret_usage::primitive_pilvi_dprf_13824_q318())
-                == secret_usage::usage_pilvi_dprf_13824_q318(),
-            3,
-        );
-        let none = secret_usage::group_scheme_none();
-        assert!(!group::scheme_supported(none), 4);
-        assert!(secret_usage::usage_group_scheme(secret_usage::usage_pilvi_dprf_13824_q318()) == none, 5);
-        assert!(secret_usage::primitive_group_scheme(secret_usage::primitive_pilvi_dprf_13824_q318()) == none, 6);
-        assert!(secret_usage::usage_is_pq(secret_usage::usage_pilvi_dprf_13824_q318()), 7);
-        assert!(!secret_usage::usage_is_pq(secret_usage::usage_bls12381_threshold_vrf()), 8);
-        let request = secret_usage::new_request(secret_usage::usage_pilvi_dprf_13824_q318(), string::utf8(b"pq"));
-        assert!(secret_usage::request_is_pq(&request), 9);
-        assert!(secret_usage::validate_request(&request) == none, 10);
+        assert!(secret_usage::supported_usage_mask() == 16, 2);
+        assert!(secret_usage::usage_for_primitive(4) == 16, 3);
+        let request = secret_usage::new_request(16, string::utf8(b"pq"));
+        secret_usage::validate_request(&request);
+        assert!(secret_usage::request_expected_usage(&request) == 16, 4);
+        assert!(secret_usage::request_note(&request) == string::utf8(b"pq"), 5);
     }
 
     #[test]
-    #[expected_failure(abort_code = 0x10002, location = ace::secret_usage)]
-    fun test_pilvi_dprf_13824_q318_cannot_share_keypair_with_bls() {
-        secret_usage::usage_group_scheme(
-            secret_usage::usage_pilvi_dprf_13824_q318() | secret_usage::usage_bls12381_threshold_vrf(),
-        );
+    fun test_secret_fields() {
+        let s = secret_usage::new_secret(@0xa, @0xb, 16, string::utf8(b"n"));
+        assert!(secret_usage::secret_keypair_id(&s) == @0xa && secret_usage::secret_session(&s) == @0xb, 0);
+        assert!(secret_usage::secret_expected_usage(&s) == 16 && secret_usage::secret_note(&s) == string::utf8(b"n"), 1);
     }
 
     #[test]
-    #[expected_failure]
-    fun test_secret_usage_rejects_long_note() {
+    #[expected_failure(abort_code = 0x10001, location = ace::secret_usage)]
+    fun test_rejects_empty_usage() {
+        secret_usage::new_request(0, string::utf8(b""));
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 0x10001, location = ace::secret_usage)]
+    /// Usage bits 0-3 are not supported by this version.
+    fun test_rejects_other_usage_bits() {
+        secret_usage::new_request(4, string::utf8(b""));
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 0x10001, location = ace::secret_usage)]
+    fun test_rejects_unknown_bit() {
+        secret_usage::new_request(16 | 32, string::utf8(b""));
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 0x10001, location = ace::secret_usage)]
+    fun test_rejects_unknown_primitive() {
+        secret_usage::usage_for_primitive(2);
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 0x10003, location = ace::secret_usage)]
+    fun test_rejects_long_note() {
         let bytes = vector[];
         let i = 0;
         while (i <= secret_usage::max_note_bytes()) {
             bytes.push_back(0x61);
             i += 1;
         };
-        secret_usage::new_request(
-            secret_usage::usage_bls12381_threshold_vrf(),
-            string::utf8(bytes),
-        );
+        secret_usage::new_request(16, string::utf8(bytes));
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 0x10001, location = ace::secret_usage)]
+    fun test_secret_validates_usage() {
+        secret_usage::new_secret(@0xa, @0xa, 2, string::utf8(b""));
     }
 }

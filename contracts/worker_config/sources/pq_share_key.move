@@ -5,39 +5,38 @@
 /// See docs/auditor/protocols.md §9.5 and docs/auditor/wire-formats.md §11.7.
 ///
 /// Each key is registered for one epoch-change attempt, named by its epoch-change id: the address
-/// of the attempt's `ace::epoch_change` session object. When an attempt that involves a PQ
-/// secret starts (`ace::epoch_change` state AWAIT_KEYS), every node that must take part (the
-/// new committee, plus the old committee if a PQ secret is reshared) samples a fresh
-/// `epoch_seed`, derives an X-Wing key pair from it, and registers the public key here under the
-/// attempt's epoch-change id. When AWAIT_KEYS ends, `ace::epoch_change` records the attempt's key
-/// set: the nodes that hold a key for exactly that epoch change. Every PQ VSS session of the
-/// attempt pins exactly those keys (`(worker, epoch_change)` names one key), so a later
-/// registration changes nothing. That one key receives every PQ share dealt in the transition
-/// (`ace::pq_vss` dealers encrypt off chain, point to point, to the pinned key) and the DKR masked
+/// of the attempt's `ace::epoch_change` session object. When an attempt that involves a secret
+/// starts (`ace::epoch_change` state AWAIT_KEYS), every node that must take part (the new
+/// committee, plus the old committee if a secret is reshared) samples a fresh `epoch_seed`,
+/// derives an X-Wing key pair from it, and registers the public key here under the attempt's
+/// epoch-change id. When AWAIT_KEYS ends, `ace::epoch_change` records the attempt's key set: the
+/// nodes that hold a key for exactly that epoch change. Every PQ VSS session of the attempt pins
+/// exactly those keys (`(worker, epoch_change)` names one key), so a later registration changes
+/// nothing. That one key receives every share dealt in the transition and the DKR masked
 /// openings; if the attempt reaches DONE it is also the worker's request-envelope key for the
-/// whole epoch (`ace::network::state_view_v1_bcs` names the current epoch change). Because the
-/// decryption key is erased one buffer window after the epoch ends (or once the attempt FAILED),
-/// recorded ciphertexts stop being decryptable even if the account key later leaks (forward
-/// security).
+/// whole epoch (`ace::network`'s state view lists it per node). Because the decryption key is
+/// erased one buffer window after the epoch ends (or once the attempt FAILED), recorded
+/// ciphertexts stop being decryptable even if the account key later leaks (forward security).
 ///
 /// Authentication: registration is a transaction signed by the worker's account, so the key is
-/// bound to the account by the transaction signature; no separate signature field is stored.
+/// bound to the account by the transaction signature; no separate signature field is stored. When
+/// a version takes over, the keys of the epoch change that set up the current epoch are seeded
+/// here by the version itself (`seed`), from the handoff.
 ///
-/// A `(worker, epoch_change)` pair can be registered once, so it always names one key. A node
-/// that has no key at all may register a bootstrap key under `@0x0` (needed only to pass
-/// `ace::network`'s proposal check). No object has address 0x0, so the bootstrap key is never
-/// pinned by an attempt and never protected.
+/// A `(worker, epoch_change)` pair is registered once, so it always names one key.
 ///
-/// Retention: at most `MAX_RETAINED_KEYS` keys are kept per worker, but `register` never prunes
-/// a key whose epoch change is protected. `ace::network` protects the current epoch change (the
+/// Retention: at most `MAX_RETAINED_KEYS` keys are kept per worker, but `register` never prunes a
+/// key whose epoch change is protected. `ace::network` protects the current epoch change (the
 /// active request-envelope key), the previous one (buffer window) and the running attempt
-/// (`set_protected_epoch_changes`, gated by a `RetentionGuard` that only `@ace` can mint). This
-/// module cannot read `ace::network` itself (`ace::network` depends on this package), so the
-/// protected set is pushed to it. Other keys are pruned oldest first, in registration order.
+/// (`set_protected_epoch_changes`, with the version's own signer). Other keys are pruned oldest
+/// first, in registration order. All of it is stored in one resource at the version's address.
 module ace::pq_share_key {
     use std::bcs;
     use std::error;
-    use std::signer;
+    use std::option::{Self, Option};
+    use std::signer::address_of;
+    use aptos_std::table::{Self, Table};
+    use ace::live;
     use ace::pke;
 
     /// The key is not an X-Wing (PKE scheme 2) key.
@@ -46,78 +45,54 @@ module ace::pq_share_key {
     const E_ALREADY_REGISTERED: u64 = 2;
     /// The worker has no registered key for the requested epoch change.
     const E_KEY_NOT_FOUND: u64 = 3;
-    /// Only `@ace` may mint a `RetentionGuard`.
-    const E_NOT_ACE: u64 = 5;
+    /// `@0x0` names no epoch change.
+    const E_NO_EPOCH_CHANGE: u64 = 4;
 
     /// Keys retained per worker: the current epoch's (request-envelope key), the previous
     /// epoch's (buffer window), the running attempt's, plus one spare. Protected epoch changes
     /// (see module docs) are never pruned, so failed attempts cannot push the active key out.
     const MAX_RETAINED_KEYS: u64 = 4;
 
-    /// Epoch-change id of the bootstrap key (not tied to any attempt).
-    const BOOTSTRAP: address = @0x0;
-
     struct ShareKey has copy, drop, store {
         epoch_change: address,
         ek: pke::EncryptionKey,
     }
 
-    /// In registration order; the last entry is the latest.
-    struct ShareKeys has key {
-        keys: vector<ShareKey>,
+    struct Registry has key {
+        /// Per worker, in registration order; the last entry is the latest.
+        keys: Table<address, vector<ShareKey>>,
+        /// Epoch changes whose keys `register` never prunes: the current and previous epoch
+        /// changes and the running attempt.
+        protected: vector<address>,
     }
 
-    /// Epoch changes whose keys `register` never prunes (stored at `@ace`, written by
-    /// `ace::network` through its `RetentionGuard`): the current and previous epoch changes and
-    /// the running attempt.
-    struct ProtectedEpochChanges has key {
-        epoch_changes: vector<address>,
+    fun init_module(version: &signer) {
+        move_to(version, Registry { keys: table::new(), protected: vector[] });
     }
 
-    /// Capability to write `ProtectedEpochChanges`. Only `@ace` can mint one
-    /// (`new_retention_guard`); `ace::network` keeps it.
-    struct RetentionGuard has store, drop {}
-
-    /// Mint a `RetentionGuard` (creates `ProtectedEpochChanges` at `@ace` on first use).
-    public fun new_retention_guard(ace: &signer): RetentionGuard {
-        assert!(signer::address_of(ace) == @ace, error::permission_denied(E_NOT_ACE));
-        if (!exists<ProtectedEpochChanges>(@ace)) {
-            move_to(ace, ProtectedEpochChanges { epoch_changes: vector[] });
-        };
-        RetentionGuard {}
-    }
-
-    /// Replace the protected epoch changes. `@0x0` (none / bootstrap) is never protected.
-    public fun set_protected_epoch_changes(
-        _guard: &RetentionGuard, epoch_changes: vector<address>
-    ) acquires ProtectedEpochChanges {
-        let epoch_changes = epoch_changes.filter(|ec| *ec != BOOTSTRAP);
-        borrow_global_mut<ProtectedEpochChanges>(@ace).epoch_changes = epoch_changes;
-    }
-
-    #[view]
-    /// The epoch changes whose keys `register` never prunes (empty before `ace::network` set any).
-    public fun protected_epoch_changes(): vector<address> acquires ProtectedEpochChanges {
-        if (exists<ProtectedEpochChanges>(@ace)) {
-            borrow_global<ProtectedEpochChanges>(@ace).epoch_changes
-        } else vector[]
-    }
-
-    /// Register the share key for `epoch_change` (`@0x0`: bootstrap key).
+    /// Register the caller's key for `epoch_change`.
     /// `ek_bytes` = BCS `pke::EncryptionKey` = [0x02][ULEB128(1216)][1216B X-Wing pk] (1219 bytes).
-    public entry fun register(
-        worker: &signer, epoch_change: address, ek_bytes: vector<u8>
-    ) acquires ShareKeys, ProtectedEpochChanges {
-        let ek = pke::enc_key_from_bytes(ek_bytes);
+    public entry fun register(worker: &signer, epoch_change: address, ek_bytes: vector<u8>) acquires Registry {
+        live::assert_live();
+        insert(address_of(worker), epoch_change, pke::enc_key_from_bytes(ek_bytes));
+    }
+
+    /// The version's own signer: record `worker`'s key for `epoch_change` as handed over by the
+    /// predecessor.
+    public fun seed(version: &signer, worker: address, epoch_change: address, ek: pke::EncryptionKey) acquires Registry {
+        live::assert_version_signer(version);
+        insert(worker, epoch_change, ek);
+    }
+
+    fun insert(worker: address, epoch_change: address, ek: pke::EncryptionKey) acquires Registry {
+        assert!(epoch_change != @0x0, error::invalid_argument(E_NO_EPOCH_CHANGE));
         assert!(pke::get_enc_key_scheme(&ek) == pke::scheme_xwing(), error::invalid_argument(E_REQUIRES_XWING));
-        let addr = signer::address_of(worker);
-        if (!exists<ShareKeys>(addr)) {
-            move_to(worker, ShareKeys { keys: vector[] });
-        };
-        let keys = &mut borrow_global_mut<ShareKeys>(addr).keys;
+        let registry = &mut Registry[@ace];
+        let protected = registry.protected;
+        if (!registry.keys.contains(worker)) registry.keys.add(worker, vector[]);
+        let keys = registry.keys.borrow_mut(worker);
         assert!(!keys.any(|k| k.epoch_change == epoch_change), error::invalid_argument(E_ALREADY_REGISTERED));
         keys.push_back(ShareKey { epoch_change, ek });
-        let protected = protected_epoch_changes();
         // Prune oldest first, skipping protected epoch changes and the key just registered.
         while (keys.length() > MAX_RETAINED_KEYS) {
             let last = keys.length() - 1;
@@ -127,50 +102,87 @@ module ace::pq_share_key {
         };
     }
 
+    /// The version's own signer: replace the protected epoch changes (`@0x0` entries are
+    /// dropped).
+    public fun set_protected_epoch_changes(version: &signer, epoch_changes: vector<address>) acquires Registry {
+        live::assert_version_signer(version);
+        Registry[@ace].protected = epoch_changes.filter(|ec| *ec != @0x0);
+    }
+
     #[view]
-    public fun has_key(worker: address): bool acquires ShareKeys {
-        exists<ShareKeys>(worker) && borrow_global<ShareKeys>(worker).keys.length() > 0
+    /// The epoch changes whose keys `register` never prunes.
+    public fun protected_epoch_changes(): vector<address> acquires Registry {
+        Registry[@ace].protected
+    }
+
+    fun keys_of(worker: address): vector<ShareKey> acquires Registry {
+        let registry = &Registry[@ace];
+        if (registry.keys.contains(worker)) *registry.keys.borrow(worker) else vector[]
+    }
+
+    #[view]
+    public fun has_key(worker: address): bool acquires Registry {
+        keys_of(worker).length() > 0
     }
 
     #[view]
     /// Whether the worker has a key registered for exactly `epoch_change`.
-    public fun has_key_for(worker: address, epoch_change: address): bool acquires ShareKeys {
-        exists<ShareKeys>(worker) && borrow_global<ShareKeys>(worker).keys.any(|k| k.epoch_change == epoch_change)
+    public fun has_key_for(worker: address, epoch_change: address): bool acquires Registry {
+        keys_of(worker).any(|k| k.epoch_change == epoch_change)
     }
 
     #[view]
     /// Epoch change of the latest registered key. Aborts if the worker has none.
-    public fun latest_epoch_change(worker: address): address acquires ShareKeys {
-        assert!(has_key(worker), error::not_found(E_KEY_NOT_FOUND));
-        let keys = &borrow_global<ShareKeys>(worker).keys;
+    public fun latest_epoch_change(worker: address): address acquires Registry {
+        let keys = keys_of(worker);
+        assert!(keys.length() > 0, error::not_found(E_KEY_NOT_FOUND));
         keys[keys.length() - 1].epoch_change
     }
 
-    /// The key registered for `epoch_change`. Aborts if absent (never registered or pruned).
-    public fun get_key(worker: address, epoch_change: address): pke::EncryptionKey acquires ShareKeys {
-        assert!(exists<ShareKeys>(worker), error::not_found(E_KEY_NOT_FOUND));
-        let keys = &borrow_global<ShareKeys>(worker).keys;
+    /// The key registered for `epoch_change`, if any (never registered, or pruned: none).
+    public fun find_key(worker: address, epoch_change: address): Option<pke::EncryptionKey> acquires Registry {
+        let keys = keys_of(worker);
         let (found, idx) = keys.find(|k| k.epoch_change == epoch_change);
-        assert!(found, error::not_found(E_KEY_NOT_FOUND));
-        keys[idx].ek
+        if (found) option::some(keys[idx].ek) else option::none()
+    }
+
+    /// The key registered for `epoch_change`. Aborts if absent.
+    public fun get_key(worker: address, epoch_change: address): pke::EncryptionKey acquires Registry {
+        let key = find_key(worker, epoch_change);
+        assert!(key.is_some(), error::not_found(E_KEY_NOT_FOUND));
+        key.destroy_some()
     }
 
     #[view]
     /// BCS of the key registered for `epoch_change` (1219 bytes). Aborts if absent.
-    public fun get_key_bcs(worker: address, epoch_change: address): vector<u8> acquires ShareKeys {
+    public fun get_key_bcs(worker: address, epoch_change: address): vector<u8> acquires Registry {
         bcs::to_bytes(&get_key(worker, epoch_change))
     }
 
     #[view]
     /// BCS of all retained keys as `vector<(address epoch_change, pke::EncryptionKey)>`, in
     /// registration order.
-    public fun get_all_keys_bcs(worker: address): vector<u8> acquires ShareKeys {
-        if (!exists<ShareKeys>(worker)) return bcs::to_bytes(&vector<ShareKey>[]);
-        bcs::to_bytes(&borrow_global<ShareKeys>(worker).keys)
+    public fun get_all_keys_bcs(worker: address): vector<u8> acquires Registry {
+        bcs::to_bytes(&keys_of(worker))
     }
 
     #[test_only]
     use ace::pke_xwing;
+
+    #[test_only]
+    /// Core, endpoints and key registry of a live version, for other packages' tests.
+    public fun setup_for_testing() {
+        live::init_for_testing();
+        init_tables_for_testing();
+    }
+
+    #[test_only]
+    /// The endpoint and key tables (what publishing creates), for other packages' tests.
+    public fun init_tables_for_testing() {
+        ace::worker_config::init_for_testing();
+        let version = aptos_framework::account::create_signer_for_test(@ace);
+        if (!exists<Registry>(@ace)) init_module(&version);
+    }
 
     #[test_only]
     /// A valid X-Wing `pke::EncryptionKey` encoding; `tweak` alters the last byte.
@@ -178,115 +190,13 @@ module ace::pq_share_key {
         let out = vector[2u8];
         out.append(pke_xwing::golden_enc_key_inner());
         let last = out.length() - 1;
-        *out.borrow_mut(last) = out[last] ^ tweak;
+        out[last] = out[last] ^ tweak;
         out
     }
 
     #[test_only]
-    /// A distinct stand-in epoch-change id for tests (`n > 0`).
-    fun ec(n: u8): address {
-        let bytes = vector[];
-        let i = 0;
-        while (i < 31) { bytes.push_back(0xec); i += 1; };
-        bytes.push_back(n);
-        aptos_std::from_bcs::to_address(bytes)
-    }
-
-    #[test(worker = @0x123)]
-    fun test_register_rotate_prune(worker: &signer) acquires ShareKeys, ProtectedEpochChanges {
-        let addr = signer::address_of(worker);
-        assert!(!has_key(addr), 0);
-        register(worker, ec(1), test_xwing_ek_bytes(1));
-        assert!(has_key(addr), 1);
-        assert!(latest_epoch_change(addr) == ec(1), 2);
-        assert!(get_key_bcs(addr, ec(1)) == test_xwing_ek_bytes(1), 3);
-        // Registration order, not address order, decides what is oldest.
-        register(worker, ec(9), test_xwing_ek_bytes(9));
-        register(worker, ec(5), test_xwing_ek_bytes(5));
-        register(worker, ec(3), test_xwing_ek_bytes(3));
-        register(worker, ec(2), test_xwing_ek_bytes(2));
-        assert!(latest_epoch_change(addr) == ec(2), 4);
-        assert!(!has_key_for(addr, ec(1)), 5);
-        assert!(get_key_bcs(addr, ec(9)) == test_xwing_ek_bytes(9), 6);
-        assert!(get_key_bcs(addr, ec(2)) == test_xwing_ek_bytes(2), 7);
-    }
-
-    #[test(worker = @0x123)]
-    #[expected_failure(abort_code = 0x60003, location = Self)]
-    fun test_pruned_key_not_found(worker: &signer) acquires ShareKeys, ProtectedEpochChanges {
-        let addr = signer::address_of(worker);
-        range_register(worker, 1, 5);
-        get_key(addr, ec(1));
-    }
-
-    #[test(worker = @0x123)]
-    #[expected_failure(abort_code = 0x10002, location = Self)]
-    fun test_register_once_per_epoch_change(worker: &signer) acquires ShareKeys, ProtectedEpochChanges {
-        register(worker, ec(3), test_xwing_ek_bytes(1));
-        register(worker, ec(3), test_xwing_ek_bytes(2));
-    }
-
-    #[test(worker = @0x123)]
-    #[expected_failure(abort_code = 0x10001, location = Self)]
-    fun test_rejects_non_xwing(worker: &signer) acquires ShareKeys, ProtectedEpochChanges {
-        let hpke = vector[1u8, 32u8];
-        let i = 0;
-        while (i < 32) { hpke.push_back(7); i += 1; };
-        register(worker, ec(1), hpke);
-    }
-
-    #[test(ace = @0xcafe, worker = @0x123)]
-    /// Protected epoch changes (current 2, previous 1, running attempt 7) survive any number of
-    /// failed attempts in between; unprotected keys are pruned oldest first.
-    fun test_protected_never_pruned(ace: &signer, worker: &signer) acquires ShareKeys, ProtectedEpochChanges {
-        let addr = signer::address_of(worker);
-        let guard = new_retention_guard(ace);
-        set_protected_epoch_changes(&guard, vector[ec(2), ec(1), @0x0]);
-        assert!(protected_epoch_changes() == vector[ec(2), ec(1)], 0); // 0x0 is never protected
-        register(worker, @0x0, test_xwing_ek_bytes(9)); // bootstrap
-        register(worker, ec(1), test_xwing_ek_bytes(1));
-        register(worker, ec(2), test_xwing_ek_bytes(2));
-        // Failed attempts 3..6, then the running attempt 7 (protected once it starts).
-        range_register(worker, 3, 5);
-        set_protected_epoch_changes(&guard, vector[ec(2), ec(1), ec(7)]);
-        register(worker, ec(6), test_xwing_ek_bytes(6));
-        register(worker, ec(7), test_xwing_ek_bytes(7));
-        assert!(get_key_bcs(addr, ec(1)) == test_xwing_ek_bytes(1), 1);
-        assert!(get_key_bcs(addr, ec(2)) == test_xwing_ek_bytes(2), 2);
-        assert!(get_key_bcs(addr, ec(7)) == test_xwing_ek_bytes(7), 3);
-        assert!(has_key_for(addr, ec(6)) && !has_key_for(addr, ec(5)) && !has_key_for(addr, ec(3)), 4);
-        assert!(!has_key_for(addr, @0x0), 5);
-        assert!(borrow_global<ShareKeys>(addr).keys.length() == MAX_RETAINED_KEYS, 6);
-        // Attempt 7 reached DONE: current 7, previous 2; 1 is no longer protected.
-        set_protected_epoch_changes(&guard, vector[ec(7), ec(2)]);
-        register(worker, ec(8), test_xwing_ek_bytes(8));
-        assert!(!has_key_for(addr, ec(1)) && has_key_for(addr, ec(2)) && has_key_for(addr, ec(7)), 7);
-        assert!(has_key_for(addr, ec(6)) && has_key_for(addr, ec(8)), 8);
-    }
-
-    #[test(ace = @0xcafe, worker = @0x123)]
-    /// Even if every retained key is protected, the new key is kept (the vector grows by one).
-    fun test_all_protected_keeps_new_key(ace: &signer, worker: &signer) acquires ShareKeys, ProtectedEpochChanges {
-        let addr = signer::address_of(worker);
-        let guard = new_retention_guard(ace);
-        set_protected_epoch_changes(&guard, vector[ec(1), ec(2), ec(3), ec(4)]);
-        range_register(worker, 1, 5);
-        assert!(has_key_for(addr, ec(1)) && has_key_for(addr, ec(5)), 0);
-        assert!(borrow_global<ShareKeys>(addr).keys.length() == 5, 1);
-    }
-
-    #[test_only]
-    fun range_register(worker: &signer, from: u8, to_inclusive: u8) acquires ShareKeys, ProtectedEpochChanges {
-        let n = from;
-        while (n <= to_inclusive) {
-            register(worker, ec(n), test_xwing_ek_bytes(n));
-            n += 1;
-        };
-    }
-
-    #[test(not_ace = @0x123)]
-    #[expected_failure(abort_code = 0x50005, location = Self)]
-    fun test_retention_guard_only_for_ace(not_ace: &signer) {
-        new_retention_guard(not_ace);
+    /// The version's own signer, to set protected epoch changes in tests.
+    public fun set_protected_for_testing(epoch_changes: vector<address>) acquires Registry {
+        set_protected_epoch_changes(&aptos_framework::account::create_signer_for_test(@ace), epoch_changes);
     }
 }

@@ -3,12 +3,11 @@
 
 /// Post-quantum DKG for Pilvi dPRF secrets. See docs/auditor/protocols.md §9.3.
 ///
-/// Same structure as `ace::dkg`: every worker deals one `ace::pq_vss` session toward all
-/// workers, and the root secret is r = sum_{j in Q} f_j(0), with share s_k = sum_{j in Q} f_j(beta_k)
-/// computed off-chain by each worker. Differences from v5:
+/// Every worker deals one `ace::pq_vss` session toward all workers, and the root secret is
+/// r = sum_{j in Q} f_j(0), with share s_k = sum_{j in Q} f_j(beta_k) computed off-chain by each
+/// worker.
 /// - The threshold is derived from the worker count (t = floor((n-1)/3) + 1, 4 <= n <= 20); there
-///   is no threshold parameter.
-/// - No public key is produced (no `secretly_scaled_element`, no share PKs).
+///   is no threshold parameter. No public key is produced.
 /// - No race to finalize: the dealing phase closes by `pq_vss::dealing_phase_result`, the same
 ///   rule `pq_dkr` uses (docs/auditor/protocols.md §9.3). It starts when the last VSS session
 ///   is created (`vss_start_micros`) and lasts at most `pq_vss::dealing_phase_micros()`, f being
@@ -32,9 +31,9 @@
 /// path (counts toward f). The pins are copied into `worker_keys` at creation. The share is
 /// stored under the attempt's epoch-change id (`epoch_change`).
 ///
-/// Client guide: as for `ace::dkg`. Touch the session; for each `vss_sessions[i]`, worker i is
-/// the dealer and everyone else (including worker i) is a recipient. Once DONE, sum the shares
-/// of the sessions flagged in `qualified`.
+/// Client guide: touch the session; for each `vss_sessions[i]`, worker i is the dealer and
+/// every worker (including worker i) is a recipient. Once DONE, sum the shares of the sessions
+/// flagged in `qualified`.
 module ace::pq_dkg {
     use std::bcs;
     use std::error;
@@ -44,12 +43,12 @@ module ace::pq_dkg {
     use aptos_framework::event;
     use aptos_framework::object::{Self, ExtendRef};
     use aptos_framework::timestamp;
+    use ace::live;
     use ace::pq_vss;
-    use ace::secret_usage;
+    use ace::secret_usage::{Self, Secret};
 
     const E_ONLY_CALLER_CAN_DO_THIS: u64 = 1;
     const E_SESSION_NOT_COMPLETED: u64 = 2;
-    const E_NOT_PQ_USAGE: u64 = 3;
 
     /// VSS sessions are being created one per touch().
     const STATE__START_VSSS: u8 = 0;
@@ -94,9 +93,9 @@ module ace::pq_dkg {
         session_addr: address,
     }
 
-    /// Start a PQ DKG among `workers`. `expected_usage` must be a PQ usage
-    /// (`secret_usage::usage_is_pq`). The VSS sessions pin the keys `key_set` records for the
-    /// workers (see module docs).
+    /// Start a PQ DKG among `workers` (`expected_usage` and `note`: see
+    /// `secret_usage::validate_metadata`). The VSS sessions pin the keys `key_set` records for
+    /// the workers (see module docs).
     public fun new_session(
         caller: &signer,
         workers: vector<address>,
@@ -107,7 +106,6 @@ module ace::pq_dkg {
         let epoch_change = pq_vss::key_set_epoch_change(&key_set);
         let worker_keys = pq_vss::key_set_pins(&key_set, &workers);
         secret_usage::validate_metadata(expected_usage, &note);
-        assert!(secret_usage::usage_is_pq(expected_usage), error::invalid_argument(E_NOT_PQ_USAGE));
         let threshold = pq_vss::derived_threshold(workers.length());
 
         let caller_addr = address_of(caller);
@@ -131,14 +129,6 @@ module ace::pq_dkg {
         move_to(&object_signer, SignerStore { extend_ref });
         event::emit(SessionCreated { session_addr });
         session_addr
-    }
-
-    /// Standalone DKG (outside an epoch change): snapshots the workers' keys registered for
-    /// `epoch_change` now.
-    entry fun new_session_entry(
-        caller: &signer, workers: vector<address>, expected_usage: u64, note: String, epoch_change: address
-    ) {
-        new_session(caller, workers, expected_usage, note, pq_vss::key_set_snapshot(epoch_change, workers));
     }
 
     /// Advances the session: creates the next VSS session, or closes the dealing phase (module
@@ -172,6 +162,7 @@ module ace::pq_dkg {
     }
 
     entry fun touch_entry(session_addr: address) acquires Session, SignerStore {
+        live::assert_live();
         touch(session_addr);
     }
 
@@ -185,8 +176,6 @@ module ace::pq_dkg {
         let signer = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
         session.vss_sessions.for_each_ref(|v| pq_vss::cancel(&signer, *v));
     }
-
-    // ── Read API ─────────────────────────────────────────────────────────────
 
     public fun is_session(addr: address): bool {
         exists<Session>(addr)
@@ -202,14 +191,6 @@ module ace::pq_dkg {
         Session[session_addr].state == STATE__FAIL
     }
 
-    /// (workers, threshold) of a completed session: the share holders and their threshold, which
-    /// `pq_dkr` reshares from.
-    public fun params_for_resharing(session_addr: address): (vector<address>, u64) acquires Session {
-        let session = &Session[session_addr];
-        assert!(session.state == STATE__DONE, error::invalid_state(E_SESSION_NOT_COMPLETED));
-        (session.workers, session.threshold)
-    }
-
     /// (vss_sessions, qualified) of a completed session.
     public fun vss_sessions_and_qualified(session_addr: address): (vector<address>, vector<bool>) acquires Session {
         let session = &Session[session_addr];
@@ -217,16 +198,11 @@ module ace::pq_dkg {
         (session.vss_sessions, session.qualified)
     }
 
-    /// (keypair_id, scheme, usage, note) for `network::StateViewV0` annotations. A DKG session is
-    /// its own keypair_id; scheme is `secret_usage::group_scheme_none()`.
-    public fun keypair_id_scheme_usage_and_note(addr: address): (address, u8, u64, String) acquires Session {
-        let s = &Session[addr];
-        (addr, secret_usage::group_scheme_none(), s.expected_usage, s.note)
-    }
-
-    public fun usage_and_note(addr: address): (u64, String) acquires Session {
-        let s = &Session[addr];
-        (s.expected_usage, s.note)
+    /// The secret a completed session created: it is its own keypair_id and producing session.
+    public fun secret_of(session_addr: address): Secret acquires Session {
+        let s = &Session[session_addr];
+        assert!(s.state == STATE__DONE, error::invalid_state(E_SESSION_NOT_COMPLETED));
+        secret_usage::new_secret(session_addr, session_addr, s.expected_usage, s.note)
     }
 
     #[view]

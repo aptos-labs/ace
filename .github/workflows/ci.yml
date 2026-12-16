@@ -139,16 +139,9 @@ jobs:
         run: sudo scripts/install-tools.sh
       - name: Test
         run: |
-          aptos move test --package-dir contracts/vss
-          aptos move test --package-dir contracts/sigma-dlog-linear
-          aptos move test --package-dir contracts/pedersen-polynomial-commitment
-          aptos move test --package-dir contracts/network
-          aptos move test --package-dir contracts/secret-usage
-          aptos move test --package-dir contracts/worker_config
-          aptos move test --package-dir contracts/pq-vss
-          aptos move test --package-dir contracts/pq-dkg
-          aptos move test --package-dir contracts/pq-dkr
-          aptos move test --package-dir contracts/epoch-change
+          for pkg in core pke worker_config secret-usage pq-vss pq-dkg pq-dkr epoch-change voting network; do
+            aptos move test --package-dir "contracts/$pkg"
+          done
 
   scenarios:
     name: scenario / ${{ matrix.scenario }}

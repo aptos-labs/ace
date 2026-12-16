@@ -32,8 +32,7 @@
 /// `Q0..Q4` / `MU0..MU5` hold the ACE-PQPRF-v1 prime frozen by the Pilvi core crate
 /// (worker-components/pilvi/SPEC.md §1.1): the Proth prime q = c * 2^264 + 1 with
 /// c = 0x4b95623e69f937, q = 1 mod 2^264 (so q = 1 mod 512), log2 q = 318.24.
-/// MU = floor(2^640 / q). Constants are not part of
-/// the upgrade-compatibility surface, so a future version bump of q is a compatible upgrade.
+/// MU = floor(2^640 / q). Another q is another parameter set, deployed as a new version.
 /// The code assumes 2^318 <= q < 2^319 (so 2q < 2^320 and MU < 2^384); it does not exploit
 /// the sparse limbs of q.
 module ace::pq_rq {

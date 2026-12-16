@@ -47,6 +47,7 @@ module ace::pq_dkg_tests {
     /// n = 4 (f = 1, n - f = 3). Every dealer completes: DONE at once (no session open), long
     /// before the deadline, with Q = all four dealers (more than t = 2).
     fun test_dkg_early_finish_when_every_session_is_closed(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        pq_share_key::setup_for_testing();
         let ws = vector[a, b, c, d];
         let (session, vss, _) = started_dkg(&framework, &ws);
         assert!(vss.length() == 4, 0);
@@ -60,10 +61,9 @@ module ace::pq_dkg_tests {
         assert!(pq_dkg::completed(session), 4);
         let (sessions, qualified) = pq_dkg::vss_sessions_and_qualified(session);
         assert!(sessions == vss && qualified == vector[true, true, true, true], 5);
-        let (holders, t) = pq_dkg::params_for_resharing(session);
-        assert!(holders == ws.map_ref(|w| address_of(w)) && t == 2, 6);
-        let (kid, scheme, usage, _) = pq_dkg::keypair_id_scheme_usage_and_note(session);
-        assert!(kid == session && scheme == secret_usage::group_scheme_none() && usage == 16, 7);
+        let secret = pq_dkg::secret_of(session);
+        assert!(secret_usage::secret_keypair_id(&secret) == session && secret_usage::secret_session(&secret) == session, 6);
+        assert!(secret_usage::secret_expected_usage(&secret) == 16 && secret_usage::secret_note(&secret) == utf8(b"pq"), 7);
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
@@ -72,6 +72,7 @@ module ace::pq_dkg_tests {
     /// open; at the deadline DONE with Q = every successful session, and dealer 2's session is
     /// cancelled.
     fun test_dkg_finishes_at_deadline_and_cancels_open_sessions(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        pq_share_key::setup_for_testing();
         let ws = vector[a, b, c, d];
         let (session, vss, deadline) = started_dkg(&framework, &ws);
         pq_vss::deal_and_ack_for_testing(&ws[0], vss[0], &ws);
@@ -99,6 +100,7 @@ module ace::pq_dkg_tests {
     /// waiting (the old rule finalized at t); at the deadline 2 < n - f = 3 successes: FAIL, and
     /// the open sessions are cancelled.
     fun test_dkg_fails_at_deadline_below_n_minus_f(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        pq_share_key::setup_for_testing();
         let ws = vector[a, b, c, d];
         let (session, vss, deadline) = started_dkg(&framework, &ws);
         pq_vss::deal_and_ack_for_testing(&ws[0], vss[0], &ws);
@@ -118,6 +120,7 @@ module ace::pq_dkg_tests {
     /// One provably faulty dealer (FAILED) and three complete: no session open, DONE before the
     /// deadline with Q = the three.
     fun test_dkg_early_finish_with_a_failed_dealer(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        pq_share_key::setup_for_testing();
         let ws = vector[a, b, c, d];
         let (session, vss, _) = started_dkg(&framework, &ws);
         fail_dealer(&ws[0], vss[0], &ws);
@@ -129,16 +132,29 @@ module ace::pq_dkg_tests {
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    #[expected_failure(abort_code = 0x10003, location = ace::pq_dkg)]
-    fun test_dkg_rejects_bls_usage(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+    #[expected_failure(abort_code = 0x10001, location = ace::secret_usage)]
+    /// Usage bit 0 is not supported by this version.
+    fun test_dkg_rejects_unsupported_usage(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        pq_share_key::setup_for_testing();
         let workers = setup(&framework, &vector[a, b, c, d]);
-        pq_dkg::new_session(&framework, workers, secret_usage::usage_bls12381_threshold_vrf(), utf8(b""), key_set(&workers));
+        pq_dkg::new_session(&framework, workers, 1, utf8(b""), key_set(&workers));
+    }
+
+    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    #[expected_failure(abort_code = 0x30002, location = ace::pq_dkg)]
+    /// `secret_of` needs a completed session.
+    fun test_secret_of_requires_done(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        pq_share_key::setup_for_testing();
+        let workers = setup(&framework, &vector[a, b, c, d]);
+        let session = pq_dkg::new_session(&framework, workers, 16, utf8(b""), key_set(&workers));
+        pq_dkg::secret_of(session);
     }
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x10001, location = ace::pq_vss)]
     /// 21 workers: above the PQ committee limit of 20.
     fun test_dkg_rejects_committee_above_20(framework: signer) {
+        pq_share_key::setup_for_testing();
         timestamp::set_time_has_started_for_testing(&framework);
         let workers = range(0, 21).map(|i| aptos_std::from_bcs::to_address(std::bcs::to_bytes(&((i as u256) + 0x1000))));
         pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b""), pq_vss::empty_key_set(@0xec1));
@@ -147,6 +163,7 @@ module ace::pq_dkg_tests {
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// Workers without a key in the key set are pinned none in every VSS session.
     fun test_dkg_pins_from_key_set(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        pq_share_key::setup_for_testing();
         let ws = vector[a, b, c, d];
         let workers = setup(&framework, &ws);
         pq_share_key::register(&ws[0], @0xec2, pq_share_key::test_xwing_ek_bytes(2));
@@ -165,6 +182,7 @@ module ace::pq_dkg_tests {
     /// FAIL as soon as fewer than n - f = 3 VSS sessions can still succeed, without waiting for
     /// the deadline: one FAILED dealer leaves 3 (not failed yet), two leave 2.
     fun test_dkg_fails_early_when_n_minus_f_is_out_of_reach(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        pq_share_key::setup_for_testing();
         let ws = vector[a, b, c, d];
         let (session, vss, deadline) = started_dkg(&framework, &ws);
         // Dealers 0 and 1 publish a z that does not match z_hash: provably faulty, FAILED.
@@ -182,6 +200,7 @@ module ace::pq_dkg_tests {
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// The creator's cancel fails the DKG and cancels its open VSS sessions.
     fun test_dkg_cancel_cancels_vss(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        pq_share_key::setup_for_testing();
         let ws = vector[a, b, c, d];
         let workers = setup(&framework, &ws);
         let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), key_set(&workers));

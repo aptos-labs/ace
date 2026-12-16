@@ -190,12 +190,13 @@ module ace::pq_vss_kat_tests {
         assert!(pq_vss::z_hash_for_testing(session, &z) == z_hash, E_Z_HASH);
     }
 
-    /// (share_holder_acks, reveal_verified) as 0/1 bytes, read from `pq_vss::get_session_bcs`. They
-    /// are the last two fields of `pq_vss::Session`, each a `vector<bool>` of n < 128 entries, so the
-    /// BCS tail is [n] || acks (n bytes) || [n] || reveal_verified (n bytes).
+    /// (share_holder_acks, reveal_verified) as 0/1 bytes, read from `pq_vss::get_session_bcs`.
+    /// `pq_vss::Session` ends with these two `vector<bool>`s of n < 128 entries followed by
+    /// `old_size` and `new_threshold` (u64 each), so the BCS tail is
+    /// [n] || acks (n bytes) || [n] || reveal_verified (n bytes) || 16 bytes.
     fun acks_and_reveal_verified(session: address, n: u64): (vector<u8>, vector<u8>) {
         let b = pq_vss::get_session_bcs(session);
-        let len = b.length();
+        let len = b.length() - 16;
         assert!(b[len - n - 1] == (n as u8) && b[len - 2 * n - 2] == (n as u8), E_BAD_BCS);
         (b.slice(len - 2 * n - 1, len - n - 1), b.slice(len - n, len))
     }
@@ -220,6 +221,7 @@ module ace::pq_vss_kat_tests {
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// Fixture case "single-4-2": holders [a, b, c, d] are positions 0..3; all but position 3 ACK.
     fun test_kat_single_4_2(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
+        pq_share_key::setup_for_testing();
         timestamp::set_time_has_started_for_testing(&framework);
         let hs = vector[a, b, c, d];
         register_keys(&hs);
@@ -251,6 +253,7 @@ module ace::pq_vss_kat_tests {
     fun test_kat_dual_4_2_to_7_3(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
+        pq_share_key::setup_for_testing();
         timestamp::set_time_has_started_for_testing(&framework);
         let ws = vector[a, b, c, d, e, f, g, h, i];
         register_keys(&ws);

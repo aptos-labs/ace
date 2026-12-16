@@ -1,273 +1,178 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-use vss_common::group::SCHEME_BLS12381G2;
-use vss_common::pke::{self, EncryptionKey};
-use vss_common::pke_hpke_x25519_chacha20poly1305 as hpke;
-use vss_common::sig;
+//! HTTP server tests: shared fixtures (an `AppState` over local secrets; a 4-node PQ committee
+//! with epoch keys and pilvi shares), and the `WorkerRequest::PqPrf` topics (wire-formats §3)
+//! in `tests/`.
 
-use super::flows::handle_reconstruction;
-use super::outcome::{Outcome, Reason, RequestContext};
-use super::shares::extract_and_respond;
-use super::tests_support::{app_state_with_reconstructor, dummy_response_enc_key, snapshot_with_share};
+mod client_decoding;
+mod preflight;
+mod routing;
+mod wire_fixture;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Bytes};
+use axum::extract::State;
+use axum::http::StatusCode;
+use tokio::sync::Semaphore;
+use vss_common::pke::{Ciphertext, EncryptionKey};
+use vss_common::pke_xwing;
+use vss_common::AptosRpc;
+
+use super::outcome::Outcome;
+use super::request::handle_request;
+use super::state::{AppState, SecretsServerState};
+use super::status::{NodeStatus, PublicNodeConfig};
 use crate::secret_usage;
-use crate::secrets::ShareEntry;
-use crate::verify::{ReconstructionRequest, ReconstructionRequestPayload, ReconstructionResponse};
+use crate::secrets::{LocalSecrets, PqShareEntry, SecretsProvider, Snapshot};
+use crate::verify::{AptosContractId, ContractId, PqPrfRequestPayload, WorkerRequest};
+use crate::ChainRpcConfig;
 
-#[test]
-fn extract_rejects_vrf_only_share_for_tibe() {
-    let keypair_id = "0xkp";
-    let epoch = 7;
-    let snapshot = snapshot_with_share(
-        keypair_id,
-        epoch,
-        ShareEntry {
-            scalar_le32: [1u8; 32],
-            group_scheme: SCHEME_BLS12381G2,
-            expected_usage: secret_usage::USAGE_BLS12381_THRESHOLD_VRF,
-            eval_point: 2,
-            note: "vrf only".to_string(),
-        },
-    );
-
-    let outcome = extract_and_respond(
-        &snapshot,
-        keypair_id,
-        epoch,
-        b"identity",
-        &dummy_response_enc_key(),
-        crate::crypto::SCHEME_BFIBE_BLS12381_SHORTSIG_AEAD,
-    );
-
-    let Outcome::Rejected {
-        reason: Reason::BadRequest,
-        detail,
-    } = outcome
-    else {
-        panic!("expected BadRequest rejection for VRF-only share");
-    };
-    assert!(detail
-        .unwrap_or_default()
-        .contains("does not allow primitive"));
+fn dummy_rpc(label: &str) -> AptosRpc {
+    AptosRpc::new(format!("https://{}.example/v1", label))
 }
 
-// ── Reconstruction flow ─────────────────────────────────────────────────────────
-
-/// (reconstructor signing key, its sig::PublicKey)
-fn reconstructor_keypair(seed: u8) -> (ed25519_dalek::SigningKey, sig::PublicKey) {
-    let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
-    let pk = sig::PublicKey::from_ed25519_verifying_key(&sk.verifying_key());
-    (sk, pk)
+fn dummy_chain_rpc() -> ChainRpcConfig {
+    ChainRpcConfig {
+        aptos_mainnet: dummy_rpc("mainnet"),
+        aptos_testnet: dummy_rpc("testnet"),
+        aptos_localnet: dummy_rpc("localnet"),
+        aptos_shelbynet: dummy_rpc("shelbynet"),
+        aptos_shelby_private_beta: Some(dummy_rpc("shelby")),
+    }
 }
 
-/// Ephemeral PKE keypair: returns the wrapped EncryptionKey and the wire-format dk bytes.
-fn eph_pke_keypair() -> (EncryptionKey, Vec<u8>) {
-    let (ek, dk) = hpke::keygen();
-    let mut dk_bytes = vec![pke::SCHEME_HPKE_X25519_HKDF_SHA256_CHACHA20POLY1305];
-    dk_bytes.extend_from_slice(&dk.to_bytes());
-    (EncryptionKey::HpkeX25519ChaCha20Poly1305(ek), dk_bytes)
+fn node_status() -> Arc<NodeStatus> {
+    Arc::new(NodeStatus::new(PublicNodeConfig::new("test"), Vec::new()))
 }
 
-fn signed_reconstruction_request(
-    sk: &ed25519_dalek::SigningKey,
-    keypair_id: [u8; 32],
-    epoch: u64,
-    eph_pke_ek: EncryptionKey,
-) -> ReconstructionRequest {
-    let payload = ReconstructionRequestPayload {
-        chain_id: 4,
-        ace_addr: [9u8; 32],
-        keypair_id,
-        epoch,
-        eph_pke_ek,
-    };
-    let sig = vss_common::sig::sign_ed25519(sk, &bcs::to_bytes(&payload).unwrap());
-    ReconstructionRequest { payload, sig }
+/// An `AppState` over `local` (dummy chain RPCs that are never reached).
+fn app_state_over(local: LocalSecrets) -> AppState {
+    AppState {
+        provider: Arc::new(SecretsProvider::Local(local)),
+        chain_rpc: Arc::new(dummy_chain_rpc()),
+        concurrency: Arc::new(Semaphore::new(1)),
+        status: node_status(),
+    }
 }
 
-/// Cross-language known answer: this MUST byte-match the TS
-/// `ReconstructionRequestPayload.toBytes()` in ts-sdk/tests/admin-recovery.test.ts.
-/// If either side drifts, the reconstructor signature stops verifying.
-#[test]
-fn reconstruction_payload_bcs_known_answer() {
-    let eph_pke_ek = vss_common::pke::EncryptionKey::HpkeX25519ChaCha20Poly1305(
-        hpke::EncryptionKey { pk: vec![0x07u8; 32] },
-    );
-    let payload = ReconstructionRequestPayload {
-        chain_id: 4,
-        ace_addr: [0x09u8; 32],
-        keypair_id: [0xABu8; 32],
-        epoch: 5,
-        eph_pke_ek,
-    };
-    let expected = format!(
-        "04{}{}0500000000000000{}",
-        "09".repeat(32),   // ace_addr
-        "ab".repeat(32),   // keypair_id
-        format!("0120{}", "07".repeat(32)), // eph_pke_ek: scheme 01 || uleb 0x20 || 32×07
-    );
-    assert_eq!(hex::encode(bcs::to_bytes(&payload).unwrap()), expected);
+/// An `AppState` over empty local secrets.
+pub(crate) fn app_state() -> AppState {
+    app_state_over(LocalSecrets::new())
 }
 
-#[tokio::test]
-async fn reconstruction_serves_raw_share_to_valid_signature() {
-    let (sk, pk) = reconstructor_keypair(3);
-    let kp_bytes = [0xAB; 32];
-    let epoch = 5;
-    let scalar = [0x42u8; 32];
-
-    let keypair_id = super::shares::keypair_id_str(&kp_bytes);
-    let snapshot = snapshot_with_share(
-        &keypair_id,
-        epoch,
-        ShareEntry {
-            scalar_le32: scalar,
-            group_scheme: SCHEME_BLS12381G2,
-            expected_usage: secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD,
-            eval_point: 3,
-            note: "test".to_string(),
-        },
-    );
-
-    let (eph_ek, eph_dk_bytes) = eph_pke_keypair();
-    let req = signed_reconstruction_request(&sk, kp_bytes, epoch, eph_ek);
-
-    let state = app_state_with_reconstructor(Some(pk), Some([9u8; 32]), Some(4));
-    let mut ctx = RequestContext::default();
-    let outcome = handle_reconstruction(&state, &snapshot, req, &mut ctx).await;
-
-    let Outcome::Ok { share_hex } = outcome else {
-        panic!("expected Ok, got rejection");
-    };
-    // Body is hex(BCS(pke::Ciphertext)) over the whole encrypted response.
-    let resp_ct: pke::Ciphertext = bcs::from_bytes(&hex::decode(share_hex).unwrap()).unwrap();
-    let plaintext = pke::pke_decrypt(&eph_dk_bytes, &resp_ct).unwrap();
-    let resp: ReconstructionResponse = bcs::from_bytes(&plaintext).unwrap();
-    assert_eq!(resp.eval_point, 3);
-    assert_eq!(resp.group_scheme, SCHEME_BLS12381G2);
-    assert_eq!(resp.scalar_le32, scalar, "decrypted share must equal the raw scalar");
+pub(crate) fn secrets_state() -> SecretsServerState {
+    SecretsServerState { local: LocalSecrets::new(), status: node_status() }
 }
 
-#[tokio::test]
-async fn reconstruction_rejects_wrong_signature() {
-    let (_signer, pk) = reconstructor_keypair(3);
-    let (attacker_sk, _) = reconstructor_keypair(9); // different key
-    let kp_bytes = [0xAB; 32];
-    let epoch = 5;
+/// The current epoch change (the attempt that set up the current epoch).
+const EC: [u8; 32] = [0x07; 32];
+/// The previous epoch change (its key is still held during the buffer window).
+const PREV_EC: [u8; 32] = [0x06; 32];
+const N: usize = 4;
+const T: usize = 2;
+const F: usize = 1;
 
-    let keypair_id = super::shares::keypair_id_str(&kp_bytes);
-    let snapshot = snapshot_with_share(
-        &keypair_id,
-        epoch,
-        ShareEntry {
-            scalar_le32: [0x42u8; 32],
-            group_scheme: SCHEME_BLS12381G2,
-            expected_usage: secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD,
-            eval_point: 3,
-            note: "test".to_string(),
-        },
-    );
-    let (eph_ek, _) = eph_pke_keypair();
-    let req = signed_reconstruction_request(&attacker_sk, kp_bytes, epoch, eph_ek);
-
-    let state = app_state_with_reconstructor(Some(pk), Some([9u8; 32]), Some(4)); // node trusts the honest key
-    let mut ctx = RequestContext::default();
-    let outcome = handle_reconstruction(&state, &snapshot, req, &mut ctx).await;
-
-    assert!(
-        matches!(outcome, Outcome::Rejected { reason: Reason::Forbidden, .. }),
-        "wrong signature must be Forbidden"
-    );
+fn epoch_key_seed(ec: &[u8; 32]) -> [u8; 32] {
+    [0x10 + ec[0]; 32]
 }
 
-#[tokio::test]
-async fn reconstruction_rejects_ace_addr_mismatch() {
-    let (sk, pk) = reconstructor_keypair(3);
-    let kp_bytes = [0xAB; 32];
-    let epoch = 5;
-    let keypair_id = super::shares::keypair_id_str(&kp_bytes);
-    let snapshot = snapshot_with_share(
-        &keypair_id,
-        epoch,
-        ShareEntry {
-            scalar_le32: [0x42u8; 32],
-            group_scheme: SCHEME_BLS12381G2,
-            expected_usage: secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD,
-            eval_point: 3,
-            note: "test".to_string(),
-        },
-    );
-    let (eph_ek, _) = eph_pke_keypair();
-    // Request is validly signed and names ace_addr = [9u8;32]...
-    let req = signed_reconstruction_request(&sk, kp_bytes, epoch, eph_ek);
-    // ...but this node belongs to a different deployment.
-    let state = app_state_with_reconstructor(Some(pk), Some([0xEE; 32]), Some(4));
-    let mut ctx = RequestContext::default();
-    let outcome = handle_reconstruction(&state, &snapshot, req, &mut ctx).await;
-
-    assert!(
-        matches!(outcome, Outcome::Rejected { reason: Reason::Forbidden, .. }),
-        "ace_addr mismatch must be Forbidden"
-    );
+fn epoch_key(ec: &[u8; 32]) -> (pke_xwing::EncryptionKey, pke_xwing::DecryptionKey) {
+    pke_xwing::keygen_from_seed(&epoch_key_seed(ec))
 }
 
-#[tokio::test]
-async fn reconstruction_rejects_chain_id_mismatch() {
-    let (sk, pk) = reconstructor_keypair(3);
-    let kp_bytes = [0xAB; 32];
-    let epoch = 5;
-    let keypair_id = super::shares::keypair_id_str(&kp_bytes);
-    let snapshot = snapshot_with_share(
-        &keypair_id,
-        epoch,
-        ShareEntry {
-            scalar_le32: [0x42u8; 32],
-            group_scheme: SCHEME_BLS12381G2,
-            expected_usage: secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD,
-            eval_point: 3,
-            note: "test".to_string(),
-        },
-    );
-    let (eph_ek, _) = eph_pke_keypair();
-    // Request is validly signed with ace_addr [9u8;32] and chain_id 4...
-    let req = signed_reconstruction_request(&sk, kp_bytes, epoch, eph_ek);
-    // ...but this node is on a different chain (chain_id 2), same ace_addr.
-    let state = app_state_with_reconstructor(Some(pk), Some([9u8; 32]), Some(2));
-    let mut ctx = RequestContext::default();
-    let outcome = handle_reconstruction(&state, &snapshot, req, &mut ctx).await;
-
-    assert!(
-        matches!(outcome, Outcome::Rejected { reason: Reason::Forbidden, .. }),
-        "chain_id mismatch must be Forbidden"
-    );
+fn response_key() -> (pke_xwing::EncryptionKey, pke_xwing::DecryptionKey) {
+    pke_xwing::keygen_from_seed(&[0x22; 32])
 }
 
-#[tokio::test]
-async fn reconstruction_disabled_when_no_reconstructor_pk() {
-    let (sk, _pk) = reconstructor_keypair(3);
-    let kp_bytes = [0xAB; 32];
-    let epoch = 5;
-    let keypair_id = super::shares::keypair_id_str(&kp_bytes);
-    let snapshot = snapshot_with_share(
-        &keypair_id,
-        epoch,
-        ShareEntry {
-            scalar_le32: [0x42u8; 32],
-            group_scheme: SCHEME_BLS12381G2,
-            expected_usage: secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD,
-            eval_point: 3,
-            note: "test".to_string(),
-        },
-    );
-    let (eph_ek, _) = eph_pke_keypair();
-    let req = signed_reconstruction_request(&sk, kp_bytes, epoch, eph_ek);
+fn shares() -> (pilvi::PrfKey, Vec<pilvi::Share>) {
+    pilvi::deal_from_seed(b"ace-pq-prf-wire-v1", N, T).unwrap()
+}
 
-    let state = app_state_with_reconstructor(None, None, None); // feature off
-    let mut ctx = RequestContext::default();
-    let outcome = handle_reconstruction(&state, &snapshot, req, &mut ctx).await;
+fn keypair_id() -> [u8; 32] {
+    [0xab; 32]
+}
 
-    assert!(
-        matches!(outcome, Outcome::Rejected { reason: Reason::NotFound, .. }),
-        "disabled feature must be NotFound"
+fn kid_str() -> String {
+    format!("0x{}", hex::encode(keypair_id()))
+}
+
+fn payload(epoch_change: [u8; 32]) -> PqPrfRequestPayload {
+    PqPrfRequestPayload {
+        keypair_id: keypair_id(),
+        epoch_change,
+        contract_id: ContractId::Aptos(AptosContractId {
+            chain_id: 4,
+            module_addr: [0x0c; 32],
+            module_name: "my_app".to_string(),
+        }),
+        label: b"user-label".to_vec(),
+        response_enc_key: EncryptionKey::XWing(response_key().0),
+        proof: vec![0x5c; 64],
+    }
+}
+
+/// `hex(BCS(Ciphertext::XWing(Enc(ek, BCS(WorkerRequest), ad))))`, the HTTP body.
+fn envelope(ek: &pke_xwing::EncryptionKey, req: WorkerRequest, ad: &[u8]) -> String {
+    envelope_of_bytes(ek, &bcs::to_bytes(&req).unwrap(), ad)
+}
+
+/// `hex(BCS(Ciphertext::XWing(Enc(ek, pt, ad))))`.
+fn envelope_of_bytes(ek: &pke_xwing::EncryptionKey, pt: &[u8], ad: &[u8]) -> String {
+    let ct = pke_xwing::encrypt(ek, pt, ad).unwrap();
+    hex::encode(bcs::to_bytes(&Ciphertext::XWing(ct)).unwrap())
+}
+
+fn entry(share: &pilvi::Share, usage: u64) -> PqShareEntry {
+    let bytes = pilvi::serialize_share(share);
+    PqShareEntry::new(pilvi::deserialize_share(&bytes).unwrap(), usage)
+}
+
+/// Snapshot of node `i`: epoch keys of `EC` (current) and `PREV_EC`, its share under `EC`.
+fn snapshot_of(i: usize) -> Snapshot {
+    let (_, sh) = shares();
+    let keys = vec![(EC, epoch_key(&EC).1), (PREV_EC, epoch_key(&PREV_EC).1)];
+    let mut pq = HashMap::new();
+    pq.insert(
+        (kid_str(), EC),
+        entry(&sh[i], secret_usage::USAGE_PILVI_DPRF_13824_Q318),
     );
+    Snapshot {
+        pq_epoch_keys: Arc::new(keys),
+        pq_shares: Arc::new(pq),
+        ..Default::default()
+    }
+}
+
+/// An `AppState` whose local secrets are `snap`'s.
+async fn app_state_of(snap: &Snapshot) -> AppState {
+    let local = LocalSecrets::new();
+    *local.pq_epoch_keys.write().await = (*snap.pq_epoch_keys).clone();
+    *local.pq_shares.write().await = (*snap.pq_shares).clone();
+    app_state_over(local)
+}
+
+async fn post(state: AppState, body: String) -> (StatusCode, String) {
+    let resp = handle_request(State(state), Bytes::from(body)).await;
+    let status = resp.status();
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+/// Client side: decrypt node `slot`'s response body and parse the partial (wire-formats §3.6).
+fn open_response(body_hex: &str, p: &PqPrfRequestPayload, slot: usize) -> Option<pilvi::Partial> {
+    let ct: Ciphertext = bcs::from_bytes(&hex::decode(body_hex).ok()?).ok()?;
+    let Ciphertext::XWing(ct) = ct else { return None };
+    let pt = pke_xwing::decrypt(&response_key().1, &ct, &p.response_ad()).ok()?;
+    let (i, partial) = pilvi::deserialize_partial(&pt).ok()?;
+    (i as usize == slot).then_some(partial)
+}
+
+fn ok_hex(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Ok { share_hex } => share_hex,
+        _ => panic!("expected Ok"),
+    }
 }

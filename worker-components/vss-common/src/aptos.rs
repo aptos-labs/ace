@@ -13,7 +13,7 @@ use crate::session::Session;
 
 /// Process-global nonce counter for orderless transactions.
 /// Seeded from the current time in nanoseconds so that separate OS processes
-/// (e.g. dkr-src and dkr-dst running as the same account) start at different offsets
+/// (e.g. two processes signing as the same account) start at different offsets
 /// and don't collide.
 fn txn_nonce() -> &'static AtomicU64 {
     static TXN_NONCE: OnceLock<AtomicU64> = OnceLock::new();
@@ -26,8 +26,6 @@ fn txn_nonce() -> &'static AtomicU64 {
     })
 }
 
-// ── TxnArg ───────────────────────────────────────────────────────────────────
-
 /// Typed entry-function argument.
 ///
 /// Used by both the REST API path (JSON) and the gas-station path (BCS).
@@ -36,6 +34,12 @@ pub enum TxnArg<'a> {
     Address(&'a str),
     /// A Move `vector<u8>` — raw bytes.
     Bytes(&'a [u8]),
+    /// A Move `u64`.
+    U64(u64),
+    /// A Move `vector<vector<u8>>`.
+    VecBytes(&'a [Vec<u8>]),
+    /// A Move `vector<vector<u64>>` (e.g. `pq_rq` ring elements).
+    VecVecU64(&'a [Vec<u64>]),
 }
 
 impl<'a> TxnArg<'a> {
@@ -43,6 +47,16 @@ impl<'a> TxnArg<'a> {
         match self {
             TxnArg::Address(s) => json!(s),
             TxnArg::Bytes(b) => Value::String(format!("0x{}", hex::encode(b))),
+            // The REST JSON encoding carries u64 as a decimal string.
+            TxnArg::U64(v) => Value::String(v.to_string()),
+            TxnArg::VecBytes(vs) => Value::Array(
+                vs.iter().map(|b| Value::String(format!("0x{}", hex::encode(b)))).collect(),
+            ),
+            TxnArg::VecVecU64(vs) => Value::Array(
+                vs.iter()
+                    .map(|v| Value::Array(v.iter().map(|x| Value::String(x.to_string())).collect()))
+                    .collect(),
+            ),
         }
     }
 
@@ -51,6 +65,11 @@ impl<'a> TxnArg<'a> {
         match self {
             TxnArg::Address(s) => Ok(parse_addr(s)?.to_vec()),
             TxnArg::Bytes(b) => bcs::to_bytes(b).map_err(|e| anyhow!("bcs Bytes arg: {}", e)),
+            TxnArg::U64(v) => bcs::to_bytes(v).map_err(|e| anyhow!("bcs U64 arg: {}", e)),
+            TxnArg::VecBytes(vs) => bcs::to_bytes(vs).map_err(|e| anyhow!("bcs VecBytes arg: {}", e)),
+            TxnArg::VecVecU64(vs) => {
+                bcs::to_bytes(vs).map_err(|e| anyhow!("bcs VecVecU64 arg: {}", e))
+            }
         }
     }
 }
@@ -67,7 +86,41 @@ fn parse_addr(addr: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-// ── BCS mirror types ─────────────────────────────────────────────────────────
+/// Result of [`AptosRpc::call_view_versioned`].
+#[derive(Debug)]
+pub enum VersionedView {
+    /// The view's return values, and the ledger version they were read at (the
+    /// `X-Aptos-Ledger-Version` response header; `None` if it is missing or unparsable).
+    Values(Vec<Value>, Option<u64>),
+    /// The node answered that the module has no view function of that name (see
+    /// [`is_missing_view_function`]), e.g. on a contract deployed before the function was added.
+    NoSuchFunction,
+}
+
+/// Whether a failed view call of `function` (`<address>::<module>::<name>`) is the node's answer
+/// that the module has no such view function: HTTP 400 with body
+/// `{"message":"could not find view function by <address>::<module>::<name>","error_code":"invalid_input",…}`.
+/// The node prints the address in its own format, so only `::<module>::<name>` is compared. A
+/// missing module ("Module … can't be found") or any other error does not match.
+fn is_missing_view_function(status: u16, body: &str, function: &str) -> bool {
+    let Some((_, module_and_name)) = function.split_once("::") else { return false };
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
+    let named = v["message"].as_str().and_then(|m| m.strip_prefix("could not find view function by "));
+    status == 400
+        && v["error_code"].as_str() == Some("invalid_input")
+        && named.is_some_and(|n| n.ends_with(&format!("::{}", module_and_name)))
+}
+
+/// The `X-Aptos-Ledger-Version` header of a REST API response: the ledger version the request
+/// was served at.
+fn ledger_version_header(headers: &reqwest::header::HeaderMap) -> Result<u64> {
+    let v = headers
+        .get("x-aptos-ledger-version")
+        .ok_or_else(|| anyhow!("response has no X-Aptos-Ledger-Version header"))?;
+    let s = v.to_str().map_err(|e| anyhow!("X-Aptos-Ledger-Version: {}", e))?;
+    s.trim().parse().map_err(|e| anyhow!("X-Aptos-Ledger-Version {:?}: {}", s, e))
+}
+
 //
 // These mirror the on-chain Aptos transaction types (the same shapes the Move
 // VM and `aptos-types` define). Every type derives `Serialize` so the wire
@@ -191,8 +244,6 @@ struct GasStationTransactionBody {
 /// is carried in `TransactionExtraConfig::V1.replay_protection_nonce`.
 const ORDERLESS_SEQUENCE_NUMBER: u64 = 0x0000_0000_DEAD_BEEF;
 
-// ── Transaction builders ─────────────────────────────────────────────────────
-
 fn build_orderless_payload(
     function: &str,
     args: &[TxnArg<'_>],
@@ -233,8 +284,6 @@ fn fee_payer_signing_input(fee_payer_txn_bcs: &[u8]) -> Vec<u8> {
     result
 }
 
-// ── AptosRpc ─────────────────────────────────────────────────────────────────
-
 #[derive(Clone)]
 pub struct AptosRpc {
     pub base_url: String,
@@ -252,6 +301,14 @@ pub struct AccountInfo {
 
 pub fn json_move_vec_u8_hex(bytes: &[u8]) -> Value {
     Value::String(format!("0x{}", hex::encode(bytes)))
+}
+
+/// See [`AptosRpc::subsession_kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubsessionKind {
+    V5,
+    Pq,
+    Unknown,
 }
 
 impl AptosRpc {
@@ -655,27 +712,25 @@ impl AptosRpc {
         bcs::from_bytes(&bytes).map_err(|e| anyhow!("bcs decode BcsSession: {}", e))
     }
 
-    /// Fetch and BCS-decode the VSS feature config snapshot for `session_addr`.
-    pub async fn get_feature_configs_bcs_decoded(
-        &self,
-        ace: &str,
-        session_addr: &str,
-    ) -> Result<crate::session::FeatureConfigs> {
-        let result = self
-            .call_view(
-                &format!("{}::vss::feature_configs_bcs", ace),
-                &[serde_json::json!(session_addr)],
-            )
-            .await?;
-        let hex = result
-            .first()
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("expected string in feature_configs_bcs result"))?;
-        let bytes = hex::decode(hex.trim_start_matches("0x"))?;
-        bcs::from_bytes(&bytes).map_err(|e| anyhow!("bcs decode FeatureConfigs: {}", e))
+    /// Fetch the inner `data` object of an Aptos resource at `(addr, resource_type)`.
+    /// The types of the resources at `addr` as the REST API prints them (e.g.
+    /// `0x…::pq_dkg::Session`), from `GET /accounts/{addr}/resources`.
+    pub async fn get_resource_types(&self, addr: &str) -> Result<Vec<String>> {
+        let url = format!(
+            "{}/accounts/{}/resources",
+            self.base_url.trim_end_matches('/'),
+            addr.trim()
+        );
+        let resp = self.client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            let body = resp.text().await?;
+            return Err(anyhow!("get resources of {} failed: {}", addr, body));
+        }
+        let v: Value = resp.json().await?;
+        let items = v.as_array().ok_or_else(|| anyhow!("resources of {}: expected an array", addr))?;
+        Ok(items.iter().filter_map(|r| r["type"].as_str().map(str::to_string)).collect())
     }
 
-    /// Fetch the inner `data` object of an Aptos resource at `(addr, resource_type)`.
     pub async fn get_resource_data(&self, addr: &str, resource_type: &str) -> Result<Value> {
         let url = format!(
             "{}/accounts/{}/resource/{}",
@@ -694,18 +749,39 @@ impl AptosRpc {
 
     /// Call a Move view function and return the JSON response values.
     pub async fn call_view(&self, function: &str, args: &[Value]) -> Result<Vec<Value>> {
+        let resp = self.post_view(function, args).await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("view call failed: {}", resp.text().await?));
+        }
+        Ok(resp.json::<Vec<Value>>().await?)
+    }
+
+    /// [`AptosRpc::call_view`], plus the ledger version the view was evaluated at, and with the
+    /// node's "no such view function" answer as [`VersionedView::NoSuchFunction`] instead of an
+    /// error. Reads through a load balancer may hit fullnodes at different versions; the
+    /// version tells which of two results is newer.
+    pub async fn call_view_versioned(&self, function: &str, args: &[Value]) -> Result<VersionedView> {
+        let resp = self.post_view(function, args).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await?;
+            if is_missing_view_function(status.as_u16(), &body, function) {
+                return Ok(VersionedView::NoSuchFunction);
+            }
+            return Err(anyhow!("view call failed: {}", body));
+        }
+        let version = ledger_version_header(resp.headers()).ok();
+        Ok(VersionedView::Values(resp.json::<Vec<Value>>().await?, version))
+    }
+
+    async fn post_view(&self, function: &str, args: &[Value]) -> Result<reqwest::Response> {
         let url = format!("{}/view", self.base_url.trim_end_matches('/'));
         let body = json!({
             "function": function,
             "type_arguments": [],
             "arguments": args
         });
-        let resp = self.client.post(&url).json(&body).send().await?;
-        if !resp.status().is_success() {
-            let body_text = resp.text().await?;
-            return Err(anyhow!("view call failed: {}", body_text));
-        }
-        Ok(resp.json::<Vec<Value>>().await?)
+        Ok(self.client.post(&url).json(&body).send().await?)
     }
 
     /// Fetch a worker's PKE encryption key via the `get_pke_enc_key_bcs` view function.
@@ -726,6 +802,20 @@ impl AptosRpc {
             .ok_or_else(|| anyhow!("expected string in view result"))?;
         let bytes = hex::decode(hex.trim_start_matches("0x"))?;
         bcs::from_bytes(&bytes).map_err(|e| anyhow!("EncryptionKey BCS decode: {}", e))
+    }
+
+    /// Which flavor of epoch-change sub-session `addr` holds, for a v5 worker family `module`
+    /// (`"dkg"` or `"dkr"`): a v5 `<module>::Session`, a post-quantum `pq_<module>::Session`
+    /// (which v5 workers must never run on), or neither yet (not indexed, or a transient read
+    /// error: retry).
+    pub async fn subsession_kind(&self, ace: &str, addr: &str, module: &str) -> SubsessionKind {
+        if self.get_resource_data(addr, &format!("{}::{}::Session", ace, module)).await.is_ok() {
+            SubsessionKind::V5
+        } else if self.get_resource_data(addr, &format!("{}::pq_{}::Session", ace, module)).await.is_ok() {
+            SubsessionKind::Pq
+        } else {
+            SubsessionKind::Unknown
+        }
     }
 
     pub async fn wait_for_txn(&self, hash: &str) -> Result<()> {
@@ -759,11 +849,39 @@ impl AptosRpc {
     }
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ledger_version_header_parses_or_errors() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        assert!(ledger_version_header(&h).is_err());
+        h.insert("X-Aptos-Ledger-Version", HeaderValue::from_static("123456789"));
+        assert_eq!(ledger_version_header(&h).unwrap(), 123_456_789);
+        h.insert("x-aptos-ledger-version", HeaderValue::from_static("12a"));
+        assert!(ledger_version_header(&h).is_err());
+    }
+
+    /// The bodies are what localnet, testnet and mainnet fullnodes return.
+    #[test]
+    fn missing_view_function_is_told_apart_from_other_errors() {
+        let f = "0x147e4d3a5b10eaed2a93536e284c23096dfcea9ac61f0a8420e5d01fbd8f0ea8::network::state_view_v1_bcs";
+        let missing = r#"{"message":"could not find view function by 0x147e4d3a5b10eaed2a93536e284c23096dfcea9ac61f0a8420e5d01fbd8f0ea8::network::state_view_v1_bcs","error_code":"invalid_input","vm_error_code":null}"#;
+        assert!(is_missing_view_function(400, missing, f));
+        let short = r#"{"message":"could not find view function by 0x1::coin::no_such_view_fn","error_code":"invalid_input","vm_error_code":null}"#;
+        assert!(is_missing_view_function(400, short, "0x0001::coin::no_such_view_fn"), "address printed differently");
+        assert!(!is_missing_view_function(400, short, f), "another function");
+        assert!(!is_missing_view_function(500, missing, f), "not a 400");
+        let no_module = r#"{"message":"Module ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000001, name: Identifier(\"network\") } can't be found","error_code":"invalid_input","vm_error_code":null}"#;
+        assert!(!is_missing_view_function(400, no_module, f), "missing module");
+        let abort = r#"{"message":"Move abort in 0x1::network: 0x1","error_code":"invalid_input","vm_error_code":4016}"#;
+        assert!(!is_missing_view_function(400, abort, f));
+        assert!(!is_missing_view_function(400, "rate limited", f));
+        let other_code = missing.replace("invalid_input", "internal_error");
+        assert!(!is_missing_view_function(400, &other_code, f));
+    }
 
     /// Pins the exact BCS layout of `TransactionPayload::Payload(V1(...))` for an
     /// orderless entry function with one Address arg + one Bytes arg.
@@ -811,6 +929,24 @@ mod tests {
         assert_eq!(bytes[99], 0x01); // replay_nonce: Some
         assert_eq!(&bytes[100..108], &42u64.to_le_bytes());
         assert_eq!(bytes.len(), 108);
+    }
+
+    #[test]
+    fn extended_txn_args_encode() {
+        let vb = vec![vec![1u8, 2], vec![]];
+        let vv = vec![vec![1u64, u64::MAX]];
+        assert_eq!(TxnArg::U64(7).to_json(), json!("7"));
+        assert_eq!(TxnArg::VecBytes(&vb).to_json(), json!(["0x0102", "0x"]));
+        assert_eq!(
+            TxnArg::VecVecU64(&vv).to_json(),
+            json!([["1", "18446744073709551615"]])
+        );
+        assert_eq!(TxnArg::U64(7).bcs_inner().unwrap(), 7u64.to_le_bytes().to_vec());
+        assert_eq!(TxnArg::VecBytes(&vb).bcs_inner().unwrap(), vec![2, 2, 1, 2, 0]);
+        let mut expect = vec![1u8, 2];
+        expect.extend_from_slice(&1u64.to_le_bytes());
+        expect.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(TxnArg::VecVecU64(&vv).bcs_inner().unwrap(), expect);
     }
 
     fn sample_raw_txn() -> RawTransaction {

@@ -1,0 +1,171 @@
+# Deploying, Vetting and Switching Versions
+
+An ACE deployment is one **core** and a chain of **versions**. The core is a tiny package at the deployment operator's account $C$ that records which version runs the network. A version is the full set of ACE packages at its own address $X$. Everyone (nodes, SDKs, the CLI) holds only $C$. The design is in [`../auditor/protocols.md`](../auditor/protocols.md) §2.
+
+In the commands below, `ace` stands for `pnpm dev` run from `cli/` (see the root [`README.md`](../../README.md)).
+
+## Roles
+
+| Role | Does | Holds afterwards |
+|---|---|---|
+| Deployment operator | Publishes the core at its account $C$, deploys the first version, runs genesis | Nothing over the network: the core accepts changes only from the current version |
+| Version deployer | Anyone: deploys a version $X$ | Nothing: $X$'s key is zeroed when its last package is published |
+| Committee | Proposes and votes on epoch specs, including which version runs next | The network: every change, including a version switch, needs $n - f$ votes |
+| Node operator | Runs `network-node` for a committee member, registers its endpoint | Its node's account key and state store |
+
+## Before you start
+
+- The aptos CLI on `PATH`. Write down its version (`aptos --version`): anyone who vets your version needs the same one.
+- A clean checkout at a release tag (`vX.Y.Z`). `ace deployment new` and `ace version deploy` refuse anything else, so that anyone can check out the tag and rebuild the same bytecode. `ACE_DEPLOYMENT_NEW_SKIP_TAG_CHECK=1` relaxes this for local experiments only (an untagged commit then takes its version from `NEXT_RELEASE`).
+- Every published `Move.toml` carries the release version and a `# ace-build: <tag> <commit>; <aptos --version>` line, stored on chain with the package. `ace version vet` prints it.
+
+## 1. Genesis: core and first version
+
+Run `ace deployment new`. The wizard:
+
+| Step | What happens |
+|---|---|
+| 1 | Release preflight (clean tree at a release tag) |
+| 2 | Asks for the network and the operator key. Funds the operator account $C$ from the network's faucet if it has one; otherwise asks you to send about 5 APT and waits for it |
+| 3 | Publishes the `core` package at $C$ (`ace_core = C`). Skipped if $C$ already has an uninitialized core; refused if $C$ already runs a deployment |
+| 4 | Deploys the first version with seed = the release tag and 2 APT for its publish gas ([§2](#2-deploy-a-version)) |
+| 5 | Optional Geomi API and gas-station keys; prints the deployment blob `{ rpcUrl, aceAddr, rpcApiKey?, gasStationKey? }` for node operators (`aceAddr` is $C$) |
+| 6 | Asks for the first committee and the epoch duration, then submits `C::core::initialize(X, genesis handoff)` and `X::network::activate()` |
+| 7 | Saves the deployment profile (`aceAddr` = $C$) in `~/.ace/config.json`. It holds the operator key: keep the file safe |
+
+**The first committee** is entered as one `<account address> <endpoint>` per line:
+
+| Rule | Limit |
+|---|---|
+| Committee size | 4 to 20 distinct addresses |
+| Endpoint | `http://` or `https://`, at most 256 bytes |
+| Epoch duration | at least 30 seconds |
+
+Members of the first committee do not register endpoints themselves: before genesis there is no live version to register with (`ace node new` skips the step and says so). The endpoints go into the genesis handoff. The genesis handoff has epoch 0 and no secrets and no keys. The first secret comes from a proposal with `new_secrets` ([§4](#4-switch-versions-and-other-epoch-changes)).
+
+> `core::initialize` runs once and does not check the handoff. If `X::network::activate()` then rejects it, the core can never be used; a new deployment needs a new operator account. The wizard validates the committee and duration before it submits.
+
+**Raw transactions**, if you do not use the wizard:
+
+```sh
+# 1. Core at the operator account C.
+aptos move publish --package-dir contracts/core --named-addresses ace_core=<C> \
+  --private-key <C key> --url <rpc> --assume-yes --skip-fetch-latest-git-deps
+# 2. First version X: see §2.
+# 3. Genesis. <handoff> is the BCS of `Handoff::V1` (wire-formats §4.4), e.g. from the
+#    TS SDK: networkView.Handoff.genesis({ nodes, endpoints, epochDurationSecs, startTimeMicros }).
+aptos move run --function-id <C>::core::initialize --args address:<X> hex:<handoff> --private-key <C key> --url <rpc>
+aptos move run --function-id <X>::network::activate --private-key <any key> --url <rpc>
+```
+
+## 2. Deploy a version
+
+Anyone can deploy a version; it does nothing until the committee votes it in.
+
+```sh
+ace version deploy --seed <seed> [--core <C>] [--fund <apt>] [-y] [-p <profile>] [-a <account>]
+```
+
+| Option | Meaning |
+|---|---|
+| `--seed` | Resource-account seed. One version per deployer and seed. Use the release tag, or a tag plus a suffix |
+| `--core` | The deployment's core address (default: the profile's `aceAddr`) |
+| `--fund` | APT moved to $X$ for its publish gas (default 2). What is left stays at $X$ forever |
+| `-p`, `-a` | Node or deployment profile whose account deploys (default profile otherwise) |
+| `-y` | No confirmation prompt |
+
+It prints the version address $X$ = SHA3-256(deployer ‖ seed ‖ `0xFF`). Running it again with the same seed resumes a deployment that stopped half-way, or reuses a finished one.
+
+**Raw steps** (what the command runs):
+
+1. `0x1::resource_account::create_resource_account_and_fund(seed, [], amount)`, signed by the deployer $D$. $X$ starts with $D$'s authentication key.
+2. For each package in order, `pke`, `worker_config`, `secret-usage`, `pq-vss`, `pq-dkg`, `pq-dkr`, `epoch-change`, `voting`, `network`:
+   ```sh
+   aptos move publish --package-dir contracts/<pkg> \
+     --named-addresses ace=<X>,ace_core=<C>,deployer=<D> \
+     --sender-account <X> --private-key <D key> --url <rpc> --assume-yes --skip-fetch-latest-git-deps
+   ```
+3. Publishing `network` takes $X$'s signer capability and zeroes its authentication key. Check `X::network::deployer()` = $D$.
+
+## 3. Vet a version
+
+Every committee member vets a version before backing a switch to it:
+
+```sh
+ace version vet <X> [--core <C>] [-p <profile>] [-a <account>]
+```
+
+| Check | Passes when |
+|---|---|
+| Key | $X$'s authentication key is all zeros |
+| Packages | `0x1::code::PackageRegistry` at $X$ lists exactly the nine version packages, each immutable |
+| Code | Every module at $X$ equals, byte for byte, the module rebuilt from your local `contracts/` with `aptos move build-publish-payload` and `ace=X`, `ace_core=C`, `deployer=X::network::deployer()`; none missing, none extra |
+
+It exits 1 if any check fails. `ace proposal new`, `ace proposal review` and `ace proposal vote` run the same vetting for a spec whose `version` is not the current one and refuse to back it if it fails. `--skip-version-vetting` overrides this with a warning; use it only on test networks.
+
+**Reproducing the build.** The rebuild matches only from the same sources and the same compiler:
+
+1. Read the build line that vetting prints from $X$'s manifest (`release <version>; built with <tag> <commit>; aptos <version>`).
+2. `git checkout <tag>` in a clean tree.
+3. Install that exact aptos CLI version.
+4. Run `ace version vet <X>` again. The output names both your sources (`git describe`) and your aptos version.
+
+**What vetting does not prove.**
+
+- It shows that $X$ runs the sources at that tag. It does not review those sources.
+- It cannot show that $X$'s epoch change works. A version whose epoch change is broken can never hand over to a fixed one: the switch away from it runs in its own code. **Every version must complete a full epoch change on a test network before a committee votes it in**, ideally one that reshares a secret and changes the committee.
+
+## 4. Switch versions (and other epoch changes)
+
+A version switch is an ordinary epoch change whose spec names another version.
+
+1. **Test first.** Deploy $X$ on a test deployment, switch to it, and let it complete a full epoch change there.
+2. **Propose.** A current committee member runs `ace proposal new --next-version <X>`, edits the template (committee, epoch duration, secrets to keep, new secrets) and saves. Or `ace proposal new <file.toml>` with `version = "<X>"` in the file. The proposal counts as the proposer's vote. One proposal per node per epoch, none while an epoch change runs.
+3. **Vote.** The other members run `ace proposal review` (interactive) or `ace proposal vote <session>`. Each vets $X$ first. The proposal passes with $n - f$ votes, $f = \lfloor (n-1)/3 \rfloor$.
+4. **Epoch change.** The whole epoch change (DKG for new secrets, DKR for kept ones) runs in the current version. If it FAILS, nothing switches and the network stays in the current epoch and version.
+5. **Handover.** When it is DONE, the current version starts the new epoch, records $X$ as its successor and calls `core::update`: $C$ now points at $X$ with the handoff of the new epoch.
+6. **Activation.** Every committee member's node submits `X::network::activate()` until it sees $X$ active (the first one wins; the others' `E_ALREADY_ACTIVE` aborts are ignored); anyone else may submit it too. From then on $X$ is live and the old version accepts no transactions.
+
+`ace network-status [-w]` shows the core, the running version and its release, and, during an epoch change, the next version (marked `(version switch)`).
+
+## 5. What node operators see
+
+Nothing to do: no restart, no configuration change. The node reads through the core every iteration (every 5 seconds).
+
+| Log line | Meaning |
+|---|---|
+| `version <X> runs the network` | Normal operation on $X$ |
+| `version <X> is current but not activated: using its handoff until it is` | After a handover, before activation. The node keeps serving requests with the keys and shares of the current epoch change |
+| `activated version <X>` | This node submitted the activation |
+| `no state store: maintaining the network only (no PQ secrets)` | Started without `--state-store`: the node only activates and touches the network |
+
+Requests are served throughout: envelopes and shares are named by epoch change, not by version, and the handoff carries the current and previous epoch change and the epoch keys.
+
+**Endpoints.** The handoff carries the endpoints of the new committee only. A node outside the new committee that wants to be proposed later must register its endpoint with the new version: `aptos move run --function-id <X>::worker_config::register_endpoint --args string:<endpoint>`, signed by the node's account. `ace node new` registers with whichever version is live when it runs.
+
+## 6. Node flags
+
+| Flag | Env / `ACE_CONFIG_JSON` key | Meaning |
+|---|---|---|
+| `--mode` | | `monolith` (default), `maintainer` or `handler` |
+| `--ace-deployment-addr` | | **The core address $C$**, never a version address |
+| `--ace-deployment-api` | | Aptos fullnode of the deployment's chain |
+| `--ace-deployment-apikey` | `ACE_DEPLOYMENT_APIKEY` / `deploymentApiKey` | Its API key |
+| `--ace-deployment-gaskey` | `ACE_DEPLOYMENT_GASKEY` / `deploymentGasKey` | Gas-station key for sponsored transactions |
+| `--account-addr` | | The node's account |
+| `--account-sk` | `ACE_ACCOUNT_SK` / `accountSk` | Its Ed25519 key. Prefer the env or JSON form |
+| `--state-store` | `ACE_STATE_STORE` / `stateStore` | Required for a committee member to hold secrets ([`state-store.md`](./state-store.md)) |
+| `--port` | | `POST /` (monolith, handler) or `GET /secrets` (maintainer) |
+| `--max-concurrent` | | Concurrent request limit; beyond it `429` |
+| `--maintainer-url` | | Handler mode: the maintainer's `/secrets` |
+| `--aptos-<chain>-api`, `--aptos-<chain>-apikey` | `ACE_APTOS_<CHAIN>_APIKEY` | Fullnodes the request verifier queries (`mainnet`, `testnet`, `localnet`, `shelbynet`, `shelby-private-beta`) |
+
+The launch commands that `ace node new` prints do not set a state store; add `--state-store` (or `ACE_STATE_STORE`) before the node joins a committee.
+
+## 7. Reading rule (for any reader)
+
+1. $X$ = `C::core::current()`.
+2. `X::network::state_view_bcs()`. If $X$ is not activated yet (`X::network::is_active()` is false), use `C::core::handoff()` instead: it holds the epoch, committee, endpoints, epoch keys and secrets $X$ will import.
+3. If the view names a `successor`, the core moved between the two reads: start again.
+
+Never cache $X$ across reads. Send transactions to $X$; any other version aborts them. Formats: [`../auditor/wire-formats.md`](../auditor/wire-formats.md) §4.

@@ -4,13 +4,16 @@
 /// PKE abstract layer — scheme-dispatching enums for encryption keys and ciphertexts.
 /// Mirrors ts-sdk/src/pke/index.ts.
 ///
-/// Each enum currently has one variant (Simple ElGamal over Ristretto255 = scheme 0).
-/// Adding a new scheme is an additive change: add a variant here and a sibling module.
-/// Scheme-specific types and serde live in ace::pke_elgamal_otp_ristretto255.
+/// Schemes (the scheme byte equals the enum variant index, so variants are append-only):
+///   0 = ElGamal-OTP over Ristretto255       (ace::pke_elgamal_otp_ristretto255)
+///   1 = HPKE X25519/HKDF-SHA256/ChaCha20Poly1305 (ace::pke_hpke_x25519_chacha20poly1305)
+///   2 = X-Wing + HKDF-SHA256 + ChaCha20Poly1305 (ace::pke_xwing; post-quantum hybrid)
+/// Adding a new scheme is an additive change: append a variant here and a sibling module.
 module ace::pke {
     use aptos_std::bcs_stream::{Self, BCSStream};
     use ace::pke_elgamal_otp_ristretto255;
     use ace::pke_hpke_x25519_chacha20poly1305;
+    use ace::pke_xwing;
 
     // ── Error codes ──────────────────────────────────────────────────────────
 
@@ -23,6 +26,7 @@ module ace::pke {
 
     const SCHEME_ELGAMAL_OTP_RISTRETTO255: u8 = 0;
     const SCHEME_HPKE_X25519_HKDF_SHA256_CHACHA20POLY1305: u8 = 1;
+    const SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305: u8 = 2;
 
     // ── Outer enum types ─────────────────────────────────────────────────────
 
@@ -30,12 +34,14 @@ module ace::pke {
     enum EncryptionKey has copy, drop, store {
         ElGamalOtpRistretto255(pke_elgamal_otp_ristretto255::EncryptionKey),
         HpkeX25519ChaCha20Poly1305(pke_hpke_x25519_chacha20poly1305::EncryptionKey),
+        XWing(pke_xwing::EncryptionKey),
     }
 
     /// Wire: [u8 scheme] [inner Ciphertext bytes]
     enum Ciphertext has copy, drop, store {
         ElGamalOtpRistretto255(pke_elgamal_otp_ristretto255::Ciphertext),
         HpkeX25519ChaCha20Poly1305(pke_hpke_x25519_chacha20poly1305::Ciphertext),
+        XWing(pke_xwing::Ciphertext),
     }
 
     // ── Public scheme constants ───────────────────────────────────────────────
@@ -46,6 +52,10 @@ module ace::pke {
 
     public fun scheme_hpke_x25519_chacha20poly1305(): u8 {
         SCHEME_HPKE_X25519_HKDF_SHA256_CHACHA20POLY1305
+    }
+
+    public fun scheme_xwing(): u8 {
+        SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305
     }
 
     // ── EncryptionKey parse ───────────────────────────────────────────────────
@@ -61,6 +71,8 @@ module ace::pke {
             EncryptionKey::HpkeX25519ChaCha20Poly1305(
                 pke_hpke_x25519_chacha20poly1305::deserialize_enc_key(stream)
             )
+        } else if (scheme == SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305) {
+            EncryptionKey::XWing(pke_xwing::deserialize_enc_key(stream))
         } else {
             abort EUNSUPPORTED_SCHEME
         }
@@ -81,6 +93,7 @@ module ace::pke {
         match (ek) {
             EncryptionKey::ElGamalOtpRistretto255(_) => SCHEME_ELGAMAL_OTP_RISTRETTO255,
             EncryptionKey::HpkeX25519ChaCha20Poly1305(_) => SCHEME_HPKE_X25519_HKDF_SHA256_CHACHA20POLY1305,
+            EncryptionKey::XWing(_) => SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305,
         }
     }
 
@@ -90,6 +103,7 @@ module ace::pke {
         match (ek) {
             EncryptionKey::ElGamalOtpRistretto255(inner) => inner,
             EncryptionKey::HpkeX25519ChaCha20Poly1305(_) => abort EUNSUPPORTED_SCHEME,
+            EncryptionKey::XWing(_) => abort EUNSUPPORTED_SCHEME,
         }
     }
 
@@ -99,6 +113,16 @@ module ace::pke {
         match (ek) {
             EncryptionKey::HpkeX25519ChaCha20Poly1305(inner) => inner,
             EncryptionKey::ElGamalOtpRistretto255(_) => abort EUNSUPPORTED_SCHEME,
+            EncryptionKey::XWing(_) => abort EUNSUPPORTED_SCHEME,
+        }
+    }
+
+    /// Downcast an `EncryptionKey` to its `XWing` inner type.
+    /// Aborts with `EUNSUPPORTED_SCHEME` if the variant does not match.
+    public fun enc_key_as_xwing(ek: EncryptionKey): pke_xwing::EncryptionKey {
+        match (ek) {
+            EncryptionKey::XWing(inner) => inner,
+            _ => abort EUNSUPPORTED_SCHEME,
         }
     }
 
@@ -115,6 +139,8 @@ module ace::pke {
             Ciphertext::HpkeX25519ChaCha20Poly1305(
                 pke_hpke_x25519_chacha20poly1305::deserialize_ciphertext(stream)
             )
+        } else if (scheme == SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305) {
+            Ciphertext::XWing(pke_xwing::deserialize_ciphertext(stream))
         } else {
             abort EUNSUPPORTED_SCHEME
         }
@@ -135,6 +161,7 @@ module ace::pke {
         match (ct) {
             Ciphertext::ElGamalOtpRistretto255(_) => SCHEME_ELGAMAL_OTP_RISTRETTO255,
             Ciphertext::HpkeX25519ChaCha20Poly1305(_) => SCHEME_HPKE_X25519_HKDF_SHA256_CHACHA20POLY1305,
+            Ciphertext::XWing(_) => SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305,
         }
     }
 
@@ -144,6 +171,7 @@ module ace::pke {
         match (ct) {
             Ciphertext::ElGamalOtpRistretto255(inner) => inner,
             Ciphertext::HpkeX25519ChaCha20Poly1305(_) => abort EUNSUPPORTED_SCHEME,
+            Ciphertext::XWing(_) => abort EUNSUPPORTED_SCHEME,
         }
     }
 
@@ -153,6 +181,16 @@ module ace::pke {
         match (ct) {
             Ciphertext::HpkeX25519ChaCha20Poly1305(inner) => inner,
             Ciphertext::ElGamalOtpRistretto255(_) => abort EUNSUPPORTED_SCHEME,
+            Ciphertext::XWing(_) => abort EUNSUPPORTED_SCHEME,
+        }
+    }
+
+    /// Downcast a `Ciphertext` to its `XWing` inner type.
+    /// Aborts with `EUNSUPPORTED_SCHEME` if the variant does not match.
+    public fun ciphertext_as_xwing(ct: Ciphertext): pke_xwing::Ciphertext {
+        match (ct) {
+            Ciphertext::XWing(inner) => inner,
+            _ => abort EUNSUPPORTED_SCHEME,
         }
     }
 
@@ -215,5 +253,70 @@ module ace::pke {
         // Use scheme byte 0xff which is not assigned to any scheme.
         let bad = x"ff20f84e5c1c19630f29093c84052819f02bc2158dbad8590e9121fa4c59d20e1741209e441d841f1c37c7104a3eb43f51447306c8cb2294cc6ac1be23f32f23c72b71";
         enc_key_from_bytes(bad);
+    }
+    // ── Scheme 2 (X-Wing) tests ──────────────────────────────────────────────
+
+    #[test_only]
+    fun with_scheme(scheme: u8, inner: vector<u8>): vector<u8> {
+        let out = vector[scheme];
+        out.append(inner);
+        out
+    }
+
+    #[test]
+    fun test_xwing_enc_key_outer_round_trip() {
+        let bytes = with_scheme(2, pke_xwing::golden_enc_key_inner());
+        let ek = enc_key_from_bytes(bytes);
+        assert!(get_enc_key_scheme(&ek) == SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305, 1);
+        assert!(scheme_xwing() == 2, 2);
+        // BCS of the enum is exactly [0x02][inner] (variant index 2 == scheme byte).
+        assert!(std::bcs::to_bytes(&ek) == bytes, 3);
+        let pk = pke_xwing::unpack_enc_key(enc_key_as_xwing(ek));
+        assert!(pk.length() == 1216, 4);
+    }
+
+    #[test]
+    fun test_xwing_ciphertext_outer_round_trip() {
+        let bytes = with_scheme(2, pke_xwing::golden_ct_empty_inner());
+        let ct = ciphertext_from_bytes(bytes);
+        assert!(get_ciphertext_scheme(&ct) == SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305, 1);
+        assert!(std::bcs::to_bytes(&ct) == bytes, 2);
+        let (kem_ct, aead_ct) = pke_xwing::unpack_ciphertext(ciphertext_as_xwing(ct));
+        assert!(kem_ct.length() == 1120, 3);
+        assert!(aead_ct.length() == 16, 4);
+    }
+
+    #[test]
+    #[expected_failure(abort_code = EUNSUPPORTED_SCHEME)]
+    fun test_xwing_enc_key_wrong_downcast() {
+        let ek = enc_key_from_bytes(with_scheme(2, pke_xwing::golden_enc_key_inner()));
+        enc_key_as_hpke_x25519_chacha20poly1305(ek);
+    }
+
+    #[test]
+    #[expected_failure(abort_code = EUNSUPPORTED_SCHEME)]
+    fun test_elgamal_enc_key_not_xwing() {
+        enc_key_as_xwing(enc_key_from_bytes(GOLDEN_ENC_KEY));
+    }
+
+    #[test]
+    #[expected_failure(abort_code = EUNSUPPORTED_SCHEME)]
+    fun test_xwing_ciphertext_wrong_downcast() {
+        let ct = ciphertext_from_bytes(with_scheme(2, pke_xwing::golden_ct_empty_inner()));
+        ciphertext_as_elgamal_otp_ristretto255(ct);
+    }
+
+    #[test]
+    #[expected_failure(abort_code = ETRAILING_BYTES)]
+    fun test_xwing_enc_key_trailing_rejected() {
+        let bytes = with_scheme(2, pke_xwing::golden_enc_key_inner());
+        bytes.push_back(0);
+        enc_key_from_bytes(bytes);
+    }
+
+    #[test]
+    #[expected_failure(abort_code = EUNSUPPORTED_SCHEME)]
+    fun test_scheme_3_still_unsupported() {
+        enc_key_from_bytes(with_scheme(3, pke_xwing::golden_enc_key_inner()));
     }
 }

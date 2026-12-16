@@ -1,0 +1,21 @@
+[package]
+name = "PqVSS"
+version = "1.0.0"
+authors = []
+upgrade_policy = "immutable"
+
+[addresses]
+ace = "_"
+ace_core = "_"
+
+[dev-addresses]
+ace = "0xcafe"
+ace_core = "0xc0"
+
+[dependencies.WorkerConfig]
+local = "../worker_config"
+
+[dependencies.AptosFramework]
+git = "https://github.com/aptos-labs/aptos-framework.git"
+rev = "mainnet"
+subdir = "aptos-framework"

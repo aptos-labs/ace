@@ -1,0 +1,46 @@
+# Copyright (c) Aptos Labs
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ace-state-store"
+version = "0.1.0"
+edition = "2021"
+description = "Maintainer-side persistent state store (epoch seeds, PQ shares, pending dealings) with AEAD at rest."
+
+[lib]
+name = "ace_state_store"
+path = "src/lib.rs"
+
+[features]
+# `file://` has no extra dependencies and is always compiled in. Every other
+# backend is opt-in so a default build does not pull database / cloud drivers.
+default = []
+sqlite = ["dep:sqlx", "sqlx/sqlite"]
+postgres = ["dep:sqlx", "sqlx/postgres"]
+redis = ["dep:redis"]
+s3 = ["dep:object_store"]
+all-backends = ["sqlite", "postgres", "redis", "s3"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+zeroize = "1"
+url = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "sync", "rt", "io-util"] }
+
+sqlx = { version = "0.8", optional = true, default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki"] }
+redis = { version = "1", optional = true, default-features = false, features = ["aio", "tokio-comp", "connection-manager", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+object_store = { version = "0.14", optional = true, default-features = false, features = ["aws"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tempfile = "3"
+# Enable the sqlite backend for this crate's own tests so `cargo test --workspace`
+# exercises it without turning it on for downstream default builds.
+ace-state-store = { path = ".", features = ["sqlite"] }

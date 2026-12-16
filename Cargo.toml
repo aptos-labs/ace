@@ -7,13 +7,18 @@ members = [
     "rust-sdk",
     "ace-anchor-kit",
     "worker-components/vss-common",
-    "worker-components/vss-dealer",
-    "worker-components/vss-recipient",
-    "worker-components/dkg-worker",
-    "worker-components/dkr-src",
-    "worker-components/dkr-dst",
-    "worker-components/epoch-change-cur",
-    "worker-components/epoch-change-nxt",
     "worker-components/network-node",
-    "worker-components/aptos-keyless-common",
+    "worker-components/state-store",
+    "worker-components/pilvi",
 ]
+
+# The Pilvi crate's tests do heavy 318-bit arithmetic; optimize it (and SHAKE) in dev builds.
+# Debug assertions stay on.
+[profile.dev.package.pilvi]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3

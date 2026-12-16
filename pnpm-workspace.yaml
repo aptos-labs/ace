@@ -5,4 +5,3 @@ packages:
   - "discovery-server"
   - "examples/*"
   - "scenarios"
-  - "scenarios/custom-flow-solana"

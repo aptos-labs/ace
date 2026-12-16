@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Rust half of the custom-flow localnet scenario (`scenarios/test-rust-sdk-custom-flow.ts`),
-//! the counterpart of `scenarios/python-sdk-custom-flow-client.py`: reads the fixture the TS
-//! driver wrote, decrypts through the real worker HTTP endpoints with `decrypt_custom_flow`,
-//! and exits 0 iff the plaintext matches.
+//! the counterpart of `scenarios/python-sdk-custom-flow-client.py` (both on the `release-v5`
+//! branch): reads the fixture the TS driver wrote, decrypts through the real worker HTTP
+//! endpoints with `decrypt_custom_flow`, and exits 0 iff the plaintext matches.
 
 use std::path::PathBuf;
 

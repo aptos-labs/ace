@@ -10,41 +10,21 @@ import {
     Network,
     PrivateKey,
     PrivateKeyVariants,
-    Serializer,
 } from '@aptos-labs/ts-sdk';
-import { network as aceNetwork } from '@aptos-labs/ace-sdk';
+import { networkView } from '@aptos-labs/ace-sdk';
 import type { TrackedNode } from './config.js';
 import { gasStationTransactionSubmitter } from './gas-station.js';
 
-export type ProposalInput = {
-    nodes: AccountAddress[];
-    threshold: number;
-    epochDurationMicros: bigint;
-    secretsToRetain: AccountAddress[];
-    newSecrets: aceNetwork.SecretRequest[];
-    description: string;
-    targetEpoch: number;
-};
+type MoveFn = `${string}::${string}::${string}`;
 
-export function serializeProposal(proposal: ProposalInput): number[] {
-    const ser = new Serializer();
-    ser.serializeU32AsUleb128(proposal.nodes.length);
-    for (const node of proposal.nodes) ser.serialize(node);
-    ser.serializeU64(proposal.threshold);
-    ser.serializeU64(proposal.epochDurationMicros);
-    ser.serializeU32AsUleb128(proposal.secretsToRetain.length);
-    for (const s of proposal.secretsToRetain) ser.serialize(s);
-    ser.serializeU32AsUleb128(proposal.newSecrets.length);
-    for (const s of proposal.newSecrets) {
-        ser.serializeU64(s.expectedUsage);
-        ser.serializeStr(s.note);
-    }
-    ser.serializeStr(proposal.description);
-    ser.serializeU64(proposal.targetEpoch);
-    return Array.from(ser.toUint8Array());
-}
+/**
+ * The ts-sdk default max gas (2,000,000) exceeds the max_transaction_gas_amount some networks
+ * configure (e.g. shelbynet caps it at 250,000), which the VM rejects before simulation runs.
+ * ACE's entry calls fit well below this.
+ */
+export const MAX_GAS_AMOUNT = 200_000;
 
-function inferNetwork(rpcUrl: string): Network {
+export function inferNetwork(rpcUrl: string): Network {
     const url = rpcUrl.toLowerCase();
     if (url.includes('mainnet')) return Network.MAINNET;
     if (url.includes('testnet')) return Network.TESTNET;
@@ -53,15 +33,9 @@ function inferNetwork(rpcUrl: string): Network {
     return Network.CUSTOM;
 }
 
-function hexToBytes(hex: string): Uint8Array {
-    return new Uint8Array(Buffer.from(hex.replace(/^0x/, ''), 'hex'));
-}
-
-function buildAptos(rpcUrl: string, rpcApiKey?: string, gasStationKey?: string): Aptos {
+export function buildAptos(rpcUrl: string, rpcApiKey?: string, gasStationKey?: string): Aptos {
     const network = inferNetwork(rpcUrl);
-    const clientConfig = rpcApiKey
-        ? { HEADERS: { Authorization: `Bearer ${rpcApiKey}` } }
-        : undefined;
+    const clientConfig = rpcApiKey ? { HEADERS: { Authorization: `Bearer ${rpcApiKey}` } } : undefined;
     if (gasStationKey) {
         const gs = gasStationTransactionSubmitter(rpcUrl, network, gasStationKey);
         return new Aptos(new AptosConfig({
@@ -72,23 +46,34 @@ function buildAptos(rpcUrl: string, rpcApiKey?: string, gasStationKey?: string):
     return new Aptos(new AptosConfig({ network, fullnode: rpcUrl, clientConfig }));
 }
 
+export function accountFromKey(privateKeyHex: string): Account {
+    const sk = new Ed25519PrivateKey(PrivateKey.formatPrivateKey(privateKeyHex, PrivateKeyVariants.Ed25519));
+    return Account.fromPrivateKey({ privateKey: sk });
+}
+
+/**
+ * Chain access for one deployment. `coreAddr` is the deployment's core: reads go through
+ * `core::current()` to the version that runs the network; transactions go to a version the
+ * caller names (the one its view was read from).
+ */
 export class NetworkClient {
-    private aptos: Aptos;
-    private aceAddr: string;
+    readonly coreAddr: string;
+    readonly aptos: Aptos;
     private account: Account | undefined;
-    private hasGasStation: boolean;
+    private readonly hasGasStation: boolean;
 
     static fromNode(node: TrackedNode): NetworkClient {
         const client = new NetworkClient(node.rpcUrl, node.aceAddr, node.rpcApiKey, node.gasStationKey);
-        if (node.accountSk) {
-            const sk = new Ed25519PrivateKey(PrivateKey.formatPrivateKey(node.accountSk, PrivateKeyVariants.Ed25519));
-            client.account = Account.fromPrivateKey({ privateKey: sk });
-        }
+        if (node.accountSk) client.account = accountFromKey(node.accountSk);
         return client;
     }
 
-    constructor(rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string) {
-        this.aceAddr       = aceAddr;
+    static fromDeployment(dep: { rpcUrl: string; aceAddr: string; sharedNodeApiKey?: string }): NetworkClient {
+        return new NetworkClient(dep.rpcUrl, dep.aceAddr, dep.sharedNodeApiKey);
+    }
+
+    constructor(rpcUrl: string, coreAddr: string, rpcApiKey?: string, gasStationKey?: string) {
+        this.coreAddr      = AccountAddress.fromString(coreAddr).toStringLong();
         this.aptos         = buildAptos(rpcUrl, rpcApiKey, gasStationKey);
         this.hasGasStation = !!gasStationKey;
     }
@@ -102,43 +87,46 @@ export class NetworkClient {
         return Number((info as { chain_id: number }).chain_id);
     }
 
-    static fromDeployment(dep: { rpcUrl: string; aceAddr: string; sharedNodeApiKey?: string }): NetworkClient {
-        return new NetworkClient(dep.rpcUrl, dep.aceAddr, dep.sharedNodeApiKey);
+    async view(fn: string, args: unknown[] = []): Promise<unknown[]> {
+        return this.aptos.view({
+            payload: { function: fn as MoveFn, typeArguments: [], functionArguments: args as never[] },
+        });
     }
 
-    async getNetworkState(): Promise<aceNetwork.State> {
-        const [hex] = await this.aptos.view({
-            payload: {
-                function: `${this.aceAddr}::network::state_view_v0_bcs` as `${string}::${string}::${string}`,
-                typeArguments: [],
-                functionArguments: [],
-            },
-        });
-        return aceNetwork.State.fromBytes(hexToBytes(hex as string))
-            .unwrapOrThrow('Failed to parse network StateViewV0');
+    async isInitialized(): Promise<boolean> {
+        const [initialized] = await this.view(`${this.coreAddr}::core::initialized`);
+        return initialized === true;
+    }
+
+    async currentVersion(): Promise<string> {
+        return (await networkView.fetchCurrentVersion(this.aptos, this.coreAddr)).toStringLong();
+    }
+
+    async getStateView(): Promise<networkView.StateView> {
+        return networkView.fetchStateView(this.aptos, this.coreAddr);
     }
 
     /**
-     * Fetch the deployed Move package version for the named ACE package (default `Network`).
-     * Reads `0x1::code::PackageRegistry` at the contract address; the per-package `manifest`
-     * field is gzip-compressed Move.toml bytes, from which we grep `version = "..."`.
-     * Returns null on any failure (RPC error, missing package, parse failure).
-     *
-     * Assumption: every ACE package shares the same version per release, so reading one
-     * is sufficient. The republish flow (`ace deployment update-contracts`) enforces this.
+     * The release version of a package at `version` (default `Network`): the `version = "..."`
+     * line of its manifest (gzip-compressed `Move.toml` in `0x1::code::PackageRegistry`). Null
+     * on any failure.
      */
-    async getDeployedContractVersion(packageName: string = 'Network'): Promise<string | null> {
+    async getDeployedContractVersion(version: string, packageName: string = 'Network'): Promise<string | null> {
+        const manifest = await this.getPackageManifest(version, packageName);
+        return manifest?.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1] ?? null;
+    }
+
+    async getPackageManifest(version: string, packageName: string): Promise<string | null> {
         try {
             const resource = await this.aptos.getAccountResource({
-                accountAddress: AccountAddress.fromString(this.aceAddr),
+                accountAddress: AccountAddress.fromString(version),
                 resourceType: '0x1::code::PackageRegistry',
             });
             const packages = (resource as { packages?: Array<{ name: string; manifest: string }> }).packages ?? [];
             const pkg = packages.find(p => p.name === packageName);
             if (!pkg?.manifest) return null;
             const zlib = await import('zlib');
-            const tomlStr = zlib.gunzipSync(Buffer.from(pkg.manifest.replace(/^0x/, ''), 'hex')).toString('utf8');
-            return tomlStr.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1] ?? null;
+            return zlib.gunzipSync(Buffer.from(pkg.manifest.replace(/^0x/, ''), 'hex')).toString('utf8');
         } catch {
             return null;
         }
@@ -149,52 +137,36 @@ export class NetworkClient {
         return BigInt(octas);
     }
 
-    async getWorkerEndpoint(addr: string): Promise<string | null> {
-        try {
-            const [result] = await this.aptos.view({
-                payload: {
-                    function: `${this.aceAddr}::worker_config::get_endpoint` as `${string}::${string}::${string}`,
-                    typeArguments: [],
-                    functionArguments: [addr],
-                },
-            });
-            return result as string;
-        } catch {
-            return null;
-        }
+    /** `worker_config::get_endpoint` at `version`; null if the worker has none. */
+    async getWorkerEndpoint(version: string, addr: string): Promise<string | null> {
+        const [has] = await this.view(`${version}::worker_config::has_endpoint`, [addr]);
+        if (has !== true) return null;
+        const [endpoint] = await this.view(`${version}::worker_config::get_endpoint`, [addr]);
+        return String(endpoint);
     }
 
-    async submitNewProposal(proposal: ProposalInput): Promise<{ hash: string }> {
+    async submitNewProposal(
+        version: string, spec: networkView.EpochSpec, description: string, targetEpoch: number,
+    ): Promise<string> {
+        const args = [Array.from(spec.toBytes()), description, targetEpoch];
+        return this.submit(`${version}::network::new_proposal`, args);
+    }
+
+    async submitVote(version: string, votingSession: AccountAddress): Promise<string> {
+        return this.submit(`${version}::voting::vote`, [votingSession.toStringLong()]);
+    }
+
+    async registerEndpoint(version: string, endpoint: string): Promise<string> {
+        return this.submit(`${version}::worker_config::register_endpoint`, [endpoint]);
+    }
+
+    /** Sign with the node's key (gas-station sponsored if configured) and wait for success. */
+    private async submit(fn: string, args: unknown[]): Promise<string> {
         const account = this.requireSigner();
         const txn = await this.aptos.transaction.build.simple({
             sender: account.accountAddress,
-            data: {
-                function: `${this.aceAddr}::network::new_proposal` as `${string}::${string}::${string}`,
-                functionArguments: [serializeProposal(proposal)],
-            },
-            // The ts-sdk default (2,000,000) exceeds the max_transaction_gas_amount some
-            // networks configure in their gas schedule (e.g. shelbynet's post-reset genesis
-            // caps it at 250,000), which the VM rejects outright before simulation ever runs.
-            options: { replayProtectionNonce: BigInt(Date.now()), maxGasAmount: 200_000 },
-            withFeePayer: this.hasGasStation,
-        });
-        const response = await this.aptos.signAndSubmitTransaction({ signer: account, transaction: txn });
-        await this.aptos.waitForTransaction({ transactionHash: response.hash, options: { checkSuccess: true } });
-        return { hash: response.hash };
-    }
-
-    async submitVote(votingSessionAddr: AccountAddress): Promise<string> {
-        const account = this.requireSigner();
-        const txn = await this.aptos.transaction.build.simple({
-            sender: account.accountAddress,
-            data: {
-                function: `${this.aceAddr}::voting::vote` as `${string}::${string}::${string}`,
-                functionArguments: [votingSessionAddr.toStringLong()],
-            },
-            // The ts-sdk default (2,000,000) exceeds the max_transaction_gas_amount some
-            // networks configure in their gas schedule (e.g. shelbynet's post-reset genesis
-            // caps it at 250,000), which the VM rejects outright before simulation ever runs.
-            options: { replayProtectionNonce: BigInt(Date.now()), maxGasAmount: 200_000 },
+            data: { function: fn as MoveFn, functionArguments: args as never[] },
+            options: { replayProtectionNonce: BigInt(Date.now()), maxGasAmount: MAX_GAS_AMOUNT },
             withFeePayer: this.hasGasStation,
         });
         const response = await this.aptos.signAndSubmitTransaction({ signer: account, transaction: txn });

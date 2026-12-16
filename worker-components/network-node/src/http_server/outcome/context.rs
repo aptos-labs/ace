@@ -7,7 +7,8 @@ use super::Flow;
 pub(crate) struct RequestContext {
     pub(crate) flow: Option<Flow>,
     pub(crate) keypair_short: Option<String>,
-    pub(crate) epoch: Option<u64>,
+    /// The epoch change whose key opened the envelope.
+    pub(crate) epoch_change: Option<[u8; 32]>,
     pub(crate) enc_pk_hex: Option<String>,
     pub(crate) decrypt_ms: Option<u64>,
     pub(crate) pfn_ms: Option<u64>,

@@ -2,6 +2,8 @@
 
 ACE lets an app encrypt data or derive values scoped to a contract, account, and label, then ask an on-chain policy whether a user is allowed to receive the result. Pick the guide that matches your chain and proof style.
 
+The SDK flows in this guide (threshold IBE and threshold VRF) are served by release-v5 ACE networks. A network deployed from this repository serves the post-quantum PRF instead (`ACE.PQPRF_Aptos`): the app's view `on_ace_prf_request(label, response_enc_key, proof)` decides every request, and **its proof check must bind `response_enc_key`**, or a node that served a request can replay the proof to the other nodes with its own key and learn the output. See the root [`README.md`](../../../README.md#post-quantum-prf), [`../../auditor/protocols.md`](../../auditor/protocols.md) §7 and [`../../auditor/wire-formats.md`](../../auditor/wire-formats.md) §3.4.
+
 `@aptos-labs/ace-sdk` requires **Node.js ≥ 22**, is published as ESM-only, and peers `@aptos-labs/ts-sdk@^8.0.2`.
 
 | Guide | Use when | Typical apps |

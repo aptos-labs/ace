@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use serde::Serialize;
-use serde_json::{json, Value};
 use tokio::time::timeout;
 use vss_common::AptosRpc;
 
@@ -59,7 +58,6 @@ pub struct PublicDependencyConfig {
 #[serde(rename_all = "snake_case")]
 pub enum DependencyKind {
     AptosFullnode,
-    SolanaRpc,
     HttpJson,
 }
 
@@ -73,7 +71,6 @@ pub struct DependencyTarget {
 #[derive(Clone)]
 enum DependencyProbe {
     Aptos { rpc: AptosRpc },
-    Solana { client: reqwest::Client },
     HttpJson { client: reqwest::Client },
 }
 
@@ -208,21 +205,6 @@ impl DependencyTarget {
         }
     }
 
-    pub fn solana(name: &str, url: String, client: reqwest::Client) -> Self {
-        Self {
-            public: PublicDependencyConfig {
-                name: name.to_string(),
-                kind: DependencyKind::SolanaRpc,
-                url: redact_url_for_status(&url),
-                auth_configured: false,
-                gas_station_configured: None,
-                expected_chain_id: None,
-            },
-            raw_url: url,
-            probe: DependencyProbe::Solana { client },
-        }
-    }
-
     pub fn http_json(name: &str, url: String) -> Self {
         let client = reqwest::Client::builder()
             .timeout(PROBE_TIMEOUT)
@@ -278,21 +260,6 @@ impl DependencyTarget {
                     }
                     Ok(Err(e)) => {
                         status.detail = Some(redact_detail(&format!("{:#}", e), &self.raw_url))
-                    }
-                    Err(_) => status.detail = Some(format!("timed out after {:?}", PROBE_TIMEOUT)),
-                }
-            }
-            DependencyProbe::Solana { client } => {
-                let result = timeout(PROBE_TIMEOUT, probe_solana(client, &self.raw_url)).await;
-                match result {
-                    Ok(Ok((http_status, detail))) => {
-                        status.http_status = Some(http_status);
-                        status.ok = true;
-                        status.detail = detail;
-                    }
-                    Ok(Err((http_status, detail))) => {
-                        status.http_status = http_status;
-                        status.detail = Some(detail);
                     }
                     Err(_) => status.detail = Some(format!("timed out after {:?}", PROBE_TIMEOUT)),
                 }
@@ -363,39 +330,6 @@ fn redact_detail(detail: &str, raw_url: &str) -> String {
     detail.replace(raw_url, &redact_url_for_status(raw_url))
 }
 
-async fn probe_solana(
-    client: &reqwest::Client,
-    url: &str,
-) -> Result<(u16, Option<String>), (Option<u16>, String)> {
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "getHealth",
-    });
-    let resp = client
-        .post(url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| (None, brief_reqwest_error(&e)))?;
-    let http_status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        return Err((Some(http_status), format!("HTTP {}", http_status)));
-    }
-    let v: Value = resp
-        .json()
-        .await
-        .map_err(|e| (Some(http_status), format!("decode JSON: {}", e)))?;
-    if let Some(error) = v.get("error") {
-        return Err((Some(http_status), format!("JSON-RPC error: {}", error)));
-    }
-    let detail = v
-        .get("result")
-        .and_then(Value::as_str)
-        .map(|result| format!("getHealth={}", result));
-    Ok((http_status, detail))
-}
-
 async fn probe_http_json(
     client: &reqwest::Client,
     url: &str,
@@ -440,23 +374,6 @@ pub fn chain_rpc_dependency_targets(chain_rpc: &ChainRpcConfig) -> Vec<Dependenc
             Some(125),
         ));
     }
-    deps.extend([
-        DependencyTarget::solana(
-            "solana_mainnet_beta_rpc",
-            chain_rpc.solana_mainnet_beta.clone(),
-            chain_rpc.solana_client.clone(),
-        ),
-        DependencyTarget::solana(
-            "solana_testnet_rpc",
-            chain_rpc.solana_testnet.clone(),
-            chain_rpc.solana_client.clone(),
-        ),
-        DependencyTarget::solana(
-            "solana_devnet_rpc",
-            chain_rpc.solana_devnet.clone(),
-            chain_rpc.solana_client.clone(),
-        ),
-    ]);
     deps
 }
 
@@ -478,9 +395,9 @@ mod tests {
 
     #[test]
     fn public_url_redacts_query_userinfo_and_secretish_path_segments() {
-        let raw = "https://user:pass@solana.example/v2/abcdefghijklmnopqrstuvwxyz012345?api-key=secret";
+        let raw = "https://user:pass@rpc.example/v2/abcdefghijklmnopqrstuvwxyz012345?api-key=secret";
         let redacted = redact_url_for_status(raw);
-        assert_eq!(redacted, "https://solana.example/v2/redacted");
+        assert_eq!(redacted, "https://rpc.example/v2/redacted");
         assert!(!redacted.contains("secret"));
         assert!(!redacted.contains("user"));
         assert!(!redacted.contains("pass"));

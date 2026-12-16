@@ -35,7 +35,6 @@ function templateInputsFromNode(node: TrackedNode): TemplateInputs {
     return {
         identity: {
             accountAddr: node.accountAddr,
-            pkeEk:       node.pkeEk ?? '',
         },
         blob: {
             rpcUrl:        node.rpcUrl,
@@ -162,7 +161,6 @@ export async function editNodeCommand(opts: { profile?: string; account?: string
     const nodeArgs = {
         accountAddr: node.accountAddr,
         accountSk:   node.accountSk ?? '',
-        pkeDk:       node.pkeDk ?? '',
     };
     const { image, rpcApiKey, gasStationKey } = updatedNode;
     const chainRpc = updatedNode.chainRpc;

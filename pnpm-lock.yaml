@@ -196,49 +196,6 @@ importers:
         specifier: ^5.0.0
         version: 5.9.3
 
-  scenarios/custom-flow-solana:
-    dependencies:
-      '@aptos-labs/ace-sdk':
-        specifier: workspace:*
-        version: link:../../ts-sdk
-      '@aptos-labs/ts-sdk':
-        specifier: ^8.0.2
-        version: 8.0.2(@aptos-labs/aptos-cli@3.0.0)
-      '@coral-xyz/anchor':
-        specifier: ^0.32.1
-        version: 0.32.1(bufferutil@4.1.0)(typescript@5.9.3)(utf-8-validate@6.1.0)
-    devDependencies:
-      '@solana/web3.js':
-        specifier: ^1.95.0
-        version: 1.98.4(bufferutil@4.1.0)(typescript@5.9.3)(utf-8-validate@6.1.0)
-      '@types/bn.js':
-        specifier: ^5.1.0
-        version: 5.2.0
-      '@types/chai':
-        specifier: ^4.3.0
-        version: 4.3.20
-      '@types/mocha':
-        specifier: ^10.0.0
-        version: 10.0.10
-      '@types/node':
-        specifier: ^22.0.0
-        version: 22.20.1
-      chai:
-        specifier: ^4.3.4
-        version: 4.5.0
-      mocha:
-        specifier: ^12.0.3
-        version: 12.0.3
-      prettier:
-        specifier: ^2.6.2
-        version: 2.8.8
-      tsx:
-        specifier: ^4.0.0
-        version: 4.21.0
-      typescript:
-        specifier: ^5.7.3
-        version: 5.9.3
-
   ts-sdk:
     dependencies:
       '@hpke/chacha20poly1305':
@@ -256,6 +213,9 @@ importers:
       '@noble/hashes':
         specifier: ^1.7.1
         version: 1.8.0
+      '@noble/post-quantum':
+        specifier: 0.7.1
+        version: 0.7.1
     devDependencies:
       '@aptos-labs/ts-sdk':
         specifier: ^8.0.2
@@ -722,6 +682,10 @@ packages:
 
   '@noble/hashes@2.5.0':
     resolution: {integrity: sha512-SJV8dKyHXdSX3YveupF9LGoP5fzCZVsB0uC9m30zc0b3/K6yElQq4VKAaCnw06yr2/sznoE7FrBBFRVtiUi7nA==}
+    engines: {node: '>= 20.19.0'}
+
+  '@noble/post-quantum@0.7.1':
+    resolution: {integrity: sha512-+P9981IiAnVh+rmcubozzVwrEy3XsN/tMhTnvsjV9VDaYpOnNCqWqKo2FLWxbu92YHfjGIlE5XnW175UK+ln+Q==}
     engines: {node: '>= 20.19.0'}
 
   '@noble/post-quantum@0.8.0':
@@ -2165,6 +2129,12 @@ snapshots:
   '@noble/hashes@2.4.0': {}
 
   '@noble/hashes@2.5.0': {}
+
+  '@noble/post-quantum@0.7.1':
+    dependencies:
+      '@noble/ciphers': 2.4.0
+      '@noble/curves': 2.4.0
+      '@noble/hashes': 2.4.0
 
   '@noble/post-quantum@0.8.0':
     dependencies:

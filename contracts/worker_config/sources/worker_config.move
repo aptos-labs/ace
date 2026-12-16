@@ -1,53 +1,105 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-/// Shared constants for ACE worker / protocol packages (epoch status, crypto formats).
+/// Worker endpoints: the HTTP endpoint each worker serves requests and peer pulls on.
+///
+/// A worker registers (or changes) its own endpoint with a transaction signed by its account.
+/// When a version takes over (`ace::network::activate`), the endpoints of the committee it is
+/// handed are seeded here by the version itself, so a node carried over from the predecessor
+/// needs no registration. Stored in one table at the version's address.
+///
+/// Post-quantum keys are not kept here: each worker has one X-Wing key per epoch change, in
+/// `ace::pq_share_key`.
 module ace::worker_config {
-    use std::bcs;
-    use std::string::String;
-    use ace::pke;
+    use std::error;
+    use std::signer::address_of;
+    use std::string::{Self, String};
+    use aptos_std::table::{Self, Table};
+    use ace::live;
 
-    struct Endpoint has key {
-        endpoint: String,
+    /// An endpoint longer than `MAX_ENDPOINT_BYTES`, or empty.
+    const E_BAD_ENDPOINT: u64 = 1;
+    /// The worker has no endpoint.
+    const E_NO_ENDPOINT: u64 = 2;
+
+    const MAX_ENDPOINT_BYTES: u64 = 256;
+
+    struct Endpoints has key {
+        by_worker: Table<address, String>,
     }
 
-    struct PkeEncryptionKey has key {
-        ek: pke::EncryptionKey,
+    fun init_module(version: &signer) {
+        move_to(version, Endpoints { by_worker: table::new() });
     }
 
-    public entry fun register_endpoint(worker: &signer, endpoint: String) {
-        move_to(worker, Endpoint { endpoint });
+    /// Register or change the caller's endpoint.
+    public entry fun register_endpoint(worker: &signer, endpoint: String) acquires Endpoints {
+        live::assert_live();
+        set(address_of(worker), endpoint);
     }
 
-    public entry fun register_pke_enc_key(worker: &signer, bytes: vector<u8>) {
-        let ek = pke::enc_key_from_bytes(bytes);
-        move_to(worker, PkeEncryptionKey { ek });
+    /// The version's own signer: record `worker`'s endpoint as handed over by the predecessor
+    /// (or by the genesis handoff).
+    public fun seed_endpoint(version: &signer, worker: address, endpoint: String) acquires Endpoints {
+        live::assert_version_signer(version);
+        set(worker, endpoint);
     }
 
-    public fun has_pke_enc_key(worker: address): bool {
-        exists<PkeEncryptionKey>(worker)
-    }
-
-    public fun has_endpoint(worker: address): bool {
-        exists<Endpoint>(worker)
+    fun set(worker: address, endpoint: String) acquires Endpoints {
+        let len = string::length(&endpoint);
+        assert!(len > 0 && len <= MAX_ENDPOINT_BYTES, error::invalid_argument(E_BAD_ENDPOINT));
+        Endpoints[@ace].by_worker.upsert(worker, endpoint);
     }
 
     #[view]
-    /// Return the worker's registered HTTP endpoint string.
-    public fun get_endpoint(worker: address): String acquires Endpoint {
-        borrow_global<Endpoint>(worker).endpoint
+    public fun has_endpoint(worker: address): bool acquires Endpoints {
+        Endpoints[@ace].by_worker.contains(worker)
     }
 
     #[view]
-    /// Return BCS encoding of the worker's PKE encryption key.
-    /// Output: [u8 variant=0x00][u8 ULEB128(32)][32B enc_base][u8 ULEB128(32)][32B public_point] = 67 bytes.
-    /// Compatible with ts-sdk `pke.EncryptionKey.fromBytes()` and `vss-common` `pke::EncryptionKey::from_bytes()`.
-    public fun get_pke_enc_key_bcs(worker: address): vector<u8> acquires PkeEncryptionKey {
-        bcs::to_bytes(&borrow_global<PkeEncryptionKey>(worker).ek)
+    /// The worker's endpoint. Aborts if it has none.
+    public fun get_endpoint(worker: address): String acquires Endpoints {
+        assert!(has_endpoint(worker), error::not_found(E_NO_ENDPOINT));
+        *Endpoints[@ace].by_worker.borrow(worker)
     }
 
-    /// Return the worker's PKE encryption key by value (EncryptionKey has `copy`).
-    public fun get_pke_enc_key(worker: address): pke::EncryptionKey acquires PkeEncryptionKey {
-        borrow_global<PkeEncryptionKey>(worker).ek
+    #[test_only]
+    public fun init_for_testing() {
+        let version = aptos_framework::account::create_signer_for_test(@ace);
+        if (!exists<Endpoints>(@ace)) init_module(&version);
+    }
+
+    #[test(worker = @0x123)]
+    fun test_register_and_change(worker: &signer) acquires Endpoints {
+        live::init_for_testing();
+        init_for_testing();
+        assert!(!has_endpoint(@0x123), 0);
+        register_endpoint(worker, string::utf8(b"http://a"));
+        assert!(get_endpoint(@0x123) == string::utf8(b"http://a"), 1);
+        register_endpoint(worker, string::utf8(b"http://b"));
+        assert!(get_endpoint(@0x123) == string::utf8(b"http://b"), 2);
+    }
+
+    #[test(worker = @0x123)]
+    #[expected_failure(abort_code = 0x10001, location = Self)]
+    fun test_empty_endpoint_rejected(worker: &signer) acquires Endpoints {
+        live::init_for_testing();
+        init_for_testing();
+        register_endpoint(worker, string::utf8(b""));
+    }
+
+    #[test(worker = @0x123)]
+    #[expected_failure(abort_code = 0x30001, location = ace::live)]
+    fun test_register_needs_live_version(worker: &signer) acquires Endpoints {
+        init_for_testing();
+        register_endpoint(worker, string::utf8(b"http://a"));
+    }
+
+    #[test(other = @0x123)]
+    #[expected_failure(abort_code = 0x50002, location = ace::live)]
+    fun test_seed_only_by_version(other: &signer) acquires Endpoints {
+        live::init_for_testing();
+        init_for_testing();
+        seed_endpoint(other, @0x456, string::utf8(b"http://a"));
     }
 }

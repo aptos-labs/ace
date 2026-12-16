@@ -4,77 +4,77 @@
 import { readFileSync } from 'fs';
 import { parse as parseToml } from 'smol-toml';
 import { AccountAddress } from '@aptos-labs/ts-sdk';
-import { network as aceNetwork } from '@aptos-labs/ace-sdk';
+import { networkView } from '@aptos-labs/ace-sdk';
 
 import { buildFromEditor } from '../editor.js';
-import type { ProposalInput } from '../network-client.js';
+import { CLI } from '../cli-name.js';
 import {
+    MAX_COMMITTEE,
+    MAX_DESCRIPTION_BYTES,
+    MIN_COMMITTEE,
+    MIN_EPOCH_DURATION_SECS,
     parseSecretRequestSpec,
     primitiveCatalogLines,
-    secretInfoLabel,
+    proposalQuorum,
+    secretLabel,
 } from '../secret-usage.js';
 
-// ── Template generation ───────────────────────────────────────────────────────
+/** A proposal ready for `network::new_proposal(spec, description, target_epoch)`. */
+export type ProposalDraft = {
+    spec: networkView.EpochSpec;
+    description: string;
+    targetEpoch: number;
+};
 
-function pad(n: bigint | number, width = 20): string {
-    return String(n).padStart(width);
-}
+const KEYS = ['description', 'version', 'nodes', 'epoch_duration_secs', 'secrets_to_retain', 'new_secrets'];
+const MAX_EPOCH_DURATION_SECS = 18446744073709551615n / 1_000_000n;
 
-function generateTemplate(state: aceNetwork.State): string {
-    const nodesLines = state.curNodes
-        .map(n => `    "${n.toStringLong()}",`)
-        .join('\n');
-
-    // Note for editors: the address inside the array is the *currentSession* (must use
-    // this for secrets_to_retain on-chain), but we surface keypair_id and expected usage
-    // as comments since keypair_id is what apps recognize and usage prevents key reuse.
-    const secretsLines = state.secrets.length > 0
-        ? state.secrets
-            .map(s => `    "${s.currentSession.toStringLong()}",  # keypair id ${s.keypairId.toStringLong()}  (${secretInfoLabel(s)})`)
-            .join('\n')
-        : '';
-
+function templateHeader(view: networkView.StateView): string[] {
+    const n = view.nodes.length;
     return [
-        `# ACE Epoch Proposal — generated from epoch ${state.epoch}`,
+        `# ACE epoch proposal, generated from epoch ${view.epoch} of version ${view.version.toStringLong()}`,
         `# Edit this file, save, and close your editor to validate and submit.`,
         `# To cancel: delete all content, or quit your editor with a non-zero exit (e.g. :cq in vim).`,
+        `#`,
+        `# Your proposal counts as your vote. It passes with ${proposalQuorum(n)} votes of the current ${n} nodes`,
+        `# (n - f, f = floor((n-1)/3)). There are no thresholds to choose: the secrets' threshold is f + 1`,
+        `# of the next committee.`,
         ``,
-        `# Required. A human-readable summary shown in the voting UI.`,
+        `# Required. A summary shown to voters (at most ${MAX_DESCRIPTION_BYTES} bytes).`,
         `description = ""`,
         ``,
-        `# ── Committee ─────────────────────────────────────────────────────────────`,
-        `# Comment out a node to remove it from the next epoch.`,
-        `# Append an address to add a new node (must have a registered PKE key).`,
-        `# Constraint: threshold >= 2, 2*threshold > n, threshold <= n`,
+    ];
+}
+
+function generateTemplate(view: networkView.StateView, nextVersion?: string): string {
+    const secs = view.epochDurationMicros / 1_000_000n;
+    const retain = view.secrets.map(s => `    "${s.keypairId.toStringLong()}",  # ${secretLabel(s)}`);
+    return [
+        ...templateHeader(view),
+        `# The version that runs the network from the next epoch on. Keep the current version to stay;`,
+        `# another version's address switches to it at the end of the epoch change. A new version is`,
+        `# vetted before anyone votes for it (\`${CLI} version vet <address>\`).`,
+        `version = "${nextVersion ?? view.version.toStringLong()}"`,
+        ``,
+        `# The next committee: ${MIN_COMMITTEE} to ${MAX_COMMITTEE} distinct nodes. A node outside the current committee`,
+        `# must have registered its endpoint with the current version first (\`${CLI} node new\` does it).`,
         `nodes = [`,
-        nodesLines,
+        ...view.nodes.map(n => `    "${n.addr.toStringLong()}",`),
         `]`,
-        `threshold = ${state.curThreshold}`,
         ``,
-        `# ── Epoch Duration ────────────────────────────────────────────────────────`,
-        `# In microseconds. Current value: ${state.epochDurationMicros}`,
-        `epoch_duration_micros = ${state.epochDurationMicros}`,
+        `# In seconds, at least ${MIN_EPOCH_DURATION_SECS}. Current: ${secs}`,
+        `epoch_duration_secs = ${secs}`,
         ``,
-        `# ── Secrets ───────────────────────────────────────────────────────────────`,
-        `# secrets_to_retain: existing secrets carried into the next epoch.`,
-        `# Comment out a secret to permanently deactivate it.`,
-        state.secrets.length > 0
-            ? `secrets_to_retain = [\n${secretsLines}\n]`
-            : `secrets_to_retain = []`,
+        `# Keypair ids of current secrets to keep; each is reshared to \`nodes\`. Remove one to drop it.`,
+        retain.length > 0 ? `secrets_to_retain = [\n${retain.join('\n')}\n]` : `secrets_to_retain = []`,
         ``,
-        `# new_secrets: generate one fresh DKG secret for each listed primitive id.`,
-        `# Supported primitive ids:`,
+        `# Secrets to create, one DKG each. Supported primitive ids:`,
         ...primitiveCatalogLines(),
-        `# Example: \`new_secrets = [1]\` creates a BFIBE-ShortSig-AEAD secret.`,
-        `# A request may list multiple same-group primitives for one shared secret:`,
-        `#   new_secrets = [{ primitives = [1, 2], note = "BFIBE + VRF" }]`,
-        `# Cross-group requests such as [0, 1] are rejected.`,
+        `# Example: new_secrets = [4]  or  new_secrets = [{ primitive = 4, note = "my app" }]`,
         `new_secrets = []`,
         ``,
     ].join('\n');
 }
-
-// ── TOML → ProposalInput ──────────────────────────────────────────────────────
 
 function parseAddr(raw: unknown, field: string): AccountAddress {
     if (typeof raw !== 'string') throw new Error(`${field}: expected a string address, got ${typeof raw}`);
@@ -85,97 +85,105 @@ function parseAddr(raw: unknown, field: string): AccountAddress {
     }
 }
 
-function parseU64(raw: unknown, field: string): bigint {
-    if (typeof raw === 'number') return BigInt(Math.trunc(raw));
-    if (typeof raw === 'bigint') return raw;
-    throw new Error(`${field}: expected a number, got ${typeof raw}`);
-}
-
-function tomlToProposalInput(doc: Record<string, unknown>, targetEpoch: number): ProposalInput {
-    const description = doc['description'];
-    if (typeof description !== 'string' || description.trim() === '')
-        throw new Error('description: required and must be non-empty');
-    if (description.length > 1024)
-        throw new Error(`description: exceeds 1024 bytes (got ${description.length})`);
-
-    const rawNodes = doc['nodes'];
-    if (!Array.isArray(rawNodes)) throw new Error('nodes: must be an array of addresses');
-    const nodes = rawNodes.map((v, i) => parseAddr(v, `nodes[${i}]`));
-
-    const threshold = parseU64(doc['threshold'], 'threshold');
-    const n = BigInt(nodes.length);
-    if (threshold < 2n || 2n * threshold <= n || threshold > n)
-        throw new Error(`threshold: must satisfy threshold >= 2, 2*threshold > ${n}, threshold <= ${n} (got ${threshold})`);
-
-    const epochDurationMicros = parseU64(doc['epoch_duration_micros'], 'epoch_duration_micros');
-    if (epochDurationMicros < 30_000_000n)
-        throw new Error('epoch_duration_micros: must be at least 30_000_000 (30 seconds)');
-
-    const rawRetain = doc['secrets_to_retain'];
-    if (!Array.isArray(rawRetain)) throw new Error('secrets_to_retain: must be an array of addresses');
-    const secretsToRetain = rawRetain.map((v, i) => parseAddr(v, `secrets_to_retain[${i}]`));
-
-    const rawNew = doc['new_secrets'];
-    if (!Array.isArray(rawNew))
-        throw new Error('new_secrets: must be an array of primitive ids or SecretRequest objects');
-    const newSecrets = rawNew.map((v, i) => parseSecretRequestSpec(v, `new_secrets[${i}]`));
-
-    return {
-        nodes,
-        threshold: Number(threshold),
-        epochDurationMicros,
-        secretsToRetain,
-        newSecrets,
-        description: description.trim(),
-        targetEpoch,
-    };
-}
-
-// ── Public API ────────────────────────────────────────────────────────────────
-
-/**
- * Build a ProposalInput from a pre-existing TOML file (skips editor).
- * Used when the user passes a file path to `proposal new`.
- */
-export async function proposalFromFile(filePath: string, state: aceNetwork.State): Promise<ProposalInput | null> {
-    let content: string;
-    try {
-        content = readFileSync(filePath, 'utf8');
-    } catch (e) {
-        throw new Error(`Cannot read file "${filePath}": ${(e as Error).message}`);
+function parseAddrList(raw: unknown, field: string): AccountAddress[] {
+    if (!Array.isArray(raw)) throw new Error(`${field}: must be an array of addresses`);
+    const addrs = raw.map((v, i) => parseAddr(v, `${field}[${i}]`));
+    const seen = new Set<string>();
+    for (const a of addrs) {
+        if (seen.has(a.toStringLong())) throw new Error(`${field}: duplicate ${a.toStringLong()}`);
+        seen.add(a.toStringLong());
     }
-    return parseAndValidate(content, state);
+    return addrs;
 }
 
-/**
- * Open $EDITOR with a pre-filled TOML template, then parse and return the result.
- * Returns null if the user cancelled (empty file or non-zero editor exit).
- */
-export async function buildProposalFor(state: aceNetwork.State): Promise<ProposalInput | null> {
-    return buildFromEditor(generateTemplate(state), c => parseAndValidate(c, state), { fileTag: 'proposal' });
+function parseDescription(raw: unknown): string {
+    if (typeof raw !== 'string' || raw.trim() === '') throw new Error('description: required and must be non-empty');
+    const description = raw.trim();
+    const bytes = Buffer.byteLength(description, 'utf8');
+    if (bytes > MAX_DESCRIPTION_BYTES) throw new Error(`description: exceeds ${MAX_DESCRIPTION_BYTES} bytes (got ${bytes})`);
+    return description;
 }
 
-function parseAndValidate(content: string, state: aceNetwork.State): ProposalInput | null {
+function parseVersion(raw: unknown, view: networkView.StateView): AccountAddress {
+    if (raw === undefined) return view.version;
+    const version = parseAddr(raw, 'version');
+    if (version.equals(AccountAddress.ZERO)) throw new Error('version: must not be 0x0');
+    return version;
+}
+
+function parseNodes(raw: unknown): AccountAddress[] {
+    const nodes = parseAddrList(raw, 'nodes');
+    if (nodes.length < MIN_COMMITTEE || nodes.length > MAX_COMMITTEE) {
+        throw new Error(`nodes: the committee must have ${MIN_COMMITTEE} to ${MAX_COMMITTEE} nodes (got ${nodes.length})`);
+    }
+    return nodes;
+}
+
+function parseDurationSecs(raw: unknown): bigint {
+    const secs = typeof raw === 'bigint' ? raw : typeof raw === 'number' && Number.isInteger(raw) ? BigInt(raw) : undefined;
+    if (secs === undefined) throw new Error('epoch_duration_secs: expected an integer number of seconds');
+    if (secs < BigInt(MIN_EPOCH_DURATION_SECS)) throw new Error(`epoch_duration_secs: must be at least ${MIN_EPOCH_DURATION_SECS}`);
+    if (secs > MAX_EPOCH_DURATION_SECS) throw new Error('epoch_duration_secs: too large');
+    return secs;
+}
+
+function parseRetain(raw: unknown, view: networkView.StateView): AccountAddress[] {
+    const retain = parseAddrList(raw, 'secrets_to_retain');
+    for (const kid of retain) {
+        if (!view.findSecret(kid)) throw new Error(`secrets_to_retain: ${kid.toStringLong()} is not the keypair id of a current secret`);
+    }
+    return retain;
+}
+
+function rejectUnknownKeys(doc: Record<string, unknown>): void {
+    if ('threshold' in doc) throw new Error('threshold: not an input; thresholds are derived from the committee size. Remove this line.');
+    if ('epoch_duration_micros' in doc) throw new Error('epoch_duration_micros: use epoch_duration_secs (seconds).');
+    const unknown = Object.keys(doc).find(k => !KEYS.includes(k));
+    if (unknown) throw new Error(`${unknown}: unknown field (expected ${KEYS.join(', ')})`);
+}
+
+function tomlToDraft(doc: Record<string, unknown>, view: networkView.StateView): ProposalDraft {
+    rejectUnknownKeys(doc);
+    const description = parseDescription(doc['description']);
+    const rawNew = doc['new_secrets'] ?? [];
+    if (!Array.isArray(rawNew)) throw new Error('new_secrets: must be an array of primitive ids or request objects');
+    const spec = new networkView.EpochSpec(
+        parseVersion(doc['version'], view),
+        parseNodes(doc['nodes']),
+        parseDurationSecs(doc['epoch_duration_secs']),
+        parseRetain(doc['secrets_to_retain'] ?? [], view),
+        rawNew.map((v, i) => parseSecretRequestSpec(v, `new_secrets[${i}]`)),
+    );
+    return { spec, description, targetEpoch: view.epoch };
+}
+
+/** Parse and validate proposal TOML against the current state; null if the content is empty. */
+export function validateProposalToml(content: string, view: networkView.StateView): ProposalDraft | null {
     if (content.trim() === '') {
         console.log('File is empty — cancelled.');
         return null;
     }
-
     let doc: Record<string, unknown>;
     try {
         doc = parseToml(content) as Record<string, unknown>;
     } catch (e) {
         throw new Error(`TOML parse error: ${(e as Error).message}`);
     }
+    return tomlToDraft(doc, view);
+}
 
-    const proposal = tomlToProposalInput(doc, state.epoch);
-
-    // Cross-check secrets_to_retain against on-chain active secrets.
-    const activeSessions = new Set(state.secrets.map(s => s.currentSession.toStringLong()));
-    for (const addr of proposal.secretsToRetain) {
-        if (!activeSessions.has(addr.toStringLong()))
-            throw new Error(`secrets_to_retain: "${addr.toStringLong()}" is not an active secret`);
+/** A proposal from a TOML file (no editor). */
+export async function proposalFromFile(filePath: string, view: networkView.StateView): Promise<ProposalDraft | null> {
+    let content: string;
+    try {
+        content = readFileSync(filePath, 'utf8');
+    } catch (e) {
+        throw new Error(`Cannot read file "${filePath}": ${(e as Error).message}`);
     }
+    return validateProposalToml(content, view);
+}
 
-    return proposal;
+/** Open $EDITOR with a template from the current state; null if the user cancelled. */
+export async function buildProposalFor(view: networkView.StateView, nextVersion?: string): Promise<ProposalDraft | null> {
+    return buildFromEditor(generateTemplate(view, nextVersion), c => validateProposalToml(c, view), { fileTag: 'proposal' });
 }

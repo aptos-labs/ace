@@ -1,171 +1,143 @@
 # ACE Wire Formats
 
-Authoritative byte-level reference for every BCS-encoded wire format in the ACE codebase. After PR #55, every wire type below is `#[derive(Serialize, Deserialize)]` in Rust, and every field's BCS encoding is determined mechanically from its Rust type. This doc is a human-readable mirror of those derivations.
+Byte-level reference for every format the network reads or writes: PKE keys and ciphertexts, the request envelope and `PqPrfRequestPayload`, the core's views, `Handoff`, `EpochSpec`, `StateView`, and the PQ session and message formats. Every Rust type below is `#[derive(Serialize, Deserialize)]`, every Move type is BCS-encoded with `std::bcs` or decoded with `aptos_std::bcs_stream`, and the TS SDK mirrors both; this document restates those derivations.
 
-For the cryptographic operations that produce / consume these bytes, see [`cryptography/`](./cryptography/). For protocol context, see [`protocols.md`](./protocols.md). For protocol-level term definitions (`keypair_id`, `epoch`, `identity`, etc.), see [`glossary.md`](./glossary.md).
+Protocol context: [`protocols.md`](./protocols.md). Cryptographic operations: [`cryptography/`](./cryptography/). Terms: [`glossary.md`](./glossary.md).
 
 ---
 
-## 0. BCS primer (the rules we use)
-
-Aptos's [BCS](https://github.com/aptos-labs/bcs) is a deterministic, length-prefixed serialization. Rules used in this doc:
+## 1. BCS primer
 
 | Type | BCS encoding |
 |------|-------------|
 | `bool` | 1 byte (`0x00` / `0x01`) |
 | `u8` | 1 raw byte |
 | `u64` | 8 little-endian bytes |
-| `[u8; N]` (fixed array) | N raw bytes (no length prefix) |
-| `Vec<u8>` | `ULEB128(len) || raw bytes` |
-| `Vec<T>` | `ULEB128(len) || (T encoded len times)` |
-| `String` | `ULEB128(len) || UTF-8 bytes` |
-| `Option<T>` | `0x00` (None) or `0x01 || T encoded` |
-| `enum E` (derived) | `ULEB128(variant_index) || variant fields encoded` |
-| `struct S { a, b, c }` (derived) | `a encoded || b encoded || c encoded` (declaration order) |
+| `address` / `[u8; 32]` | 32 raw bytes (no length prefix) |
+| `vector<u8>` / `Vec<u8>` | `ULEB128(len) ‖ raw bytes` |
+| `vector<T>` | `ULEB128(len) ‖ (T encoded len times)` |
+| `String` | `ULEB128(len) ‖ UTF-8 bytes` |
+| `Option<T>` | `0x00` (none) or `0x01 ‖ T` |
+| `enum E` | `ULEB128(variant index) ‖ variant fields` |
+| `struct S { a, b, c }` | `a ‖ b ‖ c` (declaration order) |
 
-ULEB128 of 0..127 is exactly one byte. All ACE enum tags fit in one byte today.
+ULEB128 of 0..127 is one byte. `‖` is concatenation. Domain strings are ASCII without a terminator.
 
-> **Audit hook.** Every byte-level claim below derives from the Rust serde derives. If a Rust struct field is reordered or its type changes, the wire format changes. CI must run cross-implementation round-trip tests (TS ↔ Rust ↔ Move) to catch drift.
+> **Audit hook.** Reordering a field or changing its type changes the format. The cross-implementation tests of §7 (Move ↔ Rust ↔ TS) catch drift.
 
 ---
 
-## 1. PKE wire formats
+## 2. PKE formats
 
 Defined in `worker-components/vss-common/src/pke.rs`, mirrored in `ts-sdk/src/pke/index.ts` and `contracts/pke/sources/pke.move`.
 
-### 1.1 `pke::EncryptionKey`
+### 2.1 `pke::EncryptionKey`
 
 ```rust
 enum EncryptionKey {
     ElGamalOtpRistretto255(ElGamalOtpRistretto255EncKey),    // tag 0
     HpkeX25519ChaCha20Poly1305(HpkeEncryptionKey),           // tag 1
+    XWing(XWingEncryptionKey),                               // tag 2
 }
 
 struct ElGamalOtpRistretto255EncKey { enc_base: Vec<u8>, public_point: Vec<u8> }
-struct HpkeEncryptionKey { pk: Vec<u8> }   // (pke_hpke_x25519_chacha20poly1305::EncryptionKey)
+struct HpkeEncryptionKey { pk: Vec<u8> }
+struct XWingEncryptionKey { pk: Vec<u8> }  // 1216 B = pk_M || pk_X
 ```
 
 | Variant | Wire bytes (total) |
 |---------|---------------------|
 | ElGamalOtpRistretto255 | `00 \| 20 \| 32B enc_base \| 20 \| 32B public_point` = **67 B** |
 | HpkeX25519ChaCha20Poly1305 | `01 \| 20 \| 32B pk` = **34 B** |
+| XWing | `02 \| c0 09 \| 1216B pk` = **1219 B** |
 
-Where `20` = ULEB128(32). Inner `Vec<u8>` is sized but variable in principle; canonical lengths are 32 for all current uses.
+`20` = ULEB128(32), `c0 09` = ULEB128(1216). Every decoder (Move, Rust, TS) rejects any other length for scheme 2; Rust and TS also run the ML-KEM-768 encapsulation-key check.
 
-### 1.2 `pke::Ciphertext`
+### 2.2 `pke::Ciphertext`
 
 ```rust
 enum Ciphertext {
     ElGamalOtpRistretto255(ElGamalOtpRistretto255Ciphertext),  // tag 0
     HpkeX25519ChaCha20Poly1305(HpkeCiphertext),                // tag 1
+    XWing(XWingCiphertext),                                    // tag 2
 }
 
-struct ElGamalOtpRistretto255Ciphertext {
-    c0: Vec<u8>, c1: Vec<u8>, sym_ciph: Vec<u8>, mac: Vec<u8>
-}
-struct HpkeCiphertext {
-    enc: Vec<u8>, aead_ct: Vec<u8>
+struct ElGamalOtpRistretto255Ciphertext { c0: Vec<u8>, c1: Vec<u8>, sym_ciph: Vec<u8>, mac: Vec<u8> }
+struct HpkeCiphertext { enc: Vec<u8>, aead_ct: Vec<u8> }
+struct XWingCiphertext {
+    kem_ct: Vec<u8>,   // 1120 B = ct_M(1088) || ct_X(32)
+    aead_ct: Vec<u8>,  // ChaCha20-Poly1305 ct || 16 B tag
 }
 ```
 
 | Variant | Wire bytes |
 |---------|------------|
 | ElGamalOtpRistretto255 | `00 \| 20 \| 32B c0 \| 20 \| 32B c1 \| ULEB(L) \| L B sym_ciph \| 20 \| 32B mac` |
-| HpkeX25519ChaCha20Poly1305 | `01 \| 20 \| 32B enc \| ULEB(L) \| L B aead_ct` (aead_ct = ct \|\| 16B Poly1305 tag) |
+| HpkeX25519ChaCha20Poly1305 | `01 \| 20 \| 32B enc \| ULEB(L) \| L B aead_ct` (aead_ct = ct ‖ 16B tag) |
+| XWing | `02 \| e0 08 \| 1120B kem_ct \| ULEB(L) \| L B aead_ct` (L = \|pt\| + 16). Overhead = 1139 B + \|ULEB(L)\| |
 
-### 1.3 `pke::DecryptionKey` (per scheme)
+### 2.3 `pke::DecryptionKey`
 
-These never appear on the wire as part of a request — they live only on the worker's disk / env-var — but they are BCS-encoded in their hex CLI form:
+Never on the wire; kept by the node (the X-Wing epoch keys in its state store) and shown in hex by tools:
 
 | Scheme | Layout | Total |
 |--------|--------|------:|
 | ElGamalOtpRistretto255 | `00 \| 20 \| 32B enc_base \| 20 \| 32B priv_scalar` | **67 B** |
 | HpkeX25519ChaCha20Poly1305 | `01 \| 20 \| 32B sk` | **34 B** |
+| XWing | `02 \| 20 \| 32B sk` (X-Wing seed; expanded with SHAKE256) | **34 B** |
 
-The leading scheme byte is consumed by `pke_decrypt_bytes` (`worker-components/vss-common/src/pke.rs`) to dispatch.
+### 2.4 Accepted schemes and X-Wing notes
+
+| Use | Accepted | Enforced by |
+|---|---|---|
+| A node's epoch key (`pq_share_key`, §5.7) | X-Wing only | `pq_share_key::register` / `seed` (`0x10001`) |
+| Request envelope (§3.1) | X-Wing only | the node (400) |
+| `response_enc_key` (§3.3) | X-Wing only | the node (400) |
+| Point-to-point PQ messages (§5.8) | X-Wing only | the node |
+
+Schemes 0 and 1 remain in the `pke` package and the libraries; the SDK uses them for flows served by release-v5 networks.
+
+- **Tag.** The scheme byte equals the BCS enum variant index in Move, Rust and TS. Variants are append-only.
+- **Cryptography** (KEM, KDF label, AEAD, derandomization): [`cryptography/pke.md`](./cryptography/pke.md) §2. KDF `info` = ASCII `ACE/PKE/XWING-HKDF-SHA256-CHACHA20POLY1305/v1`.
+- **Fixtures.** `test-fixtures/xwing-kem-draft-vectors.json` (draft-11 KATs) and `test-fixtures/xwing-pke-cross-impl.json` (Rust/TS/Move goldens; inner bytes, without the scheme byte).
 
 ---
 
-## 2. Worker-request wire format
+## 3. Worker request
 
-Defined in `worker-components/network-node/src/verify.rs`, mirrored in `ts-sdk/src/_internal/common.ts` (and `aptos.ts` / `solana.ts` for the per-chain inner types).
+Defined in `worker-components/network-node/src/verify/`, mirrored in `ts-sdk/src/pq-prf-for-aptos/` and `ts-sdk/src/_internal/common.ts`.
 
-### 2.1 Outer envelope
+ACE does not authenticate the requester. The request carries an opaque `proof`; the app's Aptos view `on_ace_prf_request` alone decides whether it is served (§3.4).
 
-The HTTP request body is the **hex string** of `pke_encrypt(worker_enc_key, BCS(WorkerRequest))`. Wire-decoded, the inner is:
+### 3.1 Outer envelope
+
+`POST /` at the node's endpoint. The body is the **hex string** of a BCS `pke::Ciphertext` that must be X-Wing (scheme 2): the request encrypted to the node's epoch key for epoch change $E$ (§5.7), with associated data `ad_req = "ACE-PQPRF-v1/request" ‖ E` (20 + 32 = 52 B). The plaintext is BCS of:
 
 ```rust
 enum WorkerRequest {
-    DecryptionBasicFlow(DecryptionBasicFlowRequest),    // tag 0
-    DecryptionCustomFlow(DecryptionCustomFlowRequest),  // tag 1
-    ThresholdVrf(ThresholdVrfRequest),                  // tag 2
+    // 0 DecryptionBasicFlow, 1 DecryptionCustomFlow, 2 ThresholdVrf, 3 Reconstruction:
+    //   SDK flows served by release-v5 networks; this network's node rejects them
+    PqPrf(PqPrfRequestPayload),   // variant 4
 }
 ```
 
-Decryption variants carry an explicit `primitive: u8` (on-chain secret primitive id: `0`=shortpk, `1`=shortsig, `3`=shortsig-stream) so the handler serves the correctly-formatted share and enforces the on-chain usage bit, instead of guessing from the share's group. The handler validates `crypto::group_scheme_for_primitive(primitive) == share.group_scheme` and `secret_usage::usage_for_primitive(primitive)` against the share's usage mask, rejecting otherwise. This `u8` replaces the legacy `tibe_scheme` field; it is positionally identical and byte-compatible (block values `0`/`1` are unchanged). Streaming (`3`) returns a share tagged as shortsig (`0x01`), byte-identical to a block-shortsig share.
+| Body | Node answer |
+|---|---|
+| Not hex, or not a `pke::Ciphertext` | 400 |
+| Ciphertext of scheme 0 or 1 | 400, body: this node serves post-quantum requests only |
+| X-Wing, no epoch key of the node opens it | 503, body names the epoch changes it holds keys for (or that it holds none) |
+| Opens, but the plaintext is variant 0–3 | 400, body names the variant |
+| Opens, variant 4 | §3.5 |
 
-### 2.2 `DecryptionBasicFlowRequest`
-
-```rust
-struct DecryptionRequestPayload {
-    keypair_id:        [u8; 32],
-    epoch:             u64,
-    contract_id:       ContractId,
-    domain:            Vec<u8>,           // app-specific label (called `label` in spec docs and Move; field is named `domain` for historical reasons — see glossary)
-    ephemeral_enc_key: pke::EncryptionKey,
-}
-
-struct DecryptionBasicFlowRequest {     // tag 0
-    payload:           DecryptionRequestPayload,
-    proof:             ProofOfPermission,
-    primitive:         u8,
-}
-```
-
-Wire layout:
-
-```
-after outer `00`: [DecryptionRequestPayload] [ProofOfPermission] [1B primitive]
-```
-
-### 2.3 `DecryptionCustomFlowRequest`
-
-```rust
-struct DecryptionCustomFlowRequest {    // tag 1
-    keypair_id:  [u8; 32],
-    epoch:       u64,
-    contract_id: ContractId,
-    label:       Vec<u8>,
-    enc_pk:      pke::EncryptionKey,
-    proof:       CustomFlowProof,
-    primitive:   u8,
-}
-```
-
-Wire layout:
-
-```
-after outer `01`: [32B keypair_id] [8B epoch LE] [ContractId] [ULEB | label] [EncryptionKey] [CustomFlowProof] [1B primitive]
-```
-
-### 2.4 `ContractId`
+### 3.2 `ContractId`
 
 ```rust
 enum ContractId {
     Aptos(AptosContractId),    // tag 0
     Solana(SolanaContractId),  // tag 1
 }
-
-struct AptosContractId {
-    chain_id:      u8,
-    module_addr:   [u8; 32],
-    module_name:   String,
-}
-
-struct SolanaContractId {
-    known_chain_name: String,    // e.g. "mainnet-beta", "devnet"
-    program_id:       Vec<u8>,   // 32 bytes
-}
+struct AptosContractId { chain_id: u8, module_addr: [u8; 32], module_name: String }
+struct SolanaContractId { known_chain_name: String, program_id: Vec<u8> }
 ```
 
 | Variant | Wire bytes |
@@ -173,381 +145,540 @@ struct SolanaContractId {
 | Aptos | `00 \| 1B chain_id \| 32B module_addr \| ULEB(\|module_name\|) \| UTF-8` |
 | Solana | `01 \| ULEB(\|known_chain_name\|) \| UTF-8 \| ULEB(32) \| 32B program_id` |
 
-### 2.5 `ProofOfPermission` (basic flow)
+A PQ PRF request must name an Aptos contract (400 otherwise). The node calls the contract's view on the chain given by `chain_id`.
+
+### 3.3 `PqPrfRequestPayload` (variant 4)
 
 ```rust
-enum ProofOfPermission {
-    Aptos(AptosProofOfPermission),    // tag 0
-    Solana(SolanaProofOfPermission),  // tag 1
-}
-
-struct AptosProofOfPermission {
-    user_addr:    [u8; 32],
-    pk_scheme:    u8,
-    public_key:   Vec<u8>,
-    sig_scheme:   u8,
-    signature:    Vec<u8>,
-    full_message: String,
-}
-
-struct SolanaProofOfPermission {
-    inner_scheme: u8,            // 0 = legacy, 1 = versioned
-    txn_bytes:    Vec<u8>,
+struct PqPrfRequestPayload {
+    keypair_id:       [u8; 32],             // the secret (address of its pq_dkg session)
+    epoch_change:     [u8; 32],             // E: StateView.epoch_change (§4.5); ≠ 0x0
+    contract_id:      ContractId,           // must be Aptos (§3.2)
+    label:            Vec<u8>,
+    response_enc_key: pke::EncryptionKey,   // must be X-Wing; fresh per derivation session
+    proof:            Vec<u8>,              // opaque to ACE; passed to the app's hook (§3.4)
 }
 ```
 
-The worker dispatches on the `(pk_scheme, sig_scheme)` pair. `public_key` and `signature` are framed as `Vec<u8>` here only for the table — the worker actually decodes the inner bytes per scheme via a custom serde impl (see `worker-components/network-node/src/verify/aptos/`). Supported pairings:
+Wire layout: `04 | 32B keypair_id | 32B epoch_change | ContractId | ULEB | label | 02 c0 09 1216B pk | ULEB | proof`.
 
-| `pk_scheme` | `sig_scheme` | Account type |
-|-------------|--------------|--------------|
-| 0 | 0 | Legacy Ed25519 (`Ed25519PublicKey` + `Ed25519Signature`) |
-| 1 | 1 | `AnyPublicKey` / `AnySignature` (SingleKey). Inner variants: `Ed25519`, `Secp256k1Ecdsa`, `Secp256r1Ecdsa`+`WebAuthn` (passkeys), `Keyless`, `FederatedKeyless` |
-| 2 | 2 | Legacy K-of-N `MultiEd25519` (`Scheme::MultiEd25519 = 0x01`). Flat-concat wire layout (`pk_1‖…‖pk_N‖threshold` and `sig_1‖…‖sig_K‖bitmap[4]`). Predates `MultiKey`; only raw Ed25519 positions. |
-| 3 | 3 | `MultiKey` / `MultiKeyAuthenticator` (K-of-N over all five `AnyPublicKey` variants) |
-| 4 | 4 | Bare `KeylessPublicKey` / `KeylessSignature` |
-| 5 | 4 | `FederatedKeylessPublicKey` paired with `KeylessSignature` |
-
-`full_message` is the UTF-8 pretty-message string the wallet signed over (or its hex form for the AptosConnect wallet path). For `pk_scheme=1` `AnyPublicKey<Secp256r1Ecdsa>`+`AnySignature<WebAuthn>` (passkeys), `full_message` is `hex(authenticator_data || SHA-256(clientDataJSON))`. For MultiKey requests with a WebAuthn position, the WebAuthn arm binds to the request payload via `clientDataJSON.challenge` (not `full_message`), so a single shared `full_message` covers the pretty-message-signing positions without breaking the WebAuthn one.
-
-### 2.6 `CustomFlowProof` (custom flow)
-
-```rust
-enum CustomFlowProof {
-    Aptos(Vec<u8>),               // tag 0; arbitrary payload, contract-defined
-    Solana(SolanaProofOfPermission),  // tag 1; same shape as basic flow
-}
-```
-
-### 2.7 Worker response
-
-Each worker returns the **hex string** of:
-```
-pke_encrypt(ephemeral_enc_key, BCS(t-ibe::IdentityDecryptionKeyShare))
-```
-
-The `IdentityDecryptionKeyShare` BCS layout is (TS reference: `ts-sdk/src/t-ibe/bfibe-bls12381-shortpk-otp-hmac.ts::IdentityDecryptionKeyShare`):
-
-```rust
-struct IdentityDecryptionKeyShare {
-    eval_point:  [u8; 32],   // Fr scalar (worker index + 1, LE)
-    idk_share:   Vec<u8>,    // 96B (G2, scheme 0) or 48B (G1, scheme 1)
-    proof:       u8,         // currently always 0x00 (no per-share proof; reserved)
-}
-```
-
-Total bytes (excluding wire ULEBs): **129 B (scheme 0)** or **81 B (scheme 1)**. A request for the streaming primitive (`3`) returns the **same 81 B shortsig share (tag `0x01`)** — the worker reuses the shortsig extraction branch and only enforces a different usage bit.
-
-### 2.8 Streaming ciphertext chunks (StreamIBE) — **not BCS**
-
-StreamIBE (primitive `3`, see [`cryptography/t-ibe.md §3`](./cryptography/t-ibe.md)) is the one
-t-IBE ciphertext that is **not** a length-prefixed BCS object: true streaming can't size the body up
-front, and there is no single ciphertext object — only a header chunk plus segment chunks. The DEM
-runs entirely client-side (no Rust worker produces/consumes these bytes), so the layout is pinned by
-the TS↔Python cross-impl vectors (`test-fixtures/python-sdk-cross-impl.json → t_ibe_shortsig_aead_stream`),
-not by serde derives. On-storage bytes:
+**Envelope** (one per node $k$ of the committee):
 
 ```
-0x03                         1-byte stream marker (= the primitive)
-c0                           G2 compressed, 96 bytes (no ULEB length prefix)
-seg_0 ‖ … ‖ seg_{k-1}        each = ct_i ‖ 16B Poly1305 tag; read to EOF
+ek_k    = StateView.nodes[k].epoch_key                 // BCS pke::EncryptionKey, X-Wing (1219 B)
+ad_req  = "ACE-PQPRF-v1/request" ‖ E                   // 52 B
+ct_req  = X-Wing PKE encrypt(ek_k, BCS(WorkerRequest::PqPrf(payload)), ad_req)   // randomized
+body    = hex( BCS(pke::Ciphertext::XWing(ct_req)) )
 ```
 
-Non-final segments are exactly `65536 + 16` bytes; the final one is the remainder; plaintext length
-and segment count are recovered from the total length. The scheme-tagged `MasterPublicKey` /
-`IdentityDecryptionKeyShare` used with streaming are the ordinary shortsig-aead (`0x01`) BCS objects.
+**Derivation input `x`.** Not a field: both sides compute it from the payload, so the node never takes `x` or `y` from the client.
+
+```
+x = BCS(String "ACE-PQPRF-v1/input") ‖ keypair_id ‖ BCS(contract_id) ‖ BCS(label)
+```
+
+`BCS("ACE-PQPRF-v1/input")` is `12 ‖ 18 ASCII bytes`. `x` names the secret, the app and the label, and nothing else: the output does not depend on who asks, on the response key or on the proof. Separating users is the app's job; it puts what it needs (a user id, an object id) in the label and checks it in the hook.
+
+### 3.4 The app's hook
+
+```move
+#[view]
+public fun on_ace_prf_request(label: vector<u8>, response_enc_key: vector<u8>, proof: vector<u8>): bool
+```
+
+At `<module_addr>::<module_name>` of the payload's `contract_id`. The node calls it as a view function through its RPC for `chain_id` (the RPC client's 30 s request timeout bounds the call) and serves the request only if it returns exactly `true`; anything else, an abort or a failed call is 403. The arguments, each a `0x`-hex `vector<u8>`:
+
+| Argument | Bytes |
+|---|---|
+| `label` | `payload.label` |
+| `response_enc_key` | `BCS(payload.response_enc_key)`: `02 c0 09 ‖ 1216 B` (1219 B) |
+| `proof` | `payload.proof` |
+
+> **The hook must bind `response_enc_key`.** A node sees every request it serves, proof included. If the hook accepts a proof regardless of `response_enc_key`, a node that saw a request can send the same `label` and `proof` to the other nodes with a response key of its own, decrypt their partials and compute the output. ACE cannot detect that: the request is well formed and the hook says yes. The proof must therefore cover the response key, for example a signature or a zero-knowledge proof over `(label, response_enc_key)`. The SDK exposes the key for this (`DerivationSession.getResponseEncKey()`). The example app `scenarios/prf-label-keys` checks an Ed25519 signature over `BCS(label) ‖ response_enc_key` by a key the app stores for the label.
+
+The proof is the app's format; ACE neither parses it nor limits its size beyond the request body cap (1 MiB of hex).
+
+### 3.5 Node processing and response
+
+Source: `worker-components/network-node/src/http_server/` (`request/parse.rs`, `flows/pq_prf.rs`) and `verify/`. Math and the partial format are frozen in `worker-components/pilvi/SPEC.md` §2–§5.
+
+1. **Open.** Decrypt the envelope with the key of epoch change $E'$, for $E'$ in (current, then previous while in the buffer window), each with its own `ad_req`. None opens it: 503. The plaintext must be variant 4 and `payload.epoch_change = E'` (else 400).
+2. **Preflight.** This node's share of `(keypair_id, E')`; none: 404 (body: the node sits out of this secret until the next resharing; see [`../operators/state-store.md`](../operators/state-store.md#what-happens-on-state-loss)). The secret's usage must allow bit 16, `response_enc_key` must be X-Wing and `contract_id` Aptos (else 400).
+3. **Check.** The app's hook (§3.4) returns `true`. Otherwise 403.
+4. **Evaluate.** `y = H(x)` (SPEC.md §2), `c_i = ParEval(s_i, y)` (SPEC.md §3.1), `P` = the partial's wire bytes (SPEC.md §4: `01 02 i ‖ 3040 B`, 3043 B), `i` = the node's committee slot.
+5. **Respond.**
+
+```
+ad_resp = "ACE-PQPRF-v1/response" ‖ SHA3-256(BCS(payload))   // 21 + 32 = 53 B
+ct_resp = X-Wing PKE encrypt(response_enc_key, P, ad_resp)     // randomized
+body    = hex( BCS(pke::Ciphertext::XWing(ct_resp)) )          // 02 e0 08 | 1120 B | f3 17 | 3059 B: 4184 B, 8368 hex chars
+```
+
+`ad_resp` ties a response to the exact request (epoch change, `x`, response key and proof), so a partial from another request or another epoch change cannot be mixed in.
+
+| Status | Meaning |
+|---|---|
+| 200 | `body` above |
+| 400 | malformed, not X-Wing, wrong variant, epoch-change mismatch, wrong key scheme, usage, non-Aptos contract |
+| 403 | the app's hook did not return `true` (or the call failed) |
+| 404 | no share (text body) |
+| 429 | rate limit |
+| 503 | no epoch key opens the envelope (text body), or the maintainer's `/secrets` is unavailable |
+| 500 | local failure |
+
+Fixture: `test-fixtures/pq-prf-wire-v1.json` (a deterministic request and responses, checked by Rust and TS).
+
+### 3.6 Client
+
+`ts-sdk/src/pq-prf-for-aptos`:
+
+- `n = |nodes|` (4 ≤ n ≤ 20), `f = ⌊(n−1)/3⌋`, `t = f+1` ([`protocols.md`](./protocols.md) §3.5).
+- A response from `nodes[k]` counts only if it decrypts under `ad_resp`, parses as a partial (SPEC.md §4) and its header slot is `k`.
+- Output `V` by robust decoding (SPEC.md §5: some set of ≥ `t+f` responders whose **every** t-subset reconstructs to `V`), then `out = SHA3-256("ACE-PQPRF-v1/KDF" ‖ V ‖ x)` (SPEC.md §3.5). No such set: error, never a value.
 
 ---
 
-## 3. IBE identity bytes (`fdd_bytes`)
+## 4. Core and version state
 
-The IBE identity passed to `hash_to_curve` is the BCS-concatenation of three fields, computed by both ends as:
+### 4.1 Core views
 
-```
-identity := keypair_id (32B raw)
-         || BCS(contract_id)        # (1 byte enum tag + chain-specific fields)
-         || BCS(label)              # ULEB(len) || raw bytes
-```
+Module `ace_core::core` at the core address $C$ ([`protocols.md`](./protocols.md) §2.1). Results as the Aptos view API returns them (JSON):
 
-(In TS / Rust source the third argument is named `domain` for the basic flow and `label` for the custom flow; the bytes that go into the BCS-concat are the same.) This is implemented as `verify::identity_bytes(keypair_id, contract_id, label)` in Rust (`worker-components/network-node/src/verify.rs`) and as `FullDecryptionDomain.toBytes()` in TS (`ts-sdk/src/_internal/common.ts:115-160`).
+| View | Move type | JSON | Before `initialize` |
+|---|---|---|---|
+| `current()` | `address` | `"0x…"` (64 hex) | aborts `0x30004` |
+| `handoff()` | `vector<u8>` | `"0x…"`: BCS `Handoff` (§4.4) | aborts `0x30004` |
+| `initialized()` | `bool` | `true` / `false` | `false` |
 
-> **Audit invariant.** A future change to ACE that, say, separates the `keypair_id` and `contract_id` for some new flow MUST keep `identity_bytes` byte-identical for already-encrypted ciphertexts to remain decryptable. The function above is the single source of truth.
+Event `VersionChanged { previous: address, current: address }` on every `initialize` (`previous = 0x0`) and `update`.
 
----
+Version views used by readers: `X::network::state_view_bcs()` → `vector<u8>` (BCS `StateView`, §4.5), `X::network::is_active()` → `bool`, `X::network::deployer()` → `address`.
 
-## 4. Solana proof inner formats
+### 4.2 `Secret` and `SecretRequest`
 
-Defined in `ace-anchor-kit/src/lib.rs`. Embedded inside the Solana txn's instruction data and validated by the worker.
+Module `ace::secret_usage`.
 
-### 4.1 `FullRequestBytes` (basic flow)
-
-```rust
-struct FullRequestBytes {
-    keypair_id:        [u8; 32],
-    epoch:             u64,
-    ephemeral_enc_key: Vec<u8>,        // = bcs::to_bytes(&EncryptionKey)
-    domain:            Vec<u8>,        // app-specific label (field name `domain` is historical, see §2.2)
-}
+```move
+struct SecretRequest { expected_usage: u64, note: String }
+struct Secret { keypair_id: address, session: address, expected_usage: u64, note: String }
 ```
 
-Wire: `[32B keypair_id] [8B epoch LE] [ULEB(L) | L B enc_key_wire] [ULEB(D) | D B label]`.
+| Type | Wire bytes |
+|---|---|
+| `SecretRequest` | `8B expected_usage \| ULEB \| note` |
+| `Secret` | `32B keypair_id \| 32B session \| 8B expected_usage \| ULEB \| note` |
 
-### 4.2 `CustomFullRequestBytes`
+- `keypair_id`: the `pq_dkg` session that created the secret; it never changes. `session`: the `pq_dkg` or `pq_dkr` session whose output the current holders store.
+- `expected_usage`: a non-empty subset of the supported mask; today exactly `16` (`USAGE__PILVI_DPRF_13824_Q318`, primitive 4). Otherwise `0x10001`.
+- `note`: free text, at most 256 bytes (`0x10003`).
 
-```rust
-struct CustomFullRequestBytes {
-    keypair_id: [u8; 32],
-    epoch:      u64,
-    enc_pk:     Vec<u8>,
-    label:      Vec<u8>,
-    payload:    Vec<u8>,
-}
-```
+### 4.3 `EpochSpec` (proposal content)
 
-Wire: `[32B] [8B] [ULEB|enc_pk] [ULEB|label] [ULEB|payload]`.
+Module `ace::epoch_spec`; the `spec_bcs` argument of `network::new_proposal`.
 
-The worker's verification reconstructs these bytes locally and compares them byte-for-byte against the bytes embedded in the Solana txn's instruction data (after stripping the 8-byte Anchor discriminator + 4-byte LE vec-length).
-
----
-
-## 5. Group elements
-
-Defined in `contracts/group/sources/group.move` and `worker-components/vss-common/src/session.rs`.
-
-### 5.1 `group::Element` enum (Move + Rust mirror)
-
-```rust
-enum BcsElement {
-    Bls12381G1Element(BcsPublicPoint),  // tag 0
-    Bls12381G2Element(BcsPublicPoint),  // tag 1
-}
-
-struct BcsPublicPoint { point_bytes: Vec<u8> }    // 48B (G1) or 96B (G2), compressed
-```
-
-Wire:
-- G1 element: `00 | 30 | 48B compressed` (ULEB128(48) = 0x30) — **50 B**
-- G2 element: `01 | 60 | 96B compressed` (ULEB128(96) = 0x60) — **98 B**
-
-### 5.2 `group::Scalar` enum
-
-```rust
-enum BcsScalar {
-    Bls12381Fr(BcsScalarBytes),    // tag 0
-}
-
-struct BcsScalarBytes { scalar_bytes: Vec<u8> }    // 32B LE
-```
-
-Wire: `00 | 20 | 32B LE` — **34 B**.
-
-(Only one scheme defined today; the enum is over-specified for forward compatibility.)
-
-### 5.3 PCS commitment, openings, and proofs
-
-```rust
-struct BcsPcsPublicParams {
-    generator_g: BcsElement,
-    generator_h: BcsElement,
-}
-
-struct BcsPcsCommitment { points: Vec<BcsElement> }
-
-struct BcsPcsOpening {
-    eval_position: u64,
-    eval_value_p: BcsScalar,
-    eval_value_r: BcsScalar,
-}
-
-struct BcsPcsDegreeCheckState {
-    z_poly: Vec<BcsScalar>,
-    accumulator: BcsElement,
-    next_eval_position: u64,
-}
-
-struct BcsSigmaDlogLinearProof {
-    t_vals: Vec<BcsElement>,
-    z_vals: Vec<BcsScalar>,
+```move
+enum EpochSpec {
+    V1 {                                        // variant 0, the only one this version accepts
+        version: address,
+        nodes: vector<address>,
+        epoch_duration_secs: u64,
+        secrets_to_retain: vector<address>,     // keypair ids
+        new_secrets: vector<SecretRequest>,
+    }
 }
 ```
 
-All defined in `worker-components/vss-common/src/session.rs` and exactly mirror the on-chain Move structs.
+```
+00                          variant V1
+32B version                 @ace to stay, another version to switch to at DONE
+ULEB(n) ‖ n × 32B           nodes
+8B epoch_duration_secs
+ULEB(r) ‖ r × 32B           secrets_to_retain
+ULEB(s) ‖ s × SecretRequest new_secrets
+```
 
----
+Any other variant index, a malformed field, an invalid `SecretRequest` or trailing bytes abort (`0x10001`, or the `secret_usage` code). Semantic checks are in [`protocols.md`](./protocols.md) §3.3. `ace proposal new` writes it from a TOML file (`cli/src/commands/proposal.ts`).
 
-## 6. VSS / DKG / DKR sessions (BCS mirror)
+### 4.4 `Handoff`
 
-Workers read on-chain session state via `*_bcs()` view functions and decode with `bcs::from_bytes` against these mirror types.
+Module `ace::handoff`; the bytes in `core::handoff()`.
 
-### 6.1 `vss::Session` mirror (`BcsSession` in `session.rs`)
-
-```rust
-struct BcsSession {
-    dealer:                    [u8; 32],
-    share_holders:             Vec<[u8; 32]>,
-    threshold:                 u64,
-    public_base_element:       BcsElement,
-    previous_public_key:       Option<BcsElement>,
-    pcs_context:               BcsPcsPublicParams,
-    state_code:                u8,
-    deal_time_micros:          u64,
-    dealer_contribution_0:     Option<BcsDealerContribution0>,
-    dealer_commitment_check:   BcsPcsDegreeCheckState,
-    share_holder_acks:         Vec<bool>,
-    dealer_contribution_1:     Option<BcsDealerContribution1>,
-    next_public_key_to_verify: u64,
-    public_keys:               Vec<BcsElement>,
-}
-
-struct BcsDealerContribution0 {
-    pcs_commitment:         BcsPcsCommitment,
-    private_share_messages: Vec<pke::Ciphertext>,    // one per holder
-    dealer_state:           Option<pke::Ciphertext>,
-    consistency_proof:      Option<BcsSigmaDlogLinearProof>,
-}
-
-struct BcsDealerContribution1 {
-    shares_to_reveal:   Vec<Option<BcsPcsOpening>>, // length = n + 1; index 0 is always None
-    public_keys:        Vec<BcsElement>,            // s_i * public_base_element over {0, ..., n}
-    public_key_proofs:  Vec<Option<BcsSigmaDlogLinearProof>>,
+```move
+enum Handoff {
+    V1 {                                        // variant 0
+        epoch: u64,
+        epoch_start_time_micros: u64,
+        epoch_duration_micros: u64,
+        nodes: vector<address>,
+        endpoints: vector<String>,              // [i]: nodes[i]'s endpoint
+        epoch_change: address,                  // 0x0: none
+        epoch_keys: vector<Option<pke::EncryptionKey>>,   // [i]: nodes[i]'s key for epoch_change
+        previous_epoch_change: address,         // 0x0: none
+        secrets: vector<Secret>,
+    }
 }
 ```
 
-The Move-side struct is in `contracts/vss/sources/vss.move:75-104`; field order is identical.
-Current dealer workers set `dealer_state` to `None`.
-
-**Plaintext shape of `private_share_messages[i]`** (after PKE decrypt):
-```rust
-struct BcsPcsOpening {
-    eval_position: u64,
-    eval_value_p: BcsScalar,
-    eval_value_r: BcsScalar,
-}
+```
+00                                  variant V1
+8B epoch ‖ 8B epoch_start_time_micros ‖ 8B epoch_duration_micros
+ULEB(n) ‖ n × 32B                   nodes
+ULEB(n) ‖ n × (ULEB ‖ UTF-8)        endpoints
+32B epoch_change
+ULEB(n) ‖ n × (00 | 01 ‖ 02 c0 09 ‖ 1216B)   epoch_keys (1220 B each when present)
+32B previous_epoch_change
+ULEB(m) ‖ m × Secret                secrets
 ```
 
-`eval_value_p` is the share value; `eval_value_r` is the Pedersen blinding value. The holder keeps `eval_value_r` private and uses it only to verify the opening against `pcs_commitment.points[eval_position]`.
+The **genesis handoff** has `epoch = 0`, the operator's start time (clamped to the chain's time at activation), `epoch_change = previous_epoch_change = 0x0`, every `epoch_keys[i]` none, and no secrets. `network::activate` rejects a handoff whose vectors disagree in length, that has secrets but no epoch change, an epoch shorter than 30 s, a committee outside 4..20 or with duplicates, or duplicate keypair ids ([`protocols.md`](./protocols.md) §2.4).
 
-### 6.2 `vss::DealerState` plaintext
+### 4.5 `StateView`
 
-`DealerContribution0.dealer_state` is optional. Current dealer workers set it
-to `None` because they can re-derive their polynomial from a VSS-only seed
-derived from the PKE decryption key and public session context. The legacy plaintext type is still defined in
-`worker-components/vss-common/src/vss_types.rs::DealerState`:
+Module `ace::network_view`; the bytes of `X::network::state_view_bcs()`. Decoded by `worker-components/network-node/src/state_view/view.rs` and `ts-sdk/src/network-view/state-view.ts`.
 
-```rust
-enum DealerState {
-    Bls12381Fr {                                     // tag 0
-        n: u64,
-        coefs_poly_p: Vec<Vec<u8>>,                  // each = 32B Fr LE
-    },
-}
-```
-
-### 6.3 `dkg::Session` and `dkr::Session`
-
-Both have view functions returning BCS bytes (`get_session_bcs`); the mirror Rust structs live in the relevant worker crates (`dkg-worker`, `dkr-src`, `dkr-dst`). Field-by-field layouts are direct Rust mirrors of the Move source listed in [`protocols.md`](./protocols.md) §3.1 and §4.1.
-
----
-
-## 7. `network::State` snapshot
-
-The `state_view_v0_bcs()` view function returns a flat-ish `StateViewV0` BCS struct. The TS SDK and the worker both decode it. Roughly:
-
-```rust
-struct StateViewV0 {
-    epoch:                  u64,
+```move
+struct StateView {
+    version: address,                 // this version (X)
+    successor: address,               // 0x0 while X runs the network
+    epoch: u64,
     epoch_start_time_micros: u64,
-    epoch_duration_micros:  u64,
-    cur_nodes:              Vec<[u8; 32]>,
-    cur_threshold:          u64,
-    secrets:                Vec<SecretInfo>,
-    proposals:              Vec<Option<ProposalView>>,
-    epoch_change_info:      Option<EpochChangeView>,
-}
-
-struct SecretInfo {
-    current_session: [u8; 32],
-    keypair_id:      [u8; 32],
-    scheme:          u8,
-}
-
-struct ProposalView {
-    proposal:        ProposedEpochConfig,
-    voting_session:  [u8; 32],
-    votes:           Vec<bool>,
-    voting_threshold: u64,
-}
-
-struct ProposedEpochConfig {
-    nodes:                 Vec<[u8; 32]>,
-    threshold:             u64,
     epoch_duration_micros: u64,
-    secrets_to_retain:     Vec<[u8; 32]>,
-    new_secrets:           Vec<u8>,         // group-scheme bytes
-    description:           String,
-    target_epoch:          u64,
+    nodes: vector<NodeView>,          // the committee, in order (slot i = nodes[i])
+    secrets: vector<Secret>,
+    epoch_change: address,            // the epoch change that set up the epoch (0x0: none)
+    previous_epoch_change: address,   // 0x0: none
+    proposals: vector<Option<ProposalView>>,   // [i]: nodes[i]'s proposal in this epoch
+    epoch_change_info: Option<EpochChangeView>,
 }
-
+struct NodeView { addr: address, endpoint: String, epoch_key: Option<pke::EncryptionKey> }
+struct ProposalView {
+    epoch_spec: EpochSpec, description: String, target_epoch: u64, voting_session: address,
+    votes: vector<bool>,              // [i]: nodes[i] voted for it
+    voting_passed: bool,              // count(votes) ≥ n − f
+}
 struct EpochChangeView {
-    triggering_proposal_idx: Option<u64>,
-    session_addr:           [u8; 32],
-    nxt_nodes:              Vec<[u8; 32]>,
-    nxt_threshold:          u64,
+    triggering_proposal_idx: Option<u64>,   // none: scheduled resharing
+    session_addr: address,                  // the attempt's epoch-change id
+    nxt_nodes: vector<address>,
+    next_version: address,                  // X to stay, else the version it hands over to at DONE
+    requires_pq_keys: bool,                 // a secret is reshared or created (AWAIT_KEYS)
+    failed: bool,                           // FAILED; the next touch rolls back
 }
 ```
 
-Source of truth: `contracts/network/sources/network.move:120-188` (the producer) and the consumer in `ts-sdk/src/network/index.ts`.
+```
+StateView        32B version ‖ 32B successor ‖ 8B epoch ‖ 8B start ‖ 8B duration
+                 ‖ ULEB(n) ‖ n × NodeView ‖ ULEB(m) ‖ m × Secret
+                 ‖ 32B epoch_change ‖ 32B previous_epoch_change
+                 ‖ ULEB(n) ‖ n × (00 | 01 ‖ ProposalView)
+                 ‖ (00 | 01 ‖ EpochChangeView)
+NodeView         32B addr ‖ ULEB ‖ endpoint ‖ (00 | 01 ‖ 02 c0 09 ‖ 1216B)
+ProposalView     EpochSpec (§4.3) ‖ ULEB ‖ description ‖ 8B target_epoch ‖ 32B voting_session
+                 ‖ ULEB(n) ‖ n × bool ‖ bool voting_passed
+EpochChangeView  (00 | 01 ‖ 8B idx) ‖ 32B session_addr ‖ ULEB(n') ‖ n' × 32B
+                 ‖ 32B next_version ‖ bool requires_pq_keys ‖ bool failed
+```
+
+`NodeView.epoch_key` is the node's `pq_share_key` for `epoch_change`, none if it has none or `epoch_change = 0x0`. While $X$ is not activated, readers build the same view from the handoff (§4.4): `version = X`, `successor = 0x0`, `nodes[i] = (nodes[i], endpoints[i], epoch_keys[i])`, no proposals, no epoch change running.
+
+### 4.6 Request path: which reads feed which fields
+
+| Request input | Source |
+|---|---|
+| Version $X$ | `C::core::current()` |
+| Committee, slot $k$, $n$, $t$, $f$ | `StateView.nodes` (index = slot) |
+| Endpoint of node $k$ | `nodes[k].endpoint` |
+| Envelope key of node $k$ | `nodes[k].epoch_key` (none: the node is skipped) |
+| `payload.epoch_change`, `ad_req` | `StateView.epoch_change` (must be ≠ `0x0`) |
+| `payload.keypair_id` | the app's secret; must be some `secrets[j].keypair_id` with `expected_usage & 16 ≠ 0` |
+| `contract_id`, `label` | the app |
+| `response_enc_key` | fresh X-Wing key per derivation session |
+| `proof` | the app, built over `label` and `BCS(response_enc_key)` (§3.4) |
+
+All of it comes from one read, so the committee, keys and epoch change are consistent with each other.
 
 ---
 
-## 8. Aptos `pretty(decryption_request)` (signed message)
+## 5. PQ session and message formats
 
-This is **not** a BCS struct — it's a UTF-8 string the user signs in basic-flow Aptos. The worker reconstructs the same bytes and checks the user's signature covers them. Format (literal):
+The formats the Rust side must reproduce byte for byte. All hashes are SHA3-256. The protocols are described in [`protocols.md`](./protocols.md) §6.
+
+### 5.1 $R_q$ element
+
+- An element is a `vector<u64>` of exactly 1280 limbs in coefficient form (not NTT form).
+- Coefficient $j$ ($0 \le j < 256$) occupies limbs $[5j, 5j+5)$, as little-endian 64-bit limbs.
+- Every coefficient must be canonical, i.e. $< q$. The chain aborts on a non-canonical element (`pq_rq::E_BAD_ELEMENT`).
+- $q$ is the ACE-PQPRF-v1 prime: the Proth prime $c \cdot 2^{264} + 1$ with $c = \texttt{0x4b95623e69f937}$ ($\log_2 q = 318.24$; frozen in `worker-components/pilvi/SPEC.md` §1.1).
+- BCS(element) = `80 0a` (ULEB128 of 1280) ‖ 10240 bytes, for a total of 10242 bytes.
+- Evaluation point $\beta_i = X^{16i}$ (a 32nd root of unity), with $i$ the 0-based index **within a committee**.
+
+### 5.2 Openings, leaves, commitments
+
+- **Opening for position $p$:** 55 elements $e_0..e_{53}$ (the rank-54 secret vector evaluated at the position's $\beta$), $e_{54}$ (the Π_LA mask $r$ at the same point), and a 32-byte salt $\gamma_p$. The chain fixes only the values below. The X-Wing plaintext that carries the opening (and $z$) point-to-point is specified in `worker-components/pilvi/SPEC.md` §11.5 (plaintext version 1), and the dealer's derivations (polynomials, mask, salts and the per-position X-Wing `eseed`, all from one dealing seed) in SPEC.md §11.3. The point-to-point message framing is §5.8 below.
+- **Leaf:** $\text{leaf}_m$ = SHA3-256(BCS($e_m$)).
+- **Commitment** (1851-byte preimage, the same in both modes):
 
 ```
-ACE Decryption Request
-keypairId: 0x{64 hex chars}
-epoch: {decimal}
-contractId:
-  scheme: aptos
-  inner:
-      chainId: {decimal}
-      moduleAddr: 0x{64 hex chars}
-      moduleName: {string}
-domain: 0x{hex of label bytes}
-ephemeralEncKey: {hex of EncryptionKey BCS, no 0x prefix}
+c_p = SHA3-256( "ACE-PQVSS-v1/commit"   (19 B)
+              ‖ session_addr            (32 B)
+              ‖ u64 p                   (8 B)    global position, see §5.4
+              ‖ γ_p                     (32 B)
+              ‖ leaf_0 ‖ … ‖ leaf_54   (55 × 32 B) )
 ```
 
-(Note the 6-space indent on the `inner:` fields — derived from `pad = "  ".repeat(indent + 2)` in TS. The literal label `domain:` is what the SDK emits today; the bytes after it are the app-specific label per the spec — see §2.2.)
+- **ct digest:** SHA3-256(BCS(`pke::Ciphertext`)) of the X-Wing ciphertext sent to position $p$.
+- **z hash:** posted in `on_dealer_commit`. $z$ itself travels off chain with every ciphertext.
 
-Two acceptance modes (`worker-components/network-node/src/verify.rs::verify_aptos_sig`):
-- The user's `fullMessage` literally contains this string, OR
-- The user's `fullMessage` contains the lowercase hex of UTF-8(this string) — to support AptosConnect wallets which embed the message hex-encoded.
+```
+z_hash = SHA3-256( "ACE-PQVSS-v1/z-hash"   (19 B)
+                 ‖ session_addr           (32 B)
+                 ‖ BCS(z) )               z: vector<vector<u64>>, all L elements, z_0 first
+BCS(z) = ULEB128(L) ‖ BCS(z_0) ‖ … ‖ BCS(z_{L-1})        L = t (single) or t + t' - 1 (dual)
+```
+
+  Every element must be canonical. The test `test_z_hash_known_answer` pins a value: session `0x…dead`, $z$ = [`test_element(1)`, `test_element(2)`] gives `53cf608ea85d83735a2ecfd06f12eb53033bc58a7b6f3ea859b95de060b4c466` (20,536-byte preimage). The challenge (§5.3) depends only on the commitments, so a dealer computes $d_m$, then $z$, then `z_hash`, and submits all of them in one commit transaction.
+
+### 5.3 Fiat–Shamir challenge
+
+The two modes use different domains. Both are computed once, in `on_dealer_commit`.
+
+```
+single:  seed = SHA3-256( "ACE-PQVSS-v1/challenge" (22 B) ‖ session_addr ‖ c_0 ‖ … ‖ c_{n-1} )
+
+dual:    seed = SHA3-256( "ACE-PQVSS-v1/dual-challenge" (27 B) ‖ session_addr
+                        ‖ u64 n ‖ u64 n' ‖ u64 t ‖ u64 t'
+                        ‖ c_0 ‖ … ‖ c_{n+n'-1} )          old segment first
+
+d_m = u256 little-endian of SHA3-256( seed ‖ u64 m )   for m in 0..54;   d_54 = 1
+```
+
+$d_m < 2^{256} < q$, and the same scalar applies in every CRT slot. `challenge_scalars(session)` returns $d_0..d_{54}$. The test `test_dual_challenge_seed_format` pins the dual preimage.
+
+### 5.4 Positions, $z$ layout and the relation check
+
+| | Single (`new_session*`) | Dual (`new_dual_session*`) |
+|---|---|---|
+| Positions $p$ | $0..n-1$ = `share_holders[p]` | old $i \mapsto p = i$; new $k \mapsto p = n + k$ |
+| Evaluation point of $p$ | $\beta_p$ | $\beta_i$ for old $i$; $\beta_k$ for new $k$ |
+| $z$ length | $t$ | $t + t' - 1$ |
+| $z$ layout | $[z_0, .., z_{t-1}]$ | $[z_0, z^a_1..z^a_{t-1}, z^b_1..z^b_{t'-1}]$ |
+| Polynomial checked at $p$ | $(z_0..z_{t-1})$ | old: $(z_0, z^a_1..z^a_{t-1})$, i.e. `z[0..t)`; new: $(z_0, z^b_1..z^b_{t'-1})$, i.e. `z[0]` then `z[t..t+t'-1)` |
+
+Here $z_l = r_l + \sum_{m<54} d_m f^{(m+1)}_l$, coefficient by coefficient (a scalar times a ring element). In dual mode, $f^{(m+1)}$ is the combined coefficient list $[c_0, a_1.., b_1..]$. On reveal, the chain checks $e_{54} + \sum_{m<54} d_m e_m = P(\beta)$ in $R_q$, where $P$ is the polynomial checked at $p$ in the table above.
+
+Both reveal-path entry points take at most 5 elements per call:
+- `on_dealer_upload_z(element_start, elements)` uploads $z$ in order, once per session. After the last element the chain recomputes `z_hash` and moves the session to FAILED on a mismatch.
+- `on_dealer_reveal(position, element_start, salt, elements)` reveals one opening in order (55 elements, so 11 calls of at most 51,210 B of elements each), with the salt only on the chunk that has `element_start = 0`. It requires all of $z$ to be uploaded first (`E_Z_NOT_UPLOADED`).
+
+### 5.5 `pq_vss` on-chain state
+
+`get_session_bcs(session)` returns BCS of:
+
+```rust
+struct PqVssSession {
+    dealer:               [u8; 32],
+    share_holders:        Vec<[u8; 32]>,   // dual: old ++ new (n + n')
+    threshold:            u64,             // t (dual: of the old segment)
+    recipient_keys:       Vec<Option<[u8; 32]>>, // pinned pq_share_key per position: Some(epoch change) or None (§5.7)
+    state_code:           u8,              // 0 COMMIT, 2 ACK, 3 REVEAL, 4 SUCCESS, 5 FAILED, 6 CANCELLED (1 unused)
+    deal_time_micros:     u64,             // commit time = ACK window start
+    commitments:          Vec<Vec<u8>>,    // c_p, 32 B each
+    ct_digests:           Vec<Vec<u8>>,
+    challenge_seed:       Vec<u8>,         // 32 B once committed
+    z_hash:               Vec<u8>,         // 32 B once committed
+    share_holder_acks:    Vec<bool>,       // per position
+    reveal_verified:      Vec<bool>,       // per position
+    old_size:             u64,             // dual: n (positions [0, n) are the old segment); single: 0
+    new_threshold:        u64,             // dual: t'; single: 0
+}
+```
+
+Views `is_dual` (`old_size > 0`) and `dual_layout` → $(n, t, n', t')$ (aborts `E_POSITION_REQUIRED` on a single session). $z$ is on chain only after a reveal-path upload: `num_z_uploaded(session)` gives the count, and elements are read with `get_z_element(session, l)`. Revealed elements are read with `get_revealed_element(session, p, m)` and `get_revealed_salt(session, p)`; the `RevealStore` table key is $p \cdot 55 + m$.
+
+### 5.6 `pq_dkg` and `pq_dkr` state, DKR digest
+
+The new-holder opening digest. **Normative definition: `worker-components/pilvi/SPEC.md` §10.5 (`pilvi::opening_digest`).** Only the Rust nodes compute it. The chain treats it as an opaque 32-byte value and only compares digests for equality. Restated here for convenience:
+
+```
+d_k = SHA3-256( "ACE-PQPRF-v1/DKR-X"   (18 B, ASCII)
+              ‖ dkr_session_addr       (32 B, raw address bytes = its BCS)
+              ‖ x_body )               (551,232 B)
+```
+
+- `x_body` is the pilvi **module-element body** of $x = \Delta(0)$ (SPEC.md §4): 54·256 canonical NTT-domain values, 319 bits each, little-endian bit-packed.
+- `x_body` has no 3-byte wire header, and the preimage has no length prefixes.
+- It is **not** the coefficient-form `pq_rq` encoding of §5.1.
+- `on_new_holder_digest(new_holder, dkr_session, d_k)` requires exactly 32 bytes.
+- Known answers live in pilvi's `test-fixtures/pilvi-dkr-c-kat-v1.json` (`cases[*].expected.digest_hex`, with `session_hex` = `00 01 … 1f`). The Move tests use arbitrary opaque digests, because Move does not own this encoding.
+
+`pq_dkr::get_session_bcs(session)` returns BCS of:
+
+```rust
+struct PqDkrSession {
+    caller:             [u8; 32],
+    original_session:   [u8; 32],      // root pq_dkg = keypair_id
+    previous_session:   [u8; 32],      // pq_dkg / pq_dkr whose output current_nodes hold
+    old_epoch_change:   [u8; 32],      // the epoch change current_nodes store their shares under
+    expected_usage:     u64,
+    note:               String,
+    current_nodes:      Vec<[u8; 32]>, // old committee = old segment of every dual session
+    current_threshold:  u64,
+    new_nodes:          Vec<[u8; 32]>, // new committee = new segment
+    new_threshold:      u64,
+    state_code:         u8,            // 0 START_VSSS, 1 VSS_IN_PROGRESS, 2 DONE, 3 FAIL, 4 AWAIT_DIGESTS
+    vss_sessions:       Vec<[u8; 32]>, // [j] dealt by current_nodes[j]
+    q_rho:              Vec<u64>,      // every successful dual session, ascending; empty until frozen, then ≥ n − f entries
+    new_holder_digests: Vec<Vec<u8>>,  // empty until frozen, then n' entries (empty = not posted)
+    agreed_digest:      Vec<u8>,       // 32 B once DONE
+    epoch_change:       [u8; 32],      // the attempt's epoch-change id (§5.7)
+    old_keys:           Vec<Option<[u8; 32]>>, // [j] pin of current_nodes[j] from the attempt's key set
+    new_keys:           Vec<Option<[u8; 32]>>, // [k] pin of new_nodes[k]
+    vss_start_micros:   u64,           // start of the dealing phase (move to VSS_IN_PROGRESS); 0 before
+}
+```
+
+`pq_dkg::get_session_bcs(session)` returns BCS of:
+
+```rust
+struct PqDkgSession {
+    caller:           [u8; 32],
+    workers:          Vec<[u8; 32]>,
+    threshold:        u64,
+    expected_usage:   u64,
+    note:             String,
+    state:            u8,                     // 0 START_VSSS, 1 VSS_IN_PROGRESS, 2 DONE, 3 FAIL
+    vss_sessions:     Vec<[u8; 32]>,          // [j] dealt by workers[j]
+    qualified:        Vec<bool>,              // [j]: session j succeeded; empty until DONE (then ≥ n − f true)
+    epoch_change:     [u8; 32],
+    worker_keys:      Vec<Option<[u8; 32]>>,  // [i] pin of workers[i]
+    vss_start_micros: u64,
+}
+```
+
+The dealing phase of either module ends at the latest at `vss_start_micros + pq_vss::dealing_phase_micros()` ([`protocols.md`](./protocols.md) §6.3). A pin is `Some(epoch_change)` or `None` (no key). Both modules take the attempt's `pq_vss::KeySet` in `new_session` and create every VSS session with `pq_vss::new_session_with_pins` / `new_dual_session_with_pins` (old segment first) from these pins. `pq_dkg::cancel` / `pq_dkr::cancel` (creator only; `epoch_change` on FAILED) cancel every open VSS session and move the DKG/DKR to its FAIL state.
+
+### 5.7 Per-epoch worker keys and epoch-change ids
+
+- **Epoch-change id.** The address of the attempt's `epoch_change` session (32 B). Every attempt is a session of its own, so a retried transition has a new id; it is not the epoch number. `0x0` means "none". Epoch-change views: `requires_pq_keys(session)`, `awaiting_keys(session)`, `pq_needs_key(session, node)` (in `nxt_nodes`, or in `cur_nodes` and a secret is reshared), `key_set_of(session) → (nodes, has_key)` (empty until AWAIT_KEYS ends), `failed(session)`, `failure_reason(session)` (0 none, 1 keys, 2 sub-session, 3 deadline), `deadlines_micros(session) → (AWAIT_KEYS deadline, overall deadline)`. `state_code`: 0 START_DKRS, 1 START_DKGS, 2 AWAIT_SUBSESSION_COMPLETION, 3 DONE, 4 AWAIT_KEYS, 5 FAILED.
+- **Epoch changes in effect.** `StateView.epoch_change` (current) and `previous_epoch_change` (§4.5). Clients look up each node's key for `epoch_change` (`NodeView.epoch_key`), not the node's latest key, which may already belong to the next transition. A FAILED attempt is rolled back by `network::touch` (event `EpochChangeAbandoned { epoch, session_addr, triggering_proposal_idx }`) and never recorded.
+- **`pq_share_key`** (`contracts/worker_config/sources/pq_share_key.move`). `register(worker, epoch_change, ek_bytes)` with `ek_bytes` = BCS(`pke::EncryptionKey`) = `02 | c0 09 | 1216 B` (1219 B, X-Wing only, `0x10001`). `epoch_change` must not be `0x0` (`0x10004`). A (worker, epoch change) pair can be registered once (`0x10002`). A worker's keys are kept in registration order, at most 4: a registration that goes over prunes the oldest key whose epoch change is not protected (never the newest key; none if every older key is protected), so a worker may temporarily hold more than 4. The protected set is the view `protected_epoch_changes()`, written only by the version itself (`set_protected_epoch_changes`); `0x0` is never in it. Views: `has_key(worker)`, `has_key_for(worker, epoch_change)`, `latest_epoch_change(worker)`, `get_key` / `get_key_bcs(worker, epoch_change)`, `get_all_keys_bcs(worker)` (BCS `vector<ShareKey { epoch_change: address, ek: pke::EncryptionKey }>` in registration order). At activation the version seeds the handoff's epoch keys under the handoff's `epoch_change` (`seed`).
+- **Pins.** `pq_vss::KeySet { epoch_change, nodes, has_key }` is built by `key_set_snapshot(epoch_change, nodes)` (`0x0` is rejected): `has_key[i]` is whether `nodes[i]` has a key registered for exactly `epoch_change`. `key_set_pins(set, holders)` maps holders to pins: `Some(epoch_change)` for a holder with a key, `None` otherwise (also for holders not in the set). A pin is BCS `00` (`None`) or `01 ‖ 32 B` (`Some`). A `None` position gets no ciphertext (the dealer commits an all-zero `ct_digest`, which the chain ignores) and cannot ACK (`E_NO_KEY_PINNED`, `0x30012`); it is served by the reveal path. Wrong pin count: `E_INVALID_PINS` (`0x10013`).
+- **Key derivation** (off chain, [`protocols.md`](./protocols.md) §6.5): `epoch_seed` is 32 random bytes persisted in the state store under the epoch change its key is registered for; the X-Wing key pair is `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))`. The dealing seed of VSS session `s` (32 raw address bytes) is `KDF(epoch_seed, s)` for a DKG dealer (seed of the session's `epoch_change`) and `KDF(dkr_seed, s)` for a DKR dealer, where `dkr_seed` is 32 random bytes per attempt, persisted under the DKR's `old_epoch_change` before the first dual dealing is committed. `KDF` is `vss_common::crypto::kdf`.
+
+### 5.8 Point-to-point PQ messages (pulled by the recipient)
+
+Recipients pull; nothing is pushed ([`protocols.md`](./protocols.md) §6.6). One route per node: `POST {responder's worker_config endpoint}/pq/v1/fetch`, request body = BCS `SignedPullRequest`, `application/octet-stream`, ≤ 1 KiB (larger bodies get 413). The response body is the BCS item, ≤ 4 MiB (the requester stops reading beyond that). Handlers forward the route to their maintainer.
+
+| Status | Meaning | Requester |
+|---|---|---|
+| 200 | the item (`DealingMsg` or `OpeningMsg`) | verify, store, then ACK |
+| 400 | malformed, wrong version or kind, addressed to another responder, or the responder has no such role (not the dealer / not an old holder) | retry with backoff |
+| 403 | bad signature, unknown account, or the requester does not hold `requester_pos` in the session | retry with backoff |
+| 429 | per-requester rate limit | retry with backoff |
+| 503 | not ready (commit or `Q_ρ` not visible yet, dealing not loaded after a restart, a `Q_ρ` contribution missing) or busy | retry with backoff |
+| 410 | never: the session is over, the position has no key, the attempt FAILED, the opening is withheld, or the old share is erased | stop asking for this item |
+| 500 | local failure | retry with backoff |
+
+```rust
+struct PullRequest {
+    version: u8,              // 1
+    kind: u8,                 // 0 = dealing, 1 = masked opening
+    session: [u8; 32],        // dealing: the pq_vss session; opening: the pq_dkr session
+    requester: [u8; 32],
+    requester_pos: u64,       // dealing: global position in the VSS session (dual: old segment first);
+                              // opening: new-committee index k
+    responder: [u8; 32],      // the node asked (the dealer, or old holder i); any other node answers 400
+}
+struct SignedPullRequest {
+    request: PullRequest,
+    requester_pk: Vec<u8>,    // 32 B Ed25519
+    sig: Vec<u8>,             // 64 B
+}
+//   sig = Ed25519 by the requester's account key over
+//         "ACE-PQ-PULL-v1" ‖ session ‖ u64 requester_pos ‖ SHA3-256(BCS(request))
+//   served only if SHA3-256(requester_pk ‖ 0x00) is the requester's on-chain authentication key, and
+//     dealing: responder = dealer, share_holders[requester_pos] = requester, state RECIPIENT_ACK or DEALER_REVEAL,
+//              recipient_keys[requester_pos] is Some;
+//     opening: responder = current_nodes[i], new_nodes[requester_pos] = requester, Q_rho frozen,
+//              new_keys[requester_pos] is Some, responder still holds its old share,
+//              and position i ACKed at least f + 1 of the Q_rho sessions (protocols.md §6.4 step 3)
+//   rate-limited per requester (token bucket; default 120 at once, 4 per second)
+
+struct DealingMsg { version: u8 /* 1 */, vss_session: [u8; 32], position: u64, ct: Vec<u8> }
+//   ct = BCS(pke::Ciphertext::XWing) to the position's pinned key, AD = "ACE-PQVSS-v1/dealing-ct" ‖ vss_session ‖ u64 position,
+//        derandomized with the dealing's eseed (pilvi SPEC.md §11.3), so a restarted dealer serves the same bytes;
+//        the plaintext carries the opening and z (pilvi SPEC.md §11.5)
+//   accepted only if (vss_session, position) is what was asked and SHA3-256(ct) equals the on-chain ct_digests[position]
+
+struct OpeningMsg {
+    version: u8 /* 1 */, dkr_session: [u8; 32], sender: [u8; 32], sender_pos: u64,
+    recipient: [u8; 32], recipient_pos: u64, recipient_epoch_change: [u8; 32],
+    ct: Vec<u8>, sender_pk: Vec<u8> /* 32 B Ed25519 */, sig: Vec<u8> /* 64 B */,
+}
+//   ct  = BCS(pke::Ciphertext::XWing) of the pilvi masked opening (wire kind 0x03) to the recipient's key
+//         for `recipient_epoch_change` (its pin in the attempt's key set, `new_keys[k]`),
+//         AD = "ACE-PQ-DKR-OPENING-v1/ct" ‖ dkr_session ‖ u64 sender_pos ‖ u64 recipient_pos
+//   sig = Ed25519 by the sender's account key over
+//         "ACE-PQ-DKR-OPENING-v1" ‖ dkr_session ‖ u64 sender_pos ‖ recipient ‖ SHA3-256(ct)
+//   accepted only if (dkr_session, sender_pos, recipient, recipient_pos) is what was asked,
+//   SHA3-256(sender_pk ‖ 0x00) is the sender's on-chain authentication key,
+//   sender = current_nodes[sender_pos], recipient = new_nodes[recipient_pos] = this node,
+//   and recipient_epoch_change equals that pin
+```
+
+Source: `worker-components/network-node/src/pq/wire.rs` (`pull_signing_message`, `opening_signing_message`, `opening_ad`), `pq/transport.rs` (route, status codes, limits) and `pq/keys.rs` (`dealing_ad`).
+
+### 5.9 The maintainer's `/secrets` snapshot
+
+`GET /secrets` (maintainer → handler, private channel) returns JSON:
+
+```json
+{
+  "schema": "v1",
+  "pq_epoch_keys": [ { "epoch_change": "0x<64 hex>", "xwing_dk_hex": "0x<64 hex>" } ],
+  "pq_shares": [ { "keypair_id": "0x<64 hex>", "epoch_change": "0x<64 hex>", "slot": 0,
+                   "expected_usage": 16, "sha3_256": "0x<64 hex>" } ]
+}
+```
+
+- **`pq_epoch_keys`**: the 32-byte X-Wing decapsulation key of this node's key for `epoch_change` of the state view, then the one for `previous_epoch_change` while the previous epoch change is still retained (buffer window). The order is meaningful: the request path tries the keys in it, current first. Omitted when empty; a handler reads an absent field as "no keys". Handler-side accessors: `Snapshot::pq_epoch_dk(epoch_change)` and `Snapshot::pq_epoch_changes()` (`worker-components/network-node/src/secrets.rs`).
+- **`pq_shares`**: the shares the node holds under those two epoch changes (omitted when empty). A share is ≈ 538 KiB and never changes under a given `(keypair_id, epoch_change)`, so the snapshot carries only its digest. The handler fetches the body once per `(keypair_id, epoch_change, sha3_256)` from `GET {maintainer_url}/pq-share/<keypair_id>/<epoch_change>` (both `0x` + 64 hex, e.g. `/secrets/pq-share/0x…/0x…`): `200` with the pilvi share wire bytes (SPEC.md §4, kind `0x01`, 551,235 B, `application/octet-stream`), or `404` (also for an id that is not 64 hex digits). The handler rejects a body whose SHA3-256 or header slot does not match the listing, and caches parsed shares until they leave the listing. `slot` is the share's committee slot (0-based); `expected_usage` is the secret's on-chain usage mask.
 
 ---
 
-## 9. Endianness and field-encoding cheat sheet
+## 6. Endianness cheat sheet
 
 | Field type | Endianness | Where it shows up |
 |------------|------------|-------------------|
-| BLS12-381 Fr scalar | **LE** in 32 bytes (canonical, mod r) | `BcsScalar`, share plaintexts, `eval_point` |
-| BLS12-381 G1 / G2 | per `arkworks-rs` / `noble-curves` compressed convention (BE-ish in spec, but the byte layout is what's shipped — **don't reinterpret**) | `BcsElement`, MasterPublicKey, IDK shares |
-| BLS12-381 Gt | custom: noble big-endian limbs reversed to LE-per-48B-limb (`bls12381GtReprNobleToAptos`) | t-IBE seed only |
-| u64 (BCS) | **LE** | epoch, threshold, time fields |
-| ULEB128 | LSB first | All BCS lengths and enum tags |
-| Solana `compact-u16` | LSB first, max 3 bytes | Solana txn parsing only |
+| u64 (BCS) | **LE** | epoch, times, usage, positions |
+| ULEB128 | LSB first | all BCS lengths and enum tags |
+| $R_q$ coefficient | 5 × u64 limbs, **LE** | §5.1 |
+| Challenge scalar $d_m$ | u256 **LE** of a SHA3-256 output | §5.3 |
+| Pilvi NTT-domain values | 319-bit, LE bit-packed | partials, shares, `x_body` (pilvi SPEC.md §4) |
 
 ---
 
-## 10. Test coverage of wire formats
-
-Round-trip / cross-implementation tests that gate wire-format changes:
+## 7. Test coverage of wire formats
 
 | Test | Location | Asserts |
 |------|----------|---------|
-| `pke::tests::round_trip` (Rust) | `worker-components/vss-common/src/pke_hpke_x25519_chacha20poly1305.rs:170-180` | HPKE encrypt then decrypt yields original plaintext |
-| `pke::tests::*_bcs_round_trip` (Rust) | same | EncryptionKey / Ciphertext BCS round-trip with byte-count assertions |
-| Move `test_*_from_bytes_golden` | `contracts/pke/tests/` | Move decoder matches a TS-produced golden vector |
-| `pnpm vitest` (TS) | `ts-sdk/tests/` | t-IBE schemes 0 and 1 round-trip; AEAD tamper rejection; wire-shape size assertions |
-| Scenarios (`pnpm full-happy-path`, etc.) | `scenarios/` | End-to-end: encrypt → DKG → decrypt across TS / Rust / Move |
+| `pke_xwing::tests::{draft_kem_test_vectors,cross_impl_fixtures,bcs_layout_and_validation}` (Rust) | `worker-components/vss-common/src/pke_xwing.rs` | X-Wing draft-11 KATs; Rust and TS derandomized ciphertexts byte-identical; cross-decrypt; scheme-2 layout |
+| `pke_xwing.test.ts`, `pke.test.ts` (TS) | `ts-sdk/tests/` | Same KATs and fixtures from the TS side; outer `02` dispatch |
+| Move `pke_xwing::test_*`, `pke::test_xwing_*` | `contracts/pke/sources/` | Scheme-2 decoder on fixture goldens |
+| Move `pq_share_key_tests` | `contracts/worker_config/tests/` | §5.7: X-Wing only, once per pair, retention and protection |
+| Move `epoch_spec_tests`, `handoff_tests` | `contracts/network/tests/` | §4.3, §4.4: round trip; unknown variant and trailing bytes abort; usage checks |
+| `network-view-spec.test.ts` (TS) | `ts-sdk/tests/` | §4.3, §4.4 against literal hex |
+| `network-view-state.test.ts` (TS) | `ts-sdk/tests/` | §4.5 parsed from bytes laid out field by field |
+| `state_view::tests::{view,handoff,reader}` (Rust) | `worker-components/network-node/src/state_view/tests/` | §4.5 decoded in Move field order; handoff fallback; reading rule |
+| Move `network_activation_tests`, `network_handover_tests` | `contracts/network/tests/` | Activation from a handoff; the handoff written at a switch |
+| `proposal.test.ts` (CLI) | `cli/src/commands/` | §4.3 written from the proposal file |
+| `verify::tests::{payload_layout,worker_request,hook}` (Rust) | `worker-components/network-node/src/verify/tests/` | §3.3: payload BCS and `x` against literal hex; variant 4 round trip, other variants rejected by index. §3.4: the hook's function name and argument bytes; only `[true]` serves; a Solana contract is refused before any call |
+| `http_server::tests::{routing,preflight,client_decoding,wire_fixture}` (Rust) | `worker-components/network-node/src/http_server/tests/` | §3: envelope routing, epoch-change AD and payload match, variant rejection, 503/404 bodies, a request that reaches the hook, response layout (4184 B), robust decoding; `pq-prf-wire-v1.json` regenerates identically |
+| `pq-prf-aptos.test.ts` (TS) | `ts-sdk/tests/` | §3 from the TS side: payload, `x`, both ADs, variant 4 and the derandomized envelope byte-identical to Rust; opens the Rust responses; the session against fake nodes behind a hook that binds the response key (the proof is built over `getResponseEncKey()`; a proof over another key is refused; ≤ f faulty: same output; > f: error) |
+| Move `prf_label_keys_tests` | `scenarios/prf-label-keys/contract/tests/` | §3.4 for the example app: the label key's signature over `BCS(label) ‖ response_enc_key` is accepted; the same proof with another response key, another key's signature, a malformed proof and an unregistered label are refused |
+| `pilvi.test.ts` (TS) | `ts-sdk/tests/` | Client reconstruction and robust decoding reproduce `test-fixtures/pilvi-dprf-kat-v1.json` |
+| Move `pq_rq::test_*_known_answers`, `test_eval_at_root_split` | `contracts/pq-vss/sources/pq_rq.move` | $R_q$ multiply-accumulate and evaluation against Python reference values |
+| Move `pq_vss_tests`, `pq_vss_kat_tests` | `contracts/pq-vss/tests/` | §5.2–§5.5: dual layout, per-segment caps and evaluation, dual challenge preimage, `z_hash` known answer, z upload, cancellation; dealing KAT `test-fixtures/pq-vss-dealing-kat-v1.json` |
+| pilvi `test-fixtures/pilvi-dkr-c-kat-v1.json` | pilvi crate (normative for §5.6) | DKR opening digest `d_k`; the Move side only compares opaque digests |
 
-If you change a wire format and any of the above breaks but the others pass, you have introduced a silent cross-implementation drift. CI runs all four.
+If a wire format changes and some of these break while others pass, the implementations have drifted apart.

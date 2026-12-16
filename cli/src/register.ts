@@ -1,140 +1,62 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-import {
-    Account,
-    AptosConfig,
-    Aptos,
-    Ed25519PrivateKey,
-    Network,
-} from '@aptos-labs/ts-sdk';
-import { gasStationTransactionSubmitter } from './gas-station.js';
+import { Network } from '@aptos-labs/ts-sdk';
+import { networkView } from '@aptos-labs/ace-sdk';
 
-function inferNetwork(rpcUrl: string): Network {
-    const url = rpcUrl.toLowerCase();
-    if (url.includes('mainnet')) return Network.MAINNET;
-    if (url.includes('testnet')) return Network.TESTNET;
-    if (url.includes('devnet'))  return Network.DEVNET;
-    if (url.includes('localhost') || url.includes('127.0.0.1')) return Network.LOCAL;
-    return Network.CUSTOM;
+import { NetworkClient, inferNetwork } from './network-client.js';
+
+type RegisteringNode = {
+    accountAddr: string;
+    accountSk: string;
+    rpcUrl: string;
+    aceAddr: string;
+    rpcApiKey?: string;
+    gasStationKey?: string;
+};
+
+async function fundOnLocalnet(node: RegisteringNode): Promise<void> {
+    if (inferNetwork(node.rpcUrl) !== Network.LOCAL) return;
+    process.stderr.write('\nFunding account via localnet faucet...\n');
+    const faucet = new URL(node.rpcUrl);
+    faucet.port = '8081';
+    const resp = await fetch(`${faucet.origin}/mint?amount=100000000&address=${node.accountAddr}`, { method: 'POST' });
+    process.stderr.write(resp.ok ? '  ✓ Funded\n' : `  ✗ faucet returned HTTP ${resp.status}\n`);
 }
 
-function localFaucetUrl(rpcUrl: string): string {
-    try {
-        const u = new URL(rpcUrl);
-        u.port = '8081';
-        u.pathname = '/';
-        return u.origin;
-    } catch {
-        return 'http://127.0.0.1:8081';
+/** The running version, or why there is none yet (the deployment has not started). */
+async function liveVersion(client: NetworkClient): Promise<{ version?: string; reason?: string }> {
+    if (!(await client.isInitialized())) return { reason: 'the deployment has not run its genesis yet' };
+    const version = await client.currentVersion();
+    if (!(await networkView.fetchIsActive(client.aptos, version))) {
+        return { reason: `version ${version} has not been activated yet` };
     }
+    return { version };
 }
 
-function buildAptos(rpcUrl: string, rpcApiKey?: string, gasStationKey?: string): Aptos {
-    const network = inferNetwork(rpcUrl);
-    const clientConfig = rpcApiKey
-        ? { HEADERS: { Authorization: `Bearer ${rpcApiKey}` } }
-        : undefined;
-    const faucet = network === Network.LOCAL ? localFaucetUrl(rpcUrl) : undefined;
-
-    if (gasStationKey) {
-        const gasStation = gasStationTransactionSubmitter(rpcUrl, network, gasStationKey);
-        return new Aptos(new AptosConfig({
-            network, fullnode: rpcUrl, faucet, clientConfig,
-            pluginSettings: { TRANSACTION_SUBMITTER: gasStation },
-        }));
+/**
+ * Register (or update) the node's endpoint with the version that runs the network. Before the
+ * deployment's genesis there is nothing to register with: the operator puts the first
+ * committee's endpoints into the genesis handoff instead.
+ */
+export async function registerOnChain(node: RegisteringNode, endpoint: string): Promise<void> {
+    const client = NetworkClient.fromNode(node);
+    await fundOnLocalnet(node);
+    const { version, reason } = await liveVersion(client);
+    if (!version) {
+        process.stderr.write(`\nSkipping endpoint registration: ${reason}.\n`);
+        process.stderr.write('Share your account address and endpoint with the operator for the first committee.\n');
+        return;
     }
-    return new Aptos(new AptosConfig({ network, fullnode: rpcUrl, faucet, clientConfig }));
-}
-
-async function tryView(aptos: Aptos, fn: string, args: string[]): Promise<unknown[] | null> {
-    try {
-        return await aptos.view({
-            payload: {
-                function: fn as `${string}::${string}::${string}`,
-                typeArguments: [],
-                functionArguments: args,
-            },
-        });
-    } catch (e: unknown) {
-        const msg = String((e as any)?.message ?? e);
-        const vmCode = (e as any)?.data?.vm_error_code ??
-            (msg.match(/"vm_error_code":(\d+)/)?.[1] ? Number(msg.match(/"vm_error_code":(\d+)/)?.[1]) : undefined);
-        if (
-            msg.includes('resource_not_found') ||
-            msg.includes('RESOURCE_DOES_NOT_EXIST') ||
-            msg.includes('NOT_FOUND') ||
-            vmCode === 4008
-        ) return null;
-        throw e;
+    process.stderr.write(`\nChecking the endpoint registered with version ${version}...\n`);
+    const onChain = await client.getWorkerEndpoint(version, node.accountAddr);
+    if (onChain === endpoint) {
+        process.stderr.write('  already registered, matches — skipping\n');
+        return;
     }
-}
-
-export async function registerOnChain(
-    node: { accountAddr: string; accountSk: string; pkeEk: string; rpcUrl: string; aceAddr: string; rpcApiKey?: string; gasStationKey?: string },
-    endpoint: string,
-): Promise<void> {
-    const aptos = buildAptos(node.rpcUrl, node.rpcApiKey, node.gasStationKey);
-    const sk = new Ed25519PrivateKey(node.accountSk);
-    const account = Account.fromPrivateKey({ privateKey: sk });
-
-    if (inferNetwork(node.rpcUrl) === Network.LOCAL) {
-        process.stderr.write(`\nFunding account via localnet faucet...\n`);
-        await aptos.fundAccount({
-            accountAddress: account.accountAddress,
-            amount: 100_000_000,
-            options: { waitForIndexer: false },
-        });
-        process.stderr.write(`  ✓ Funded\n`);
-    }
-
-    async function submitEntry(fn: string, args: unknown[]): Promise<void> {
-        const txn = await aptos.transaction.build.simple({
-            sender: account.accountAddress,
-            data: { function: fn as `${string}::${string}::${string}`, functionArguments: args as any[] },
-            // The ts-sdk default (2,000,000) exceeds the max_transaction_gas_amount some
-            // networks configure in their gas schedule (e.g. shelbynet's post-reset genesis
-            // caps it at 250,000), which the VM rejects outright before simulation ever
-            // runs. These are small worker-registration entry calls, so a much lower budget
-            // is still comfortable headroom everywhere.
-            options: { replayProtectionNonce: BigInt(Date.now()), maxGasAmount: 200_000 },
-            withFeePayer: !!node.gasStationKey,
-        });
-        const response = await aptos.signAndSubmitTransaction({ signer: account, transaction: txn });
-        process.stderr.write(`  txn ${response.hash}\n`);
-        await aptos.waitForTransaction({ transactionHash: response.hash, options: { checkSuccess: true } });
-        process.stderr.write(`  ✓ committed\n`);
-    }
-
-    // Endpoint
-    process.stderr.write(`\nChecking endpoint...\n`);
-    const endpointResult = await tryView(aptos, `${node.aceAddr}::worker_config::get_endpoint`, [node.accountAddr]);
-    if (endpointResult === null) {
-        process.stderr.write(`  not registered — submitting register_endpoint\n`);
-        await submitEntry(`${node.aceAddr}::worker_config::register_endpoint`, [endpoint]);
-    } else {
-        const onChain = endpointResult[0] as string;
-        if (onChain !== endpoint) {
-            throw new Error(`Endpoint mismatch:\n  on-chain : ${onChain}\n  input    : ${endpoint}`);
-        }
-        process.stderr.write(`  already registered, matches — skipping\n`);
-    }
-
-    // PKE encryption key
-    process.stderr.write(`\nChecking PKE encryption key...\n`);
-    const pkeResult = await tryView(aptos, `${node.aceAddr}::worker_config::get_pke_enc_key_bcs`, [node.accountAddr]);
-    const profileEkHex = node.pkeEk.replace(/^0x/i, '').toLowerCase();
-    if (pkeResult === null) {
-        process.stderr.write(`  not registered — submitting register_pke_enc_key\n`);
-        const ekBytes = Array.from(Buffer.from(profileEkHex, 'hex'));
-        await submitEntry(`${node.aceAddr}::worker_config::register_pke_enc_key`, [ekBytes]);
-    } else {
-        const onChainHex = (pkeResult[0] as string).replace(/^0x/i, '').toLowerCase();
-        if (onChainHex !== profileEkHex) {
-            throw new Error(`PKE enc key mismatch:\n  on-chain : 0x${onChainHex}\n  profile  : 0x${profileEkHex}`);
-        }
-        process.stderr.write(`  already registered, matches — skipping\n`);
-    }
-
-    process.stderr.write(`\nRegistration complete.\n`);
+    process.stderr.write(onChain === null
+        ? '  not registered — submitting register_endpoint\n'
+        : `  registered as ${onChain} — updating to ${endpoint}\n`);
+    const hash = await client.registerEndpoint(version, endpoint);
+    process.stderr.write(`  ✓ committed (txn ${hash})\n\nRegistration complete.\n`);
 }

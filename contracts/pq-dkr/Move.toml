@@ -1,0 +1,30 @@
+[package]
+name = "PqDKR"
+version = "1.0.0"
+authors = []
+upgrade_policy = "immutable"
+
+[addresses]
+ace = "_"
+ace_core = "_"
+
+[dev-addresses]
+ace = "0xcafe"
+ace_core = "0xc0"
+
+[dependencies.SecretUsage]
+local = "../secret-usage"
+
+[dependencies.WorkerConfig]
+local = "../worker_config"
+
+[dependencies.PqVSS]
+local = "../pq-vss"
+
+[dependencies.AptosFramework]
+git = "https://github.com/aptos-labs/aptos-framework.git"
+rev = "mainnet"
+subdir = "aptos-framework"
+
+[dev-dependencies.PqDKG]
+local = "../pq-dkg"

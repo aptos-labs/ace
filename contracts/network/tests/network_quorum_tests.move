@@ -5,7 +5,6 @@
 /// A proposal passes with n - f votes of the current committee of n (f = floor((n-1)/3)), and
 /// epoch 0 gets the BLS threshold floor(n/2) + 1.
 module ace::network_quorum_tests {
-    use std::option::none;
     use std::vector::range;
     use ace::network;
     use ace::network_test_utils::{addrs, proposal_bytes, start, state};
@@ -25,7 +24,7 @@ module ace::network_quorum_tests {
         });
     }
 
-    /// Epoch 0 with `n` workers has BLS threshold `bls`. A proposal (`new_proposal_v1`, by the
+    /// Epoch 0 with `n` workers has BLS threshold `bls`. A proposal (`new_proposal`, by the
     /// admin or by node 0, whose proposal is its vote) gets a voting session with threshold
     /// `quorum`: `quorum - 1` votes do not start an epoch change, `quorum` votes do.
     fun assert_quorum(framework: &signer, ace: &signer, n: u64, by_node: bool, quorum: u64, bls: u64) {
@@ -34,7 +33,7 @@ module ace::network_quorum_tests {
         assert!(size == n && threshold == bls, 1);
 
         let (proposer, slot) = if (by_node) (&ws[0], 0) else (ace, n);
-        network::new_proposal_v1_for_testing(proposer, proposal_bytes(addrs(&ws, n), none(), 0));
+        network::new_proposal_for_testing(proposer, proposal_bytes(addrs(&ws, n), 0));
         let (session, proposal_threshold) = network::proposal_for_testing(slot);
         let (_, voting_threshold) = voting::session_votes_and_threshold(session);
         assert!(voting_threshold == quorum && proposal_threshold == bls, 2);

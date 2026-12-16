@@ -5,7 +5,6 @@
 /// Setup shared by the network tests in `tests/`.
 module ace::network_test_utils {
     use std::bcs;
-    use std::option::Option;
     use std::string;
     use std::vector::range;
     use aptos_framework::account;
@@ -38,22 +37,20 @@ module ace::network_test_utils {
     }
 
     #[lint::allow_unsafe_randomness]
-    /// Clock and randomness, `total` workers, and epoch 0 (`start_initial_epoch_v1`) with the
+    /// Clock and randomness, `total` workers, and epoch 0 (`start_initial_epoch`) with the
     /// first `n` of them.
     public fun start(framework: &signer, ace: &signer, total: u64, n: u64): vector<signer> {
         timestamp::set_time_has_started_for_testing(framework);
         randomness::initialize_for_testing(framework);
         let ws = workers(total);
-        network::start_initial_epoch_v1_for_testing(ace, addrs(&ws, n), EPOCH_SECS);
+        network::start_initial_epoch_for_testing(ace, addrs(&ws, n), EPOCH_SECS);
         ws
     }
 
-    /// Proposal bytes with no secret and an empty description: the BCS of `ProposedEpochConfig`'s
-    /// fields in order, `threshold` included iff given (`new_proposal`) and left out for
-    /// `new_proposal_v1`.
-    public fun proposal_bytes(nodes: vector<address>, threshold: Option<u64>, target_epoch: u64): vector<u8> {
+    /// `new_proposal` bytes with no secret and an empty description: the BCS of
+    /// `ProposedEpochConfig`'s fields in order except `threshold`.
+    public fun proposal_bytes(nodes: vector<address>, target_epoch: u64): vector<u8> {
         let bytes = bcs::to_bytes(&nodes);
-        if (threshold.is_some()) bytes.append(bcs::to_bytes(threshold.borrow()));
         bytes.append(bcs::to_bytes(&(EPOCH_SECS * 1_000_000)));
         bytes.append(bcs::to_bytes(&vector<address>[])); // secrets_to_retain
         bytes.append(bcs::to_bytes(&vector<address>[])); // new_secrets (empty)

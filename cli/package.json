@@ -8,14 +8,13 @@
     "ace": "./dist/index.js"
   },
   "files": [
-    "dist",
-    "move"
+    "dist"
   ],
   "scripts": {
     "build": "tsup",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/gas-station.test.ts src/commands/proposal.test.ts",
+    "test": "tsx --test src/gas-station.test.ts src/secret-usage.test.ts src/genesis.test.ts src/commands/proposal.test.ts src/version/vet.test.ts src/version/payload.test.ts src/version/address.test.ts",
     "prepublishOnly": "pnpm run build"
   },
   "dependencies": {

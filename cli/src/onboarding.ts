@@ -54,9 +54,6 @@ const CHAIN_DEFAULTS = {
     aptosLocalnet:     'http://127.0.0.1:8080/v1',
     aptosShelbynet:    'https://api.shelbynet.shelby.xyz/v1',
     aptosShelbyPrivateBeta: '',
-    solanaMainnetBeta: 'https://api.mainnet-beta.solana.com',
-    solanaTestnet:     'https://api.testnet.solana.com',
-    solanaDevnet:      'https://api.devnet.solana.com',
 } as const;
 
 const CHAIN_RPC_KEYS = [
@@ -70,9 +67,6 @@ const CHAIN_RPC_KEYS = [
     'aptosShelbynetApikey',
     'aptosShelbyPrivateBetaApi',
     'aptosShelbyPrivateBetaApikey',
-    'solanaMainnetBetaRpc',
-    'solanaTestnetRpc',
-    'solanaDevnetRpc',
 ] as const satisfies readonly (keyof ChainRpcOverrides)[];
 
 export interface NodeNewOptions {
@@ -147,7 +141,6 @@ export function rpcUrlsNeedVpcEgress(chainRpc?: ChainRpcOverrides): boolean {
     const urls = [
         chainRpc.aptosMainnetApi, chainRpc.aptosTestnetApi, chainRpc.aptosLocalnetApi,
         chainRpc.aptosShelbynetApi, chainRpc.aptosShelbyPrivateBetaApi,
-        chainRpc.solanaMainnetBetaRpc, chainRpc.solanaTestnetRpc, chainRpc.solanaDevnetRpc,
     ].filter((u): u is string => typeof u === 'string' && u.length > 0);
     return urls.some(isPrivateRpcUrl);
 }
@@ -182,7 +175,6 @@ export const DEFAULT_CONTAINER_CONCURRENCY = 1000;
 
 export const GCP_SECRET_ENV = {
     accountSk:            'ACE_ACCOUNT_SK',
-    pkeDk:                'ACE_PKE_DK',
     deploymentApiKey:     'ACE_DEPLOYMENT_APIKEY',
     deploymentGasKey:     'ACE_DEPLOYMENT_GASKEY',
     aptosMainnetApiKey:   'ACE_APTOS_MAINNET_APIKEY',
@@ -226,14 +218,13 @@ export function gcpSecretId(prefix: string, envName: string): string {
 }
 
 function runtimeConfigJson(
-    node: { accountSk: string; pkeDk: string },
+    node: { accountSk: string },
     rpcApiKey?: string,
     gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
 ): string {
     const cfg = {
         accountSk:            node.accountSk,
-        pkeDk:                node.pkeDk,
         ...(rpcApiKey                  ? { deploymentApiKey:    rpcApiKey }                  : {}),
         ...(gasStationKey              ? { deploymentGasKey:    gasStationKey }              : {}),
         ...(chainRpc?.aptosMainnetApikey  ? { aptosMainnetApiKey:  chainRpc.aptosMainnetApikey }  : {}),
@@ -247,7 +238,7 @@ function runtimeConfigJson(
 
 function configBinding(
     prefix: string,
-    node: { accountSk: string; pkeDk: string },
+    node: { accountSk: string },
     rpcApiKey?: string,
     gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
@@ -299,7 +290,7 @@ function secretEnv(bindings: SecretBinding[]): Record<string, string> {
 
 export function gcpDeployCmd(
     serviceName: string, image: string, project: string, region: string,
-    node: { accountAddr: string; accountSk: string; pkeDk: string; reconstructorPk?: string },
+    node: { accountAddr: string; accountSk: string },
     rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
 ): GcpDeployScript {
@@ -363,7 +354,7 @@ export function gcpDeployCmdMicroservices(
         handlerMaxInstances: number;
     },
     image: string,
-    node: { accountAddr: string; accountSk: string; pkeDk: string; reconstructorPk?: string },
+    node: { accountAddr: string; accountSk: string },
     rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
 ): GcpDeployScript {
@@ -403,16 +394,6 @@ export function gcpDeployCmdMicroservices(
     const handlerArgsBeforeUrl = ['run', '--mode=handler'];
     const handlerArgsAfterUrl = [
         `--port=8080`,
-        // The handler serves reconstruction requests; give it the reconstructor
-        // pk, the ACE address, and the ACE fullnode URL (to fetch chain id) for
-        // the domain check. All public.
-        ...(node.reconstructorPk
-            ? [
-                `--ace-deployment-addr=${aceAddr}`,
-                `--ace-deployment-api=${rpcUrl}`,
-                `--reconstructor-pk=${node.reconstructorPk}`,
-            ]
-            : []),
         ...chainRpcArgs(chainRpc, { includeSecrets: false }),
     ];
 
@@ -471,7 +452,7 @@ export function gcpDeployCmdMicroservices(
 
 export function dockerRunCmd(
     containerName: string, image: string, port: string,
-    node: { accountAddr: string; accountSk: string; pkeDk: string; reconstructorPk?: string },
+    node: { accountAddr: string; accountSk: string },
     rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
 ): string {
@@ -487,8 +468,6 @@ export function dockerRunCmd(
         ...(gasStationKey ? [`  --ace-deployment-gaskey=${gasStationKey}`] : []),
         `  --account-addr=${node.accountAddr}`,
         `  --account-sk=${node.accountSk}`,
-        `  --pke-dk=${node.pkeDk}`,
-        ...(node.reconstructorPk ? [`  --reconstructor-pk=${node.reconstructorPk}`] : []),
         `  --port=${port}`,
         ...chainRpcArgs(chainRpc),
     ].join(' \\\n');
@@ -500,7 +479,7 @@ export function localBuildCmd(repoPath: string): string {
 
 export function localRunCmd(
     repoPath: string, port: string,
-    node: { accountAddr: string; accountSk: string; pkeDk: string; reconstructorPk?: string },
+    node: { accountAddr: string; accountSk: string },
     rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
 ): string {
@@ -512,8 +491,6 @@ export function localRunCmd(
         ...(gasStationKey ? [`  --ace-deployment-gaskey=${gasStationKey}`] : []),
         `  --account-addr=${node.accountAddr}`,
         `  --account-sk=${node.accountSk}`,
-        `  --pke-dk=${node.pkeDk}`,
-        ...(node.reconstructorPk ? [`  --reconstructor-pk=${node.reconstructorPk}`] : []),
         `  --port=${port}`,
         ...chainRpcArgs(chainRpc).map(a => `  ${a}`),
     ].join(' \\\n');
@@ -521,7 +498,7 @@ export function localRunCmd(
 
 export function localRunArgs(
     port: string,
-    node: { accountAddr: string; accountSk: string; pkeDk: string; reconstructorPk?: string },
+    node: { accountAddr: string; accountSk: string },
     rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
 ): string[] {
@@ -533,8 +510,6 @@ export function localRunArgs(
         ...(gasStationKey ? [`--ace-deployment-gaskey=${gasStationKey}`] : []),
         `--account-addr=${node.accountAddr}`,
         `--account-sk=${node.accountSk}`,
-        `--pke-dk=${node.pkeDk}`,
-        ...(node.reconstructorPk ? [`--reconstructor-pk=${node.reconstructorPk}`] : []),
         `--port=${port}`,
         ...chainRpcArgs(chainRpc),
     ];
@@ -549,7 +524,7 @@ function defaultRepoPath(): string | undefined {
 }
 
 function nodeRunArgs(
-    node: { accountAddr: string; accountSk: string; pkeDk: string; reconstructorPk?: string },
+    node: { accountAddr: string; accountSk: string },
     rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
     opts: { includeSecrets?: boolean } = {},
@@ -562,9 +537,7 @@ function nodeRunArgs(
         ...(includeSecrets && rpcApiKey     ? [`--ace-deployment-apikey=${rpcApiKey}`]     : []),
         ...(includeSecrets && gasStationKey ? [`--ace-deployment-gaskey=${gasStationKey}`] : []),
         `--account-addr=${node.accountAddr}`,
-        ...(includeSecrets ? [`--account-sk=${node.accountSk}`, `--pke-dk=${node.pkeDk}`] : []),
-        // Public value → always emitted (not a secret; safe in plaintext args).
-        ...(node.reconstructorPk ? [`--reconstructor-pk=${node.reconstructorPk}`] : []),
+        ...(includeSecrets ? [`--account-sk=${node.accountSk}`] : []),
         '--port=8080',
         ...chainRpcArgs(chainRpc, { includeSecrets }),
     ];
@@ -585,9 +558,6 @@ function chainRpcArgs(r?: ChainRpcOverrides, opts: { includeSecrets?: boolean } 
         ...(includeSecrets ? f('--aptos-shelbynet-apikey=',  r.aptosShelbynetApikey) : []),
         ...f('--aptos-shelby-private-beta-api=',    r.aptosShelbyPrivateBetaApi),
         ...(includeSecrets ? f('--aptos-shelby-private-beta-apikey=', r.aptosShelbyPrivateBetaApikey) : []),
-        ...f('--solana-mainnet-beta-rpc=', r.solanaMainnetBetaRpc),
-        ...f('--solana-testnet-rpc=',      r.solanaTestnetRpc),
-        ...f('--solana-devnet-rpc=',       r.solanaDevnetRpc),
     ];
 }
 
@@ -621,9 +591,6 @@ export async function promptChainRpcOverrides(
         aptosShelbynetApikey: await askKey('Aptos shelbynet API key',      current?.aptosShelbynetApikey),
         aptosShelbyPrivateBetaApi:    await askUrl('Aptos shelby-private-beta API URL', CHAIN_DEFAULTS.aptosShelbyPrivateBeta, current?.aptosShelbyPrivateBetaApi),
         aptosShelbyPrivateBetaApikey: await askKey('Aptos shelby-private-beta API key', current?.aptosShelbyPrivateBetaApikey),
-        solanaMainnetBetaRpc: await askUrl('Solana mainnet-beta RPC URL',  CHAIN_DEFAULTS.solanaMainnetBeta, current?.solanaMainnetBetaRpc),
-        solanaTestnetRpc:     await askUrl('Solana testnet RPC URL',       CHAIN_DEFAULTS.solanaTestnet,     current?.solanaTestnetRpc),
-        solanaDevnetRpc:      await askUrl('Solana devnet RPC URL',        CHAIN_DEFAULTS.solanaDevnet,      current?.solanaDevnetRpc),
     };
 
     console.log();
@@ -677,7 +644,7 @@ function networkDetailsFromOptions(opts: NodeNewOptions): NetworkDetails {
     const rpcUrl = nonEmpty(opts.rpcUrl) ?? base.rpcUrl;
     const aceAddr = nonEmpty(opts.aceAddr) ?? base.aceAddr;
     if (!rpcUrl) throw new Error('Missing deployment RPC URL. Pass --deployment, --deployment-blob, or --rpc-url.');
-    if (!aceAddr) throw new Error('Missing ACE contract address. Pass --deployment, --deployment-blob, or --ace-addr.');
+    if (!aceAddr) throw new Error('Missing the deployment\'s core address. Pass --deployment, --deployment-blob, or --ace-addr.');
     return {
         rpcUrl,
         aceAddr,
@@ -876,10 +843,9 @@ export async function runOnboarding(options: NodeNewOptions = {}): Promise<{ nod
     const nonInteractive = isNonInteractiveNodeNew(options);
     console.log('\n  ACE Node Setup\n');
 
-    console.log('Generating node keys...\n');
+    console.log('Generating the node account...\n');
     const profile = await generateProfile();
-    console.log(`  Account address : ${profile.accountAddr}`);
-    console.log(`  PKE enc key     : ${profile.pkeEk}\n`);
+    console.log(`  Account address : ${profile.accountAddr}\n`);
 
     const net: NetworkDetails = nonInteractive
         ? networkDetailsFromOptions(options)
@@ -900,7 +866,7 @@ export async function runOnboarding(options: NodeNewOptions = {}): Promise<{ nod
         : options.image ?? await latestImageTag();
 
     const t: TemplateInputs = {
-        identity: { accountAddr: profile.accountAddr, pkeEk: profile.pkeEk! },
+        identity: { accountAddr: profile.accountAddr },
         blob: {
             rpcUrl:        net.rpcUrl,
             aceAddr:       net.aceAddr,
@@ -1041,7 +1007,7 @@ export async function runOnboarding(options: NodeNewOptions = {}): Promise<{ nod
 
     await ensureAccountFunded(net.rpcUrl, profile.accountAddr, rpcApiKey, gasStationKey);
 
-    console.log('\nRegistering on-chain...\n');
+    console.log('\nRegistering the endpoint on-chain...\n');
     await registerOnChain(
         { ...profile, rpcUrl: net.rpcUrl, aceAddr: net.aceAddr, rpcApiKey, gasStationKey },
         endpoint,
@@ -1054,8 +1020,6 @@ export async function runOnboarding(options: NodeNewOptions = {}): Promise<{ nod
         rpcApiKey:   rpcApiKey,
         accountAddr: profile.accountAddr,
         accountSk:   profile.accountSk,
-        pkeDk:       profile.pkeDk,
-        pkeEk:       profile.pkeEk,
         alias:       parsed.alias,
         endpoint,
         image,
@@ -1070,8 +1034,9 @@ export async function runOnboarding(options: NodeNewOptions = {}): Promise<{ nod
 
     const nodeKey = makeNodeKey(net.rpcUrl, net.aceAddr, profile.accountAddr);
 
-    console.log('\nShare your account address with the ACE deployer to be added to the committee:\n');
-    console.log(`  ${profile.accountAddr}\n`);
+    console.log('\nTo join the committee, share this line with the deployment operator (first committee)');
+    console.log('or with a committee member (who proposes adding you):\n');
+    console.log(`  ${profile.accountAddr} ${endpoint}\n`);
 
     return { nodeKey, node };
 }
@@ -1178,7 +1143,7 @@ async function promptNetworkDetails(): Promise<NetworkDetails> {
         try {
             const p = JSON.parse(blob) as Record<string, string>;
             if (typeof p.rpcUrl === 'string' && typeof p.aceAddr === 'string') {
-                console.log(`  ✓ Parsed — contract ${p.aceAddr.slice(0, 10)}...\n`);
+                console.log(`  ✓ Parsed — core ${p.aceAddr.slice(0, 10)}...\n`);
                 return {
                     rpcUrl:        p.rpcUrl,
                     aceAddr:       p.aceAddr,
@@ -1193,7 +1158,7 @@ async function promptNetworkDetails(): Promise<NetworkDetails> {
     }
 
     const rpcUrl        = await input({ message: 'Deployment API URL' });
-    const aceAddr       = await input({ message: 'Contract address' });
+    const aceAddr       = await input({ message: 'Core address    ' });
     const rpcApiKey     = (await input({ message: 'API key         (Enter to skip)' })) || undefined;
     const gasStationKey = (await input({ message: 'Gas station key (Enter to skip)' })) || undefined;
     console.log();

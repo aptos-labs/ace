@@ -14,6 +14,18 @@ export interface ResolvedDeployment {
     deployment: TrackedDeployment;
 }
 
+/** What a chain-facing command needs from a node or deployment profile. */
+export interface ChainEndpoint {
+    rpcUrl: string;
+    /** The deployment's core address. */
+    aceAddr: string;
+    rpcApiKey?: string;
+    /** The profile's signing key: the node account's, or the deployment operator's. */
+    privateKey?: string;
+    /** Human-readable name of the profile used. */
+    source: string;
+}
+
 /**
  * Resolve a profile from an optional alias or account address.
  * Falls back to: default profile → single profile → error.
@@ -86,4 +98,39 @@ export function resolveDeployment(alias?: string, account?: string): ResolvedDep
     throw new Error(
         `Multiple deployment profiles configured — use --profile <alias> or set a default with \`${CLI} deployment default <alias>\`.`,
     );
+}
+
+/**
+ * Resolve a node profile, else a deployment profile, from an optional alias or account. Both
+ * store the RPC URL and the core address; the signing key is the node's or the operator's.
+ */
+export function resolveChainEndpoint(alias?: string, account?: string): ChainEndpoint {
+    let nodeErr: Error | undefined;
+    try {
+        const { nodeKey, node } = resolveProfile(alias, account);
+        return {
+            rpcUrl: node.rpcUrl, aceAddr: node.aceAddr, rpcApiKey: node.rpcApiKey, privateKey: node.accountSk,
+            source: `node profile "${node.alias ?? nodeKey}"`,
+        };
+    } catch (e) { nodeErr = e as Error; }
+    try {
+        const { deploymentKey, deployment } = resolveDeployment(alias, account);
+        return {
+            rpcUrl: deployment.rpcUrl, aceAddr: deployment.aceAddr, rpcApiKey: deployment.sharedNodeApiKey,
+            privateKey: deployment.adminPrivateKey, source: `deployment profile "${deployment.alias ?? deploymentKey}"`,
+        };
+    } catch (depErr) {
+        const config = loadConfig();
+        throw new Error(
+            (alias ? `No profile (node or deployment) matching alias "${alias}".` :
+             account ? `No profile (node or deployment) matching account "${account}".` :
+             `No node or deployment profile configured, and no default set.`) +
+            `\n  Currently configured: ${Object.keys(config.nodes).length} node profile(s), ` +
+            `${Object.keys(config.deployments).length} deployment profile(s).` +
+            `\n  See: \`${CLI} node ls\`  or  \`${CLI} deployment ls\`.` +
+            `\n  Original errors:` +
+            `\n    node:       ${nodeErr?.message ?? '(none)'}` +
+            `\n    deployment: ${(depErr as Error).message}`,
+        );
+    }
 }

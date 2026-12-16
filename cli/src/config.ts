@@ -36,9 +36,6 @@ export interface ChainRpcOverrides {
     aptosShelbynetApikey?: string;
     aptosShelbyPrivateBetaApi?:    string;
     aptosShelbyPrivateBetaApikey?: string;
-    solanaMainnetBetaRpc?: string;
-    solanaTestnetRpc?:     string;
-    solanaDevnetRpc?:      string;
 }
 
 export interface GcpConfig {
@@ -68,12 +65,12 @@ export interface LocalConfig {
 }
 
 /**
- * An ACE deployment you administer. Persists the admin private key + RPC config.
- * Created by `ace deployment new`; consumed by `ace deployment {update-contracts,edit,...}`.
+ * An ACE deployment you operate. Created by `ace deployment new`; persists the operator key and
+ * the RPC config.
  *
- * `aceAddr` and `adminAddress` are the same Aptos account in this codebase (the package
- * is published *at* the admin address). They're stored as separate fields for clarity
- * and so a future "delegated admin" deployment shape doesn't need a migration.
+ * `aceAddr` is the deployment's core address: the core package is published at the operator's
+ * account, so `aceAddr` and `adminAddress` are the same account. Every read goes through the
+ * core (`core::current()` names the version that runs the network).
  */
 export interface TrackedDeployment {
     rpcUrl:            string;
@@ -82,13 +79,6 @@ export interface TrackedDeployment {
     adminPrivateKey:   string;       // 0x-prefixed hex
     sharedNodeApiKey?: string;
     gasStationApiKey?: string;
-    /**
-     * Disaster-recovery reconstructor signing key: hex of the BCS-serialized generic
-     * `sig::SigningKey` (scheme-tagged). Set by `ace deployment reconstruction-setup`; its
-     * public counterpart is pushed to every node as `--reconstructor-pk`. Local-only; holding it
-     * (plus ≥t cooperating nodes) reconstructs a master secret, so treat it like `adminPrivateKey`.
-     */
-    reconstructorKey?: string;
     alias?:            string;
     /** One of `mainnet | testnet | devnet | localnet | shelbynet | shelby-private-beta | custom`. Tags the deployment for display. */
     network?:          string;
@@ -96,7 +86,7 @@ export interface TrackedDeployment {
     deployedAtTag?:    string;
     /** Commit SHA at which the contracts were deployed. */
     deployedAtCommit?: string;
-    /** ISO timestamp of the deploy (or last `update-contracts`). */
+    /** ISO timestamp of the deploy. */
     deployedAt?:       string;
 }
 
@@ -105,13 +95,12 @@ export interface TrackedNode {
     // Network connection (formerly TrackedNetwork)
     rpcUrl:      string;       // host-facing URL (used by the CLI)
     nodeRpcUrl?: string;       // node-facing URL (used by the container; differs from rpcUrl on localnet+Docker)
+    /** The deployment's core address. */
     aceAddr:    string;
     rpcApiKey?: string;
     // Node identity
     accountAddr:    string;
     accountSk?:     string;
-    pkeDk?:         string;
-    pkeEk?:         string;
     alias?:         string;
     endpoint?:      string;
     image?:         string;
@@ -123,12 +112,6 @@ export interface TrackedNode {
     local?:         LocalConfig;
     gasStationKey?: string;
     chainRpc?:      ChainRpcOverrides;
-    /**
-     * Disaster-recovery reconstructor public key: hex of the BCS-serialized generic `sig::PublicKey`.
-     * When set, the node is launched with `--reconstructor-pk` and will answer reconstruction
-     * requests signed by the matching key. Pushed by `ace deployment reconstruction-setup`.
-     */
-    reconstructorPk?: string;
 }
 
 /** Helper: read the mode of a tracked node, defaulting to `monolith`. */
@@ -136,41 +119,12 @@ export function nodeMode(n: Pick<TrackedNode, 'mode'>): Mode {
     return n.mode ?? 'monolith';
 }
 
-/**
- * Per-network state for the load-test tool. `ace loadtest setup` populates this
- * once per network (account generated, funded, ACL contract deployed); subsequent
- * `ace loadtest run` invocations reuse it.
- */
-export interface LoadTestState {
-    network:       string;       // 'testnet' | 'mainnet' | 'devnet' | 'localnet' | rpcLabel
-    rpcUrl:        string;
-    rpcApiKey?:    string;
-    accountAddr:   string;
-    accountSk:     string;       // 0x-prefixed hex; needed by `aptos move publish`
-    /**
-     * Address the loadtest-acl Move module is published at. Same as `accountAddr`
-     * today — the contract is published from and at the test account. Stored
-     * explicitly so a future redesign with a separate admin doesn't migrate.
-     *
-     * Optional: `setup` writes the account-only partial state immediately after
-     * funding (so the funded account's private key is durable) and only fills in
-     * `contractAddr` after `aptos move publish` succeeds. A retried `setup` that
-     * finds an account-only entry resumes from the publish step.
-     */
-    contractAddr?: string;
-    deployedAt?:   string;       // ISO timestamp of last publish
-}
-
 export interface Config {
     defaultNode?:        string;
     defaultDeployment?:  string;
     nodes:               Record<string, TrackedNode>;
     deployments:         Record<string, TrackedDeployment>;
-    /** Keyed by network name (`testnet`, `mainnet`, ...). At most one entry per network. */
-    loadtest?:           Record<string, LoadTestState>;
 }
-
-// ── Key derivation ────────────────────────────────────────────────────────────
 
 export function deriveRpcLabel(rpcUrl: string): string {
     const url = rpcUrl.toLowerCase();
@@ -208,8 +162,6 @@ export function displayDeployment(key: string, dep: TrackedDeployment): string {
     return dep.alias ? `${key} (${dep.alias})` : key;
 }
 
-// ── Persistence ───────────────────────────────────────────────────────────────
-
 export function loadConfig(): Config {
     if (!existsSync(CONFIG_PATH)) return { nodes: {}, deployments: {} };
     try {
@@ -227,8 +179,6 @@ export function loadConfig(): Config {
                     rpcApiKey:    n.rpcApiKey ?? net.rpcApiKey,
                     accountAddr:  n.accountAddr,
                     accountSk:    n.accountSk,
-                    pkeDk:        n.pkeDk,
-                    pkeEk:        n.pkeEk,
                     alias:        n.alias,
                     endpoint:     n.endpoint,
                     image:        n.image,

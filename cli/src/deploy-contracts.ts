@@ -2,26 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Helpers for publishing the ACE Move packages to a chain.
+ * Publishing the ACE Move packages with the aptos CLI.
  *
- * Used by `ace deployment new` (initial deploy) and `ace deployment update-contracts`
- * (republish). The functions are independent copies of the logic in
- * `scenarios/common/helpers.ts` — duplicated rather than shared because:
- *   - cli should not depend on scenarios (which is a private test harness).
- *   - the code is small (~80 LOC), mechanical (subprocess + Move.toml regex), and
- *     low-churn (the contract list and dep order are stable).
+ * - The core (`contracts/core`, named address `ace_core`) is published once, at the operator's
+ *   account.
+ * - A version is the packages in `VERSION_PACKAGES`, published in that order at a resource
+ *   account X with the deployer's key (`--sender-account X`). `network` comes last: its
+ *   `init_module` takes X's signer capability, which zeroes X's authentication key.
+ *
+ * Named addresses are passed with `--named-addresses`; the `Move.toml` files keep their `_`
+ * placeholders. Packages are published from a scratch copy of `contracts/` whose `Move.toml`
+ * `version` lines carry the release version and which end with a `# ace-build:` comment naming
+ * the build tools. Each package's manifest (its `Move.toml`) is stored on chain, so
+ * `ace version vet` can show both.
  */
 
 import { spawn } from 'child_process';
-import {
-    cpSync,
-    existsSync,
-    mkdtempSync,
-    readFileSync,
-    readdirSync,
-    rmSync,
-    writeFileSync,
-} from 'fs';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
@@ -30,22 +27,15 @@ import type { Account } from '@aptos-labs/ts-sdk';
 
 /** `<repo>` — two levels above this file in source (`cli/src`) and in the bundled CLI (`cli/dist`). */
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+export const CONTRACTS_ROOT = path.join(REPO_ROOT, 'contracts');
 
-/** Placeholder address baked into every package's `Move.toml` `[addresses]` section. */
-export const ADMIN_PLACEHOLDER_FOR_MOVE_TOML = '0xcafe';
+export const CORE_PACKAGE = 'core';
 
-/** Canonical dep order. `vss → dkg → dkr → pq-vss → pq-dkg → pq-dkr → epoch-change → network` must be preserved. */
-export const ACE_CONTRACT_PACKAGES: readonly string[] = [
+/** The packages of a version, in publish order (each after its dependencies; `network` last). */
+export const VERSION_PACKAGES: readonly string[] = [
     'pke',
     'worker_config',
-    'group',
     'secret-usage',
-    'fiat-shamir-transform',
-    'sigma-dlog-linear',
-    'pedersen-polynomial-commitment',
-    'vss',
-    'dkg',
-    'dkr',
     'pq-vss',
     'pq-dkg',
     'pq-dkr',
@@ -54,94 +44,93 @@ export const ACE_CONTRACT_PACKAGES: readonly string[] = [
     'network',
 ];
 
-export type ContractsPublishScratch = {
-    /** Temp root; delete entire tree when done. */
-    tmpRoot:      string;
-    /** Copy of `contractsRoot` with `Move.toml` admin placeholder (and optional version) patched. */
-    contractsDir: string;
-};
+/** `--named-addresses` for a version package (packages ignore names they do not use). */
+export function versionNamedAddresses(a: { version: string; core: string; deployer: string }): string {
+    return `ace=${a.version},ace_core=${a.core},deployer=${a.deployer}`;
+}
 
-function spawnExitZero(cmd: string, args: string[], label: string): Promise<void> {
+export function coreNamedAddresses(core: string): string {
+    return `ace_core=${core}`;
+}
+
+export type Scratch = { root: string; contractsDir: string };
+
+function rewriteManifests(contractsDir: string, edit: (text: string) => string): void {
+    for (const pkg of [CORE_PACKAGE, ...VERSION_PACKAGES]) {
+        const file = path.join(contractsDir, pkg, 'Move.toml');
+        writeFileSync(file, edit(readFileSync(file, 'utf8')), 'utf8');
+    }
+}
+
+/**
+ * Copy the core and version packages (without `build/` outputs) to a temp dir. With
+ * `versionStr`, the package `version = "..."` line of each `Move.toml` is set to it; with
+ * `buildNote`, each `Move.toml` ends with `# ace-build: <buildNote>`.
+ */
+export function prepareScratch(opts: { versionStr?: string; buildNote?: string } = {}): Scratch {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'ace-contracts-'));
+    const contractsDir = path.join(root, 'contracts');
+    for (const pkg of [CORE_PACKAGE, ...VERSION_PACKAGES]) {
+        cpSync(path.join(CONTRACTS_ROOT, pkg), path.join(contractsDir, pkg), {
+            recursive: true,
+            filter: (src) => path.basename(src) !== 'build',
+        });
+    }
+    const versionLine = /^(\s*version\s*=\s*)"[^"]*"/m;
+    if (opts.versionStr) rewriteManifests(contractsDir, t => t.replace(versionLine, `$1"${opts.versionStr}"`));
+    if (opts.buildNote) rewriteManifests(contractsDir, t => `${t.trimEnd()}\n\n# ace-build: ${opts.buildNote}\n`);
+    return { root, contractsDir };
+}
+
+export function removeScratch(scratch: Scratch): void {
+    rmSync(scratch.root, { recursive: true, force: true });
+}
+
+/**
+ * Run the aptos CLI. With `capture`, its output is collected (and returned) instead of shown;
+ * a non-zero exit throws with the tail of its output.
+ */
+export function runAptos(args: string[], opts: { capture?: boolean } = {}): Promise<string> {
     return new Promise((resolve, reject) => {
-        const child = spawn(cmd, args, { stdio: 'inherit' });
+        const child = spawn('aptos', args, { stdio: opts.capture ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
+        let out = '';
+        child.stdout?.on('data', (b: Buffer) => { out += b.toString(); });
+        child.stderr?.on('data', (b: Buffer) => { out += b.toString(); });
         child.once('error', reject);
         child.once('close', (code, signal) => {
-            if (code === 0) resolve();
-            else reject(new Error(`${label} exited with code ${code}${signal ? ` (signal ${signal})` : ''}`));
+            if (code === 0) return resolve(out);
+            const tail = out.trim().split('\n').slice(-15).join('\n');
+            reject(new Error(`aptos ${args.slice(0, 2).join(' ')} exited with code ${code}${signal ? ` (signal ${signal})` : ''}${tail ? `\n${tail}` : ''}`));
         });
     });
 }
 
-function patchMoveTomlAdminPlaceholders(contractsDir: string, adminAddressStr: string): void {
-    const ph = ADMIN_PLACEHOLDER_FOR_MOVE_TOML;
-    const walk = (dir: string): void => {
-        for (const ent of readdirSync(dir, { withFileTypes: true })) {
-            const full = path.join(dir, ent.name);
-            if (ent.isDirectory()) {
-                walk(full);
-            } else if (ent.name === 'Move.toml') {
-                const text = readFileSync(full, 'utf8');
-                if (!text.includes(ph)) continue;
-                writeFileSync(full, text.split(ph).join(adminAddressStr), 'utf8');
-            }
-        }
-    };
-    walk(contractsDir);
+/** `aptos --version`, e.g. `aptos 9.5.1`. */
+export async function aptosCliVersion(): Promise<string> {
+    return (await runAptos(['--version'], { capture: true })).trim();
 }
 
-/**
- * Rewrite the `version = "..."` line in every `Move.toml` under `contractsDir` to `versionStr`.
- * Non-global anchored regex: only the package-section `version` line is replaced (any future
- * dep-section version lines are left alone).
- */
-function patchMoveTomlVersions(contractsDir: string, versionStr: string): void {
-    const re = /^(\s*version\s*=\s*)"[^"]*"/m;
-    const walk = (dir: string): void => {
-        for (const ent of readdirSync(dir, { withFileTypes: true })) {
-            const full = path.join(dir, ent.name);
-            if (ent.isDirectory()) {
-                walk(full);
-            } else if (ent.name === 'Move.toml') {
-                const text = readFileSync(full, 'utf8');
-                if (!re.test(text)) continue;
-                writeFileSync(full, text.replace(re, `$1"${versionStr}"`), 'utf8');
-            }
-        }
-    };
-    walk(contractsDir);
-}
-
-export function prepareContractsPublishScratch(
-    contractsRoot: string,
-    adminAddressStr: string,
-    versionStr?: string,
-): ContractsPublishScratch {
-    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'ace-contracts-'));
-    const contractsDir = path.join(tmpRoot, 'publish-root');
-    cpSync(contractsRoot, contractsDir, { recursive: true });
-    patchMoveTomlAdminPlaceholders(contractsDir, adminAddressStr);
-    if (versionStr) patchMoveTomlVersions(contractsDir, versionStr);
-    return { tmpRoot, contractsDir };
-}
-
-export function rmContractsPublishScratch(scratch: ContractsPublishScratch): void {
-    rmSync(scratch.tmpRoot, { recursive: true, force: true });
-}
-
-export async function publishMovePackage(packageDir: string, privateKeyHex: string, rpcUrl: string): Promise<void> {
-    const args = [
+/** `aptos move publish` of one package; `senderAccount` publishes at another account (a resource account). */
+export async function publishPackage(args: {
+    packageDir: string;
+    privateKeyHex: string;
+    rpcUrl: string;
+    namedAddresses: string;
+    senderAccount?: string;
+}): Promise<void> {
+    const cli = [
         'move', 'publish',
-        '--package-dir', packageDir,
-        '--private-key', `0x${privateKeyHex}`,
-        '--url', rpcUrl,
+        '--package-dir', args.packageDir,
+        '--named-addresses', args.namedAddresses,
+        ...(args.senderAccount ? ['--sender-account', args.senderAccount] : []),
+        '--private-key', `0x${args.privateKeyHex}`,
+        '--url', args.rpcUrl,
         '--assume-yes',
         '--skip-fetch-latest-git-deps',
     ];
-    // Print the command with the private key redacted; the real value is still passed
-    // to the spawned process via `args`.
-    const redactedArgs = args.map((a, i) => (args[i - 1] === '--private-key' ? '<REDACTED>' : a));
-    console.log(`  $ aptos ${redactedArgs.join(' ')}`);
-    await spawnExitZero('aptos', args, 'aptos move publish');
+    const shown = cli.map((a, i) => (cli[i - 1] === '--private-key' ? '<REDACTED>' : a));
+    console.log(`  $ aptos ${shown.join(' ')}`);
+    await runAptos(cli);
 }
 
 /** Hex (no `0x`) for an Ed25519-backed `Account`. */
@@ -151,32 +140,4 @@ export function ed25519PrivateKeyHex(account: Account): string {
     }
     const pk = (account as unknown as { privateKey: { toUint8Array(): Uint8Array } }).privateKey;
     return Buffer.from(pk.toUint8Array()).toString('hex');
-}
-
-/**
- * Publish the canonical ACE packages (or any subset) under `REPO_ROOT/contracts/<folder>` in order.
- *
- * If `versionStr` is provided, every `Move.toml`'s `version = "..."` line is rewritten to that value
- * before publishing (the shipped values are placeholders).
- */
-export async function deployContracts(
-    adminAccount: Account,
-    rpcUrl: string,
-    packageFolders: readonly string[] = ACE_CONTRACT_PACKAGES,
-    versionStr?: string,
-): Promise<void> {
-    const adminAddr   = adminAccount.accountAddress.toStringLong();
-    const adminKeyHex = ed25519PrivateKeyHex(adminAccount);
-    const scratch     = prepareContractsPublishScratch(path.join(REPO_ROOT, 'contracts'), adminAddr, versionStr);
-    try {
-        for (const folder of packageFolders) {
-            const packageDir = path.join(scratch.contractsDir, folder);
-            if (!existsSync(path.join(packageDir, 'Move.toml'))) {
-                throw new Error(`missing Move package at ${packageDir}`);
-            }
-            await publishMovePackage(packageDir, adminKeyHex, rpcUrl);
-        }
-    } finally {
-        rmContractsPublishScratch(scratch);
-    }
 }

@@ -1,16 +1,14 @@
 [package]
-name = "SigmaDLogLinear"
+name = "AceCore"
 version = "1.0.0"
 authors = []
+upgrade_policy = "immutable"
 
 [addresses]
-ace = "0xcafe"
+ace_core = "_"
 
-[dependencies.Group]
-local = "../group"
-
-[dependencies.FiatShamirTransform]
-local = "../fiat-shamir-transform"
+[dev-addresses]
+ace_core = "0xc0"
 
 [dependencies.AptosFramework]
 git = "https://github.com/aptos-labs/aptos-framework.git"

@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Chain bindings for the PQ flows: `ace::pq_share_key`, `ace::pq_vss`, `ace::pq_dkg`,
-//! `ace::pq_dkr`, the `ace::epoch_change` attempt views and `network::pq_attempt_erasable`
-//! (formats in wire-formats §11).
+//! `ace::pq_dkr` and the `ace::epoch_change` attempt views (formats in wire-formats §11). The
+//! network-level state (`network::state_view_v1_bcs`) is read by the maintainer loop, once per
+//! iteration, not through this trait.
 //!
 //! [`PqChain`] is bound to one signer (this node's account). [`AptosPqChain`] implements it over
 //! the Aptos REST API with the same submission path as the v5 workers
@@ -205,11 +206,6 @@ pub trait PqChain: Send + Sync {
     async fn session_kind(&self, addr: &Addr) -> Result<SessionKind>;
     /// `epoch_change::Session` → `(dkrs, dkgs)`.
     async fn epoch_change_subsessions(&self, epoch_change: &Addr) -> Result<(Vec<Addr>, Vec<Addr>)>;
-    /// `network::pq_attempt_erasable(epoch_change)`: the attempt FAILED, or it reached DONE and is
-    /// none of `network::pq_epoch_changes()` (current, previous, pending); `false` for an address
-    /// that is not an `epoch_change` session. One atomic view, and once `true` it stays `true`,
-    /// so a lagging read never says `true` too early.
-    async fn attempt_erasable(&self, epoch_change: &Addr) -> Result<bool>;
     /// `epoch_change::pq_needs_key(epoch_change, me)`: this node must register a key for the
     /// attempt (it is in `nxt_nodes`, or in `cur_nodes` and a PQ secret is reshared).
     async fn epoch_change_needs_key(&self, epoch_change: &Addr) -> Result<bool>;
@@ -428,10 +424,6 @@ impl PqChain for AptosPqChain {
             .get_resource_data(&addr_hex(epoch_change), &self.f("epoch_change::Session"))
             .await?;
         Ok((json_addrs(&data, "dkrs")?, json_addrs(&data, "dkgs")?))
-    }
-
-    async fn attempt_erasable(&self, epoch_change: &Addr) -> Result<bool> {
-        self.view_bool("network::pq_attempt_erasable", &[a(epoch_change)]).await
     }
 
     async fn epoch_change_needs_key(&self, epoch_change: &Addr) -> Result<bool> {

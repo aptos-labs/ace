@@ -12,8 +12,9 @@ use super::chain::*;
 use super::fake_chain::{FakeNet, FakeWorld, KeySet};
 use super::keys::{attempt_prefix, BOOTSTRAP_EPOCH_CHANGE};
 use super::limits::ChainLimits;
-use super::maintainer::{erase_unretained, publish_view, spawn_tick_loop, PqEpochChanges};
+use super::maintainer::{publish_view, spawn_tick_loop};
 use super::node::{Faults, PqConfig, PqNode, PqView, TouchPolicy};
+use super::retention::{erase_unneeded, ShownEpochChanges, SnapshotGuard};
 use super::transport::{RateLimit, RetryPolicy, ServeError};
 use super::types::Addr;
 use super::vss::{PilviVss, VssBackend};
@@ -27,6 +28,7 @@ use std::time::Duration;
 use vss_common::{pke, pke_xwing};
 
 mod concurrency;
+mod retention;
 
 /// Simulated chain time per round. The fake chain does not charge time per transaction, so a
 /// round can be long: with the `pq_vss` ACK window of 5 minutes and the dealing phase of 20
@@ -229,6 +231,22 @@ async fn begin_attempt(h: &Harness, who: &[usize]) -> Addr {
     ec
 }
 
+/// What the maintainer of every node in `who` does before it hands epoch change `ec` to the
+/// node: store `version`, the ledger version of the snapshot that shows `ec`.
+async fn learn(h: &Harness, who: &[usize], ec: &Addr, version: u64) {
+    for &i in who {
+        SnapshotGuard::default().record(h.nodes[i].node.store_for_testing(), ec, version).await.unwrap();
+    }
+}
+
+/// [`begin_attempt`], with the attempt learned first ([`learn`]) from a snapshot at `version`.
+async fn begin_attempt_at(h: &Harness, who: &[usize], version: u64) -> Addr {
+    let ec = h.world.new_epoch_change();
+    learn(h, who, &ec, version).await;
+    await_keys(h, who, &ec).await;
+    ec
+}
+
 /// A new transition attempt that runs a pq_dkg among `members`: AWAIT_KEYS among the online
 /// members, the key set snapshot when it ends, then `pq_dkg::new_session` with it. Returns the
 /// DKG session and the attempt's epoch change.
@@ -260,16 +278,16 @@ async fn run_dkg(h: &mut Harness, members: &[usize], restart: Option<usize>) -> 
     panic!("DKG did not finish: {:?}", h.world.dkg(&g));
 }
 
-/// The maintainer's erasure pass ([`erase_unretained`]) on node `i`, for the read `net` of
-/// `network::pq_epoch_changes()`, within the buffer window.
-async fn erase_pass(h: &Harness, i: usize, net: &PqEpochChanges) -> Vec<Addr> {
-    let chain = h.world.client(h.nodes[i].addr);
-    erase_unretained(&h.nodes[i].node, chain.as_ref(), net, false).await
+/// The maintainer's erasure pass ([`erase_unneeded`]) on node `i`, for a snapshot at ledger
+/// version `version` that shows `shown`, within the buffer window.
+async fn erase_pass(h: &Harness, i: usize, shown: &ShownEpochChanges, version: u64) -> Vec<Addr> {
+    let node = &h.nodes[i].node;
+    erase_unneeded(node, node.store_for_testing(), shown, version, false).await
 }
 
-/// `network::pq_epoch_changes()` with only `current` set.
-fn current_is(ec: Addr) -> PqEpochChanges {
-    PqEpochChanges { current: Some(ec), ..Default::default() }
+/// A snapshot that shows only `current`.
+fn current_is(ec: Addr) -> ShownEpochChanges {
+    ShownEpochChanges { current: Some(ec), ..Default::default() }
 }
 
 /// Whether node `i`'s store holds anything of attempt `ec`: its epoch seed, a share or scratch
@@ -661,7 +679,7 @@ async fn forged_openings_are_rejected(h: &Harness, d: &Addr) {
 async fn dkg_more_than_f_failing_fails_then_retry_succeeds() {
     let mut h = Harness::new(4).await;
     let members = [0, 1, 2, 3];
-    let ec1 = begin_attempt(&h, &members).await;
+    let ec1 = begin_attempt_at(&h, &members, 100).await;
     let ks = h.world.key_set_snapshot(&ec1, &h.addrs(&members));
     let g1 = h.world.new_pq_dkg(h.addrs(&members), &ks);
     h.set_offline(2);
@@ -676,25 +694,27 @@ async fn dkg_more_than_f_failing_fails_then_retry_succeeds() {
         assert!(h.nodes[i].node.store_for_testing().get_epoch_seed(&ec1).await.unwrap().is_some());
     }
 
-    // FAILED: the sub-sessions are cancelled; the network stays in the old epoch (no PQ epoch yet,
-    // nothing pending). A pass that has not seen FAILED keeps everything, whether its read shows
-    // the attempt as pending or lags behind it.
-    let none = PqEpochChanges::default();
-    let running = PqEpochChanges { pending: Some(ec1), ..Default::default() };
-    assert!(erase_pass(&h, 0, &running).await.is_empty());
-    assert!(erase_pass(&h, 0, &none).await.is_empty());
-    h.world.fail_epoch_change(&ec1, &[g1], &[]);
+    // FAILED: the sub-sessions are cancelled; the network stays in the old epoch (no PQ epoch
+    // yet). A pass on a snapshot that shows the attempt running keeps everything, and so does one
+    // on a snapshot older than the one the nodes learned of it from (it does not show it at all).
+    let none = ShownEpochChanges::default();
+    let running = ShownEpochChanges { running: Some(ec1), ..Default::default() };
+    assert!(erase_pass(&h, 0, &running, 110).await.is_empty());
+    assert!(erase_pass(&h, 0, &none, 99).await.is_empty());
+    h.world.fail_epoch_change(&[g1], &[]);
     assert_eq!(h.world.dkg(&g1).state, DKG_STATE_FAIL);
+    // A snapshot that shows it FAILED (before the rollback) erases it.
+    let failed = ShownEpochChanges { running: Some(ec1), running_failed: true, ..Default::default() };
     for i in [0, 1] {
-        assert_eq!(erase_pass(&h, i, &none).await, vec![ec1]);
+        assert_eq!(erase_pass(&h, i, &failed, 120).await, vec![ec1]);
         assert!(!holds_attempt(&h, i, &ec1).await, "node {i} erased attempt ec1");
     }
-    // The returning nodes erase too (their seed for ec1).
+    // The returning nodes erase too (their seed for ec1), on a snapshot after the rollback.
     set_online(&mut h, 2);
     set_online(&mut h, 3);
     for i in [2, 3] {
         assert!(holds_attempt(&h, i, &ec1).await);
-        assert_eq!(erase_pass(&h, i, &none).await, vec![ec1]);
+        assert_eq!(erase_pass(&h, i, &none, 130).await, vec![ec1]);
         assert!(!holds_attempt(&h, i, &ec1).await);
     }
     // An erased attempt's sessions are not worked on again (nothing is re-created).
@@ -704,7 +724,7 @@ async fn dkg_more_than_f_failing_fails_then_retry_succeeds() {
     }
 
     // Retry: attempt ec2, new keys; DONE.
-    let ec2 = begin_attempt(&h, &members).await;
+    let ec2 = begin_attempt_at(&h, &members, 140).await;
     let ks = h.world.key_set_snapshot(&ec2, &h.addrs(&members));
     let g2 = h.world.new_pq_dkg(h.addrs(&members), &ks);
     let view2 = PqView { epoch_change: Some(ec2), sessions: vec![g2] };
@@ -721,19 +741,16 @@ async fn dkg_more_than_f_failing_fails_then_retry_succeeds() {
         }
     }
     assert!(done, "retry did not finish: {:?}", h.world.dkg(&g2));
-    assert!(!h.world.client(h.nodes[0].addr).attempt_erasable(&ec2).await.unwrap());
     let mut shares = Vec::new();
     for i in members {
         shares.push(h.share(i, &g2, &ec2).await.unwrap().1);
     }
     consistent_prf(&shares, 2);
-    // At DONE, ec2 becomes current: nothing of attempt ec2 is erased, whether the read shows it
-    // as current or lags behind.
-    h.world.finish_epoch_change(&ec2);
-    h.world.set_network(Some(ec2), None, None);
+    // At DONE, ec2 becomes current: nothing of attempt ec2 is erased, whether the snapshot shows
+    // it as current or is older than the one the nodes learned of it from.
     for i in members {
-        assert!(erase_pass(&h, i, &current_is(ec2)).await.is_empty());
-        assert!(erase_pass(&h, i, &none).await.is_empty());
+        assert!(erase_pass(&h, i, &current_is(ec2), 200).await.is_empty());
+        assert!(erase_pass(&h, i, &none, 139).await.is_empty());
     }
 }
 
@@ -753,7 +770,7 @@ async fn dkr_4_to_4_failed_attempt_is_erased_then_retry_succeeds() {
     let value = consistent_prf(&old_shares, 2);
 
     // Attempt ec2: DKR 4 → 4; old holders 2 and 3 crash once the dual sessions exist.
-    let ec2 = begin_attempt(&h, &nodes).await;
+    let ec2 = begin_attempt_at(&h, &nodes, 300).await;
     let ks = h.world.key_set_snapshot(&ec2, &h.addrs(&nodes));
     let d2 = h.world.new_pq_dkr(g, h.addrs(&nodes), &ks).unwrap();
     assert_eq!((h.world.dkr(&d2).old_keys, h.world.dkr(&d2).new_keys), (vec![Some(ec2); 4], vec![Some(ec2); 4]));
@@ -775,18 +792,17 @@ async fn dkr_4_to_4_failed_attempt_is_erased_then_retry_succeeds() {
         assert!(att.iter().all(|(e, _)| *e == ec1), "{att:?}");
         assert!(att.iter().any(|(_, n)| n.ends_with("dkr-seed")), "node {i} has its dkr_seed");
         assert!(att.iter().any(|(_, n)| n.contains("/vss/")), "node {i} has old-segment shares");
+        // A snapshot older than the one the node learned of ec2 from does not show it: kept.
+        assert!(erase_pass(&h, i, &current_is(ec1), 299).await.is_empty());
     }
 
-    h.world.fail_epoch_change(&ec2, &[], &[d2]);
+    h.world.fail_epoch_change(&[], &[d2]);
     assert_eq!(h.world.dkr(&d2).state_code, DKR_STATE_FAIL);
     set_online(&mut h, 2);
     set_online(&mut h, 3);
-    // `network::pq_epoch_changes()` after the rollback: current ec1 (the DKG's attempt), nothing
-    // pending.
-    h.world.finish_epoch_change(&ec1);
-    h.world.set_network(Some(ec1), None, None);
+    // The snapshot after the rollback: current ec1 (the DKG's attempt), nothing running.
     for i in nodes {
-        assert_eq!(erase_pass(&h, i, &current_is(ec1)).await, vec![ec2]);
+        assert_eq!(erase_pass(&h, i, &current_is(ec1), 310).await, vec![ec2]);
         assert!(!holds_attempt(&h, i, &ec2).await, "node {i} erased attempt ec2");
         // Old shares are never erased before DONE.
         assert!(h.share(i, &g, &ec1).await.is_some_and(|(from, _)| from == g));

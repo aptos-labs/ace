@@ -7,11 +7,11 @@
 //! The state machines mirror the Move modules (states, aborts, ACK window, reveal cap, the
 //! dealing phase of `pq_dkg` / `pq_dkr` with its deadline, Q / Q_ρ = every successful session
 //! and cancellation of the rest, digest quorum, the attempt's key set, cancel on FAILED,
-//! protected epoch changes, `network::pq_attempt_erasable`). Reveal verification is delegated
-//! to the VSS backend's `share_from_reveal` (the real backend runs the same commitment and
-//! relation checks as `pq_vss::on_dealer_reveal`). The epoch change itself is not simulated:
-//! tests play its part (key set snapshot, creating sub-sessions, FAILED → cancel, DONE) and set
-//! `network::pq_epoch_changes()`.
+//! protected epoch changes). Reveal verification is delegated to the VSS backend's
+//! `share_from_reveal` (the real backend runs the same commitment and relation checks as
+//! `pq_vss::on_dealer_reveal`). The epoch change itself is not simulated: tests play its part
+//! (key set snapshot, creating sub-sessions, FAILED → cancel) and build the network snapshots
+//! the maintainer would act on.
 
 use super::chain::*;
 use super::transport::{FetchError, PqServe, PqTransport, ServeError};
@@ -47,14 +47,6 @@ impl KeySet {
     }
 }
 
-/// Where an epoch-change session is (only what `network::pq_attempt_erasable` needs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EcState {
-    Running,
-    Failed,
-    Done,
-}
-
 #[derive(Default)]
 struct State {
     now: u64,
@@ -63,9 +55,6 @@ struct State {
     keys: HashMap<Addr, Vec<(Addr, pke_xwing::EncryptionKey)>>,
     /// `pq_share_key::protected_epoch_changes` (set by `network`; empty in these tests).
     protected: Vec<Addr>,
-    epoch_changes: HashMap<Addr, EcState>,
-    /// `network::pq_epoch_changes()`: (current, previous, pending).
-    network: (Option<Addr>, Option<Addr>, Option<Addr>),
     dkgs: HashMap<Addr, PqDkgSession>,
     dkrs: HashMap<Addr, PqDkrSession>,
     vss: HashMap<Addr, Vss>,
@@ -255,29 +244,15 @@ impl FakeWorld {
         KeySet { epoch_change: *epoch_change, has_key }
     }
 
-    /// A running epoch-change session of an attempt (only its state is simulated).
+    /// The address of a new epoch-change session of an attempt (the session is not simulated).
     pub fn new_epoch_change(&self) -> Addr {
-        let mut st = self.st.lock().unwrap();
-        let a = st.new_addr(4);
-        st.epoch_changes.insert(a, EcState::Running);
-        a
-    }
-
-    /// The epoch change reaches DONE.
-    pub fn finish_epoch_change(&self, ec: &Addr) {
-        self.st.lock().unwrap().epoch_changes.insert(*ec, EcState::Done);
-    }
-
-    /// Set `network::pq_epoch_changes()`.
-    pub fn set_network(&self, current: Option<Addr>, previous: Option<Addr>, pending: Option<Addr>) {
-        self.st.lock().unwrap().network = (current, previous, pending);
+        self.st.lock().unwrap().new_addr(4)
     }
 
     /// The epoch change goes to FAILED: every unfinished sub-session is cancelled
     /// (`pq_dkg::cancel` / `pq_dkr::cancel`).
-    pub fn fail_epoch_change(&self, ec: &Addr, dkgs: &[Addr], dkrs: &[Addr]) {
+    pub fn fail_epoch_change(&self, dkgs: &[Addr], dkrs: &[Addr]) {
         let mut st = self.st.lock().unwrap();
-        st.epoch_changes.insert(*ec, EcState::Failed);
         for g in dkgs {
             let Some(mut s) = st.dkgs.get(g).cloned() else { continue };
             if s.state != DKG_STATE_DONE {
@@ -543,17 +518,6 @@ impl PqChain for FakeChain {
 
     async fn epoch_change_subsessions(&self, _epoch_change: &Addr) -> Result<(Vec<Addr>, Vec<Addr>)> {
         bail!("not simulated")
-    }
-
-    async fn attempt_erasable(&self, epoch_change: &Addr) -> Result<bool> {
-        let st = self.world.st.lock().unwrap();
-        let (current, previous, pending) = st.network;
-        let in_window = [current, previous, pending].contains(&Some(*epoch_change));
-        Ok(match st.epoch_changes.get(epoch_change) {
-            Some(EcState::Failed) => true,
-            Some(EcState::Done) => !in_window,
-            Some(EcState::Running) | None => false,
-        })
     }
 
     async fn epoch_change_needs_key(&self, _epoch_change: &Addr) -> Result<bool> {

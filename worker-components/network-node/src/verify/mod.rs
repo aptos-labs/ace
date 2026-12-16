@@ -143,9 +143,9 @@ pub struct ThresholdVrfRequest {
 /// Fields of a post-quantum threshold-PRF request (`WorkerRequest::PqPrf`) that the account
 /// signs over. Same shapes as [`ThresholdVrfRequestPayload`], except that `epoch_change` (the
 /// address of the `epoch_change` session that set up the current epoch,
-/// `network::pq_epoch_changes().current`) takes the place of `epoch`: PQ shares and the
-/// request-envelope key are indexed by epoch change. `response_enc_key` must be X-Wing. Wire
-/// format: `docs/auditor/wire-formats.md` §2.9.
+/// `pq_current_epoch_change` of `network::state_view_v1_bcs`) takes the place of `epoch`: PQ
+/// shares and the request-envelope key are indexed by epoch change. `response_enc_key` must be
+/// X-Wing. Wire format: `docs/auditor/wire-formats.md` §2.9.
 #[derive(Serialize, Deserialize)]
 pub struct PqPrfRequestPayload {
     pub keypair_id: [u8; 32],

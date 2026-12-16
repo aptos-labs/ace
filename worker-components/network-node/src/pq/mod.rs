@@ -35,8 +35,11 @@
 //!   from the store.
 //! * [`limits`] — [`ChainLimits`]: caps on one node's chain reads and
 //!   transactions in flight.
+//! * [`retention`] — which epoch changes' material a node keeps, decided
+//!   locally from one network snapshot, and the guard against stale
+//!   snapshots (ledger versions).
 //! * [`maintainer`] — [`PqMaintainer`]: wires the node into the maintainer
-//!   loop (view from the network state, tick loop, erasure of the epoch
+//!   loop (view from the network snapshot, tick loop, erasure of the epoch
 //!   changes no longer needed, epoch decryption keys for the `/secrets`
 //!   snapshot).
 
@@ -45,6 +48,7 @@ pub mod keys;
 pub mod limits;
 pub mod maintainer;
 pub mod node;
+pub mod retention;
 pub mod transport;
 pub mod types;
 pub mod vss;
@@ -57,7 +61,7 @@ mod tests;
 
 pub use chain::{AptosPqChain, PqChain};
 pub use limits::ChainLimits;
-pub use maintainer::{NetworkObservation, PqMaintainer};
+pub use maintainer::{NetworkObservation, PqMaintainer, RunningEpochChange};
 pub use node::{PqConfig, PqNode, PqView, TouchPolicy};
 pub use transport::{pq_router, HttpTransport, PqServe, PqServeTarget, PqTransport};
 pub use types::{Addr, VssLayout};

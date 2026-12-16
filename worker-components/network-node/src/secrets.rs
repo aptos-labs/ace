@@ -19,11 +19,11 @@
 //! worker's per-epoch X-Wing decryption keys (protocols.md §9.5), each named by
 //! the epoch change it is registered for (the address of the attempt's
 //! `epoch_change` session): the key of the current epoch change
-//! (`network::pq_epoch_changes().current`), which is the request-envelope key,
-//! then the previous one's while it is still in the buffer window. They are
-//! per-epoch material like the shares, so this channel must stay private and
-//! authenticated. Old handlers ignore the field; new handlers read an absent
-//! field as "none".
+//! (`pq_current_epoch_change` of `network::state_view_v1_bcs`), which is the
+//! request-envelope key, then the previous one's while it is still in the
+//! buffer window. They are per-epoch material like the shares, so this channel
+//! must stay private and authenticated. Old handlers ignore the field; new
+//! handlers read an absent field as "none".
 //!
 //! **PQ shares.** The snapshot also lists the PQ shares this worker holds under
 //! those two epoch changes, for the `PqPrf` request path. A share is ≈ 538 KiB and immutable

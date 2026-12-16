@@ -8,20 +8,24 @@
 //!   starts the node's work on every session (concurrent tasks, one per session and role, which
 //!   pull what this node is missing), and the node answers peers' pulls
 //!   ([`PqMaintainer::serve_target`]);
-//! * derives the [`PqView`] from the network state each maintainer iteration
-//!   ([`PqMaintainer::on_state`]): the running attempt's epoch change
-//!   (`network::pq_epoch_changes().pending`) if `epoch_change::pq_needs_key` says this node must
-//!   register a key for it, and the sessions to work on (the running epoch change's subsessions
-//!   plus the current PQ secrets, so a late node can still finish);
-//! * erases the material of every epoch change it no longer needs ([`retention`],
-//!   [`erase_unretained`]; protocols.md §9.5);
+//! * acts on the maintainer loop's one network snapshot per iteration
+//!   (`network::state_view_v1_bcs`, [`PqMaintainer::on_state`]), unless it is older than one
+//!   already used ([`SnapshotGuard`]);
+//! * derives the [`PqView`] from it: the running epoch change if it needs PQ keys, has not
+//!   FAILED and `epoch_change::pq_needs_key` says this node must register a key for it, and the
+//!   sessions to work on (the running epoch change's subsessions plus the current PQ secrets, so
+//!   a late node can still finish); before handing an epoch change to the node, it stores the
+//!   snapshot's ledger version for it;
+//! * erases the material of every epoch change it no longer needs ([`erase_unneeded`];
+//!   protocols.md §9.5);
 //! * publishes this node's epoch decryption keys and PQ shares (current epoch change, and the
 //!   previous one while it is retained) to the `/secrets` snapshot, for the request path
 //!   (`http_server::flows::pq_prf`).
 
 use super::chain::{AptosPqChain, PqChain};
-use super::keys::{share_keypair, BOOTSTRAP_EPOCH_CHANGE};
+use super::keys::share_keypair;
 use super::node::{PqConfig, PqNode, PqView};
+use super::retention::{erase_unneeded, ShownEpochChanges, SnapshotGuard};
 use super::transport::{HttpTransport, PqServeTarget};
 use super::types::{addr_hex, parse_addr, Addr};
 use super::vss::PilviVss;
@@ -44,111 +48,75 @@ pub const TICK_INTERVAL: Duration = Duration::from_secs(2);
 /// eviction delay).
 pub const BUFFER_WINDOW: Duration = Duration::from_secs(30);
 
-/// `network::pq_epoch_changes()`, `None` where the view returns `0x0`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PqEpochChanges {
-    /// The attempt that set up the current epoch (`None`: no PQ epoch change did).
-    pub current: Option<Addr>,
-    /// The attempt that set up the epoch before it.
-    pub previous: Option<Addr>,
-    /// The running attempt, if it involves PQ keys and has not FAILED.
-    pub pending: Option<Addr>,
-}
-
-/// What to do with the material of one epoch change this node holds ([`retention`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Retention {
-    Keep,
-    Erase,
-    /// Erase iff `network::pq_attempt_erasable` says so.
-    AskChain,
-}
-
-/// Whether this node keeps what it stores for epoch change `ec` (protocols.md §9.5). `net` is
-/// this node's latest read of `network::pq_epoch_changes()`; `buffer_passed`: [`BUFFER_WINDOW`]
-/// has passed since this node first saw its (current, previous) pair.
-///
-/// - `current` (this epoch's key and shares) and `pending` (the running attempt): kept.
-/// - `previous`: kept until the buffer window has passed, then erased.
-/// - The bootstrap key's seed ([`BOOTSTRAP_EPOCH_CHANGE`]): kept until some PQ epoch change has
-///   reached DONE, then erased (the key is never pinned, so nothing needs it).
-/// - Anything else (older epochs, FAILED attempts, attempts this node's read does not show yet):
-///   the chain decides. `network::pq_attempt_erasable` is one atomic view that says `true` only
-///   for an attempt that FAILED, or that reached DONE and is none of current, previous and
-///   pending; once `true` it stays `true`.
-///
-/// Why lagging or non-monotonic reads cannot erase what is still needed: a read is never ahead
-/// of the chain, so the attempt that set up the current epoch shows up in `net` as current,
-/// pending or not at all, and the running attempt as pending or not at all. Only the real
-/// previous epoch change (or an older one) can show up as `previous`, and it is meant to go
-/// after the buffer window. Whatever `net` does not show is left to the chain, whose view is
-/// never `true` for an attempt that has not left the window. A read error keeps the material.
-pub fn retention(ec: &Addr, net: &PqEpochChanges, buffer_passed: bool) -> Retention {
-    if net.current.as_ref() == Some(ec) || net.pending.as_ref() == Some(ec) {
-        return Retention::Keep;
-    }
-    if net.previous.as_ref() == Some(ec) {
-        return if buffer_passed { Retention::Erase } else { Retention::Keep };
-    }
-    if *ec == BOOTSTRAP_EPOCH_CHANGE {
-        let no_pq_epoch = net.current.is_none() && net.previous.is_none();
-        return if no_pq_epoch { Retention::Keep } else { Retention::Erase };
-    }
-    Retention::AskChain
-}
-
-/// Erase the material of every epoch change `node` holds that [`retention`] (or, for
-/// [`Retention::AskChain`], `chain`) says is no longer needed. Returns the epoch changes erased.
-pub async fn erase_unretained(node: &PqNode, chain: &dyn PqChain, net: &PqEpochChanges, buffer_passed: bool) -> Vec<Addr> {
-    let mut erased = Vec::new();
-    for ec in node.held_epoch_changes().await {
-        let erase = match retention(&ec, net, buffer_passed) {
-            Retention::Keep => false,
-            Retention::Erase => true,
-            Retention::AskChain => chain.attempt_erasable(&ec).await.unwrap_or_else(|e| {
-                wlog!("network-node: [pq] network::pq_attempt_erasable({}): {:#}", addr_hex(&ec), e);
-                false
-            }),
-        };
-        if !erase {
-            continue;
-        }
-        match node.erase_attempt(&ec).await {
-            Ok(n) => {
-                wlog!("network-node: [pq] epoch change {} no longer needed: erased its material ({} entries)", addr_hex(&ec), n);
-                erased.push(ec);
-            }
-            Err(e) => wlog!("network-node: [pq] erase epoch change {}: {:#}", addr_hex(&ec), e),
-        }
-    }
-    erased
-}
-
 struct Watermark {
     current: Option<Addr>,
     previous: Option<Addr>,
     since: Instant,
 }
 
-/// What the maintainer loop observed in `network::state_view_v0_bcs` this iteration.
+/// The running epoch change, as one snapshot shows it.
+#[derive(Clone, Debug)]
+pub struct RunningEpochChange {
+    pub session: Addr,
+    pub nxt_nodes: Vec<Addr>,
+    /// `epoch_change::requires_pq_keys`.
+    pub requires_pq_keys: bool,
+    /// The attempt has FAILED (final).
+    pub failed: bool,
+}
+
+/// What the maintainer loop read from `network::state_view_v1_bcs` this iteration.
 pub struct NetworkObservation {
+    /// Ledger version the snapshot was read at.
+    pub ledger_version: u64,
     pub cur_nodes: Vec<Addr>,
-    /// The running epoch change: its session and `nxt_nodes`.
-    pub epoch_change: Option<(Addr, Vec<Addr>)>,
+    pub epoch_change: Option<RunningEpochChange>,
+    /// The epoch change that set up the current epoch, and the one before it.
+    pub pq_current: Option<Addr>,
+    pub pq_previous: Option<Addr>,
     /// `current_session` of every current secret with `scheme == GROUP_SCHEME_NONE`.
     pub pq_secret_sessions: Vec<Addr>,
     /// `(keypair_id, expected_usage)` of every current secret with `scheme == GROUP_SCHEME_NONE`.
     pub pq_secrets: Vec<(Addr, u64)>,
 }
 
+impl NetworkObservation {
+    pub fn shown(&self) -> ShownEpochChanges {
+        ShownEpochChanges {
+            current: self.pq_current,
+            previous: self.pq_previous,
+            running: self.epoch_change.as_ref().map(|e| e.session),
+            running_failed: self.epoch_change.as_ref().is_some_and(|e| e.failed),
+        }
+    }
+
+    /// The epoch changes the view built from this snapshot lets node `me` store material for:
+    /// the running epoch change if it needs PQ keys, has not FAILED and `me` is in its old or new
+    /// committee; the current one if there are PQ secrets and `me` is in the committee (their
+    /// sessions are in the view, so a late node may still store its share under it).
+    pub fn handed_epoch_changes(&self, me: &Addr) -> Vec<Addr> {
+        let mut out = Vec::new();
+        if let Some(e) = &self.epoch_change {
+            if e.requires_pq_keys && !e.failed && (self.cur_nodes.contains(me) || e.nxt_nodes.contains(me)) {
+                out.push(e.session);
+            }
+        }
+        if let Some(c) = self.pq_current {
+            if !self.pq_secret_sessions.is_empty() && self.cur_nodes.contains(me) {
+                out.push(c);
+            }
+        }
+        out
+    }
+}
+
 pub struct PqMaintainer {
     node: Arc<PqNode>,
     chain: Arc<AptosPqChain>,
     store: Arc<PqState>,
-    rpc: AptosRpc,
-    ace: String,
     view_tx: watch::Sender<Option<PqView>>,
     watermark: Mutex<Option<Watermark>>,
+    guard: SnapshotGuard,
 }
 
 /// Spawn `node`'s tick loop: the first tick runs as soon as the first view is published
@@ -200,7 +168,7 @@ impl PqMaintainer {
         sk: ed25519_dalek::SigningKey,
         store: Arc<PqState>,
     ) -> Result<Arc<Self>> {
-        let chain = Arc::new(AptosPqChain::new(rpc.clone(), ace.clone(), account_addr, sk.clone())?);
+        let chain = Arc::new(AptosPqChain::new(rpc, ace, account_addr, sk.clone())?);
         let transport = Arc::new(HttpTransport::new(chain.clone()));
         let node = Arc::new(PqNode::new(
             chain.clone(),
@@ -212,7 +180,14 @@ impl PqMaintainer {
         ));
         let view_tx = spawn_tick_loop(node.clone(), TICK_INTERVAL);
         wlog!("network-node: [pq] node started (backend {})", "pilvi::vss");
-        Ok(Arc::new(PqMaintainer { node, chain, store, rpc, ace, view_tx, watermark: Mutex::new(None) }))
+        Ok(Arc::new(PqMaintainer {
+            node,
+            chain,
+            store,
+            view_tx,
+            watermark: Mutex::new(None),
+            guard: SnapshotGuard::default(),
+        }))
     }
 
     /// Who answers this process's PQ pull route (in-process).
@@ -220,55 +195,61 @@ impl PqMaintainer {
         PqServeTarget::Local(self.node.clone())
     }
 
-    /// One maintainer iteration: update the node's view, erase what is no longer needed, publish
-    /// the epoch decryption keys and PQ shares into `local` (the `/secrets` snapshot).
+    /// One maintainer iteration on one network snapshot: unless the snapshot is older than one
+    /// already used, store its ledger version for the epoch changes it hands to the node, update
+    /// the node's view, erase what is no longer needed, publish the epoch decryption keys and PQ
+    /// shares into `local` (the `/secrets` snapshot).
     pub async fn on_state(&self, obs: &NetworkObservation, local: &LocalSecrets) {
-        let net = match self.rpc.get_pq_epoch_changes(&self.ace).await {
-            Ok([current, previous, pending]) => Some(PqEpochChanges { current, previous, pending }),
-            Err(e) => {
-                wlog!("network-node: [pq] read network::pq_epoch_changes: {:#}", e);
-                None
+        if let Err(newest) = self.guard.accept(obs.ledger_version) {
+            wlog!(
+                "network-node: [pq] snapshot at ledger version {} is older than one already used ({}): skipped",
+                obs.ledger_version,
+                newest
+            );
+            return;
+        }
+        for ec in obs.handed_epoch_changes(&self.chain.me()) {
+            if let Err(e) = self.guard.record(&self.store, &ec, obs.ledger_version).await {
+                wlog!("network-node: [pq] store ledger version of epoch change {}: {:#}", addr_hex(&ec), e);
+                return;
             }
-        };
-        let epoch_change = self.key_target(obs, net.as_ref()).await;
+        }
+        let epoch_change = self.key_target(obs).await;
         let sessions = self.sessions(obs).await;
         publish_view(&self.view_tx, PqView { epoch_change, sessions });
 
-        let Some(net) = net else { return };
-        let buffer_passed = self.buffer_passed(&net);
-        erase_unretained(&self.node, self.chain.as_ref(), &net, buffer_passed).await;
-        self.publish_epoch_keys(&net, &local.pq_epoch_keys).await;
-        self.publish_shares(&net, &obs.pq_secrets, &local.pq_shares).await;
+        let shown = obs.shown();
+        let buffer_passed = self.buffer_passed(&shown);
+        let erased = erase_unneeded(&self.node, &self.store, &shown, obs.ledger_version, buffer_passed).await;
+        self.guard.forget(&erased);
+        self.publish_epoch_keys(&shown, &local.pq_epoch_keys).await;
+        self.publish_shares(&shown, &obs.pq_secrets, &local.pq_shares).await;
     }
 
-    /// The epoch change this node must register a key for: the running attempt (`pending`) if
-    /// `epoch_change::pq_needs_key` says so.
-    async fn key_target(&self, obs: &NetworkObservation, net: Option<&PqEpochChanges>) -> Option<Addr> {
-        let pending = net?.pending?;
-        let needs = match self.chain.epoch_change_needs_key(&pending).await {
+    /// The epoch change this node must register a key for: the running one if it needs PQ keys,
+    /// has not FAILED, and `epoch_change::pq_needs_key` says so.
+    async fn key_target(&self, obs: &NetworkObservation) -> Option<Addr> {
+        let ec = obs.epoch_change.as_ref().filter(|e| e.requires_pq_keys && !e.failed)?;
+        let needs = match self.chain.epoch_change_needs_key(&ec.session).await {
             Ok(b) => b,
             Err(e) => {
                 wlog!("network-node: [pq] epoch_change::pq_needs_key: {:#}", e);
                 // Fall back to committee membership (registering one key too many is harmless;
-                // missing one would leave this node without a key) when the state view shows
-                // the same attempt.
+                // missing one would leave this node without a key).
                 let me = self.chain.me();
-                match &obs.epoch_change {
-                    Some((ec, nxt)) if *ec == pending => obs.cur_nodes.contains(&me) || nxt.contains(&me),
-                    _ => false,
-                }
+                obs.cur_nodes.contains(&me) || ec.nxt_nodes.contains(&me)
             }
         };
-        needs.then_some(pending)
+        needs.then_some(ec.session)
     }
 
     /// The sessions to work on: the running epoch change's subsessions and the current secrets'.
     async fn sessions(&self, obs: &NetworkObservation) -> Vec<Addr> {
         let mut sessions = Vec::new();
-        if let Some((ec, _)) = &obs.epoch_change {
-            match self.chain.epoch_change_subsessions(ec).await {
+        if let Some(ec) = &obs.epoch_change {
+            match self.chain.epoch_change_subsessions(&ec.session).await {
                 Ok((dkrs, dkgs)) => sessions.extend(dkrs.into_iter().chain(dkgs)),
-                Err(e) => wlog!("network-node: [pq] epoch change {} subsessions: {:#}", addr_hex(ec), e),
+                Err(e) => wlog!("network-node: [pq] epoch change {} subsessions: {:#}", addr_hex(&ec.session), e),
             }
         }
         for s in &obs.pq_secret_sessions {
@@ -280,7 +261,7 @@ impl PqMaintainer {
     }
 
     /// Whether [`BUFFER_WINDOW`] has passed since this node first saw `net`'s (current, previous).
-    fn buffer_passed(&self, net: &PqEpochChanges) -> bool {
+    fn buffer_passed(&self, net: &ShownEpochChanges) -> bool {
         let mut w = self.watermark.lock().unwrap();
         match w.as_ref() {
             Some(m) if m.current == net.current && m.previous == net.previous => m.since.elapsed() >= BUFFER_WINDOW,
@@ -293,7 +274,7 @@ impl PqMaintainer {
 
     /// Publish the decryption keys of the current and previous epoch changes (current first: the
     /// request path tries them in this order) whose seeds this node still holds.
-    async fn publish_epoch_keys(&self, net: &PqEpochChanges, out: &RwLock<PqEpochKeys>) {
+    async fn publish_epoch_keys(&self, net: &ShownEpochChanges, out: &RwLock<PqEpochKeys>) {
         let mut keys: PqEpochKeys = Vec::new();
         for ec in [net.current, net.previous].into_iter().flatten() {
             if keys.iter().any(|(e, _)| *e == ec) {
@@ -313,7 +294,7 @@ impl PqMaintainer {
     /// already published are kept as they are; only new ones are read from the store.
     async fn publish_shares(
         &self,
-        net: &PqEpochChanges,
+        net: &ShownEpochChanges,
         secrets: &[(Addr, u64)],
         out: &RwLock<HashMap<PqShareKey, PqShareEntry>>,
     ) {
@@ -351,73 +332,5 @@ impl PqMaintainer {
                 None
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{retention, PqEpochChanges, Retention, BOOTSTRAP_EPOCH_CHANGE};
-    use crate::pq::types::Addr;
-
-    fn ec(b: u8) -> Addr {
-        [b; 32]
-    }
-
-    fn net(current: Option<u8>, previous: Option<u8>, pending: Option<u8>) -> PqEpochChanges {
-        PqEpochChanges { current: current.map(ec), previous: previous.map(ec), pending: pending.map(ec) }
-    }
-
-    #[test]
-    fn current_and_pending_are_kept() {
-        let n = net(Some(3), Some(1), Some(5));
-        for buffer_passed in [false, true] {
-            assert_eq!(retention(&ec(3), &n, buffer_passed), Retention::Keep, "current");
-            assert_eq!(retention(&ec(5), &n, buffer_passed), Retention::Keep, "pending");
-        }
-    }
-
-    #[test]
-    fn previous_is_kept_for_the_buffer_window() {
-        let n = net(Some(3), Some(1), None);
-        assert_eq!(retention(&ec(1), &n, false), Retention::Keep);
-        assert_eq!(retention(&ec(1), &n, true), Retention::Erase);
-        // A BLS-only epoch after a PQ one: no current, the PQ one is previous.
-        let n = net(None, Some(6), None);
-        assert_eq!(retention(&ec(6), &n, false), Retention::Keep);
-        assert_eq!(retention(&ec(6), &n, true), Retention::Erase);
-    }
-
-    #[test]
-    fn bootstrap_key_is_kept_until_the_first_pq_epoch() {
-        let b = BOOTSTRAP_EPOCH_CHANGE;
-        assert_eq!(retention(&b, &net(None, None, None), true), Retention::Keep);
-        assert_eq!(retention(&b, &net(None, None, Some(2)), true), Retention::Keep, "first attempt running");
-        assert_eq!(retention(&b, &net(Some(2), None, None), false), Retention::Erase);
-        assert_eq!(retention(&b, &net(None, Some(2), None), false), Retention::Erase);
-    }
-
-    #[test]
-    fn anything_else_asks_the_chain() {
-        let n = net(Some(3), Some(1), Some(5));
-        for other in [2, 4, 6, 9] {
-            assert_eq!(retention(&ec(other), &n, true), Retention::AskChain, "{other}");
-        }
-        // Before any PQ epoch, a running attempt the read does not show yet is not erased here.
-        assert_eq!(retention(&ec(7), &net(None, None, None), true), Retention::AskChain);
-    }
-
-    /// The chain is at (current 5, previous 3, pending 7); this node's read lags at (current 3,
-    /// previous 1, no pending). Nothing the chain still needs is erased locally: the real current
-    /// (5) and the running attempt (7) are left to the chain view, which says `false` for both;
-    /// the real previous (3) is the read's current.
-    #[test]
-    fn lagging_read_never_erases_a_running_attempt_or_the_real_current_epoch() {
-        let lagging = net(Some(3), Some(1), None);
-        for buffer_passed in [false, true] {
-            assert_eq!(retention(&ec(5), &lagging, buffer_passed), Retention::AskChain, "real current");
-            assert_eq!(retention(&ec(7), &lagging, buffer_passed), Retention::AskChain, "running attempt");
-            assert_eq!(retention(&ec(3), &lagging, buffer_passed), Retention::Keep, "real previous");
-        }
-        assert_eq!(retention(&ec(1), &lagging, true), Retention::Erase, "older than the real previous");
     }
 }

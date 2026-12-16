@@ -119,10 +119,6 @@ impl PqChain for LimitedChain {
         limited(&self.reads, self.inner.epoch_change_subsessions(epoch_change)).await
     }
 
-    async fn attempt_erasable(&self, epoch_change: &Addr) -> Result<bool> {
-        limited(&self.reads, self.inner.attempt_erasable(epoch_change)).await
-    }
-
     async fn epoch_change_needs_key(&self, epoch_change: &Addr) -> Result<bool> {
         limited(&self.reads, self.inner.epoch_change_needs_key(epoch_change)).await
     }

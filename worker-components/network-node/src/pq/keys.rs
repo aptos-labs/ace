@@ -12,9 +12,9 @@
 //! `epoch_change` session. If the key is in the attempt's key set (recorded on chain when
 //! AWAIT_KEYS ends), it receives every share dealt in the epoch change and the DKR masked
 //! openings; if the attempt reaches DONE it is the worker's request-envelope key for the whole
-//! epoch (`network::pq_epoch_changes().current` names the attempt, and the handlers get its
-//! decryption key through the `/secrets` snapshot). Everything else is derived on demand and
-//! never stored:
+//! epoch (`pq_current_epoch_change` of `network::state_view_v1_bcs` names the attempt, and the
+//! handlers get its decryption key through the `/secrets` snapshot). Everything else is derived
+//! on demand and never stored:
 //!
 //! | Derived | KDF |
 //! |---|---|
@@ -45,9 +45,9 @@
 //! [`BOOTSTRAP_EPOCH_CHANGE`] (no `epoch_change` session has the all-zero address) so it passes
 //! `network`'s proposal check; that key is never pinned.
 //!
-//! **Erasure.** A seed is deleted with everything else stored under its epoch change once that
-//! epoch change is neither the current, the previous (during the buffer window) nor the running
-//! one and is finished, and at once when its attempt FAILED (`maintainer::retention`,
+//! **Erasure.** A seed is deleted with everything else stored under its epoch change once the
+//! network snapshot no longer shows that epoch change as current, previous (during the buffer
+//! window) or running, and at once when it shows the attempt FAILED (`retention::needed`,
 //! `PqNode::erase_attempt`).
 
 use super::chain::PqChain;

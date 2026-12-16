@@ -1,0 +1,226 @@
+// Copyright (c) Aptos Labs
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which epoch changes' material a node keeps (protocols.md §9.5), decided locally from one
+//! `network::state_view_v1_bcs` snapshot, and the guard against stale snapshots.
+//!
+//! An epoch change's life is one-way: running → FAILED (final), or running → DONE → current →
+//! previous → gone. It never comes back, so a snapshot decides correctly about an epoch change
+//! as long as it is not older than the snapshot from which the node learned of it. Reads may go
+//! through a load balancer, so a later read can return an older snapshot; every view response
+//! carries its ledger version, and the node uses it twice:
+//!
+//! - it never acts on a snapshot older than the newest one it has already used
+//!   ([`SnapshotGuard::accept`]);
+//! - before it stores any material for an epoch change, it stores the ledger version of the
+//!   snapshot that showed it, next to that material ([`SnapshotGuard::record`]); it erases the
+//!   epoch change only on a snapshot at least that new ([`erase_unneeded`]), also after a
+//!   restart.
+
+use super::keys::BOOTSTRAP_EPOCH_CHANGE;
+use super::node::PqNode;
+use super::types::{addr_hex, Addr};
+use crate::wlog;
+use ace_state_store::PqState;
+use anyhow::Result;
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+/// The PQ epoch changes one snapshot shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShownEpochChanges {
+    /// The epoch change that set up the current epoch (`None`: no PQ epoch change did).
+    pub current: Option<Addr>,
+    /// The one that set up the epoch before it.
+    pub previous: Option<Addr>,
+    /// The running epoch change (`None`: none runs).
+    pub running: Option<Addr>,
+    /// Whether the running epoch change has FAILED.
+    pub running_failed: bool,
+}
+
+/// Whether this node still needs what it stores for epoch change `ec`, as far as `shown` tells;
+/// `buffer_passed`: the buffer window has passed since this node first saw `shown`'s (current,
+/// previous) pair.
+///
+/// - current (this epoch's key and shares): needed;
+/// - running: needed unless it FAILED;
+/// - previous: needed until the buffer window has passed;
+/// - the bootstrap key's seed ([`BOOTSTRAP_EPOCH_CHANGE`]): needed until some PQ epoch change has
+///   reached DONE (the key is never pinned);
+/// - anything else (FAILED and rolled back, older than previous): not needed.
+pub fn needed(ec: &Addr, shown: &ShownEpochChanges, buffer_passed: bool) -> bool {
+    if shown.current.as_ref() == Some(ec) {
+        return true;
+    }
+    if shown.running.as_ref() == Some(ec) {
+        return !shown.running_failed;
+    }
+    if shown.previous.as_ref() == Some(ec) {
+        return !buffer_passed;
+    }
+    if *ec == BOOTSTRAP_EPOCH_CHANGE {
+        return shown.current.is_none() && shown.previous.is_none();
+    }
+    false
+}
+
+/// The stale-snapshot guard of one maintainer process (module docs).
+#[derive(Default)]
+pub struct SnapshotGuard {
+    /// Ledger version of the newest snapshot acted on.
+    newest: Mutex<Option<u64>>,
+    /// Epoch changes whose stored ledger version this process has written or read back.
+    recorded: Mutex<HashSet<Addr>>,
+}
+
+impl SnapshotGuard {
+    /// Accept a snapshot at `version` unless it is older than the newest one accepted so far;
+    /// `Err(newest)` otherwise.
+    pub fn accept(&self, version: u64) -> Result<(), u64> {
+        let mut newest = self.newest.lock().unwrap();
+        match *newest {
+            Some(n) if version < n => Err(n),
+            _ => {
+                *newest = Some(version);
+                Ok(())
+            }
+        }
+    }
+
+    /// Before the node may store material for `ec`: store `version` (the ledger version of the
+    /// snapshot that shows `ec`) as `ec`'s ledger version, unless one is stored already.
+    pub async fn record(&self, store: &PqState, ec: &Addr, version: u64) -> Result<()> {
+        if self.recorded.lock().unwrap().contains(ec) {
+            return Ok(());
+        }
+        if store.get_ledger_version(ec).await?.is_none() {
+            store.put_ledger_version(ec, version).await?;
+        }
+        self.recorded.lock().unwrap().insert(*ec);
+        Ok(())
+    }
+
+    /// Erased epoch changes: their ledger versions are gone with them.
+    pub fn forget(&self, ecs: &[Addr]) {
+        let mut r = self.recorded.lock().unwrap();
+        for ec in ecs {
+            r.remove(ec);
+        }
+    }
+}
+
+/// Whether a snapshot at `ledger_version` may decide to erase `ec`: it is not older than the
+/// ledger version stored for `ec`. Material stored without one is decided by any snapshot. A
+/// read error keeps the material.
+async fn snapshot_covers(store: &PqState, ec: &Addr, ledger_version: u64) -> bool {
+    match store.get_ledger_version(ec).await {
+        Ok(Some(v)) if ledger_version < v => {
+            wlog!(
+                "network-node: [pq] epoch change {} not shown by the snapshot at ledger version {}, older than {} where this node learned of it: kept",
+                addr_hex(ec),
+                ledger_version,
+                v
+            );
+            false
+        }
+        Ok(_) => true,
+        Err(e) => {
+            wlog!("network-node: [pq] read ledger version of epoch change {}: {:#}", addr_hex(ec), e);
+            false
+        }
+    }
+}
+
+/// Erase the material of every epoch change `node` holds that is not [`needed`] according to
+/// `shown`, read at `ledger_version`, provided that snapshot is not older than the one from which
+/// the node learned of the epoch change. Returns the epoch changes erased.
+pub async fn erase_unneeded(
+    node: &PqNode,
+    store: &PqState,
+    shown: &ShownEpochChanges,
+    ledger_version: u64,
+    buffer_passed: bool,
+) -> Vec<Addr> {
+    let mut erased = Vec::new();
+    for ec in node.held_epoch_changes().await {
+        if needed(&ec, shown, buffer_passed) || !snapshot_covers(store, &ec, ledger_version).await {
+            continue;
+        }
+        match node.erase_attempt(&ec).await {
+            Ok(n) => {
+                wlog!("network-node: [pq] epoch change {} no longer needed: erased its material ({} entries)", addr_hex(&ec), n);
+                erased.push(ec);
+            }
+            Err(e) => wlog!("network-node: [pq] erase epoch change {}: {:#}", addr_hex(&ec), e),
+        }
+    }
+    erased
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ec(b: u8) -> Addr {
+        [b; 32]
+    }
+
+    fn shown(current: Option<u8>, previous: Option<u8>, running: Option<u8>, running_failed: bool) -> ShownEpochChanges {
+        ShownEpochChanges { current: current.map(ec), previous: previous.map(ec), running: running.map(ec), running_failed }
+    }
+
+    #[test]
+    fn current_and_running_are_needed() {
+        let s = shown(Some(3), Some(1), Some(5), false);
+        for buffer_passed in [false, true] {
+            assert!(needed(&ec(3), &s, buffer_passed), "current");
+            assert!(needed(&ec(5), &s, buffer_passed), "running");
+        }
+    }
+
+    #[test]
+    fn failed_running_attempt_is_not_needed() {
+        let s = shown(Some(3), Some(1), Some(5), true);
+        assert!(!needed(&ec(5), &s, false));
+        assert!(needed(&ec(3), &s, true), "current stays");
+    }
+
+    #[test]
+    fn previous_is_needed_for_the_buffer_window() {
+        let s = shown(Some(3), Some(1), None, false);
+        assert!(needed(&ec(1), &s, false));
+        assert!(!needed(&ec(1), &s, true));
+        // A BLS-only epoch after a PQ one: no current, the PQ one is previous.
+        let s = shown(None, Some(6), None, false);
+        assert!(needed(&ec(6), &s, false));
+        assert!(!needed(&ec(6), &s, true));
+    }
+
+    #[test]
+    fn bootstrap_key_is_needed_until_the_first_pq_epoch() {
+        let b = BOOTSTRAP_EPOCH_CHANGE;
+        assert!(needed(&b, &shown(None, None, None, false), true));
+        assert!(needed(&b, &shown(None, None, Some(2), false), true), "first attempt running");
+        assert!(!needed(&b, &shown(Some(2), None, None, false), false));
+        assert!(!needed(&b, &shown(None, Some(2), None, false), false));
+    }
+
+    #[test]
+    fn anything_not_shown_is_not_needed() {
+        let s = shown(Some(3), Some(1), Some(5), false);
+        for other in [2, 4, 6, 9] {
+            assert!(!needed(&ec(other), &s, false), "{other}");
+        }
+    }
+
+    #[test]
+    fn guard_rejects_snapshots_older_than_the_newest_used() {
+        let g = SnapshotGuard::default();
+        assert_eq!(g.accept(10), Ok(()));
+        assert_eq!(g.accept(12), Ok(()));
+        assert_eq!(g.accept(11), Err(12));
+        assert_eq!(g.accept(12), Ok(()), "the same version again");
+        assert_eq!(g.accept(13), Ok(()));
+    }
+}

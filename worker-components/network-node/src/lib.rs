@@ -36,6 +36,7 @@ mod http_server;
 pub mod pq;
 mod secret_usage;
 pub mod secrets;
+mod state_view;
 pub mod verify;
 
 /// ISO 8601 UTC timestamp with millisecond precision, e.g. `2026-04-30T16:53:26.877Z`.
@@ -246,83 +247,8 @@ pub struct HandlerLocalConfig {
     pub reconstructor_pk: Option<String>,
 }
 
-// ── BCS mirror of ace::network::StateViewV0 ─────────────────────────────────
-
-#[allow(dead_code)]
-#[derive(serde::Deserialize)]
-struct BcsSecretRequest {
-    expected_usage: u64,
-    note: String,
-}
-
-#[allow(dead_code)]
-#[derive(serde::Deserialize)]
-struct BcsProposedEpochConfig {
-    nodes: Vec<[u8; 32]>,
-    threshold: u64,
-    epoch_duration_micros: u64,
-    secrets_to_retain: Vec<[u8; 32]>,
-    new_secrets: Vec<BcsSecretRequest>,
-    description: String,
-    target_epoch: u64,
-}
-
-#[allow(dead_code)]
-#[derive(serde::Deserialize)]
-struct BcsProposalView {
-    proposal: BcsProposedEpochConfig,
-    voting_session: [u8; 32],
-    votes: Vec<bool>,
-    voting_passed: bool,
-}
-
-#[derive(serde::Deserialize)]
-struct BcsEpochChangeView {
-    #[allow(dead_code)]
-    triggering_proposal_idx: Option<u64>,
-    session_addr: [u8; 32],
-    nxt_nodes: Vec<[u8; 32]>,
-    #[allow(dead_code)]
-    nxt_threshold: u64,
-}
-
-#[allow(dead_code)]
-#[derive(serde::Deserialize)]
-struct BcsSecretInfo {
-    current_session: [u8; 32],
-    keypair_id: [u8; 32],
-    scheme: u8,
-    expected_usage: u64,
-    note: String,
-}
-
-#[derive(serde::Deserialize)]
-struct BcsStateViewV0 {
-    epoch: u64,
-    epoch_start_time_micros: u64,
-    epoch_duration_micros: u64,
-    cur_nodes: Vec<[u8; 32]>,
-    #[allow(dead_code)]
-    cur_threshold: u64,
-    secrets: Vec<BcsSecretInfo>,
-    proposals: Vec<Option<BcsProposalView>>,
-    epoch_change_info: Option<BcsEpochChangeView>,
-}
-
 fn addr_bytes_to_string(addr: &[u8; 32]) -> String {
     format!("0x{}", hex::encode(addr))
-}
-
-async fn fetch_state_view_v0(rpc: &AptosRpc, ace: &str) -> Result<BcsStateViewV0> {
-    let result = rpc
-        .call_view(&format!("{}::network::state_view_v0_bcs", ace), &[])
-        .await?;
-    let hex = result
-        .first()
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("expected string in state_view_v0_bcs result"))?;
-    let bytes = hex::decode(hex.trim_start_matches("0x"))?;
-    bcs::from_bytes(&bytes).map_err(|e| anyhow!("bcs decode StateViewV0: {}", e))
 }
 
 // ── Task lifecycle helpers ───────────────────────────────────────────────────
@@ -645,37 +571,21 @@ async fn run_with_maintainer(
             _ = interval.tick() => {}
         }
 
-        let state = match fetch_state_view_v0(&rpc, &ace).await {
+        // The one network-state read of this iteration: every decision below (and the PQ
+        // node's) is made from this snapshot.
+        let snapshot = match state_view::fetch_state_view_v1(&rpc, &ace).await {
             Ok(s) => s,
             Err(e) => {
                 wlog!("network-node: fetch state view error: {:#}", e);
                 continue;
             }
         };
+        let state = &snapshot.view.v0;
 
         // PQ node: view, erasure of what is no longer needed (by epoch change:
         // one per attempt, not by epoch number), epoch decryption keys for `/secrets`.
         if let Some(pq) = &pq_maintainer {
-            let obs = pq::NetworkObservation {
-                cur_nodes: state.cur_nodes.clone(),
-                epoch_change: state
-                    .epoch_change_info
-                    .as_ref()
-                    .map(|i| (i.session_addr, i.nxt_nodes.clone())),
-                pq_secret_sessions: state
-                    .secrets
-                    .iter()
-                    .filter(|s| s.scheme == secret_usage::GROUP_SCHEME_NONE)
-                    .map(|s| s.current_session)
-                    .collect(),
-                pq_secrets: state
-                    .secrets
-                    .iter()
-                    .filter(|s| s.scheme == secret_usage::GROUP_SCHEME_NONE)
-                    .map(|s| (s.keypair_id, s.expected_usage))
-                    .collect(),
-            };
-            pq.on_state(&obs, &local).await;
+            pq.on_state(&snapshot.pq_observation(), &local).await;
         }
 
         let cur_node_idx = state

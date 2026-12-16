@@ -88,16 +88,6 @@ fn parse_addr(addr: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-/// Parse an address as the REST API prints it in view results: `0x`-optional and possibly with
-/// leading zeros dropped (`0x0`), so odd-length hex is padded on the left.
-fn parse_padded_addr(addr: &str) -> Result<[u8; 32]> {
-    let h = addr.trim_start_matches("0x");
-    if h.is_empty() || h.len() > 64 {
-        return Err(anyhow!("invalid address {:?}", addr));
-    }
-    parse_addr(&format!("{:0>64}", h))
-}
-
 /// The `X-Aptos-Ledger-Version` header of a REST API response: the ledger version the request
 /// was served at.
 fn ledger_version_header(headers: &reqwest::header::HeaderMap) -> Result<u64> {
@@ -804,24 +794,6 @@ impl AptosRpc {
         }
     }
 
-    /// `network::pq_epoch_changes()`: the `(current, previous, pending)` epoch changes, each the
-    /// address of an `epoch_change` session whose `pq_share_key` keys the workers use; `None`
-    /// where the view returns `0x0`.
-    pub async fn get_pq_epoch_changes(&self, ace: &str) -> Result<[Option<[u8; 32]>; 3]> {
-        let result = self
-            .call_view(&format!("{}::network::pq_epoch_changes", ace), &[])
-            .await?;
-        let get = |i: usize| -> Result<Option<[u8; 32]>> {
-            let s = result
-                .get(i)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("expected address at index {} of pq_epoch_changes", i))?;
-            let a = parse_padded_addr(s)?;
-            Ok((a != [0u8; 32]).then_some(a))
-        };
-        Ok([get(0)?, get(1)?, get(2)?])
-    }
-
     /// A worker's X-Wing key registered for `epoch_change` (`pq_share_key::get_key_bcs`).
     pub async fn get_pq_share_key(
         &self,
@@ -849,20 +821,6 @@ impl AptosRpc {
             }
             _ => Err(anyhow!("pq_share_key entry is not X-Wing")),
         }
-    }
-
-    /// A worker's X-Wing key for the current epoch (its request-envelope key): the key
-    /// registered for `network::pq_epoch_changes().current`, not the worker's latest key, which
-    /// may belong to a running epoch change. Returns `(epoch_change, key)`; errors if the
-    /// current epoch was not set up by a PQ epoch change.
-    pub async fn get_pq_current_epoch_key(
-        &self,
-        ace: &str,
-        worker_addr: &str,
-    ) -> Result<([u8; 32], crate::pke_xwing::EncryptionKey)> {
-        let [current, _, _] = self.get_pq_epoch_changes(ace).await?;
-        let current = current.ok_or_else(|| anyhow!("the current epoch has no PQ epoch change"))?;
-        Ok((current, self.get_pq_share_key(ace, worker_addr, &current).await?))
     }
 
     pub async fn wait_for_txn(&self, hash: &str) -> Result<()> {
@@ -911,18 +869,6 @@ mod tests {
         assert_eq!(ledger_version_header(&h).unwrap(), 123_456_789);
         h.insert("x-aptos-ledger-version", HeaderValue::from_static("12a"));
         assert!(ledger_version_header(&h).is_err());
-    }
-
-    #[test]
-    fn view_addresses_parse_short_and_full() {
-        assert_eq!(parse_padded_addr("0x0").unwrap(), [0u8; 32]);
-        let mut a = [0u8; 32];
-        a[31] = 0xab;
-        a[30] = 0x0c;
-        assert_eq!(parse_padded_addr("0xcab").unwrap(), a);
-        assert_eq!(parse_padded_addr(&format!("0x{}", "11".repeat(32))).unwrap(), [0x11; 32]);
-        assert!(parse_padded_addr("0x").is_err());
-        assert!(parse_padded_addr(&format!("0x{}", "1".repeat(65))).is_err());
     }
 
     /// Pins the exact BCS layout of `TransactionPayload::Payload(V1(...))` for an

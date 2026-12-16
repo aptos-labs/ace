@@ -57,7 +57,7 @@
 //! the in-memory caches of its sessions (regenerated dealings, the masked opening `y_i`). `ρ_i`,
 //! `Δ(0)` and `x` never leave the functions that compute them. The maintainer calls it for a
 //! FAILED attempt (old shares are untouched: they live under the old epoch change) and for an
-//! epoch change that has left the retention window (`maintainer::retention`).
+//! epoch change that has left the retention window (`retention::needed`).
 //!
 //! **Dealing seeds.** A DKG dealer derives its dealing seed from the epoch seed of the attempt
 //! (this attempt's key, even if it registered too late to be in the key set). A DKR dealer
@@ -240,8 +240,8 @@ pub struct Faults {
 /// What the maintainer wants worked on this tick.
 #[derive(Clone, Debug, Default)]
 pub struct PqView {
-    /// The running attempt's epoch change (`network::pq_epoch_changes().pending`) if this node
-    /// must register a key for it (`epoch_change::pq_needs_key`): make sure a key is registered
+    /// The running epoch change, if it needs PQ keys, has not FAILED, and this node must
+    /// register a key for it (`epoch_change::pq_needs_key`): make sure a key is registered
     /// for exactly that epoch change. `None`: only make sure some key exists (the bootstrap key).
     pub epoch_change: Option<Addr>,
     /// `pq_dkg` / `pq_dkr` sessions to work on (the running transition's subsessions and the

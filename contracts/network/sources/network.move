@@ -49,6 +49,10 @@ module ace::network {
     /// A proposal involving a post-quantum secret before the admin ran `init_pq_retention_guard`
     /// (needed to keep the active and in-progress epoch keys from being pruned).
     const E_PQ_RETENTION_GUARD_MISSING: u64 = 23;
+    /// A threshold passed to `start_initial_epoch` or in `new_proposal` bytes differs from the BLS
+    /// threshold derived from the committee size (`bls_threshold`). Thresholds are never chosen:
+    /// `start_initial_epoch_v1` and `new_proposal_v1` take none.
+    const E_THRESHOLD_NOT_DERIVED: u64 = 24;
 
     struct ProposalState has store, drop {
         proposal: ProposedEpochConfig,
@@ -77,8 +81,8 @@ module ace::network {
     /// Capability to set `pq_share_key`'s protected epoch changes (the keys that registration
     /// never prunes). `pq_share_key` is in a package this one depends on, so it cannot read which
     /// epoch changes are current, previous or running; `network` pushes them through this
-    /// guard. Stored at @ace (minting it needs @ace's signer) by `start_initial_epoch` or, for a
-    /// network started before PQ support, by the admin's one-time `init_pq_retention_guard`.
+    /// guard. Stored at @ace (minting it needs @ace's signer) by `start_initial_epoch_v1` or, for
+    /// a network started before PQ support, by the admin's one-time `init_pq_retention_guard`.
     struct PqRetentionGuard has key {
         guard: pq_share_key::RetentionGuard,
     }
@@ -98,6 +102,8 @@ module ace::network {
         epoch_start_time_micros: u64,
         epoch_duration_micros: u64,
         cur_nodes: vector<address>,
+        /// Threshold of the current BLS secrets: `bls_threshold` of the committee size, set at
+        /// `start_initial_epoch_v1` and at every epoch change.
         cur_threshold: u64,
         secrets: vector<address>,
         /// Stores proposals from nodes and admin, therefore having length n+1. indices 0..<n are for nodes, n is for admin.
@@ -111,6 +117,7 @@ module ace::network {
 
     struct ProposedEpochConfig has store, drop, copy {
         nodes: vector<address>,
+        /// `bls_threshold(nodes.length())`, the BLS threshold the epoch change uses.
         threshold: u64,
         epoch_duration_micros: u64,
         /// can only be a subset of the currently active secret set.
@@ -381,11 +388,47 @@ module ace::network {
         }
     }
 
+    /// f = floor((n-1)/3): the faulty nodes a committee of n tolerates.
+    fun fault_bound(n: u64): u64 {
+        if (n == 0) 0 else (n - 1) / 3
+    }
+
+    /// Votes a proposal needs: n - f of the current committee of n.
+    fun proposal_quorum(n: u64): u64 {
+        n - fault_bound(n)
+    }
+
+    /// Threshold of the BLS secrets held by a committee of n: floor(n/2) + 1, the smallest t
+    /// with t >= 2, 2t > n and t <= n (valid iff n >= 2). Post-quantum secrets derive their own
+    /// (`pq_vss::derived_threshold`).
+    fun bls_threshold(n: u64): u64 {
+        n / 2 + 1
+    }
+
+    /// Aborts unless a passed `threshold` is the derived `bls_threshold(n)`.
+    fun assert_threshold_derived(n: u64, threshold: u64) {
+        assert!(threshold == bls_threshold(n), error::invalid_argument(E_THRESHOLD_NOT_DERIVED));
+    }
+
+    /// Aborts unless a committee of n can hold BLS secrets: `bls_threshold(n)` meets
+    /// t >= 2, 2t > n, t <= n, i.e. n >= 2.
+    fun assert_bls_committee_size(n: u64) {
+        let t = bls_threshold(n);
+        assert!(t >= 2 && 2*t > n && t <= n, error::invalid_argument(E_INVALID_SECRET_SHARING_PARAMETERS));
+    }
+
+    /// `start_initial_epoch_v1` for callers that pass a threshold: aborts with
+    /// `E_THRESHOLD_NOT_DERIVED` unless `threshold == bls_threshold(nodes.length())`.
     entry fun start_initial_epoch(ace: &signer, nodes: vector<address>, threshold: u64, resharing_interval_secs: u64) {
+        assert_threshold_derived(nodes.length(), threshold);
+        start_initial_epoch_v1(ace, nodes, resharing_interval_secs);
+    }
+
+    /// Admin: start epoch 0 with committee `nodes` and BLS threshold `bls_threshold(n)`.
+    entry fun start_initial_epoch_v1(ace: &signer, nodes: vector<address>, resharing_interval_secs: u64) {
         assert!(@ace == ace.address_of(), error::invalid_argument(E_ONLY_ADMIN_CAN_DO_THIS));
         let n = nodes.length();
-        let t = threshold;
-        assert!(t >= 2 && 2*t > n && t <= n, error::invalid_argument(E_INVALID_SECRET_SHARING_PARAMETERS));
+        assert_bls_committee_size(n);
         assert!(resharing_interval_secs >= MIN_RESHARING_INTERVAL_SECS, error::invalid_argument(E_INVALID_RESHARING_INTERVAL));
         nodes.for_each(|node| {
             assert!(worker_config::has_pke_enc_key(node), error::invalid_argument(E_INVALID_NODE));
@@ -404,15 +447,16 @@ module ace::network {
             epoch_start_time_micros,
             epoch_duration_micros: resharing_interval_secs * 1_000_000,
             cur_nodes: nodes,
-            cur_threshold: threshold,
+            cur_threshold: bls_threshold(n),
             secrets: vector[],
             proposals: range(0, n+1).map(|_| option::none()),
             epoch_change_info: option::none(),
         });
     }
 
-    /// Admin, idempotent: store the `pq_share_key` retention guard at @ace. `start_initial_epoch`
-    /// does this; a network started before PQ support needs it once before its first PQ proposal.
+    /// Admin, idempotent: store the `pq_share_key` retention guard at @ace.
+    /// `start_initial_epoch_v1` does this; a network started before PQ support needs it once
+    /// before its first PQ proposal.
     entry fun init_pq_retention_guard(ace: &signer) {
         assert!(@ace == ace.address_of(), error::invalid_argument(E_ONLY_ADMIN_CAN_DO_THIS));
         if (!exists<PqRetentionGuard>(@ace)) {
@@ -530,62 +574,69 @@ module ace::network {
                 i += 1;
             };
             if (approved_proposal_found) {
-                let proposed_epoch_config = state.proposals[approved_proposal_idx].borrow().proposal;                 
-                // Create a new epoch change session.
-                let signer_store = &SignerStore[@ace];
-                let service_account = signer_store.extend_ref.generate_signer_for_extending();
-                let session = epoch_change::new_attempt(
-                    &service_account,
-                    state.cur_nodes,
-                    state.cur_threshold,
-                    proposed_epoch_config.nodes,
-                    proposed_epoch_config.threshold,
-                    proposed_epoch_config.epoch_duration_micros,
-                    proposed_epoch_config.secrets_to_retain,
-                    proposed_epoch_config.new_secrets,
+                let p = state.proposals[approved_proposal_idx].borrow().proposal;
+                start_epoch_change(
+                    state, option::some(approved_proposal_idx),
+                    p.nodes, p.epoch_duration_micros, p.secrets_to_retain, p.new_secrets,
                 );
-                state.epoch_change_info = option::some(EpochChangeInfo {
-                    triggering_proposal_idx: option::some(approved_proposal_idx),
-                    session_addr: session,
-                });
-                sync_protected_epoch_changes(pq_pending_of(session));
-
-
             } else if (now_micros - state.epoch_start_time_micros >= state.epoch_duration_micros) {
-                let signer_store = &SignerStore[@ace];
-                let service_account = signer_store.extend_ref.generate_signer_for_extending();
-                let epoch_change_session = epoch_change::new_attempt(
-                    &service_account,
-                    state.cur_nodes,
-                    state.cur_threshold,
-                    state.cur_nodes, // nxt_nodes
-                    state.cur_threshold, // nxt_threshold
-                    state.epoch_duration_micros, // nxt_epoch_duration_micros
-                    state.secrets, // secrets_to_reshare
-                    vector[], // new_secret_scheme
-                );
-                state.epoch_change_info = option::some(EpochChangeInfo {
-                    triggering_proposal_idx: option::none(),
-                    session_addr: epoch_change_session,
-                });
-                sync_protected_epoch_changes(pq_pending_of(epoch_change_session));
+                // Scheduled resharing: same committee, every current secret, no new one.
+                let (nodes, duration, secrets) = (state.cur_nodes, state.epoch_duration_micros, state.secrets);
+                start_epoch_change(state, option::none(), nodes, duration, secrets, vector[]);
             }
         }
     }
 
+    /// Starts an epoch-change attempt from the current committee to `nxt_nodes` and records it
+    /// as running. Its BLS threshold is `bls_threshold(nxt_nodes.length())`, whatever the
+    /// current one; a BLS DKR reshares from the old threshold to it.
+    fun start_epoch_change(
+        state: &mut State,
+        triggering_proposal_idx: Option<u64>,
+        nxt_nodes: vector<address>,
+        nxt_epoch_duration_micros: u64,
+        secrets_to_reshare: vector<address>,
+        new_secrets: vector<secret_usage::SecretRequest>,
+    ) {
+        let nxt_threshold = bls_threshold(nxt_nodes.length());
+        let service_account = SignerStore[@ace].extend_ref.generate_signer_for_extending();
+        let session = epoch_change::new_attempt(
+            &service_account, state.cur_nodes, state.cur_threshold,
+            nxt_nodes, nxt_threshold, nxt_epoch_duration_micros, secrets_to_reshare, new_secrets,
+        );
+        state.epoch_change_info = option::some(EpochChangeInfo { triggering_proposal_idx, session_addr: session });
+        sync_protected_epoch_changes(pq_pending_of(session));
+    }
+
     #[randomness]
+    /// Submit a proposal in the v0 byte format (`ProposedEpochConfig` BCS, with `threshold`).
+    /// Aborts with `E_THRESHOLD_NOT_DERIVED` unless `threshold == bls_threshold(nodes.length())`.
+    /// `new_proposal_v1` takes the same bytes without `threshold`.
     entry fun new_proposal(proposer: &signer, proposal_bcs: vector<u8>) {
+        submit_proposal(proposer, proposal_bcs, true);
+    }
+
+    #[randomness]
+    /// Submit a proposal in the v1 byte format: `ProposedEpochConfig` BCS without `threshold`
+    /// (see `proposal_from_bcs`). Admin or a current node; a node's proposal counts as its vote.
+    /// It passes with `proposal_quorum(n)` votes of the current committee of n.
+    entry fun new_proposal_v1(proposer: &signer, proposal_bcs: vector<u8>) {
+        submit_proposal(proposer, proposal_bcs, false);
+    }
+
+    fun submit_proposal(proposer: &signer, proposal_bcs: vector<u8>, has_threshold: bool) {
         let state = &mut State[@ace];
         let proposer_addr = proposer.address_of();
         let (proposed_by_node, node_idx) = state.cur_nodes.find(|node| *node == proposer_addr);
         assert!(@ace == proposer_addr || proposed_by_node, error::permission_denied(E_ONLY_ADMIN_OR_CURRENT_NODE_CAN_PROPOSE));
         assert!(state.epoch_change_info.is_none(), error::invalid_state(E_EPOCH_CHANGE_ALREADY_IN_PROGRESS));
-        let proposal = proposal_from_bcs(proposal_bcs);
+        let proposal = proposal_from_bcs(proposal_bcs, has_threshold);
         validate_proposal(state, &proposal);
 
         let signer_store = &SignerStore[@ace];
         let service_account = signer_store.extend_ref.generate_signer_for_extending();
-        let voting_session = voting::new_session(&service_account, state.cur_nodes, state.cur_threshold);
+        let quorum = proposal_quorum(state.cur_nodes.length());
+        let voting_session = voting::new_session(&service_account, state.cur_nodes, quorum);
         let proposal_state = ProposalState {
             proposal,
             voting_session,
@@ -600,11 +651,16 @@ module ace::network {
         }
     }
 
-    fun proposal_from_bcs(proposal_bcs: vector<u8>): ProposedEpochConfig {
+    /// Parses proposal bytes: the BCS of `ProposedEpochConfig`'s fields in order, where the v1
+    /// format (`has_threshold == false`) omits `threshold` and the parsed proposal gets
+    /// `bls_threshold(nodes.length())`. Trailing bytes abort.
+    fun proposal_from_bcs(proposal_bcs: vector<u8>, has_threshold: bool): ProposedEpochConfig {
         let stream = bcs_stream::new(proposal_bcs);
+        let nodes = bcs_stream::deserialize_vector(&mut stream, |stream| bcs_stream::deserialize_address(stream));
+        let threshold = if (has_threshold) bcs_stream::deserialize_u64(&mut stream) else bls_threshold(nodes.length());
         let proposal = ProposedEpochConfig {
-            nodes: bcs_stream::deserialize_vector(&mut stream, |stream| bcs_stream::deserialize_address(stream)),
-            threshold: bcs_stream::deserialize_u64(&mut stream),
+            nodes,
+            threshold,
             epoch_duration_micros: bcs_stream::deserialize_u64(&mut stream),
             secrets_to_retain: bcs_stream::deserialize_vector(&mut stream, |stream| bcs_stream::deserialize_address(stream)),
             new_secrets: bcs_stream::deserialize_vector(&mut stream, |stream| {
@@ -625,12 +681,13 @@ module ace::network {
         assert!(proposal.target_epoch == state.epoch, error::invalid_argument(E_PROPOSAL_IS_NOT_CURRENT));
         assert!(string::length(&proposal.description) <= MAX_DESCRIPTION_BYTES, error::invalid_argument(E_DESCRIPTION_TOO_LONG));
 
-        // Validate nodes and threshold.
+        // Validate nodes and threshold: the BLS threshold is derived from n (v0 bytes must carry
+        // exactly that value), which needs n >= 2.
         let n = proposal.nodes.length();
-        let t = proposal.threshold;
-        assert!(t >= 2 && 2*t > n && t <= n, error::invalid_argument(E_INVALID_SECRET_SHARING_PARAMETERS));
+        assert_threshold_derived(n, proposal.threshold);
+        assert_bls_committee_size(n);
 
-        // Post-quantum secrets: the threshold is derived from n (pq_dkg / pq_dkr ignore
+        // Post-quantum secrets: the PQ threshold is derived from n (pq_dkg / pq_dkr ignore
         // `proposal.threshold`), the committee must be in [4, 20], and every node needs a
         // registered `pq_share_key` (any key, e.g. its bootstrap key under `@0x0`), showing it
         // runs a PQ-capable worker.
@@ -663,13 +720,66 @@ module ace::network {
     }
 
     #[test_only]
+    /// (proposal_quorum(n), bls_threshold(n)) for tests in `tests/`.
+    public fun derived_for_testing(n: u64): (u64, u64) {
+        (proposal_quorum(n), bls_threshold(n))
+    }
+
+    #[test_only]
+    public fun start_initial_epoch_for_testing(ace: &signer, nodes: vector<address>, threshold: u64, secs: u64) {
+        start_initial_epoch(ace, nodes, threshold, secs);
+    }
+
+    #[test_only]
+    public fun start_initial_epoch_v1_for_testing(ace: &signer, nodes: vector<address>, secs: u64) {
+        start_initial_epoch_v1(ace, nodes, secs);
+    }
+
+    #[test_only]
+    public fun new_proposal_for_testing(proposer: &signer, proposal_bcs: vector<u8>) {
+        new_proposal(proposer, proposal_bcs);
+    }
+
+    #[test_only]
+    public fun new_proposal_v1_for_testing(proposer: &signer, proposal_bcs: vector<u8>) {
+        new_proposal_v1(proposer, proposal_bcs);
+    }
+
+    #[test_only]
+    #[lint::allow_unsafe_randomness]
+    public fun touch_for_testing() {
+        touch();
+    }
+
+    #[test_only]
+    /// (epoch, cur_nodes, cur_threshold, running epoch change or `@0x0`).
+    public fun state_for_testing(): (u64, vector<address>, u64, address) acquires State {
+        let s = &State[@ace];
+        let running = if (s.epoch_change_info.is_some()) s.epoch_change_info.borrow().session_addr else @0x0;
+        (s.epoch, s.cur_nodes, s.cur_threshold, running)
+    }
+
+    #[test_only]
+    /// (voting session, `threshold` field) of the proposal in `slot`.
+    public fun proposal_for_testing(slot: u64): (address, u64) acquires State {
+        let ps = State[@ace].proposals[slot].borrow();
+        (ps.voting_session, ps.proposal.threshold)
+    }
+
+    #[test_only]
+    /// Stands for a network whose BLS threshold is not the derived one.
+    public fun set_cur_threshold_for_testing(threshold: u64) acquires State {
+        State[@ace].cur_threshold = threshold;
+    }
+
+    #[test_only]
     fun test_state(nodes: vector<address>, secrets: vector<address>): State {
         let n = nodes.length();
         State {
             epoch: 0,
             epoch_start_time_micros: 0,
             epoch_duration_micros: 60_000_000,
-            cur_threshold: n / 2 + 1,
+            cur_threshold: bls_threshold(n),
             cur_nodes: nodes,
             secrets,
             proposals: range(0, n + 1).map(|_| option::none()),
@@ -682,7 +792,7 @@ module ace::network {
         let n = nodes.length();
         ProposedEpochConfig {
             nodes,
-            threshold: n / 2 + 1,
+            threshold: bls_threshold(n),
             epoch_duration_micros: 60_000_000,
             secrets_to_retain: retain,
             new_secrets,
@@ -865,11 +975,24 @@ module ace::network {
     }
 
     #[test_only]
+    /// v1 proposal bytes (`new_proposal_v1`): the BCS of every field but `threshold`.
+    fun proposal_v1_bcs(p: &ProposedEpochConfig): vector<u8> {
+        let bytes = bcs::to_bytes(&p.nodes);
+        bytes.append(bcs::to_bytes(&p.epoch_duration_micros));
+        bytes.append(bcs::to_bytes(&p.secrets_to_retain));
+        bytes.append(bcs::to_bytes(&p.new_secrets));
+        bytes.append(bcs::to_bytes(&p.description));
+        bytes.append(bcs::to_bytes(&p.target_epoch));
+        bytes
+    }
+
+    #[test_only]
+    /// The admin proposes; the first `proposal_quorum(n)` workers vote.
     fun propose_and_pass(proposer: &signer, ws: &vector<signer>, proposal: ProposedEpochConfig) {
-        new_proposal(proposer, bcs::to_bytes(&proposal));
-        let slot = State[@ace].cur_nodes.length();
-        let voting_session = State[@ace].proposals[slot].borrow().voting_session;
-        range(0, 3).for_each(|i| voting::vote(&ws[i], voting_session));
+        new_proposal_v1(proposer, proposal_v1_bcs(&proposal));
+        let n = State[@ace].cur_nodes.length();
+        let voting_session = State[@ace].proposals[n].borrow().voting_session;
+        range(0, proposal_quorum(n)).for_each(|i| voting::vote(&ws[i], voting_session));
     }
 
     #[test_only]
@@ -921,9 +1044,8 @@ module ace::network {
         let ws = vector[a, b, c, d];
         ws.for_each_ref(|w| register_worker(w, true)); // bootstrap keys, so the proposal validates
         let nodes = ws.map_ref(|w| w.address_of());
-        start_initial_epoch(&ace, nodes, 3, 1_000_000);
+        start_initial_epoch_v1(&ace, nodes, 1_000_000);
         let proposal = test_proposal(nodes, vector[], vector[pq_request()]);
-        proposal.threshold = 3;
         assert_pq_view(@0x0, @0x0, @0x0, false, false, 30);
 
         // 1. Attempt 1 fails at the AWAIT_KEYS deadline.

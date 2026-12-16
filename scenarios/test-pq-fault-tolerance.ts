@@ -27,7 +27,6 @@ import {
 } from './common/pq';
 
 const COMMITTEE = [0, 1, 2, 3, 4, 5, 6];
-const BLS_THRESHOLD = 4; // 2t > 7
 
 function step(n: string | number, msg: string): void {
     console.log(`\n── Step ${n}: ${msg} ──`);
@@ -41,7 +40,6 @@ async function main() {
         scenario = await setupAceOnLocalnet({
             totalWorkers: COMMITTEE.length,
             epoch0WorkerIndices: COMMITTEE,
-            epoch0Threshold: BLS_THRESHOLD,
             fundAccount,
             numKeypairs: 0,
             postDkgSettleMs: 0,
@@ -52,7 +50,7 @@ async function main() {
         const contractId = await deployOriginContract(actors.admin);
         await waitForPqKeys(ace.adminAccountAddress, ace.workerAccounts);
         const keypairId = await runPqDkg({
-            approvers: ace.epoch0WorkerAccounts.slice(0, BLS_THRESHOLD),
+            committee: ace.epoch0WorkerAccounts,
             adminAddr: actors.adminAddr,
             adminAccountAddress: ace.adminAccountAddress,
             expectedSecretsCountAfter: 1,

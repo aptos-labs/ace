@@ -30,6 +30,7 @@ import {
     sleep,
     startLocalnet,
     submitTxn,
+    blsThreshold,
 } from './common/helpers';
 import { buildRustWorkspace, spawnNetworkNode } from './common/network-clients';
 
@@ -230,7 +231,7 @@ async function main() {
 
     try {
         const numWorkers = 3;
-        const threshold = 2;
+        const threshold = blsThreshold(numWorkers); // 2
         const accounts: Account[] = Array.from({ length: numWorkers + 1 }, () => Account.generate());
         const encKeypairs = await Promise.all(
             Array.from({ length: numWorkers }, () => ace.pke.keygen()),
@@ -277,15 +278,14 @@ async function main() {
         log('Start initial epoch.');
         (await submitTxn({
             signer: adminAccount,
-            entryFunction: `${aceContract}::network::start_initial_epoch`,
-            args: [workerAccounts.map(w => w.accountAddress), threshold, 600],
-        })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
+            entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
+            args: [workerAccounts.map(w => w.accountAddress), 600],
+        })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
 
         log('Run first epoch change while feature flag is disabled.');
-        const approvers = workerAccounts.slice(0, threshold);
         await proposeAndApprove(
-            approvers[0]!,
-            approvers,
+            workerAccounts[0]!,
+            workerAccounts,
             aceContract,
             serializeNewSecretProposal(1, 'compat-before-enable'),
         );
@@ -319,10 +319,10 @@ async function main() {
 
         log('Run next epoch change after feature flag is enabled.');
         await proposeAndApprove(
-            approvers[0]!,
-            approvers,
+            workerAccounts[0]!,
+            workerAccounts,
             aceContract,
-            serializeCommitteeChangeProposal(workerAccounts.map(w => w.accountAddress), threshold),
+            serializeCommitteeChangeProposal(workerAccounts.map(w => w.accountAddress)),
         );
         const state2 = await waitForEpoch(aceContractAddr, 2, 120_000);
         const dkrSessionAddr = state2.secrets[0]?.currentSession;

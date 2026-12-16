@@ -30,7 +30,6 @@ import { deployOriginContract, hex, makeStateStoreDir, pqDerive, pqEpochChanges,
 
 const TOTAL_WORKERS = 5;
 const EPOCH0 = [0, 1, 2, 3];
-const BLS_THRESHOLD = 3; // 2t > n holds for n = 4 and n = 5
 
 function step(n: string | number, msg: string): void {
     console.log(`\n── Step ${n}: ${msg} ──`);
@@ -44,7 +43,6 @@ async function main() {
         scenario = await setupAceOnLocalnet({
             totalWorkers: TOTAL_WORKERS,
             epoch0WorkerIndices: EPOCH0,
-            epoch0Threshold: BLS_THRESHOLD,
             fundAccount,
             numKeypairs: 0,
             postDkgSettleMs: 0,
@@ -58,7 +56,7 @@ async function main() {
         step(2, 'PQ DKG (n = 4) and derive x');
         await waitForPqKeys(ace.adminAccountAddress, ace.workerAccounts);
         const keypairId = await runPqDkg({
-            approvers: ace.epoch0WorkerAccounts.slice(0, BLS_THRESHOLD),
+            committee: ace.epoch0WorkerAccounts,
             adminAddr: actors.adminAddr,
             adminAccountAddress: ace.adminAccountAddress,
             expectedSecretsCountAfter: 1,
@@ -68,15 +66,16 @@ async function main() {
         const ec0 = (await pqEpochChanges(ace.adminAccountAddress)).current;
         console.log(`  epoch change ${ec0}: out = ${hex(v0)}`);
 
-        const reshare = async (nodes: number[], approverIdx: number[], nonce: string): Promise<Uint8Array> => {
+        const reshare = async (nodes: number[], nonce: string): Promise<Uint8Array> => {
             const before = (await getNetworkState(ace.adminAccountAddress)).unwrapOrThrow('state before epoch change');
             const target = before.epoch + 1;
-            const approvers = approverIdx.map((i) => ace.workerAccounts[i]!);
+            const committee = before.curNodes.map((a: AccountAddress) =>
+                ace.workerAccounts.find((w) => w.accountAddress.equals(a))!);
             await proposeAndApprove(
-                approvers[0]!,
-                approvers,
+                committee[0]!,
+                committee,
                 actors.adminAddr,
-                serializeCommitteeChangeProposal(nodes.map((i) => ace.workerAccounts[i]!.accountAddress), BLS_THRESHOLD),
+                serializeCommitteeChangeProposal(nodes.map((i) => ace.workerAccounts[i]!.accountAddress)),
             );
             await waitFor(`epoch ${target}`, async () => {
                 const s = await getNetworkState(ace.adminAccountAddress);
@@ -97,13 +96,13 @@ async function main() {
         };
 
         step(3, 'Epoch change 4 → 5 (pq_dkr), derive x again');
-        const v1 = await reshare([0, 1, 2, 3, 4], [0, 1, 2], 'dkr-1');
+        const v1 = await reshare([0, 1, 2, 3, 4], 'dkr-1');
         assert(Buffer.from(v1).equals(Buffer.from(v0)), `output changed across 4 → 5: ${hex(v1)} vs ${hex(v0)}`);
         const ec1 = (await pqEpochChanges(ace.adminAccountAddress)).current;
         assert(ec1 !== undefined && ec1 !== ec0, `the current epoch change must change (${ec0} → ${ec1})`);
 
         step(4, 'Epoch change with a member swap (drop worker 0), derive x again');
-        const v2 = await reshare([1, 2, 3, 4], [0, 1, 2], 'dkr-2');
+        const v2 = await reshare([1, 2, 3, 4], 'dkr-2');
         assert(Buffer.from(v2).equals(Buffer.from(v0)), `output changed across the swap: ${hex(v2)} vs ${hex(v0)}`);
 
         log('PQ DKR: the derived output is identical before and after resharing (4 → 5, then a member swap).');

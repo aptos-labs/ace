@@ -91,7 +91,6 @@ import { buildAptosWalletFullMessage } from './common/aptos-wallet-message';
 
 const TOTAL_WORKERS = 3;
 const EPOCH0_WORKER_INDICES = [0, 1, 2];
-const EPOCH0_THRESHOLD = 2;
 const ED25519_SEED_PRIMARY = 200;
 const ED25519_SEED_BACKUP = 210;
 const WEBAUTHN_SEED = 220;
@@ -321,7 +320,7 @@ async function main(): Promise<void> {
     try {
         const setup = await setupAceOnLocalnet({
             totalWorkers: TOTAL_WORKERS, epoch0WorkerIndices: EPOCH0_WORKER_INDICES,
-            epoch0Threshold: EPOCH0_THRESHOLD, fundAccount, numKeypairs: 1,
+            fundAccount, numKeypairs: 1,
             // Installs the test RSA JWK + Groth16 VK + a relaxed
             // Configuration.max_exp_horizon_secs so the Keyless position's
             // Groth16 proof + EPK signature can verify on this localnet.

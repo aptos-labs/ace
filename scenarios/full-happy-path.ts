@@ -4,7 +4,8 @@
 /**
  * Full happy-path E2E test: covers SDK, network, DKG, epoch transitions, and encrypt/decrypt.
  *
- * Epoch layout (epoch_duration = 90 s so epoch 1 times out before any manual proposal):
+ * Epoch layout (epoch_duration = 90 s so epoch 1 times out before any manual proposal). The BLS
+ * threshold is derived, floor(n/2) + 1; a proposal needs n - f votes of the current committee:
  *   Epoch 0: committee {0,1,2}    threshold=2  (initial)
  *     ↓ new_secret proposal → keypair-0 DKG
  *   Epoch 1: committee {0,1,2}    threshold=2
@@ -15,15 +16,15 @@
  *     ↓ new_secret proposal → keypair-1 DKG
  *   Epoch 4: committee {1,2,3,4}  threshold=3
  *     ↓ CommitteeChange: drop worker 1
- *   Epoch 5: committee {2,3,4}    threshold=3
+ *   Epoch 5: committee {2,3,4}    threshold=2
  *
  * Flow:
- *   - Worker 0 proposes keypair-0 (epoch 0→1 DKG; workers 0,1 approve)
+ *   - Worker 0 proposes keypair-0 (epoch 0→1 DKG; workers 0,1,2 approve)
  *   - Epoch 1→2 auto-reshare (same committee, epoch duration expires)
  *   - Alice encrypts "PING" for keypair-0 (allowlist: Bob)
- *   - Epoch 2→3 CommitteeChange to {1,2,3,4} (workers 0,1 approve from epoch-2 committee)
+ *   - Epoch 2→3 CommitteeChange to {1,2,3,4} (workers 0,1,2 approve from epoch-2 committee)
  *   - Bob decrypts "PING" (keypair-0, epoch-3 committee)
- *   - Worker 1 proposes keypair-1 (epoch 3→4 DKG; workers 1,2 approve)
+ *   - Worker 1 proposes keypair-1 (epoch 3→4 DKG; workers 1,2,3 approve)
  *   - Epoch 4→5 CommitteeChange to {2,3,4}
  *   - Bob registers "pong-blob" (pay-to-download) and encrypts "PONG"
  *   - Alice purchases pong-blob and decrypts "PONG"
@@ -76,11 +77,8 @@ import { buildAptosWalletFullMessage } from './common/aptos-wallet-message';
 const TOTAL_WORKERS = 5;
 // Three overlapping committees referenced by worker indices (not epoch numbers).
 const COMMITTEE_A_INDICES = [0, 1, 2];   // epochs 0, 1, 2
-const COMMITTEE_A_THRESHOLD = 2;
 const COMMITTEE_B_INDICES = [1, 2, 3, 4]; // epochs 3, 4
-const COMMITTEE_B_THRESHOLD = 3;
 const COMMITTEE_C_INDICES = [2, 3, 4];   // epoch 5
-const COMMITTEE_C_THRESHOLD = 3;
 
 // Short enough for epoch 1 to time out before the CommitteeChange proposal in step 12.
 // Long enough for workers to complete the keypair-0 DKG (~30 s at n=3) before timeout.
@@ -139,7 +137,7 @@ async function main() {
         }
 
         // ── Step 4: Register all workers on-chain ────────────────────────────
-        step(4, 'Register all worker PKE keys and endpoints on-chain (before start_initial_epoch)');
+        step(4, 'Register all worker PKE keys and endpoints on-chain (before start_initial_epoch_v1)');
         const encKeypairs = await Promise.all(Array.from({ length: TOTAL_WORKERS }, () => pke.keygen()));
         for (let i = 0; i < TOTAL_WORKERS; i++) {
             const endpoint = `http://localhost:${WORKER_BASE_PORT + i}`;
@@ -162,18 +160,18 @@ async function main() {
             );
         }
 
-        // ── Step 5: Admin calls start_initial_epoch (epoch 0) ────────────────
-        step(5, `Admin: start_initial_epoch (committee A = workers ${COMMITTEE_A_INDICES}, threshold=${COMMITTEE_A_THRESHOLD})`);
+        // ── Step 5: Admin calls start_initial_epoch_v1 (epoch 0) ─────────────
+        step(5, `Admin: start_initial_epoch_v1 (committee A = workers ${COMMITTEE_A_INDICES})`);
         const committeeAAddrs = COMMITTEE_A_INDICES.map(i => workerAccounts[i].accountAddress.toStringLong());
         assertTxnSuccess(
             await submitTxn({
                 signer: adminAccount,
-                entryFunction: `${adminAddr}::network::start_initial_epoch`,
-                args: [committeeAAddrs, COMMITTEE_A_THRESHOLD, EPOCH_DURATION_SECS],
+                entryFunction: `${adminAddr}::network::start_initial_epoch_v1`,
+                args: [committeeAAddrs, EPOCH_DURATION_SECS],
             }),
-            'network::start_initial_epoch',
+            'network::start_initial_epoch_v1',
         );
-        console.log(`  Epoch 0 started (committee A = workers ${COMMITTEE_A_INDICES}, threshold=${COMMITTEE_A_THRESHOLD}, duration=${EPOCH_DURATION_SECS}s)`);
+        console.log(`  Epoch 0 started (committee A = workers ${COMMITTEE_A_INDICES}, duration=${EPOCH_DURATION_SECS}s)`);
 
         // ── Step 6: Build worker binary ───────────────────────────────────────
         step(6, 'Build network-node binary');
@@ -201,9 +199,9 @@ async function main() {
         await sleep(2000);
 
         // ── Step 7: Worker 0 proposes keypair-0 (new_secret, epoch 0→1) ──────
-        // Proposer and approvers are all from committee A (workers 0,1,2; threshold=2).
-        step(7, `Worker 0 proposes keypair-0 (primitive=1, BFIBE shortsig/G2); workers 0,1 approve`);
-        const committeeAApprovers = COMMITTEE_A_INDICES.slice(0, COMMITTEE_A_THRESHOLD).map(i => workerAccounts[i]);
+        // Proposer and approvers are all from committee A (workers 0,1,2; n - f = 3).
+        step(7, `Worker 0 proposes keypair-0 (primitive=1, BFIBE shortsig/G2); committee A approves`);
+        const committeeAApprovers = COMMITTEE_A_INDICES.map(i => workerAccounts[i]);
         await proposeAndApprove(
             committeeAApprovers[0]!,
             committeeAApprovers,
@@ -296,17 +294,14 @@ async function main() {
         console.log('  Encrypted PING');
 
         // ── Step 12: CommitteeChange epoch 2→3 (committee B = workers 1,2,3,4) ─
-        // Still in epoch 2 (committee A = {0,1,2}, threshold=2); propose and approve
+        // Still in epoch 2 (committee A = {0,1,2}); propose and approve
         // before the epoch-2 ${EPOCH_DURATION_SECS}s timer expires.
-        step(12, `Epoch 2→3 CommitteeChange to committee B = workers ${COMMITTEE_B_INDICES}, threshold=${COMMITTEE_B_THRESHOLD}`);
+        step(12, `Epoch 2→3 CommitteeChange to committee B = workers ${COMMITTEE_B_INDICES}`);
         await proposeAndApprove(
             committeeAApprovers[0]!,
             committeeAApprovers,
             adminAddr,
-            serializeCommitteeChangeProposal(
-                COMMITTEE_B_INDICES.map(i => workerAccounts[i].accountAddress),
-                COMMITTEE_B_THRESHOLD,
-            ),
+            serializeCommitteeChangeProposal(COMMITTEE_B_INDICES.map(i => workerAccounts[i].accountAddress)),
         );
         await waitFor('epoch 3', async () => {
             const stateResult = await getNetworkState(adminAccountAddress);
@@ -353,9 +348,9 @@ async function main() {
         }
 
         // ── Step 14: Worker 1 proposes keypair-1 (epoch 3→4) ─────────────────
-        // Proposer and approvers are from committee B (workers 1,2,3,4; threshold=3).
-        step(14, 'Worker 1 proposes keypair-1 in epoch 3; workers 1,2,3 approve');
-        const committeeBApprovers = COMMITTEE_B_INDICES.slice(0, COMMITTEE_B_THRESHOLD).map(i => workerAccounts[i]);
+        // Proposer and approvers are from committee B (workers 1,2,3,4; n - f = 3).
+        step(14, 'Worker 1 proposes keypair-1 in epoch 3; committee B approves');
+        const committeeBApprovers = COMMITTEE_B_INDICES.map(i => workerAccounts[i]);
         await proposeAndApprove(
             committeeBApprovers[0]!,
             committeeBApprovers,
@@ -373,15 +368,12 @@ async function main() {
         await sleep(30000); // workers derive shares for keypair-1
 
         // ── Step 15: CommitteeChange epoch 4→5 (committee C = workers 2,3,4) ──
-        step(15, `Epoch 4→5 CommitteeChange to committee C = workers ${COMMITTEE_C_INDICES}, threshold=${COMMITTEE_C_THRESHOLD}`);
+        step(15, `Epoch 4→5 CommitteeChange to committee C = workers ${COMMITTEE_C_INDICES}`);
         await proposeAndApprove(
             committeeBApprovers[0]!,
             committeeBApprovers,
             adminAddr,
-            serializeCommitteeChangeProposal(
-                COMMITTEE_C_INDICES.map(i => workerAccounts[i].accountAddress),
-                COMMITTEE_C_THRESHOLD,
-            ),
+            serializeCommitteeChangeProposal(COMMITTEE_C_INDICES.map(i => workerAccounts[i].accountAddress)),
         );
         await waitFor('epoch 5', async () => {
             const stateResult = await getNetworkState(adminAccountAddress);

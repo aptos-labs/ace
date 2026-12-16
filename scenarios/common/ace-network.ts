@@ -3,7 +3,7 @@
 
 /**
  * ACE-network bring-up helpers shared by access-failure scenarios. Splits the
- * scaffolding (fund worker accounts → register PKE / endpoints → start_initial_epoch
+ * scaffolding (fund worker accounts → register PKE / endpoints → start_initial_epoch_v1
  * → spawn worker processes) from the test-specific bits (which Bob signs,
  * which keypair is used, etc.).
  *
@@ -46,14 +46,13 @@ export interface AceNetworkOptions {
     adminAccount: Account;
     /** Total worker accounts to mint. Indices 0..totalWorkers-1. */
     totalWorkers: number;
-    /** Indices of the workers in the initial committee (subset of 0..totalWorkers-1). */
+    /** Indices of the workers in the initial committee (subset of 0..totalWorkers-1). Its
+     *  thresholds are derived from its size. */
     epoch0WorkerIndices: number[];
-    /** Threshold for the initial committee. */
-    epoch0Threshold: number;
     /** Per-worker funding callback. Use the scenario's `fundAccount` so the
      *  faucet config (network/url) is consistent. */
     fundAccount: (address: AccountAddress) => Promise<void>;
-    /** `resharing_interval_secs` arg to `network::start_initial_epoch`. Must
+    /** `resharing_interval_secs` arg to `network::start_initial_epoch_v1`. Must
      *  be >= 30 (Move-side `MIN_RESHARING_INTERVAL_SECS`). Defaults to 600
      *  (10 minutes) — long enough that auto-rotation doesn't fire during
      *  normal access-failure tests. Set lower (e.g., 30) for scenarios that
@@ -80,8 +79,8 @@ export interface AceNetworkState {
 
 /**
  * Funds `totalWorkers` deterministic worker accounts, registers their PKE
- * encryption keys + endpoints, calls `network::start_initial_epoch` with the
- * configured committee + threshold, builds the rust workspace, and spawns one
+ * encryption keys + endpoints, calls `network::start_initial_epoch_v1` with the
+ * configured committee, builds the rust workspace, and spawns one
  * worker process per index (split into maintainer + handler subprocesses per
  * `spawnNetworkNodeMaybeSplit`).
  *
@@ -103,7 +102,7 @@ export async function deployAndBringUpAceNetwork(
 export async function setupAceNetworkAndWorkers(
     opts: AceNetworkOptions,
 ): Promise<AceNetworkState> {
-    const { adminAccount, totalWorkers, epoch0WorkerIndices, epoch0Threshold } = opts;
+    const { adminAccount, totalWorkers, epoch0WorkerIndices } = opts;
     const reshareIntervalSecs = opts.reshareIntervalSecs ?? 600;
     const adminAddr = adminAccount.accountAddress.toStringLong();
     const adminAccountAddress = adminAccount.accountAddress;
@@ -151,10 +150,10 @@ export async function setupAceNetworkAndWorkers(
     assertTxnSuccess(
         await submitTxn({
             signer: adminAccount,
-            entryFunction: `${adminAddr}::network::start_initial_epoch`,
-            args: [epoch0Addrs, epoch0Threshold, reshareIntervalSecs],
+            entryFunction: `${adminAddr}::network::start_initial_epoch_v1`,
+            args: [epoch0Addrs, reshareIntervalSecs],
         }),
-        'network::start_initial_epoch',
+        'network::start_initial_epoch_v1',
     );
 
     // ── Build + spawn worker processes ──────────────────────────────────────
@@ -198,7 +197,7 @@ export async function setupAceNetworkAndWorkers(
 }
 
 /**
- * Proposes and threshold-approves a new-secret proposal, then waits for the
+ * Proposes and approves (n - f votes) a new-secret proposal, then waits for the
  * resulting keypair to appear in the network state. Returns the new keypair's
  * ID. Caller is responsible for ordering: each `runDkg` call must complete
  * (the secret appears) before the next is proposed, or the network state
@@ -211,7 +210,6 @@ export async function setupAceNetworkAndWorkers(
 export interface SetupAceOnLocalnetOpts {
     totalWorkers: number;
     epoch0WorkerIndices: number[];
-    epoch0Threshold: number;
     /** Per-worker funding callback. Use the scenario's `fundAccount` so the
      *  faucet config (network/url) is consistent with the rest of the test. */
     fundAccount: (address: AccountAddress) => Promise<void>;
@@ -271,17 +269,15 @@ export async function setupAceOnLocalnet(
         adminAccount: actors.admin,
         totalWorkers: opts.totalWorkers,
         epoch0WorkerIndices: opts.epoch0WorkerIndices,
-        epoch0Threshold: opts.epoch0Threshold,
         fundAccount: opts.fundAccount,
         reshareIntervalSecs: opts.reshareIntervalSecs,
         reconstructorPk: opts.reconstructorPk,
         stateStoreDir: opts.stateStoreDir,
     });
-    const approvers = ace.epoch0WorkerAccounts.slice(0, opts.epoch0Threshold);
     const keypairIds: AccountAddress[] = [];
     for (let i = 0; i < opts.numKeypairs; i++) {
         const id = await runDkg({
-            approvers,
+            committee: ace.epoch0WorkerAccounts,
             adminAddr: actors.adminAddr,
             adminAccountAddress: ace.adminAccountAddress,
             expectedSecretsCountAfter: i + 1,
@@ -294,8 +290,10 @@ export async function setupAceOnLocalnet(
     return { localnetProc, actors, ace, keypairIds };
 }
 
+/** Node `committee[0]` proposes a new secret, the committee approves it (`proposeAndApprove`),
+ *  and this waits for the DKG; returns the new keypair id. `committee`: the current committee. */
 export async function runDkg(opts: {
-    approvers: Account[];
+    committee: Account[];
     adminAddr: string;
     adminAccountAddress: AccountAddress;
     expectedSecretsCountAfter: number;
@@ -303,14 +301,14 @@ export async function runDkg(opts: {
     timeoutMs?: number;
     label?: string;
 }): Promise<AccountAddress> {
-    const { approvers, adminAddr, adminAccountAddress } = opts;
+    const { committee, adminAddr, adminAccountAddress } = opts;
     const primitive = opts.primitive ?? ACE.network.PRIMITIVE_BFIBE_BLS12381_SHORTSIG_AEAD;
     const timeoutMs = opts.timeoutMs ?? 90_000;
     const label = opts.label ?? `keypair-${opts.expectedSecretsCountAfter - 1}`;
 
     await proposeAndApprove(
-        approvers[0]!,
-        approvers,
+        committee[0]!,
+        committee,
         adminAddr,
         serializeNewSecretProposal(primitive),
     );

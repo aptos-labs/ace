@@ -747,16 +747,18 @@ export async function getDKRSession(aceContractAddr: AccountAddress, sessionAddr
     });
 }
 
+/**
+ * v1 proposal bytes for `network::new_proposal_v1`: the BCS of `ProposedEpochConfig`'s fields in
+ * order, without `threshold` (the contract derives it from the committee size).
+ */
 function serializeProposedEpochConfig(state: ace.network.State, override: Partial<{
     nodes: AccountAddress[];
-    threshold: number;
     epochDurationMicros: bigint;
     secretsToRetain: AccountAddress[];
     newSecrets: ace.network.SecretRequest[];
     description: string;
 }>): Uint8Array {
     const nodes = override.nodes ?? state.curNodes;
-    const threshold = override.threshold ?? state.curThreshold;
     const epochDurationMicros = override.epochDurationMicros ?? state.epochDurationMicros;
     const secretsToRetain = override.secretsToRetain ?? state.secrets.map(s => s.currentSession);
     const newSecrets = override.newSecrets ?? [];
@@ -765,7 +767,6 @@ function serializeProposedEpochConfig(state: ace.network.State, override: Partia
     const ser = new Serializer();
     ser.serializeU32AsUleb128(nodes.length);
     for (const node of nodes) ser.serialize(node);
-    ser.serializeU64(threshold);
     ser.serializeU64(epochDurationMicros);
     ser.serializeU32AsUleb128(secretsToRetain.length);
     for (const s of secretsToRetain) ser.serialize(s);
@@ -801,20 +802,34 @@ export function serializeNewSecretsProposal(primitives: number[], note = ''): (s
     });
 }
 
-export function serializeCommitteeChangeProposal(nodes: AccountAddress[], threshold: number): (state: ace.network.State) => Uint8Array {
-    return (state) => serializeProposedEpochConfig(state, { nodes, threshold });
+export function serializeCommitteeChangeProposal(nodes: AccountAddress[]): (state: ace.network.State) => Uint8Array {
+    return (state) => serializeProposedEpochConfig(state, { nodes });
 }
 
 /**
- * Submit a network proposal and collect threshold votes.
- * `new_proposal` self-votes if the proposer is a cur_node.
- * - approvers: each calls `voting::vote` (entries equal to `proposer` are skipped; they
- *   already voted in `new_proposal`). Pass a superset of cur_nodes to reach `cur_threshold`.
- * - proposalBcs: either a pre-built Uint8Array, or a builder function called with current state.
+ * Votes a proposal needs: n - f of the current committee of n, f = floor((n - 1) / 3)
+ * (`network::proposal_quorum`).
+ */
+export function proposalQuorum(n: number): number {
+    return n - Math.max(0, Math.floor((n - 1) / 3));
+}
+
+/** BLS threshold the contract derives for a committee of n: floor(n / 2) + 1 (`network::bls_threshold`). */
+export function blsThreshold(n: number): number {
+    return Math.floor(n / 2) + 1;
+}
+
+/**
+ * Submit a network proposal (`new_proposal_v1`) and collect exactly the votes it needs:
+ * `proposalQuorum(n)` of the current committee of n. A proposer in the committee has voted by
+ * proposing.
+ * - committee: accounts of current committee members, in the order they vote; pass at least
+ *   the quorum (the proposer may be among them). Throws if they are too few.
+ * - proposalBcs: either pre-built v1 bytes, or a builder function called with current state.
  */
 export async function proposeAndApprove(
     proposer: Account,
-    approvers: Account[],
+    committee: Account[],
     aceContract: string,
     proposalBcs: Uint8Array | ((state: ace.network.State) => Uint8Array),
 ): Promise<void> {
@@ -830,10 +845,10 @@ export async function proposeAndApprove(
     assertTxnSuccess(
         await submitTxn({
             signer: proposer,
-            entryFunction: `${aceContract}::network::new_proposal`,
+            entryFunction: `${aceContract}::network::new_proposal_v1`,
             args: [Array.from(bcs)],
         }),
-        'new_proposal',
+        'new_proposal_v1',
     );
 
     // Read state to find the proposer's voting session address.
@@ -841,20 +856,25 @@ export async function proposeAndApprove(
         .unwrapOrThrow('proposeAndApprove: getNetworkState (post-proposal) failed');
     const proposerIdx = postState.curNodes.findIndex(n => n.toStringLong() === proposerStr);
     const pv = proposerIdx >= 0 ? postState.proposals[proposerIdx] : postState.proposals[postState.proposals.length - 1];
-    if (!pv) throw new Error('proposeAndApprove: proposal slot not found after new_proposal');
+    if (!pv) throw new Error('proposeAndApprove: proposal slot not found after new_proposal_v1');
     const votingSessionAddr = pv.votingSession.toStringLong();
 
-    for (const approver of approvers) {
-        if (approver.accountAddress.toString() === proposerStr) {
-            continue;
-        }
+    const quorum = proposalQuorum(postState.curNodes.length);
+    let votes = pv.voteCount();
+    for (const voter of committee) {
+        if (votes >= quorum) break;
+        if (pv.hasVoted(voter.accountAddress.toStringLong(), postState.curNodes)) continue;
         assertTxnSuccess(
             await submitTxn({
-                signer: approver,
+                signer: voter,
                 entryFunction: `${aceContract}::voting::vote`,
                 args: [votingSessionAddr],
             }),
-            `voting::vote by ${approver.accountAddress.toStringLong()}`,
+            `voting::vote by ${voter.accountAddress.toStringLong()}`,
         );
+        votes += 1;
+    }
+    if (votes < quorum) {
+        throw new Error(`proposeAndApprove: ${votes} votes, the proposal needs ${quorum} (n - f of ${postState.curNodes.length})`);
     }
 }

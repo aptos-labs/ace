@@ -50,7 +50,6 @@ import {
 
 const TOTAL_WORKERS = 3;
 const EPOCH0_WORKER_INDICES = [0, 1, 2];
-const EPOCH0_THRESHOLD = 2;
 const BOB_KEY_SEED = 200;
 
 /** Step-E mauler for this variant: peel the inner `Secp256k1Signature` out of
@@ -79,7 +78,7 @@ async function main(): Promise<void> {
     try {
         const setup = await setupAceOnLocalnet({
             totalWorkers: TOTAL_WORKERS, epoch0WorkerIndices: EPOCH0_WORKER_INDICES,
-            epoch0Threshold: EPOCH0_THRESHOLD, fundAccount, numKeypairs: 1,
+            fundAccount, numKeypairs: 1,
         });
         localnetProc = setup.localnetProc;
         workers = setup.ace.workers;

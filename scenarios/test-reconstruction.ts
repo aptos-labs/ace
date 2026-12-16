@@ -23,11 +23,11 @@ import { ChildProcess } from 'child_process';
 
 import { CHAIN_ID } from './common/config';
 import { setupAceOnLocalnet } from './common/ace-network';
-import { assert, cleanupScenario, fundAccount } from './common/helpers';
+import { assert, blsThreshold, cleanupScenario, fundAccount } from './common/helpers';
 
 const TOTAL_WORKERS = 3;
 const EPOCH0_WORKER_INDICES = [0, 1, 2];
-const EPOCH0_THRESHOLD = 2;
+const EPOCH0_BLS_THRESHOLD = blsThreshold(EPOCH0_WORKER_INDICES.length);
 
 async function main(): Promise<void> {
     let workers: ChildProcess[] = [];
@@ -39,7 +39,6 @@ async function main(): Promise<void> {
         const setup = await setupAceOnLocalnet({
             totalWorkers: TOTAL_WORKERS,
             epoch0WorkerIndices: EPOCH0_WORKER_INDICES,
-            epoch0Threshold: EPOCH0_THRESHOLD,
             fundAccount,
             numKeypairs: 1,
             reconstructorPk: publicKey.toHex(),
@@ -57,8 +56,8 @@ async function main(): Promise<void> {
             log: m => console.log(`  ${m}`),
         });
         assert(
-            result.sharesUsed >= EPOCH0_THRESHOLD,
-            `expected >= ${EPOCH0_THRESHOLD} shares, got ${result.sharesUsed}`,
+            result.sharesUsed >= EPOCH0_BLS_THRESHOLD,
+            `expected >= ${EPOCH0_BLS_THRESHOLD} shares, got ${result.sharesUsed}`,
         );
         assert(
             result.verified === true,

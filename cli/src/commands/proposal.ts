@@ -9,12 +9,14 @@ import { network as aceNetwork } from '@aptos-labs/ace-sdk';
 import { buildFromEditor } from '../editor.js';
 import type { ProposalInput } from '../network-client.js';
 import {
+    blsThreshold,
     isPqSecret,
     isPqUsage,
     parseSecretRequestSpec,
     PQ_MAX_COMMITTEE,
     PQ_MIN_COMMITTEE,
     primitiveCatalogLines,
+    proposalQuorum,
     secretInfoLabel,
 } from '../secret-usage.js';
 
@@ -49,14 +51,15 @@ function generateTemplate(state: aceNetwork.State): string {
         `# ── Committee ─────────────────────────────────────────────────────────────`,
         `# Comment out a node to remove it from the next epoch.`,
         `# Append an address to add a new node (must have a registered PKE key).`,
-        `# Constraint: threshold >= 2, 2*threshold > n, threshold <= n`,
-        `# \`threshold\` applies to the BLS secrets only. Post-quantum secrets (primitive 4) take no`,
-        `# threshold: t = floor((n-1)/3) + 1 is derived from n, and while any post-quantum secret is`,
-        `# retained or requested the committee must have ${PQ_MIN_COMMITTEE} to ${PQ_MAX_COMMITTEE} nodes.`,
+        `# At least 2 nodes. Thresholds are derived from the committee size n, never chosen:`,
+        `#   BLS secrets: t = floor(n/2) + 1. Post-quantum secrets (primitive 4): t = floor((n-1)/3) + 1,`,
+        `#   and while any post-quantum secret is retained or requested the committee must have`,
+        `#   ${PQ_MIN_COMMITTEE} to ${PQ_MAX_COMMITTEE} nodes.`,
+        `# This proposal passes with ${proposalQuorum(state.curNodes.length)} votes of the current ` +
+            `${state.curNodes.length} nodes (n - f, f = floor((n-1)/3)).`,
         `nodes = [`,
         nodesLines,
         `]`,
-        `threshold = ${state.curThreshold}`,
         ``,
         `# ── Epoch Duration ────────────────────────────────────────────────────────`,
         `# In microseconds. Current value: ${state.epochDurationMicros}`,
@@ -111,11 +114,12 @@ function tomlToProposalInput(doc: Record<string, unknown>, targetEpoch: number):
     const rawNodes = doc['nodes'];
     if (!Array.isArray(rawNodes)) throw new Error('nodes: must be an array of addresses');
     const nodes = rawNodes.map((v, i) => parseAddr(v, `nodes[${i}]`));
-
-    const threshold = parseU64(doc['threshold'], 'threshold');
-    const n = BigInt(nodes.length);
-    if (threshold < 2n || 2n * threshold <= n || threshold > n)
-        throw new Error(`threshold: must satisfy threshold >= 2, 2*threshold > ${n}, threshold <= ${n} (got ${threshold})`);
+    if (nodes.length < 2) throw new Error(`nodes: at least 2 nodes (got ${nodes.length})`);
+    if ('threshold' in doc)
+        throw new Error(
+            `threshold: not an input; the BLS threshold is derived from the committee size ` +
+            `(floor(n/2) + 1 = ${blsThreshold(nodes.length)} for n = ${nodes.length}). Remove this line.`,
+        );
 
     const epochDurationMicros = parseU64(doc['epoch_duration_micros'], 'epoch_duration_micros');
     if (epochDurationMicros < 30_000_000n)
@@ -132,7 +136,6 @@ function tomlToProposalInput(doc: Record<string, unknown>, targetEpoch: number):
 
     return {
         nodes,
-        threshold: Number(threshold),
         epochDurationMicros,
         secretsToRetain,
         newSecrets,
@@ -192,9 +195,8 @@ function parseAndValidate(content: string, state: aceNetwork.State): ProposalInp
 }
 
 /**
- * Post-quantum secrets have no threshold input: (t, f) are derived from n (t = f + 1,
- * f = floor((n-1)/3)), which needs 4 <= n <= 20. Enforced whenever the next epoch holds a PQ
- * secret, retained or new. The BLS rule on `threshold` is checked separately and still applies.
+ * Post-quantum secrets derive (t, f) from n (t = f + 1, f = floor((n-1)/3)), which needs
+ * 4 <= n <= 20. Enforced whenever the next epoch holds a PQ secret, retained or new.
  */
 export function checkPqCommittee(proposal: ProposalInput, state: aceNetwork.State): void {
     const bySession = new Map(state.secrets.map(s => [s.currentSession.toStringLong(), s]));

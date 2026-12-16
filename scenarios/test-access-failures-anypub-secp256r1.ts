@@ -54,7 +54,6 @@ import { buildAptosWalletFullMessage } from './common/aptos-wallet-message';
 
 const TOTAL_WORKERS = 3;
 const EPOCH0_WORKER_INDICES = [0, 1, 2];
-const EPOCH0_THRESHOLD = 2;
 const BOB_KEY_SEED = 199;
 
 interface Ctx {
@@ -188,7 +187,7 @@ async function main(): Promise<void> {
     try {
         const setup = await setupAceOnLocalnet({
             totalWorkers: TOTAL_WORKERS, epoch0WorkerIndices: EPOCH0_WORKER_INDICES,
-            epoch0Threshold: EPOCH0_THRESHOLD, fundAccount, numKeypairs: 2,
+            fundAccount, numKeypairs: 2,
         });
         localnetProc = setup.localnetProc;
         workers = setup.ace.workers;

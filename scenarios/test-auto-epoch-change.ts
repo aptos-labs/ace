@@ -5,14 +5,14 @@
  * E2E test for automatic epoch change triggered by touch().
  *
  * Scenario:
- *   Committee: [A, B, C]  threshold=2  resharing_interval_secs=30
+ *   Committee: [A, B, C]  resharing_interval_secs=30 (derived BLS threshold 2)
  *
  * Flow:
  *   1. Deploy pke, worker_config, group, vss, dkg, dkr, network.
  *   2. Register PKE enc keys for all 3 workers.
- *   3. Admin calls start_initial_epoch([A,B,C], 2, resharing_interval_secs=30).
+ *   3. Admin calls start_initial_epoch_v1([A,B,C], resharing_interval_secs=30).
  *   4. Start network-node for each of A–C.
- *   5. Admin proposes new_secret(0); A,B approve; workers drive epoch change (DKG).
+ *   5. Node A proposes new_secret(1); A,B,C approve; workers drive epoch change (DKG).
  *   6. Poll until epoch advances to 1 (DKG complete, secrets.length==1).
  *   7. Wait — do NOT propose CommitteeChange manually.
  *   8. Poll until epoch advances to 2 (auto-triggered when epoch is stale).
@@ -33,6 +33,7 @@ import {
     getDKRSession,
     proposeAndApprove,
     serializeNewSecretProposal,
+    blsThreshold,
 } from './common/helpers';
 import { buildRustWorkspace, spawnNetworkNode } from './common/network-clients';
 
@@ -54,7 +55,7 @@ async function main() {
         const aceContract = adminAccount.accountAddress.toStringLong();
 
         const committee = workerAccounts;
-        const threshold = 2;
+        const threshold = blsThreshold(committee.length); // 2
 
         log('Deploy contracts.');
         await deployContracts(adminAccount, ['pke', 'worker_config', 'group', 'secret-usage', 'fiat-shamir-transform', 'sigma-dlog-linear', 'pedersen-polynomial-commitment', 'vss', 'dkg', 'dkr', 'pq-vss', 'pq-dkg', 'pq-dkr', 'epoch-change', 'voting', 'network']);
@@ -78,22 +79,18 @@ async function main() {
             }));
         }
 
-        log('Admin: start_initial_epoch([A,B,C], threshold=2, resharing_interval_secs=30).');
+        log('Admin: start_initial_epoch_v1([A,B,C], resharing_interval_secs=30).');
         (await submitTxn({
             signer: adminAccount,
-            entryFunction: `${aceContract}::network::start_initial_epoch`,
+            entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
             args: [
                 committee.map(w => w.accountAddress),
-                threshold,
                 30,
             ],
-        })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
+        })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
 
-        log('Admin: propose new_secret(primitive=1); A,B approve.');
-        {
-            const approvers = committee.slice(0, threshold);
-            await proposeAndApprove(approvers[0]!, approvers, aceContract, serializeNewSecretProposal(1));
-        }
+        log('Node A: propose new_secret(primitive=1); A,B,C approve.');
+        await proposeAndApprove(committee[0]!, committee, aceContract, serializeNewSecretProposal(1));
 
         // ── Wait for DKG epoch change to complete (epoch 0→1) ──────────────────
 

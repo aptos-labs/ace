@@ -12,7 +12,8 @@
  *   5. Optional Geomi inputs (shared-node API key, gas-station API key).
  *   6. Deploy all ACE Move packages at the version from `<repo>/NEXT_RELEASE`.
  *   7. Print operator-onboarding blob; wait for operators to register.
- *   8. Collect committee + threshold + epoch duration; call `network::start_initial_epoch`.
+ *   8. Collect committee + epoch duration; call `network::start_initial_epoch_v1` (thresholds
+ *      are derived from the committee size).
  *   9. Persist the deployment profile to `~/.ace/config.json`.
  *
  * The strict preflight (clean tree + release tag at HEAD) keeps deployments
@@ -48,6 +49,7 @@ import {
     ed25519PrivateKeyHex,
 } from '../deploy-contracts.js';
 import { CLI } from '../cli-name.js';
+import { blsThreshold, proposalQuorum } from '../secret-usage.js';
 
 const NETWORKS: { name: 'mainnet' | 'testnet' | 'devnet' | 'localnet' | 'shelbynet' | 'shelby-private-beta' | 'custom'; rpcUrl?: string; faucet?: string }[] = [
     { name: 'mainnet',  rpcUrl: 'https://api.mainnet.aptoslabs.com/v1' },
@@ -349,22 +351,14 @@ export async function deploymentNewCommand(): Promise<void> {
     console.log('Initial committee — paste each operator\'s account address (the long 0x… one).');
     const rawAddrs = await ask('Committee addresses (space-separated, e.g. "0xabc... 0xdef..."): ');
     const nodeAddresses = rawAddrs.trim().split(/\s+/).filter(Boolean).map(s => AccountAddress.fromString(s));
-    if (nodeAddresses.length === 0) { rl.close(); throw new Error('No committee addresses provided.'); }
-    if (nodeAddresses.length < 3) {
-        console.log(`  ⚠ Only ${nodeAddresses.length} address(es) — committee should be ≥ 3 for any meaningful threshold.`);
+    const n = nodeAddresses.length;
+    if (n < 2) { rl.close(); throw new Error(`The committee needs at least 2 nodes (got ${n}).`); }
+    if (n < 4) {
+        console.log(`  ⚠ Only ${n} nodes: with fewer than 4, a proposal needs every node's vote.`);
     }
-    console.log();
-
-    console.log(`Threshold — minimum honest workers needed to decrypt. Constraints:`);
-    console.log(`  2 ≤ t ≤ ${nodeAddresses.length}    (at least 2)`);
-    console.log(`  2·t > ${nodeAddresses.length}      (strict majority — Byzantine fault tolerance)`);
-    console.log(`  Common choices for n=${nodeAddresses.length}: t=${Math.floor(nodeAddresses.length / 2) + 1} (smallest valid).`);
-    const rawT = await ask('Threshold: ');
-    const threshold = parseInt(rawT.trim(), 10);
-    if (isNaN(threshold) || threshold < 2 || threshold > nodeAddresses.length || 2 * threshold <= nodeAddresses.length) {
-        rl.close();
-        throw new Error(`Invalid threshold "${rawT}" — must be an integer satisfying 2 ≤ t ≤ ${nodeAddresses.length} and 2·t > ${nodeAddresses.length}.`);
-    }
+    console.log(`Thresholds are derived from the committee size n = ${n}:`);
+    console.log(`  BLS secrets: t = floor(n/2) + 1 = ${blsThreshold(n)} shares to decrypt.`);
+    console.log(`  Proposals:   n - f = ${proposalQuorum(n)} votes to pass (f = floor((n-1)/3)).`);
     console.log();
 
     console.log(`Epoch duration — how often the network auto-rotates secret shares.`);
@@ -380,15 +374,14 @@ export async function deploymentNewCommand(): Promise<void> {
     rl.close();
     console.log();
 
-    console.log(`Calling network::start_initial_epoch(nodes=${nodeAddresses.length}, threshold=${threshold}, epoch_duration=${epochDuration}s)...`);
+    console.log(`Calling network::start_initial_epoch_v1(nodes=${n}, epoch_duration=${epochDuration}s)...`);
     const aptos = makeAptos(rpcUrl, faucet, sharedNodeApiKey);
     const txn = await aptos.transaction.build.simple({
         sender: adminAccount.accountAddress,
         data: {
-            function: `${adminAddr}::network::start_initial_epoch` as `${string}::${string}::${string}`,
+            function: `${adminAddr}::network::start_initial_epoch_v1` as `${string}::${string}::${string}`,
             functionArguments: [
                 nodeAddresses.map(a => a.toStringLong()),
-                threshold,
                 epochDuration,
             ],
         },

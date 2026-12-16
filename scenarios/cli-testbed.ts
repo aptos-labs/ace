@@ -10,9 +10,9 @@
  *      into `ace nodes` → Add new node.
  *   3. Wait while the user runs `ace nodes` for each committee member
  *      (that wizard registers PKE enc keys and endpoints on-chain).
- *   4. Prompt for the initial committee: space-separated addresses,
- *      threshold, and epoch duration.
- *   5. Call network::start_initial_epoch.
+ *   4. Prompt for the initial committee (space-separated addresses) and the
+ *      epoch duration. Thresholds are derived from the committee size.
+ *   5. Call network::start_initial_epoch_v1.
  *   6. Print a heartbeat (epoch, secrets, epoch-change status) every 30 s
  *      and block until Ctrl+C.
  *
@@ -95,14 +95,8 @@ async function main() {
         .filter(Boolean)
         .map(s => AccountAddress.fromString(s));
 
-    if (nodeAddresses.length === 0) {
-        throw new Error('No addresses provided.');
-    }
-
-    const rawThreshold = await ask(`Threshold (2 ≤ t ≤ ${nodeAddresses.length}, 2t > ${nodeAddresses.length}): `);
-    const threshold = parseInt(rawThreshold.trim(), 10);
-    if (isNaN(threshold) || threshold < 2 || threshold > nodeAddresses.length || 2 * threshold <= nodeAddresses.length) {
-        throw new Error(`Invalid threshold: ${rawThreshold}`);
+    if (nodeAddresses.length < 2) {
+        throw new Error(`The committee needs at least 2 nodes (got ${nodeAddresses.length}).`);
     }
 
     const rawDuration = await ask('Epoch duration in seconds (min 30): ');
@@ -113,13 +107,13 @@ async function main() {
 
     rl.close();
 
-    // ── 5. start_initial_epoch ───────────────────────────────────────────────
-    log(`Calling start_initial_epoch(nodes=${nodeAddresses.length}, threshold=${threshold}, duration=${epochDuration}s)...`);
+    // ── 5. start_initial_epoch_v1 ────────────────────────────────────────────
+    log(`Calling start_initial_epoch_v1(nodes=${nodeAddresses.length}, duration=${epochDuration}s)...`);
     (await submitTxn({
         signer: adminAccount,
-        entryFunction: `${aceContract}::network::start_initial_epoch`,
-        args: [nodeAddresses, threshold, epochDuration],
-    })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
+        entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
+        args: [nodeAddresses, epochDuration],
+    })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
 
     // ── 6. Ready ─────────────────────────────────────────────────────────────
     log('');

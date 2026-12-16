@@ -85,16 +85,17 @@ export async function pqEpochChanges(aceAddr: AccountAddress): Promise<{
     return { current: v.pqCurrentEpochChange?.toStringLong(), previous: v.pqPreviousEpochChange?.toStringLong() };
 }
 
-/** Propose + approve one new PQ PRF secret and wait for it; returns its keypair id. */
+/** Propose + approve one new PQ PRF secret and wait for it; returns its keypair id.
+ *  `committee`: the current committee (`runDkg`). */
 export async function runPqDkg(opts: {
-    approvers: Account[];
+    committee: Account[];
     adminAddr: string;
     adminAccountAddress: AccountAddress;
     expectedSecretsCountAfter: number;
     timeoutMs?: number;
 }): Promise<AccountAddress> {
     const keypairId = await runDkg({
-        approvers: opts.approvers,
+        committee: opts.committee,
         adminAddr: opts.adminAddr,
         adminAccountAddress: opts.adminAccountAddress,
         expectedSecretsCountAfter: opts.expectedSecretsCountAfter,

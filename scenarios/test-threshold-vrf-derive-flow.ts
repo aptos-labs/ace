@@ -54,7 +54,6 @@ import { ACE_SCENARIO_APP_ORIGIN, buildAptosWalletFullMessage } from './common/a
 
 const TOTAL_WORKERS = 3;
 const COMMITTEE = [0, 1, 2];
-const THRESHOLD = 2;
 
 function step(n: string | number, msg: string): void {
     console.log(`\n── Step ${n}: ${msg} ──`);
@@ -80,7 +79,6 @@ async function main() {
         scenario = await setupAceOnLocalnet({
             totalWorkers: TOTAL_WORKERS,
             epoch0WorkerIndices: COMMITTEE,
-            epoch0Threshold: THRESHOLD,
             fundAccount,
             numKeypairs: 1,
             dkgPrimitive: ACE.network.PRIMITIVE_BLS12381_THRESHOLD_VRF,
@@ -188,15 +186,12 @@ async function main() {
         const stateBeforeEpochChange = (await getNetworkState(ace.adminAccountAddress))
             .unwrapOrThrow('state read failed before epoch change');
         const targetEpoch = stateBeforeEpochChange.epoch + 1;
-        const approvers = COMMITTEE.slice(0, THRESHOLD).map(i => ace.workerAccounts[i]!);
+        const committee = COMMITTEE.map(i => ace.workerAccounts[i]!);
         await proposeAndApprove(
-            approvers[0]!,
-            approvers,
+            committee[0]!,
+            committee,
             actors.adminAddr,
-            serializeCommitteeChangeProposal(
-                COMMITTEE.map(i => ace.workerAccounts[i]!.accountAddress),
-                THRESHOLD,
-            ),
+            serializeCommitteeChangeProposal(committee.map(w => w.accountAddress)),
         );
         await waitFor(`epoch ${targetEpoch}`, async () => {
             const stateResult = await getNetworkState(ace.adminAccountAddress);

@@ -65,6 +65,19 @@ export function pqThreshold(n: number): { t: number; f: number } {
     return { t: f + 1, f };
 }
 
+/**
+ * The derived BLS threshold for a committee of n: floor(n / 2) + 1 (`network::bls_threshold`).
+ * Valid (t >= 2, 2t > n, t <= n) iff n >= 2.
+ */
+export function blsThreshold(n: number): number {
+    return Math.floor(n / 2) + 1;
+}
+
+/** Votes a proposal needs: n - f of the current committee of n (`network::proposal_quorum`). */
+export function proposalQuorum(n: number): number {
+    return n - Math.max(0, Math.floor((n - 1) / 3));
+}
+
 function primitiveInfo(id: number): PrimitiveInfo | undefined {
     return PRIMITIVES.find(p => p.id === id);
 }

@@ -31,7 +31,6 @@ import { buildRustWorkspace, killStaleNetworkNodes, spawnNetworkNodeMaybeSplit }
 
 const CHECK_ACL_DEMO_CONTRACT_DIR = path.join(REPO_ROOT, 'scenarios', 'custom-flow-aptos', 'contract');
 const NUM_WORKERS = 3;
-const THRESHOLD = 2;
 
 export interface AptosCustomFlowSetup {
     localnetProc: ChildProcess;
@@ -169,9 +168,9 @@ function spawnAceWorkers(
     return nodeProcs;
 }
 
-/** Admin calls `start_initial_epoch` (reshare interval 3600s - no
- *  auto-rotation during this test), then proposes one new_secret;
- *  threshold of workers approve; poll until DKG completes. Returns the
+/** Admin calls `start_initial_epoch_v1` (reshare interval 3600s - no
+ *  auto-rotation during this test), then worker 0 proposes one new_secret;
+ *  the committee approves; poll until DKG completes. Returns the
  *  DKG'd keypair_id. */
 async function startInitialEpochAndRunDkg(
     admin: Account,
@@ -179,15 +178,15 @@ async function startInitialEpochAndRunDkg(
     aceContract: string,
     dkgPrimitive: number = 1,
 ): Promise<AccountAddress> {
-    log('Admin: start_initial_epoch (resharing_interval_secs=3600)...');
+    log('Admin: start_initial_epoch_v1 (resharing_interval_secs=3600)...');
     (await submitTxn({
         signer: admin,
-        entryFunction: `${aceContract}::network::start_initial_epoch`,
-        args: [workers.map(w => w.accountAddress), THRESHOLD, 3600],
-    })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
-    log('Admin: propose new_secret; workers 0,1 approve...');
+        entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
+        args: [workers.map(w => w.accountAddress), 3600],
+    })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
+    log('Worker 0: propose new_secret; the committee approves...');
     await proposeAndApprove(
-        workers[0]!, workers.slice(0, THRESHOLD), aceContract,
+        workers[0]!, workers, aceContract,
         serializeNewSecretProposal(dkgPrimitive),
     );
     log('Waiting for DKG to complete...');

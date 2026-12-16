@@ -7,7 +7,7 @@ import type { DiffRow } from './deployment-check.js';
 import { deriveRpcLabel } from './config.js';
 import { CLI } from './cli-name.js';
 import { isLocalNodeAlive } from './local-process.js';
-import { secretInfoLabel, secretRequestLabel } from './secret-usage.js';
+import { blsThreshold, proposalQuorum, secretInfoLabel, secretRequestLabel } from './secret-usage.js';
 
 const R = '\x1b[0m', D = '\x1b[2m', B = '\x1b[1m';
 const G = '\x1b[32m', E = '\x1b[31m', C = '\x1b[36m', Y = '\x1b[33m';
@@ -71,7 +71,7 @@ function epochTimerStr(state: aceNetwork.State): string {
 }
 
 function proposalDesc(p: aceNetwork.ProposedEpochConfig): string {
-    return p.description || `${p.nodes.length} nodes, threshold ${p.threshold}`;
+    return p.description || `${p.nodes.length} nodes`;
 }
 
 /**
@@ -98,9 +98,10 @@ function proposalChanges(
         for (const a of removed) out.push(`    ${E}- ${addrLabel(a, profiles, rpcUrl, aceAddr)}${R}`);
     }
 
-    // Threshold delta — only show if changed.
-    if (p.threshold !== state.curThreshold) {
-        out.push(`  Threshold: ${state.curThreshold} → ${G}${p.threshold}${R}`);
+    // BLS threshold delta (derived from the committee size) — only show if changed.
+    const threshold = blsThreshold(p.nodes.length);
+    if (threshold !== state.curThreshold) {
+        out.push(`  Threshold: ${state.curThreshold} → ${G}${threshold}${R}`);
     }
 
     // Epoch duration delta — only show if changed.
@@ -150,7 +151,7 @@ export function renderNetworkState(
     lines.push('');
 
     // Committee
-    lines.push(`${B}Committee${R}  (${state.curNodes.length} nodes, threshold ${state.curThreshold})`);
+    lines.push(`${B}Committee${R}  (${state.curNodes.length} nodes, BLS threshold ${state.curThreshold})`);
     for (const n of state.curNodes) {
         lines.push(`  ${addrLabel(n.toStringLong(), profiles, rpcUrl, aceAddr)}`);
     }
@@ -191,7 +192,7 @@ export function renderNetworkState(
             lines.push(`  Proposal : ${proposalDesc(pv.proposal)}`);
             for (const l of proposalChanges(pv.proposal, state, profiles, rpcUrl, aceAddr)) lines.push(l);
             const passed = pv.votingPassed ? `${G}yes${R}` : 'no';
-            lines.push(`  Votes    : ${pv.voteCount()}/${state.curThreshold}  passed: ${passed}`);
+            lines.push(`  Votes    : ${pv.voteCount()}/${proposalQuorum(state.curNodes.length)}  passed: ${passed}`);
             // Per-voter checkmarks (votes[i] aligned with state.curNodes[i]).
             // Pad the visible-width portion to "✗ not voted" (11 cols) BEFORE applying
             // ANSI color codes — otherwise padEnd would count escape bytes as visible chars.

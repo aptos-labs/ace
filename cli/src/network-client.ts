@@ -16,9 +16,9 @@ import { network as aceNetwork } from '@aptos-labs/ace-sdk';
 import type { TrackedNode } from './config.js';
 import { gasStationTransactionSubmitter } from './gas-station.js';
 
+/** A proposal for `network::new_proposal_v1`. It has no threshold: the contract derives them. */
 export type ProposalInput = {
     nodes: AccountAddress[];
-    threshold: number;
     epochDurationMicros: bigint;
     secretsToRetain: AccountAddress[];
     newSecrets: aceNetwork.SecretRequest[];
@@ -26,11 +26,14 @@ export type ProposalInput = {
     targetEpoch: number;
 };
 
+/**
+ * The v1 proposal bytes `network::new_proposal_v1` parses: the BCS of `ProposedEpochConfig`'s
+ * fields in order, without `threshold`.
+ */
 export function serializeProposal(proposal: ProposalInput): number[] {
     const ser = new Serializer();
     ser.serializeU32AsUleb128(proposal.nodes.length);
     for (const node of proposal.nodes) ser.serialize(node);
-    ser.serializeU64(proposal.threshold);
     ser.serializeU64(proposal.epochDurationMicros);
     ser.serializeU32AsUleb128(proposal.secretsToRetain.length);
     for (const s of proposal.secretsToRetain) ser.serialize(s);
@@ -169,7 +172,7 @@ export class NetworkClient {
         const txn = await this.aptos.transaction.build.simple({
             sender: account.accountAddress,
             data: {
-                function: `${this.aceAddr}::network::new_proposal` as `${string}::${string}::${string}`,
+                function: `${this.aceAddr}::network::new_proposal_v1` as `${string}::${string}::${string}`,
                 functionArguments: [serializeProposal(proposal)],
             },
             // The ts-sdk default (2,000,000) exceeds the max_transaction_gas_amount some

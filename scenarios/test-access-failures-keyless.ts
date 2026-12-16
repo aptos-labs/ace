@@ -57,7 +57,6 @@ import { SAMPLE_AUD, SAMPLE_ISS } from './common/keyless-fixtures';
 
 const TOTAL_WORKERS = 3;
 const EPOCH0_WORKER_INDICES = [0, 1, 2];
-const EPOCH0_THRESHOLD = 2;
 
 async function buildAndFundBob(): Promise<KeylessAccount> {
     const bob = buildBobKeylessAccount();
@@ -73,7 +72,7 @@ async function main(): Promise<void> {
     try {
         const setup = await setupAceOnLocalnet({
             totalWorkers: TOTAL_WORKERS, epoch0WorkerIndices: EPOCH0_WORKER_INDICES,
-            epoch0Threshold: EPOCH0_THRESHOLD, fundAccount, numKeypairs: 2,
+            fundAccount, numKeypairs: 2,
             beforeAceSetup: runKeylessFrameworkBootstrap,
         });
         localnetProc = setup.localnetProc;

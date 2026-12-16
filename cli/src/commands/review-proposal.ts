@@ -8,7 +8,9 @@ import { resolveProfile } from '../resolve-profile.js';
 import { NetworkClient } from '../network-client.js';
 import { formatError } from '../format-error.js';
 import { fmtSecs } from '../render-state.js';
-import { isPqSecret, isPqUsage, pqThreshold, secretInfoLabel, secretRequestLabel } from '../secret-usage.js';
+import {
+    blsThreshold, isPqSecret, isPqUsage, pqThreshold, proposalQuorum, secretInfoLabel, secretRequestLabel,
+} from '../secret-usage.js';
 
 const R = '\x1b[0m', D = '\x1b[2m', B = '\x1b[1m';
 const G = '\x1b[32m', E = '\x1b[31m', C = '\x1b[36m', Y = '\x1b[33m';
@@ -43,9 +45,10 @@ function proposalDiff(p: aceNetwork.ProposedEpochConfig, state: aceNetwork.State
     // Committee diff
     const curSet = new Set(state.curNodes.map(n => n.toStringLong()));
     const nxtSet = new Set(p.nodes.map(n => n.toStringLong()));
-    const thresholdSame = p.threshold === state.curThreshold;
-    lines.push(`  Committee   : ${p.nodes.length} nodes, threshold ${p.threshold}` +
-        (thresholdSame ? '' : `  ${Y}(was ${state.curThreshold})${R}`));
+    // The BLS threshold is derived from the committee size: floor(n/2) + 1.
+    const threshold = blsThreshold(p.nodes.length);
+    lines.push(`  Committee   : ${p.nodes.length} nodes, BLS threshold ${threshold}` +
+        (threshold === state.curThreshold ? '' : `  ${Y}(was ${state.curThreshold})${R}`));
     const retained = new Set(p.secretsToRetain.map(a => a.toStringLong()));
     const pqInvolved = state.secrets.some(s => retained.has(s.currentSession.toStringLong()) && isPqSecret(s))
         || p.newSecrets.some(r => isPqUsage(r.expectedUsage));
@@ -132,7 +135,8 @@ function render(
     const voteCount = pv.voteCount();
     const passed = pv.votingPassed;
     const tallyColor = passed ? G : '';
-    lines.push(`  Votes     : ${tallyColor}${voteCount} / ${state.curThreshold}${R}  (${state.curNodes.length} committee members)`);
+    const quorum = proposalQuorum(state.curNodes.length);
+    lines.push(`  Votes     : ${tallyColor}${voteCount} / ${quorum}${R}  (${state.curNodes.length} committee members)`);
     lines.push('');
     for (let i = 0; i < state.curNodes.length; i++) {
         const addr = state.curNodes[i]!.toStringLong();

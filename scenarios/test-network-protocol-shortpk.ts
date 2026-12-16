@@ -9,19 +9,19 @@
  * this one keeps the G1 / shortpk-otp-hmac path covered.
  *
  * Scenario:
- *   Committee: [A, B, C]  threshold=2  (unchanged throughout)
+ *   Committee: [A, B, C]  (unchanged throughout; derived BLS threshold 2, proposals need all 3 votes)
  *   epoch_duration = 60 s
  *
  * Flow:
  *   1. Deploy pke, worker_config, group, vss, dkg, dkr, epoch-change, network.
  *   2. Register PKE enc keys for A, B, C.
  *   3. Start network-node for each of A, B, C.
- *   4. Admin calls start_initial_epoch([A,B,C], 2, resharing_interval_secs=60).
- *   5. Node A proposes new_secret(0); B approves → DKG → epoch 0→1.
+ *   4. Admin calls start_initial_epoch_v1([A,B,C], resharing_interval_secs=60).
+ *   5. Node A proposes new_secret(0); B and C approve → DKG → epoch 0→1.
  *   6. Poll until epoch=1. Record baseline PK from the DKG session.
  *   7. Epoch 1 times out (≈60 s) → auto reshare (DKR) → epoch 1→2.
  *   8. Poll until epoch=2.
- *   9. Node A proposes new_secret(0) again; B approves → DKR (reshare) + DKG (new) → epoch 2→3.
+ *   9. Node A proposes new_secret(0) again; B and C approve → DKR (reshare) + DKG (new) → epoch 2→3.
  *  10. Poll until epoch=3.
  *  11. Assert epoch=3, cur_nodes=[A,B,C], cur_threshold=2, secrets=[reshared, new].
  *      Verify reshared secret PK matches baseline; new DKG resultPk is present.
@@ -41,6 +41,7 @@ import {
     getDKRSession,
     proposeAndApprove,
     serializeNewSecretProposal,
+    blsThreshold,
 } from './common/helpers';
 import { buildRustWorkspace, spawnNetworkNode } from './common/network-clients';
 
@@ -62,7 +63,7 @@ async function main() {
         const aceContract = adminAccount.accountAddress.toStringLong();
 
         const committee = workerAccounts; // [A, B, C]
-        const threshold = 2;
+        const threshold = blsThreshold(committee.length); // 2
 
         log('Deploy contracts.');
         await deployContracts(adminAccount, ['pke', 'worker_config', 'group', 'secret-usage', 'fiat-shamir-transform', 'sigma-dlog-linear', 'pedersen-polynomial-commitment', 'vss', 'dkg', 'dkr', 'pq-vss', 'pq-dkg', 'pq-dkr', 'epoch-change', 'voting', 'network']);
@@ -86,24 +87,22 @@ async function main() {
             }));
         }
 
-        log('Admin: start_initial_epoch([A,B,C], threshold=2, resharing_interval_secs=60).');
+        log('Admin: start_initial_epoch_v1([A,B,C], resharing_interval_secs=60).');
         (await submitTxn({
             signer: adminAccount,
-            entryFunction: `${aceContract}::network::start_initial_epoch`,
+            entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
             args: [
                 committee.map(w => w.accountAddress),
-                threshold,
                 60,
             ],
-        })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
+        })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
 
         // ── Epoch 0→1: new_secret proposal (DKG) ────────────────────────────
 
-        log('Node A: propose new_secret(primitive=0); B approves (A self-approves in new_proposal).');
-        const approvers = committee.slice(0, threshold);
+        log('Node A: propose new_secret(primitive=0); B and C approve (A self-approves in new_proposal_v1).');
         await proposeAndApprove(
-            approvers[0]!,
-            approvers,
+            committee[0]!,
+            committee,
             aceContract,
             serializeNewSecretProposal(0),
         );
@@ -147,10 +146,10 @@ async function main() {
 
         // ── Epoch 2→3: new_secret proposal (DKR reshare + DKG for new secret) ─
 
-        log('Node A: propose new_secret(primitive=0) in epoch 2; B approves.');
+        log('Node A: propose new_secret(primitive=0) in epoch 2; B and C approve.');
         await proposeAndApprove(
-            approvers[0]!,
-            approvers,
+            committee[0]!,
+            committee,
             aceContract,
             serializeNewSecretProposal(0),
         );

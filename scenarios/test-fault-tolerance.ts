@@ -5,9 +5,10 @@
  * Fault-tolerance test: one committee member is offline per epoch.
  * DKG, DKR, and decryption must still succeed with the remaining online nodes.
  *
- * Epoch layout:
- *   Epoch 0: workers 0,1,2,3  threshold=3  (n=4, threshold*2=6>4 ✓)
- *   Epoch 1: workers 1,2,3,4  threshold=3
+ * Epoch layout (n = 4 each, so the derived BLS threshold is floor(4/2) + 1 = 3 and a
+ * proposal needs n - f = 3 votes):
+ *   Epoch 0: workers 0,1,2,3
+ *   Epoch 1: workers 1,2,3,4
  *
  * Offline nodes (never spawned):
  *   Worker 0: exclusive to epoch 0's committee → offline in epoch 0
@@ -65,9 +66,7 @@ import { buildAptosWalletFullMessage } from './common/aptos-wallet-message';
 
 const TOTAL_WORKERS = 5;
 const EPOCH0_WORKER_INDICES = [0, 1, 2, 3];
-const EPOCH0_THRESHOLD = 3; // VSS: threshold*2=6 > 4=n ✓
 const EPOCH1_WORKER_INDICES = [1, 2, 3, 4];
-const EPOCH1_THRESHOLD = 3;
 
 // Workers that are never spawned:
 //   Worker 0: exclusive to epoch 0 → absent in epoch 0
@@ -145,15 +144,15 @@ async function main() {
 
         console.log(`\n  Fault injection: workers ${[...OFFLINE_WORKERS].join(',')} never spawned`);
 
-        step(5, `Admin: start_initial_epoch (workers ${EPOCH0_WORKER_INDICES}, threshold=${EPOCH0_THRESHOLD})`);
+        step(5, `Admin: start_initial_epoch_v1 (workers ${EPOCH0_WORKER_INDICES})`);
         const epoch0Addrs = EPOCH0_WORKER_INDICES.map(i => workerAccounts[i].accountAddress.toStringLong());
         assertTxnSuccess(
             await submitTxn({
                 signer: adminAccount,
-                entryFunction: `${adminAddr}::network::start_initial_epoch`,
-                args: [epoch0Addrs, EPOCH0_THRESHOLD, 600],
+                entryFunction: `${adminAddr}::network::start_initial_epoch_v1`,
+                args: [epoch0Addrs, 600],
             }),
-            'network::start_initial_epoch',
+            'network::start_initial_epoch_v1',
         );
 
         step(6, 'Build and spawn online worker processes (workers 1,2,3 only)');
@@ -178,7 +177,7 @@ async function main() {
         await sleep(2000);
 
         // ── Epoch 0 ─────────────────────────────────────────────────────────────
-        // Worker 0 is offline; approvers are workers 1,2,3 (all online, threshold=3).
+        // Worker 0 is offline; approvers are workers 1,2,3 (all online, n - f = 3).
         step(7, 'Admin proposes keypair-0 (epoch 0, worker 0 offline); workers 1,2,3 approve');
         const onlineEpoch0Workers = [1, 2, 3].map(i => workerAccounts[i]);
         await proposeAndApprove(
@@ -256,15 +255,12 @@ async function main() {
 
         // ── Epoch change 1→2 (CommitteeChange) ─────────────────────────────────
         // After new_secret, cur_nodes=[0,1,2,3], threshold=3. Worker 0 is still offline.
-        step(11, `Epoch change 1→2 (workers ${EPOCH1_WORKER_INDICES}, threshold=${EPOCH1_THRESHOLD}, worker 4 offline)`);
+        step(11, `Epoch change 1→2 (workers ${EPOCH1_WORKER_INDICES}, worker 4 offline)`);
         await proposeAndApprove(
             onlineEpoch0Workers[0]!,
             onlineEpoch0Workers, // workers 1,2,3 (cur_nodes minus offline worker 0)
             adminAddr,
-            serializeCommitteeChangeProposal(
-                EPOCH1_WORKER_INDICES.map(i => workerAccounts[i].accountAddress),
-                EPOCH1_THRESHOLD,
-            ),
+            serializeCommitteeChangeProposal(EPOCH1_WORKER_INDICES.map(i => workerAccounts[i].accountAddress)),
         );
         await waitFor('epoch 2', async () => {
             const stateResult = await getNetworkState(adminAccountAddress);

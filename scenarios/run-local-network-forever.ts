@@ -5,7 +5,7 @@
  * Long-running local network for development / manual exploration.
  *
  * Scenario:
- *   Committee: [A, B, C]  threshold=2  resharing_interval_secs=120 (2 min)
+ *   Committee: [A, B, C]  resharing_interval_secs=120 (2 min); derived BLS threshold 2
  *   Secrets: 1 (primitive=1, BFIBE shortsig/G2)
  *
  * Flow:
@@ -16,8 +16,8 @@
  *   5. Build Rust workspace.
  *   6. Spawn one network-node per worker; each writes to its own tmp log file.
  *      Log paths are printed so you can `tail -f` them.
- *   7. Admin calls start_initial_epoch([A,B,C], threshold=2, resharing_interval_secs=120).
- *   8. Admin proposes new_secret(0); A,B approve.
+ *   7. Admin calls start_initial_epoch_v1([A,B,C], resharing_interval_secs=120).
+ *   8. Node A proposes new_secret(1); A,B,C approve.
  *   9. Wait for epoch to advance to 1 (DKG complete).
  *  10. Print heartbeat (epoch / secrets / epoch_change) every 30 s — run until Ctrl+C.
  *
@@ -76,7 +76,6 @@ async function main() {
     const adminAccount = accounts[numWorkers]!;
     const workerAccounts = accounts.slice(0, numWorkers);
     const aceContract = adminAccount.accountAddress.toStringLong();
-    const threshold = 2;
 
     // ── Deploy contracts ─────────────────────────────────────────────────────
     log('Deploying contracts...');
@@ -137,23 +136,19 @@ async function main() {
     keepFunded(accounts.map(a => a.accountAddress));
 
     // ── Start initial epoch ──────────────────────────────────────────────────
-    log('Admin: start_initial_epoch([A,B,C], threshold=2, resharing_interval_secs=120)...');
+    log('Admin: start_initial_epoch_v1([A,B,C], resharing_interval_secs=120)...');
     (await submitTxn({
         signer: adminAccount,
-        entryFunction: `${aceContract}::network::start_initial_epoch`,
+        entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
         args: [
             workerAccounts.map(w => w.accountAddress),
-            threshold,
             120,
         ],
-    })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
+    })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
 
     // ── Propose new_secret ───────────────────────────────────────────────────
-    log('Admin: propose new_secret(primitive=1); A,B approve...');
-    {
-        const approvers = workerAccounts.slice(0, threshold);
-        await proposeAndApprove(approvers[0]!, approvers, aceContract, serializeNewSecretProposal(1));
-    }
+    log('Node A: propose new_secret(primitive=1); A,B,C approve...');
+    await proposeAndApprove(workerAccounts[0]!, workerAccounts, aceContract, serializeNewSecretProposal(1));
 
     // ── Wait for DKG epoch change to complete ────────────────────────────────
     log('Waiting for DKG epoch change to complete (workers are running)...');

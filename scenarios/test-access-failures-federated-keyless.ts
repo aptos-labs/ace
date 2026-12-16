@@ -67,7 +67,6 @@ import { CHAIN_ID } from './common/config';
 
 const TOTAL_WORKERS = 3;
 const EPOCH0_WORKER_INDICES = [0, 1, 2];
-const EPOCH0_THRESHOLD = 2;
 
 async function buildAndFundBob(jwkAddr: AccountAddress): Promise<FederatedKeylessAccount> {
     const bob = buildBobFederatedKeylessAccount(jwkAddr);
@@ -101,7 +100,7 @@ async function main(): Promise<void> {
     try {
         const setup = await setupAceOnLocalnet({
             totalWorkers: TOTAL_WORKERS, epoch0WorkerIndices: EPOCH0_WORKER_INDICES,
-            epoch0Threshold: EPOCH0_THRESHOLD, fundAccount, numKeypairs: 2,
+            fundAccount, numKeypairs: 2,
             beforeAceSetup: runFederatedKeylessFrameworkBootstrap,
         });
         localnetProc = setup.localnetProc;

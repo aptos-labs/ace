@@ -17,11 +17,11 @@ import {
     startLocalnet, fundAccount, log, deployContracts, submitTxn, sleep,
     getNetworkState, getDKGSession, getDKRSession,
     proposeAndApprove, serializeNewSecretProposal, serializeCommitteeChangeProposal,
+    blsThreshold, proposalQuorum,
 } from './common/helpers';
 import { buildRustWorkspace, spawnNetworkNode } from './common/network-clients';
 
 const NUM_WORKERS = 20;
-const THRESHOLD = Math.floor(NUM_WORKERS / 2) + 1;
 const PHASE_TIMEOUT_MS = Number(process.env.LARGE_COMMITTEE_PHASE_TIMEOUT_MS ?? 900_000);
 
 if (!Number.isFinite(PHASE_TIMEOUT_MS) || PHASE_TIMEOUT_MS <= 0) {
@@ -41,7 +41,7 @@ async function main() {
         const workerAccounts = accounts.slice(0, NUM_WORKERS);
         const aceContract = adminAccount.accountAddress.toStringLong();
 
-        log(`Large-committee smoke test: NUM_WORKERS=${NUM_WORKERS}, THRESHOLD=${THRESHOLD}`);
+        log(`Large-committee smoke test: NUM_WORKERS=${NUM_WORKERS}, BLS threshold ${blsThreshold(NUM_WORKERS)}`);
 
         log('Deploy contracts.');
         await deployContracts(adminAccount, ['pke', 'worker_config', 'group', 'secret-usage', 'fiat-shamir-transform', 'sigma-dlog-linear', 'pedersen-polynomial-commitment', 'vss', 'dkg', 'dkr', 'pq-vss', 'pq-dkg', 'pq-dkr', 'epoch-change', 'voting', 'network']);
@@ -65,18 +65,15 @@ async function main() {
             }));
         }
 
-        log(`Admin: start_initial_epoch(all ${NUM_WORKERS} workers, threshold=${THRESHOLD}).`);
+        log(`Admin: start_initial_epoch_v1(all ${NUM_WORKERS} workers; BLS threshold ${blsThreshold(NUM_WORKERS)}).`);
         (await submitTxn({
             signer: adminAccount,
-            entryFunction: `${aceContract}::network::start_initial_epoch`,
-            args: [workerAccounts.map(w => w.accountAddress), THRESHOLD, 600],
-        })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
+            entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
+            args: [workerAccounts.map(w => w.accountAddress), 600],
+        })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
 
-        log('Admin: propose new_secret(primitive=1); threshold approvers sign.');
-        {
-            const approvers = workerAccounts.slice(0, THRESHOLD);
-            await proposeAndApprove(approvers[0]!, approvers, aceContract, serializeNewSecretProposal(1));
-        }
+        log(`Node 0: propose new_secret(primitive=1); ${proposalQuorum(NUM_WORKERS)} nodes approve.`);
+        await proposeAndApprove(workerAccounts[0]!, workerAccounts, aceContract, serializeNewSecretProposal(1));
 
         log(`Poll until DKG epoch change completes (deadline: ${PHASE_TIMEOUT_MS / 1000}s).`);
         const dkgDeadlineMillis = Date.now() + PHASE_TIMEOUT_MS;
@@ -101,19 +98,13 @@ async function main() {
         log(`DKG complete. resultPk=${baselinePk.toHex()}`);
 
         // After new_secret, cur_nodes = same workers, cur_epoch = 1. Propose CommitteeChange (same workers).
-        log(`Admin: propose CommitteeChange(same ${NUM_WORKERS} workers, threshold=${THRESHOLD}); threshold approvers sign.`);
-        {
-            const approvers = workerAccounts.slice(0, THRESHOLD);
-            await proposeAndApprove(
-                approvers[0]!,
-                approvers,
-                aceContract,
-                serializeCommitteeChangeProposal(
-                    workerAccounts.map(w => w.accountAddress),
-                    THRESHOLD,
-                ),
-            );
-        }
+        log(`Node 0: propose CommitteeChange(same ${NUM_WORKERS} workers); ${proposalQuorum(NUM_WORKERS)} nodes approve.`);
+        await proposeAndApprove(
+            workerAccounts[0]!,
+            workerAccounts,
+            aceContract,
+            serializeCommitteeChangeProposal(workerAccounts.map(w => w.accountAddress)),
+        );
 
         log(`Poll until epoch advances to 2 (deadline: ${PHASE_TIMEOUT_MS / 1000}s).`);
         const dkrDeadlineMillis = Date.now() + PHASE_TIMEOUT_MS;
@@ -138,7 +129,7 @@ async function main() {
             throw `PK mismatch after resharing.\n  before: ${baselinePk.toHex()}\n  after:  ${dkrSession.secretlyScaledElement.toHex()}`;
         }
 
-        log(`PASS: large-committee smoke test with NUM_WORKERS=${NUM_WORKERS}, THRESHOLD=${THRESHOLD}.`);
+        log(`PASS: large-committee smoke test with NUM_WORKERS=${NUM_WORKERS}, BLS threshold ${blsThreshold(NUM_WORKERS)}.`);
         log(`secretlyScaledElement: ${dkrSession.secretlyScaledElement.toHex()}`);
 
     } finally {

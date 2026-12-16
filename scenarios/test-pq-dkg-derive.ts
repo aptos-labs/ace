@@ -21,8 +21,7 @@ import { CHAIN_ID } from './common/config';
 import { buildAptosWalletFullMessage } from './common/aptos-wallet-message';
 import { deployOriginContract, hex, makeStateStoreDir, pqDerive, runPqDkg, waitForPqKeys } from './common/pq';
 
-const COMMITTEE = [0, 1, 2, 3];
-const BLS_THRESHOLD = 3; // network threshold (BLS rule 2t > n); the PQ secret derives t = 2 from n = 4
+const COMMITTEE = [0, 1, 2, 3]; // the PQ secret derives t = 2 from n = 4
 
 function step(n: string | number, msg: string): void {
     console.log(`\n── Step ${n}: ${msg} ──`);
@@ -36,7 +35,6 @@ async function main() {
         scenario = await setupAceOnLocalnet({
             totalWorkers: COMMITTEE.length,
             epoch0WorkerIndices: COMMITTEE,
-            epoch0Threshold: BLS_THRESHOLD,
             fundAccount,
             numKeypairs: 0,
             postDkgSettleMs: 0,
@@ -49,7 +47,7 @@ async function main() {
         step(2, 'PQ DKG: one Pilvi dPRF secret');
         await waitForPqKeys(ace.adminAccountAddress, ace.workerAccounts);
         const keypairId = await runPqDkg({
-            approvers: ace.epoch0WorkerAccounts.slice(0, BLS_THRESHOLD),
+            committee: ace.epoch0WorkerAccounts,
             adminAddr: actors.adminAddr,
             adminAccountAddress: ace.adminAccountAddress,
             expectedSecretsCountAfter: 1,

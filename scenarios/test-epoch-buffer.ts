@@ -44,12 +44,11 @@ import { setupAccessControlAppAndEncryptPing } from './common/access-control-app
 import { AceNetworkState, setupAceOnLocalnet } from './common/ace-network';
 import { spawnDiscoveryServer } from './common/network-clients';
 import { CHAIN_ID, LOCALNET_URL, WORKER_BASE_PORT } from './common/config';
-import { assert, cleanupScenario, fundAccount, getNetworkState, sleep, waitFor } from './common/helpers';
+import { assert, blsThreshold, cleanupScenario, fundAccount, getNetworkState, sleep, waitFor } from './common/helpers';
 import { buildAptosWalletFullMessage } from './common/aptos-wallet-message';
 
 const TOTAL_WORKERS = 3;
 const EPOCH0_WORKER_INDICES = [0, 1, 2];
-const EPOCH0_THRESHOLD = 2;
 const BOB_KEY_SEED = 200;
 const DISCOVERY_PORT = 18080;
 
@@ -118,7 +117,7 @@ async function waitForDiscoveryEpoch(discoveryUrl: string, targetEpoch: number):
 async function waitForEpochShares(keypairId: AccountAddress, epoch: number): Promise<void> {
     const keypair = keypairId.toStringLong();
     await waitFor(`two worker shares for epoch ${epoch}`, async () => {
-        for (let i = 0; i < EPOCH0_THRESHOLD; i++) {
+        for (let i = 0; i < blsThreshold(EPOCH0_WORKER_INDICES.length); i++) {
             // spawnNetworkNodeMaybeSplit uses maintainerPortOffset=100 by default.
             const url = `http://127.0.0.1:${WORKER_BASE_PORT + 100 + i}/secrets`;
             let response: Response;
@@ -241,7 +240,7 @@ async function bringUpAndCaptureSession(): Promise<{
 }> {
     const setup = await setupAceOnLocalnet({
         totalWorkers: TOTAL_WORKERS, epoch0WorkerIndices: EPOCH0_WORKER_INDICES,
-        epoch0Threshold: EPOCH0_THRESHOLD, fundAccount, numKeypairs: 1,
+        fundAccount, numKeypairs: 1,
         reshareIntervalSecs: RESHARE_INTERVAL_SECS,
     });
     const { actors, ace: aceState, keypairIds: [keypair0Id] } = setup;

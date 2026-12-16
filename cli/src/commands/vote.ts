@@ -7,6 +7,7 @@ import { resolveProfile } from '../resolve-profile.js';
 import { NetworkClient } from '../network-client.js';
 import { formatError } from '../format-error.js';
 import { CLI } from '../cli-name.js';
+import { proposalQuorum } from '../secret-usage.js';
 
 export async function voteCommand(sessionAddr: string, opts: { profile?: string; yes?: boolean }): Promise<void> {
     // Validate session address
@@ -52,9 +53,9 @@ export async function voteCommand(sessionAddr: string, opts: { profile?: string;
     }
 
     const sessionShort = `${addr.toStringLong().slice(0, 10)}...${addr.toStringLong().slice(-6)}`;
-    console.log(`\nProposal  : ${pv.proposal.description || `${pv.proposal.nodes.length} nodes, threshold ${pv.proposal.threshold}`}`);
+    console.log(`\nProposal  : ${pv.proposal.description || `${pv.proposal.nodes.length} nodes`}`);
     console.log(`Session   : ${addr.toStringLong()}`);
-    console.log(`Votes     : ${pv.voteCount()}/${state.curThreshold}`);
+    console.log(`Votes     : ${pv.voteCount()}/${proposalQuorum(state.curNodes.length)}`);
     console.log();
 
     const proceed = opts.yes || await confirm({ message: 'Submit vote?', default: true });

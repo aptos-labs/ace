@@ -26,6 +26,7 @@ import {
     getDKRSession,
     proposeAndApprove,
     serializeNewSecretProposal,
+    blsThreshold,
 } from './common/helpers';
 import { buildRustWorkspace, spawnNetworkNode } from './common/network-clients';
 
@@ -46,7 +47,6 @@ async function main() {
         const aceContract = adminAccount.accountAddress.toStringLong();
 
         const committee = workerAccounts;
-        const threshold = 2;
 
         log('Deploy contracts.');
         await deployContracts(adminAccount, ['pke', 'worker_config', 'group', 'secret-usage', 'fiat-shamir-transform', 'sigma-dlog-linear', 'pedersen-polynomial-commitment', 'vss', 'dkg', 'dkr', 'pq-vss', 'pq-dkg', 'pq-dkr', 'epoch-change', 'voting', 'network']);
@@ -70,20 +70,19 @@ async function main() {
             }));
         }
 
-        log('start_initial_epoch.');
+        log('start_initial_epoch_v1.');
         (await submitTxn({
             signer: adminAccount,
-            entryFunction: `${aceContract}::network::start_initial_epoch`,
-            args: [committee.map(w => w.accountAddress), threshold, 60],
-        })).unwrapOrThrow('start_initial_epoch failed').asSuccessOrThrow();
+            entryFunction: `${aceContract}::network::start_initial_epoch_v1`,
+            args: [committee.map(w => w.accountAddress), 60],
+        })).unwrapOrThrow('start_initial_epoch_v1 failed').asSuccessOrThrow();
 
         // ── Epoch 0→1: new_secret(primitive=1) — DKG over G2, t-IBE = shortsig-aead ─
 
         log('Propose new_secret(primitive=1) — DKG over BLS12-381 G2 → t-IBE = shortsig-aead.');
-        const approvers = committee.slice(0, threshold);
         await proposeAndApprove(
-            approvers[0]!,
-            approvers,
+            committee[0]!,
+            committee,
             aceContract,
             serializeNewSecretProposal(1),
         );
@@ -133,8 +132,8 @@ async function main() {
 
         log('Propose new_secret(primitive=1) again in epoch 2.');
         await proposeAndApprove(
-            approvers[0]!,
-            approvers,
+            committee[0]!,
+            committee,
             aceContract,
             serializeNewSecretProposal(1),
         );
@@ -153,6 +152,9 @@ async function main() {
         if (!finalState || finalState.epoch !== 3) throw 'Epoch 2→3 did not complete in time.';
 
         if (finalState.secrets.length !== 2) throw `Expected 2 secrets, got ${finalState.secrets.length}`;
+        if (finalState.curThreshold !== blsThreshold(committee.length)) {
+            throw `Expected the derived BLS threshold ${blsThreshold(committee.length)}, got ${finalState.curThreshold}`;
+        }
 
         // secrets[0]: reshared original G2 secret. PK must be preserved across two DKR hops.
         const resharedAddr = finalState.secrets[0]!.currentSession;

@@ -18,8 +18,9 @@ import { registerEndpoint } from './common/ace/governance';
 import { longHex } from './common/ace/read';
 import { setupPqNetwork, workerEndpoint, type PqNetwork } from './common/ace-network';
 import { assert, cleanupScenario, hex, log, runScenario, sameBytes, step } from './common/helpers';
-import { assertEpochKeys, deployOriginContract, runEpochChange, runPqDkg } from './common/pq';
+import { assertEpochKeys, runEpochChange, runPqDkg } from './common/pq';
 import { pqDeriveEventually, type DeriveArgs } from './common/pq-derive';
+import { setupPrfApp } from './common/prf-app';
 
 const TOTAL_WORKERS = 5;
 const GENESIS = [0, 1, 2, 3];
@@ -45,24 +46,24 @@ async function reshareTo(network: PqNetwork, indices: number[], keypairId: Accou
 async function main(): Promise<void> {
     step(1, 'Localnet, core + version, 5 nodes; genesis committee = workers 0..3');
     net = await setupPqNetwork({ totalWorkers: TOTAL_WORKERS, genesisCommittee: GENESIS });
-    const contractId = await deployOriginContract(net.actors.appAdmin);
     const x = new TextEncoder().encode('reshare-me');
+    const { contractId, labelKey } = await setupPrfApp(net.actors.appAdmin, [x]);
 
     step(2, 'PQ DKG (n = 4) and derive x');
     const keypairId = await runPqDkg(net);
-    const args: DeriveArgs = { aceDeployment: net.aceDeployment, keypairId, contractId, label: x, owner: net.actors.alice, nonce: '' };
-    const v0 = await pqDeriveEventually({ ...args, nonce: 'dkr-0' });
+    const args: DeriveArgs = { aceDeployment: net.aceDeployment, keypairId, contractId, label: x, labelKey };
+    const v0 = await pqDeriveEventually(args);
     console.log(`  out = ${hex(v0)}`);
 
     step(3, 'Worker 4 registers its endpoint; epoch change 4 -> 5 (pq_dkr), derive x again');
     await registerEndpoint(net.core, net.workers[4]!, workerEndpoint(4));
     await reshareTo(net, [0, 1, 2, 3, 4], keypairId);
-    const v1 = await pqDeriveEventually({ ...args, nonce: 'dkr-1' });
+    const v1 = await pqDeriveEventually(args);
     assert(sameBytes(v1, v0), `output changed across 4 -> 5: ${hex(v1)} vs ${hex(v0)}`);
 
     step(4, 'Epoch change with a member swap (drop worker 0), derive x again');
     await reshareTo(net, [1, 2, 3, 4], keypairId);
-    const v2 = await pqDeriveEventually({ ...args, nonce: 'dkr-2' });
+    const v2 = await pqDeriveEventually(args);
     assert(sameBytes(v2, v0), `output changed across the swap: ${hex(v2)} vs ${hex(v0)}`);
 
     log('PQ DKR: the derived output is identical before and after resharing (4 -> 5, then a member swap).');

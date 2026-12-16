@@ -2,17 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * The `ACE.PQPRF_Aptos` derive flow as a wallet would drive it, optionally with a fetch wrapper
- * that makes chosen committee slots misbehave.
+ * The `ACE.PQPRF_Aptos` derive flow against the example app (`prf-app.ts`), optionally with a
+ * fetch wrapper that makes chosen committee slots misbehave.
  */
 
-import { Account, AccountAddress } from '@aptos-labs/ts-sdk';
+import { AccountAddress, Ed25519PrivateKey } from '@aptos-labs/ts-sdk';
 import * as ACE from '@aptos-labs/ace-sdk';
 
-import { CHAIN_ID } from './config';
 import { readNetwork } from './ace/read';
-import { buildAptosWalletFullMessage } from './aptos-wallet-message';
-import { log, sleep } from './helpers';
+import { assert, log, sleep } from './helpers';
+import { labelProof } from './prf-app';
 
 /**
  * - `wrong-partial`: the worker's real response is replaced by a well-formed, correctly
@@ -26,8 +25,8 @@ export interface DeriveArgs {
     keypairId: AccountAddress;
     contractId: ACE.ContractID;
     label: Uint8Array;
-    owner: Account;
-    nonce: string;
+    /** The key the app has registered for `label`; it signs the proof. */
+    labelKey: Ed25519PrivateKey;
     /** Committee slot → misbehaviour. */
     faults?: Map<number, WorkerFault>;
 }
@@ -59,35 +58,51 @@ function faultyFetch(
     };
 }
 
-/** One PQ PRF derive, signed by `owner` for origin `https://shelby.example` (the hook accepts it). */
-export async function pqDerive(opts: DeriveArgs): Promise<Uint8Array> {
+/** A session for `opts` whose worker requests go through `faultyFetch(opts.faults)`. */
+async function faultySession(opts: DeriveArgs): Promise<ACE.PQPRF_Aptos.DerivationSession> {
     const faults = opts.faults ?? new Map<number, WorkerFault>();
     const slotOf = new Map<string, number>();
+    if (faults.size > 0) {
+        const state = await readNetwork(opts.aceDeployment.contractAddr);
+        state.nodes.forEach((n, slot) => slotOf.set(n.endpoint, slot));
+    }
     let session: ACE.PQPRF_Aptos.DerivationSession | undefined;
     session = await ACE.PQPRF_Aptos.DerivationSession.create({
         aceDeployment: opts.aceDeployment,
         keypairId: opts.keypairId,
         contractId: opts.contractId,
         label: opts.label,
-        accountAddress: opts.owner.accountAddress,
         fetch: faultyFetch(faults, slotOf, () => session!),
     });
-    const message = await session.getRequestToSign();
-    if (faults.size > 0) {
-        const state = await readNetwork(opts.aceDeployment.contractAddr);
-        state.nodes.forEach((n, slot) => slotOf.set(n.endpoint, slot));
-    }
-    const fullMessage = buildAptosWalletFullMessage({
-        accountAddress: opts.owner.accountAddress, chainId: CHAIN_ID, message, nonce: opts.nonce,
-    });
-    return session.deriveWithSignature({ pubKey: opts.owner.publicKey, signature: opts.owner.sign(fullMessage), fullMessage });
+    return session;
+}
+
+/** One PQ PRF derive, with the label key's proof over the session's response key. */
+export async function pqDerive(opts: DeriveArgs): Promise<Uint8Array> {
+    const session = await faultySession(opts);
+    return session.derive(labelProof(opts.labelKey, opts.label, session.getResponseEncKey()));
 }
 
 /** `pqDerive` must fail with "refusing to output a value" (never a value). Returns the error. */
 export async function expectPqDeriveFails(opts: DeriveArgs): Promise<string> {
-    let value: Uint8Array | undefined;
+    return expectRefusal(pqDerive(opts));
+}
+
+/**
+ * `session.derive(proof)` must be refused by the app's hook on every one of the `n` nodes: no
+ * value, and HTTP 403 from each node.
+ */
+export async function expectHookRefuses(session: ACE.PQPRF_Aptos.DerivationSession, proof: Uint8Array, n: number): Promise<void> {
+    const msg = await expectRefusal(session.derive(proof));
+    const refusals = msg.match(/HTTP 403/g)?.length ?? 0;
+    assert(refusals === n, `expected HTTP 403 from all ${n} nodes, got ${refusals}: ${msg}`);
+    console.log(`  refused by all ${n} nodes (HTTP 403)`);
+}
+
+async function expectRefusal(derivation: Promise<Uint8Array>): Promise<string> {
+    let value: Uint8Array;
     try {
-        value = await pqDerive(opts);
+        value = await derivation;
     } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         if (!/refusing to output a value/.test(msg)) throw new Error(`PQ derive failed for an unexpected reason: ${msg}`);
@@ -104,7 +119,7 @@ export async function pqDeriveEventually(opts: DeriveArgs, timeoutMs = 90_000): 
     const deadline = Date.now() + timeoutMs;
     for (let attempt = 1; ; attempt++) {
         try {
-            return await pqDerive({ ...opts, nonce: `${opts.nonce}-${attempt}` });
+            return await pqDerive(opts);
         } catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
             if (Date.now() + 5_000 > deadline) throw new Error(`PQ derive did not succeed within ${timeoutMs / 1000} s: ${msg}`);

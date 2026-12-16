@@ -29,8 +29,9 @@ import { currentVersion, isActive, longHex, nodeAddrs, readNetwork, readStateVie
 import type { StateView } from './common/ace/state-view';
 import { setupPqNetwork, workerEndpoint, type PqNetwork } from './common/ace-network';
 import { assert, cleanupScenario, hex, log, runScenario, sameBytes, step, waitFor } from './common/helpers';
-import { assertEpochKeys, deployOriginContract, runEpochChange, runPqDkg } from './common/pq';
+import { assertEpochKeys, runEpochChange, runPqDkg } from './common/pq';
 import { pqDeriveEventually, type DeriveArgs } from './common/pq-derive';
+import { setupPrfApp } from './common/prf-app';
 
 /** Long enough that no scheduled resharing starts during the run: every epoch change here is
  *  proposed, and deploying X takes a few minutes. */
@@ -113,15 +114,13 @@ async function assertReadOnly(network: PqNetwork, v: StateView): Promise<void> {
 async function main(): Promise<void> {
     step(1, 'Localnet, core + version V, genesis committee = workers 0..3, worker 4 idle');
     net = await setupPqNetwork({ totalWorkers: 5, genesisCommittee: [0, 1, 2, 3], epochDurationSecs: EPOCH_SECS });
-    const contractId = await deployOriginContract(net.actors.appAdmin);
+    const label = new TextEncoder().encode('switch-me');
+    const { contractId, labelKey } = await setupPrfApp(net.actors.appAdmin, [label]);
 
     step(2, 'PQ DKG in V, derive x');
     const keypairId = await runPqDkg(net);
-    const args: DeriveArgs = {
-        aceDeployment: net.aceDeployment, keypairId, contractId,
-        label: new TextEncoder().encode('switch-me'), owner: net.actors.alice, nonce: '',
-    };
-    const out = await pqDeriveEventually({ ...args, nonce: 'vs-0' });
+    const args: DeriveArgs = { aceDeployment: net.aceDeployment, keypairId, contractId, label, labelKey };
+    const out = await pqDeriveEventually(args);
     console.log(`  out = ${hex(out)}`);
 
     step(3, 'Deploy version X (another deployer, another seed)');
@@ -132,7 +131,7 @@ async function main(): Promise<void> {
 
     step(5, 'The nodes activate X; it continues from the handoff; derive x');
     const xState = await waitForActivation(net, x, v);
-    const out1 = await pqDeriveEventually({ ...args, nonce: 'vs-1' }, 120_000);
+    const out1 = await pqDeriveEventually(args, 120_000);
     assert(sameBytes(out1, out), `output changed across the switch: ${hex(out1)} vs ${hex(out)}`);
 
     step(6, 'An epoch change inside X; derive x');
@@ -140,7 +139,7 @@ async function main(): Promise<void> {
     assert(after.version.equals(x) && after.epoch === xState.epoch + 1n, `X moved to epoch ${after.epoch}`);
     assert(after.previousEpochChange.equals(xState.epochChange), 'X\'s first epoch change follows the one V handed over');
     assertEpochKeys(after);
-    const out2 = await pqDeriveEventually({ ...args, nonce: 'vs-2' });
+    const out2 = await pqDeriveEventually(args);
     assert(sameBytes(out2, out), `output changed across the epoch change in X: ${hex(out2)} vs ${hex(out)}`);
 
     step(7, 'V is read-only');

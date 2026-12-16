@@ -2,32 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Helpers for the post-quantum threshold PRF scenarios (`test-pq-*.ts`): the origin-check app
- * and epoch changes that create or reshare PQ secrets.
+ * Helpers for the post-quantum threshold PRF scenarios (`test-pq-*.ts`): epoch changes that
+ * create or reshare PQ secrets.
  */
 
-import { Account, AccountAddress } from '@aptos-labs/ts-sdk';
-import * as ACE from '@aptos-labs/ace-sdk';
-import * as path from 'path';
+import { AccountAddress } from '@aptos-labs/ts-sdk';
 
-import { CHAIN_ID, REPO_ROOT } from './config';
-import { publishMovePackage } from './ace/deploy';
 import { USAGE_PQ_PRF, type EpochSpec } from './ace/epoch-spec';
 import { proposeAndApprove, specFrom, waitForEpoch } from './ace/governance';
 import { readNetwork } from './ace/read';
 import type { StateView } from './ace/state-view';
 import type { PqNetwork } from './ace-network';
 import { assert, log } from './helpers';
-
-/** Publish the origin-check app; its `on_ace_vrf_request` view is the PQ PRF hook. */
-export async function deployOriginContract(admin: Account): Promise<ACE.ContractID> {
-    await publishMovePackage({
-        packageDir: path.join(REPO_ROOT, 'scenarios', 'threshold-vrf-origin', 'contract'),
-        signer: admin,
-        namedAddresses: { admin: admin.accountAddress },
-    });
-    return ACE.ContractID.newAptos({ chainId: CHAIN_ID, moduleAddr: admin.accountAddress, moduleName: 'threshold_vrf_origin_demo' });
-}
 
 /** The epoch has an epoch change and every node has an X-Wing epoch key for it. */
 export function assertEpochKeys(state: StateView): void {

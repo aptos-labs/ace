@@ -27,9 +27,9 @@ export interface Actors {
     operator: Account;
     /** Deploys versions (creates their resource accounts). */
     deployer: Account;
-    /** Publishes the origin-check app used as the PRF hook. */
+    /** Publishes the example app whose `on_ace_prf_request` is the PRF hook. */
     appAdmin: Account;
-    /** The data owner who derives. */
+    /** A user account with no role in the network (submits permissionless calls). */
     alice: Account;
 }
 

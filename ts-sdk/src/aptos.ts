@@ -20,6 +20,9 @@ export * as dkr from "./dkr";
 
 export * as network from "./network";
 
+// Networks run through a core: state view, epoch spec, handoff, and the core → version reads
+export * as networkView from "./network-view";
+
 // Result type for error handling
 export { Result } from "./result";
 

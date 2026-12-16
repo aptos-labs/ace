@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-// WorkerRequest::PqPrf client side (docs/auditor/wire-formats.md §2.9):
+// WorkerRequest::PqPrf client side (docs/auditor/wire-formats.md §3):
 // - byte-for-byte against the Rust worker's fixture test-fixtures/pq-prf-wire-v1.json;
 // - the DerivationSession flow end to end against fake chain reads and fake workers that answer
 //   with the fixture's partials (honest, wrong, offline).
@@ -48,33 +48,44 @@ const EPOCH_CHANGE = AccountAddress.fromString("0x" + fx.epoch_change_hex);
 // Fake chain + workers for the session test. Installed through module mocks below.
 const fake = {
     workers: [] as string[],
-    behaviour: new Map<number, "honest" | "wrong" | "offline" | "wrong-slot">(),
+    behaviour: new Map<number, "honest" | "wrong" | "offline" | "wrong-slot" | "no-key">(),
 };
+const CORE = AccountAddress.fromString("0x" + "ac".repeat(32));
+const VERSION = AccountAddress.fromString("0x" + "0b".repeat(32));
 
-/** BCS of `network::StateViewV1` for the fake chain: committee `fake.workers` (threshold 2), the
- *  fixture's PQ secret, no proposal, no running epoch change; current epoch change
- *  `EPOCH_CHANGE`, no previous one. */
-function stateViewV1Hex(): string {
+/** BCS of `network_view::StateView` for the fake chain: version `VERSION` (running), committee
+ *  `fake.workers` at `http://worker/<slot>` with the fixture's epoch key (none for "no-key"),
+ *  the fixture's PQ secret, current epoch change `EPOCH_CHANGE`, no proposal, no running epoch
+ *  change. */
+function stateViewHex(): string {
     const s = new Serializer();
+    VERSION.serialize(s);
+    AccountAddress.ZERO.serialize(s); // successor: none
     s.serializeU64(3); // epoch
     s.serializeU64(0); // epoch_start_time_micros
-    s.serializeU64(0); // epoch_duration_micros
+    s.serializeU64(60_000_000); // epoch_duration_micros
     s.serializeU32AsUleb128(fake.workers.length);
-    fake.workers.forEach((w) => AccountAddress.fromString(w).serialize(s));
-    s.serializeU64(2); // cur_threshold
-    s.serializeU32AsUleb128(1); // secrets: one SecretInfo
+    fake.workers.forEach((w, slot) => {
+        AccountAddress.fromString(w).serialize(s);
+        s.serializeStr(`http://worker/${slot}`);
+        if (fake.behaviour.get(slot) === "no-key") {
+            s.serializeU8(0);
+        } else {
+            s.serializeU8(1);
+            s.serializeFixedBytes(hexToBytes(fx.epoch_ek_bcs_hex));
+        }
+    });
+    s.serializeU32AsUleb128(1); // secrets
     const kid = AccountAddress.fromString("0x" + fx.payload.keypair_id_hex);
-    kid.serialize(s); // current_session
     kid.serialize(s); // keypair_id
-    s.serializeU8(254); // scheme: GROUP_SCHEME_NONE
+    kid.serialize(s); // session
     s.serializeU64(16); // expected_usage
     s.serializeStr("pq");
-    s.serializeU32AsUleb128(0); // proposals
+    EPOCH_CHANGE.serialize(s); // epoch_change
+    AccountAddress.ZERO.serialize(s); // previous_epoch_change
+    s.serializeU32AsUleb128(fake.workers.length);
+    fake.workers.forEach(() => s.serializeU8(0)); // proposals: none
     s.serializeU8(0); // epoch_change_info: none
-    EPOCH_CHANGE.serialize(s); // pq_current_epoch_change
-    AccountAddress.ZERO.serialize(s); // pq_previous_epoch_change
-    s.serializeBool(false); // epoch_change_requires_pq_keys
-    s.serializeBool(false); // epoch_change_failed
     return "0x" + bytesToHex(s.toUint8Array());
 }
 
@@ -82,19 +93,11 @@ vi.mock("../src/_internal/common", async (importOriginal) => {
     const mod = await importOriginal<typeof import("../src/_internal/common")>();
     return {
         ...mod,
-        getChainReader: () => ({
-            networkState: async () => { throw new Error("PQ requests read the network state from state_view_v1_bcs"); },
-            session: async () => { throw new Error("unused"); },
-            workerEndpoint: async (addr: string) => `http://worker/${fake.workers.indexOf(AccountAddress.fromString(addr).toStringLong())}`,
-            workerEncKey: async () => { throw new Error("PQ requests must not use the long-term key"); },
-        }),
+        getChainReader: () => { throw new Error("PQ requests read everything from the version's state view"); },
         createAptos: () => ({
             view: async ({ payload }: { payload: { function: string; functionArguments: string[] } }) => {
-                if (payload.function.endsWith("::network::state_view_v1_bcs")) return [stateViewV1Hex()];
-                if (payload.function.endsWith("::pq_share_key::get_key_bcs")) {
-                    expect(payload.functionArguments[1]).toBe(EPOCH_CHANGE.toStringLong());
-                    return ["0x" + fx.epoch_ek_bcs_hex];
-                }
+                if (payload.function === `${CORE.toStringLong()}::core::current`) return [VERSION.toStringLong()];
+                if (payload.function === `${VERSION.toStringLong()}::network::state_view_bcs`) return [stateViewHex()];
                 throw new Error(`unexpected view ${payload.function}`);
             },
         }),
@@ -203,8 +206,6 @@ describe("PqPrf wire format vs the Rust worker (pq-prf-wire-v1.json)", () => {
     });
 });
 
-// ── DerivationSession against fake workers ────────────────────────────────────────
-
 const epochDk = new pke.DecryptionKey(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305, epochKeys.decryptionKey);
 
 /** A fake worker: opens the PQ envelope, checks tag and epoch change, answers with the fixture partial. */
@@ -239,7 +240,7 @@ const fakeFetch: typeof globalThis.fetch = async (input, init) => {
 
 async function runDerive(label: Uint8Array = hexToBytes(fx.payload.label_hex)): Promise<Uint8Array> {
     return PQ.derive({
-        aceDeployment: { contractAddr: AccountAddress.fromString("0x" + "ac".repeat(32)), apiEndpoint: "http://fullnode.invalid/v1" } as any,
+        aceDeployment: { contractAddr: CORE, apiEndpoint: "http://fullnode.invalid/v1" } as any,
         keypairId: AccountAddress.fromString("0x" + fx.payload.keypair_id_hex),
         chainId: fx.payload.chain_id,
         moduleAddr: AccountAddress.fromString("0x" + fx.payload.module_addr_hex),
@@ -269,21 +270,8 @@ describe("PQPRF_Aptos.derive against fake workers (n = 4, t = 2, f = 1)", () => 
         expect(bytesToHex(await runDerive())).toBe(fx.output_hex);
     });
 
-    it("network::state_view_v1_bcs: the StateViewV0 bytes, then the PQ epoch changes", async () => {
-        const { State, StateViewV1 } = await import("../src/network");
-        const bytes = hexToBytes(stateViewV1Hex().slice(2));
-        const v = StateViewV1.fromBytes(bytes).unwrapOrThrow("v1");
-        expect(v.state.curNodes.map((a) => a.toStringLong())).toEqual(fake.workers);
-        expect(v.pqCurrentEpochChange?.equals(EPOCH_CHANGE)).toBe(true);
-        expect([v.pqPreviousEpochChange, v.epochChangeRequiresPqKeys, v.epochChangeFailed]).toEqual([undefined, false, false]);
-        // The v0 prefix decodes on its own; the 66 bytes after it are the PQ fields.
-        expect(State.fromBytes(bytes.slice(0, bytes.length - 66)).isOk).toBe(true);
-        const trailing = new Uint8Array([...bytes, 0]);
-        expect(StateViewV1.fromBytes(trailing).isOk).toBe(false);
-    });
-
     it("f = 1 wrong partial, or a wrong-slot partial, or one offline worker: still the same output", async () => {
-        for (const [slot, b] of [[0, "wrong"], [3, "wrong"], [2, "wrong-slot"], [1, "offline"]] as const) {
+        for (const [slot, b] of [[0, "wrong"], [3, "wrong"], [2, "wrong-slot"], [1, "offline"], [2, "no-key"]] as const) {
             fake.behaviour = new Map([[slot, b]]);
             expect(bytesToHex(await runDerive()), `${b} at ${slot}`).toBe(fx.output_hex);
         }
@@ -302,7 +290,7 @@ describe("PQPRF_Aptos.derive against fake workers (n = 4, t = 2, f = 1)", () => 
 
     it("rejects a keypair that is not a PQ PRF secret", async () => {
         const session = await PQ.DerivationSession.create({
-            aceDeployment: { contractAddr: AccountAddress.fromString("0x" + "ac".repeat(32)) } as any,
+            aceDeployment: { contractAddr: CORE } as any,
             keypairId: AccountAddress.fromString("0x" + "cd".repeat(32)),
             contractId: ContractID.newAptos({ chainId: 4, moduleAddr: AccountAddress.fromString("0x" + "0c".repeat(32)), moduleName: "m" }),
             label: new Uint8Array([1]),

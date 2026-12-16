@@ -27,10 +27,7 @@ use super::state::{AppState, SecretsServerState};
 use super::status::{NodeStatus, PublicNodeConfig};
 use crate::secret_usage;
 use crate::secrets::{LocalSecrets, PqShareEntry, SecretsProvider, Snapshot};
-use crate::verify::{
-    AptosContractId, AptosProofOfPermission, AptosPublicKeyMaterial, AptosSignatureMaterial,
-    ContractId, PqPrfRequest, PqPrfRequestPayload, WorkerRequest,
-};
+use crate::verify::{AptosContractId, ContractId, PqPrfRequestPayload, WorkerRequest};
 use crate::ChainRpcConfig;
 
 fn dummy_rpc(label: &str) -> AptosRpc {
@@ -112,25 +109,8 @@ fn payload(epoch_change: [u8; 32]) -> PqPrfRequestPayload {
             module_name: "my_app".to_string(),
         }),
         label: b"user-label".to_vec(),
-        account_address: [0x0a; 32],
         response_enc_key: EncryptionKey::XWing(response_key().0),
-    }
-}
-
-/// A well-formed proof whose signature does not verify (enough for wire and routing tests).
-fn proof() -> AptosProofOfPermission {
-    AptosProofOfPermission {
-        user_addr: [0x0a; 32],
-        public_key_payload: AptosPublicKeyMaterial::Ed25519([0x01; 32]),
-        signature_payload: AptosSignatureMaterial::Ed25519([0x02; 64]),
-        full_message: "APTOS\nmessage: pq-prf fixture\nnonce: 0".to_string(),
-    }
-}
-
-fn request(epoch_change: [u8; 32]) -> PqPrfRequest {
-    PqPrfRequest {
-        payload: payload(epoch_change),
-        auth_proof: proof(),
+        proof: vec![0x5c; 64],
     }
 }
 

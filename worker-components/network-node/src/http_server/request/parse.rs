@@ -10,7 +10,7 @@ use vss_common::pke_xwing;
 use super::super::outcome::{Outcome, Reason, RequestContext};
 use super::super::state::AppState;
 use crate::secrets::{epoch_change_str, Snapshot};
-use crate::verify::{pq_prf_request_ad, PqPrfRequest, WorkerRequest};
+use crate::verify::{pq_prf_request_ad, PqPrfRequestPayload, WorkerRequest};
 
 /// Whether the request body is a PQ envelope: an X-Wing (scheme 2) `pke::Ciphertext`.
 pub(crate) fn is_pq_envelope(ct_bytes: &[u8]) -> bool {
@@ -33,7 +33,7 @@ pub(crate) fn decrypt_and_parse_pq_request(
     snapshot: &Snapshot,
     ct_bytes: &[u8],
     ctx: &mut RequestContext,
-) -> Result<(PqPrfRequest, [u8; 32]), Outcome> {
+) -> Result<(PqPrfRequestPayload, [u8; 32]), Outcome> {
     let decrypt_start = Instant::now();
     let ct = match bcs::from_bytes::<Ciphertext>(ct_bytes) {
         Ok(Ciphertext::XWing(ct)) => ct,
@@ -56,10 +56,10 @@ pub(crate) fn decrypt_and_parse_pq_request(
             return Err(bad_request_with_body(format!("bcs decode WorkerRequest failed: {e}")))
         }
     };
-    if request.payload.epoch_change != ec {
+    if request.epoch_change != ec {
         return Err(bad_request(format!(
             "payload epoch_change {} does not match the epoch change {} of the key that opened the envelope",
-            epoch_change_str(&request.payload.epoch_change),
+            epoch_change_str(&request.epoch_change),
             epoch_change_str(&ec)
         )));
     }

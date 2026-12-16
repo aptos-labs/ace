@@ -1,8 +1,0 @@
-// Copyright (c) Aptos Labs
-// SPDX-License-Identifier: Apache-2.0
-
-use std::time::Duration;
-
-pub(crate) const APTOS_VRF_HOOK: &str = "on_ace_vrf_request";
-
-pub(super) const KEYLESS_RESOURCE_CACHE_TTL: Duration = Duration::from_secs(3);

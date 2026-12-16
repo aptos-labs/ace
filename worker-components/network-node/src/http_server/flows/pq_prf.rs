@@ -15,27 +15,27 @@ use super::super::state::AppState;
 use super::forbidden;
 use crate::secret_usage;
 use crate::secrets::{epoch_change_str, PqShareEntry, Snapshot};
-use crate::verify::{self, ContractId, PqPrfRequest, PqPrfRequestPayload};
+use crate::verify::{self, ContractId, PqPrfRequestPayload};
 
 pub(crate) async fn handle_pq_prf(
     state: &AppState,
     snapshot: &Snapshot,
-    req: PqPrfRequest,
+    payload: &PqPrfRequestPayload,
     epoch_change: &[u8; 32],
     ctx: &mut RequestContext,
 ) -> Outcome {
-    let entry = match preflight(snapshot, &req.payload, epoch_change) {
+    let entry = match preflight(snapshot, payload, epoch_change) {
         Ok(entry) => entry,
         Err(outcome) => return outcome,
     };
     let pfn_start = Instant::now();
-    let verified = verify::verify_pq_prf(&req, &state.chain_rpc).await;
+    let verified = verify::verify_pq_prf(payload, &state.chain_rpc).await;
     ctx.pfn_ms = Some(pfn_start.elapsed().as_millis() as u64);
     if let Err(e) = verified {
         return forbidden(e);
     }
     let start = Instant::now();
-    let outcome = respond(&req.payload, &entry);
+    let outcome = respond(payload, &entry);
     ctx.extract_ms = Some(start.elapsed().as_millis() as u64);
     outcome
 }

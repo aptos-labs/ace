@@ -9,7 +9,6 @@ members = [
     "worker-components/vss-common",
     "worker-components/network-node",
     "worker-components/state-store",
-    "worker-components/aptos-keyless-common",
     "worker-components/pilvi",
 ]
 

@@ -184,8 +184,8 @@ fn derive_via_worker(shares: &[pilvi::Share], n: usize, label: &[u8]) -> [u8; 32
             module_name: "app".to_string(),
         }),
         label: label.to_vec(),
-        account_address: [0x0a; 32],
         response_enc_key: pke::EncryptionKey::XWing(pke_xwing::keygen().0),
+        proof: Vec::new(),
     };
     let mut responses = Vec::new();
     for s in shares {

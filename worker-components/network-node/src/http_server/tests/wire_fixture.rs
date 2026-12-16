@@ -23,12 +23,11 @@ fn eseed(tag: u8) -> [u8; 64] {
 /// The fixture as this code produces it (deterministic: `encrypt_derand` with fixed seeds).
 fn build_fixture() -> Value {
     let (key, sh) = shares();
-    let req = request(EC);
-    let p = &req.payload;
+    let p = &payload(EC);
     let x = p.derivation_input();
     let (epoch_ek, epoch_dk) = epoch_key(&EC);
     let (resp_ek, resp_dk) = response_key();
-    let req_bytes = bcs::to_bytes(&WorkerRequest::PqPrf(request(EC))).unwrap();
+    let req_bytes = bcs::to_bytes(&WorkerRequest::PqPrf(payload(EC))).unwrap();
     let ad_req = pq_prf_request_ad(&EC);
     let ct_req = pke_xwing::encrypt_derand(&epoch_ek, &req_bytes, &ad_req, &eseed(0)).unwrap();
     let body_req = bcs::to_bytes(&Ciphertext::XWing(ct_req)).unwrap();
@@ -74,11 +73,9 @@ fn build_fixture() -> Value {
             "module_addr_hex": hex::encode(contract.module_addr),
             "module_name": contract.module_name,
             "label_hex": hex::encode(&p.label),
-            "account_address_hex": hex::encode(p.account_address),
+            "proof_hex": hex::encode(&p.proof),
         },
         "payload_bcs_hex": hex::encode(bcs::to_bytes(p).unwrap()),
-        "auth_proof_bcs_hex": hex::encode(bcs::to_bytes(&req.auth_proof).unwrap()),
-        "webauthn_challenge_hex": hex::encode(p.to_webauthn_challenge().unwrap()),
         "derivation_input_hex": hex::encode(&x),
         "request_bcs_hex": hex::encode(&req_bytes),
         "request_ad_hex": hex::encode(&ad_req),
@@ -104,7 +101,7 @@ fn pq_prf_wire_fixture_matches() {
     let mut ctx = Default::default();
     let (req, ec) = crate::http_server::request::test_open_pq(&snap, &ct, &mut ctx).unwrap_or_else(|_| panic!("open"));
     assert_eq!(ec, EC);
-    assert_eq!(hex::encode(bcs::to_bytes(&req.payload).unwrap()), on_disk["payload_bcs_hex"].as_str().unwrap());
+    assert_eq!(hex::encode(bcs::to_bytes(&req).unwrap()), on_disk["payload_bcs_hex"].as_str().unwrap());
 }
 
 /// cargo test -p network-node regenerate_pq_prf_wire_fixture -- --ignored

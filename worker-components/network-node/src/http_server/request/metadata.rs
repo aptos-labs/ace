@@ -4,13 +4,13 @@
 use vss_common::pke::EncryptionKey;
 
 use super::super::outcome::{Flow, RequestContext};
-use crate::verify::PqPrfRequest;
+use crate::verify::PqPrfRequestPayload;
 
-pub(crate) fn record_pq_prf(ctx: &mut RequestContext, req: &PqPrfRequest) {
+pub(crate) fn record_pq_prf(ctx: &mut RequestContext, payload: &PqPrfRequestPayload) {
     ctx.flow = Some(Flow::PqPrf);
-    ctx.keypair_short = Some(short_hex(&req.payload.keypair_id));
-    ctx.epoch_change = Some(req.payload.epoch_change);
-    ctx.enc_pk_hex = enc_pk_to_hex(&req.payload.response_enc_key);
+    ctx.keypair_short = Some(short_hex(&payload.keypair_id));
+    ctx.epoch_change = Some(payload.epoch_change);
+    ctx.enc_pk_hex = enc_pk_to_hex(&payload.response_enc_key);
 }
 
 fn enc_pk_to_hex(ek: &EncryptionKey) -> Option<String> {

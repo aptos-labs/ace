@@ -11,16 +11,16 @@ use serde::de::{self, Deserializer, EnumAccess, VariantAccess, Visitor};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
-use super::PqPrfRequest;
+use super::PqPrfRequestPayload;
 
 /// BCS variant index of [`WorkerRequest::PqPrf`] (fixed by the wire format).
 pub const PQ_PRF_VARIANT: u32 = 4;
 
 /// Top-level request body, carried inside the X-Wing request envelope addressed to the node's
-/// epoch key (`docs/auditor/wire-formats.md` §3.1, §3.4).
+/// epoch key (`docs/auditor/wire-formats.md` §3.1, §3.3).
 pub enum WorkerRequest {
     /// Variant 4.
-    PqPrf(PqPrfRequest),
+    PqPrf(PqPrfRequestPayload),
 }
 
 impl Serialize for WorkerRequest {

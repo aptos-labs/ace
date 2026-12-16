@@ -4,9 +4,9 @@
 /// Shared constants for ACE worker / protocol packages (epoch status, crypto formats).
 ///
 /// Post-quantum flows do not use a worker key from this module: each worker has exactly one
-/// X-Wing key per epoch, registered per transition attempt in `ace::pq_share_key` (it receives
+/// X-Wing key per epoch, registered per epoch-change attempt in `ace::pq_share_key` (it receives
 /// the transition's shares and, once the attempt is DONE, serves as the request-envelope key for
-/// the epoch; `ace::network::pq_key_labels` names the active label).
+/// the epoch; `ace::network::pq_epoch_changes` names the current epoch change).
 module ace::worker_config {
     use std::bcs;
     use std::string::String;

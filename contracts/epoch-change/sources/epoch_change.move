@@ -3,21 +3,24 @@
 ///
 /// State machine (`Session.state_code`; codes 0-3 are v5's, 4 and 5 are new):
 ///
+/// Each attempt is one session object; its address is the attempt's epoch-change id, which names
+/// the attempt's keys, key set, shares and seeds. A retry after FAILED is a new session, so it
+/// needs new keys.
+///
 /// - AWAIT_KEYS (4, only if a post-quantum secret is involved): every node that must take part
-///   registers a fresh X-Wing epoch key (`pq_share_key`) under this attempt's label `key_epoch`:
-///   the new committee, plus the old committee if a PQ secret is reshared (a DKG-only transition
-///   needs no old-committee keys). The label is assigned by `ace::network` from a monotonic
-///   transition counter (unique per attempt, so a retry after FAILED needs new keys; it is not
-///   the epoch number). AWAIT_KEYS ends as soon as every required node has a key under exactly
-///   that label, or at `KEY_WAIT_DEADLINE_MICROS` if at least n' - f' of `nxt_nodes` (and, if a PQ
-///   secret is reshared, n - f of `cur_nodes`) have one (f = floor((n-1)/3), the PQ fault bound,
-///   `pq_vss::derived_fault_bound`). Below that at the deadline: FAILED.
+///   registers a fresh X-Wing epoch key (`pq_share_key`) for this attempt's epoch-change id (the
+///   session address): the new committee, plus the old committee if a PQ secret is reshared (a
+///   DKG-only transition needs no old-committee keys). AWAIT_KEYS ends as soon as every required
+///   node has a key for exactly this epoch change, or at `KEY_WAIT_DEADLINE_MICROS` if at least
+///   n' - f' of `nxt_nodes` (and, if a PQ secret is reshared, n - f of `cur_nodes`) have one
+///   (f = floor((n-1)/3), the PQ fault bound, `pq_vss::derived_fault_bound`). Below that at the
+///   deadline: FAILED.
 ///   When it ends, the keys registered at that moment are recorded as the attempt's key set
 ///   (`pq_vss::KeySet` in `Attempt`). Every PQ sub-session pins exactly those keys; later
-///   registrations are ignored. A node without a key in the set is a NO_KEY position in every
+///   registrations are ignored. A node without a key in the set is a no-key position in every
 ///   sub-session: no ciphertext, its share goes through the public reveal path and counts
 ///   toward the reveal cap f. If the attempt reaches DONE, the same key is the worker's
-///   request-envelope key for the new epoch (`network` records the label).
+///   request-envelope key for the new epoch (`network` records the epoch change as current).
 /// - START_DKRS (0) / START_DKGS (1): one sub-session per `touch`: `pq_dkr` / `dkr` per secret to
 ///   reshare, `pq_dkg` / `dkg` per new secret. PQ sub-sessions derive t from the node count and
 ///   ignore `nxt_threshold` (the BLS threshold).
@@ -27,7 +30,7 @@
 ///   failed, or if the attempt is not DONE within `TRANSITION_DEADLINE_MICROS` of its creation
 ///   (which also covers sub-sessions that stall without failing). Every unfinished PQ
 ///   sub-session (and v5 `dkg`) is cancelled. `results` aborts; `network` stays in the old epoch
-///   and may start a new attempt with a new label.
+///   and may start a new attempt (a new session).
 ///
 /// Sessions created by the legacy `new_session` (no `Attempt` resource; BLS-only) have no
 /// deadline; they still go to FAILED if a sub-session fails.
@@ -45,11 +48,9 @@ module ace::epoch_change {
     use std::error;
 
     const E_SESSION_NOT_COMPLETED: u64 = 1;
-    /// The transition involves a PQ secret, which needs a key label: use
-    /// `new_session_with_key_epoch`.
-    const E_PQ_REQUIRES_KEY_EPOCH: u64 = 2;
-    /// `key_epoch` must be in [1, u64::MAX - 1] (0 is the bootstrap label, u64::MAX is reserved).
-    const E_INVALID_KEY_EPOCH: u64 = 3;
+    /// The transition involves a PQ secret, which needs an `Attempt` (deadlines, key set): use
+    /// `new_attempt`.
+    const E_PQ_REQUIRES_ATTEMPT: u64 = 2;
     /// A committee that must hold a PQ secret is outside [4, 20].
     const E_PQ_COMMITTEE_SIZE_UNSUPPORTED: u64 = 4;
 
@@ -105,12 +106,13 @@ module ace::epoch_change {
         extend_ref: ExtendRef,
     }
 
-    /// Present on every session created by `new_session_with_key_epoch` (a separate resource so
-    /// the `Session` layout stays upgrade-compatible): the attempt's label, deadlines, key set
-    /// and failure reason.
+    /// Present on every session created by `new_attempt` (a separate resource so the `Session`
+    /// layout stays upgrade-compatible): whether PQ keys are needed, deadlines, key set and
+    /// failure reason.
     struct Attempt has key {
-        /// This attempt's PQ key label; 0 if the transition involves no PQ secret.
-        key_epoch: u64,
+        /// Whether the transition involves a PQ secret (then it needs PQ keys, registered for
+        /// this session's address).
+        involves_pq: bool,
         /// Creation time: start of AWAIT_KEYS and of the overall deadline.
         start_micros: u64,
         /// Whether a PQ secret is reshared (then old-committee keys are required too).
@@ -130,9 +132,9 @@ module ace::epoch_change {
     }
 
     #[lint::allow_unsafe_randomness]
-    /// Legacy constructor without a key label. Aborts if the transition involves a PQ secret
-    /// (PQ subsessions need the attempt's key label to pin fresh share keys); use
-    /// `new_session_with_key_epoch` instead.
+    /// Legacy constructor without an `Attempt`. Aborts if the transition involves a PQ secret
+    /// (PQ subsessions need the attempt's key set to pin fresh share keys); use `new_attempt`
+    /// instead.
     public fun new_session(
         caller: &signer,
         cur_nodes: vector<address>,
@@ -145,7 +147,7 @@ module ace::epoch_change {
     ): address {
         assert!(
             !involves_pq(&secrets_to_reshare, &new_secret_requests),
-            error::invalid_argument(E_PQ_REQUIRES_KEY_EPOCH),
+            error::invalid_argument(E_PQ_REQUIRES_ATTEMPT),
         );
         let (session_addr, _) = create(
             caller, cur_nodes, cur_threshold, nxt_nodes, nxt_threshold, nxt_epoch_duration_micros,
@@ -155,14 +157,12 @@ module ace::epoch_change {
     }
 
     #[lint::allow_unsafe_randomness]
-    /// Create an epoch-change attempt with key label `key_epoch` (unique per attempt, from the
-    /// caller's monotonic transition counter). If it involves a PQ secret (one to reshare or one
-    /// requested), it starts in AWAIT_KEYS (see module docs); otherwise directly in START_DKRS,
-    /// as with `new_session`, and records no label. Either way the attempt has the overall
-    /// deadline and can go to FAILED.
-    public fun new_session_with_key_epoch(
+    /// Create an epoch-change attempt; the returned session address is its epoch-change id. If
+    /// it involves a PQ secret (one to reshare or one requested), it starts in AWAIT_KEYS (see
+    /// module docs); otherwise directly in START_DKRS, as with `new_session`, and needs no PQ
+    /// keys. Either way the attempt has the overall deadline and can go to FAILED.
+    public fun new_attempt(
         caller: &signer,
-        key_epoch: u64,
         cur_nodes: vector<address>,
         cur_threshold: u64,
         nxt_nodes: vector<address>,
@@ -171,7 +171,6 @@ module ace::epoch_change {
         secrets_to_reshare: vector<address>,
         new_secret_requests: vector<secret_usage::SecretRequest>,
     ): address {
-        assert!(key_epoch != 0 && key_epoch != 0xffffffffffffffff, error::invalid_argument(E_INVALID_KEY_EPOCH));
         let pq = involves_pq(&secrets_to_reshare, &new_secret_requests);
         let reshares_pq = secrets_to_reshare.any(|secret| is_pq_secret(*secret));
         if (pq) {
@@ -185,12 +184,11 @@ module ace::epoch_change {
             caller, cur_nodes, cur_threshold, nxt_nodes, nxt_threshold, nxt_epoch_duration_micros,
             secrets_to_reshare, new_secret_requests, state_code,
         );
-        let label = if (pq) key_epoch else 0;
         move_to(&object_signer, Attempt {
-            key_epoch: label,
+            involves_pq: pq,
             start_micros: timestamp::now_microseconds(),
             reshares_pq,
-            key_set: pq_vss::empty_key_set(key_epoch),
+            key_set: pq_vss::empty_key_set(session_addr),
             failure: FAILURE__NONE,
         });
         session_addr
@@ -258,9 +256,10 @@ module ace::epoch_change {
 
     /// AWAIT_KEYS: `true` = proceed (every required key present, or the deadline passed with
     /// enough keys); `false` = keep waiting, or FAILED if the deadline passed without enough.
+    /// Counts keys registered for `session_addr` (the attempt's epoch-change id).
     /// Returns (proceed, fail).
-    fun keys_decision(session: &Session, attempt: &Attempt, now: u64): (bool, bool) {
-        let set = pq_vss::key_set_snapshot(attempt.key_epoch, key_holders(session, attempt.reshares_pq));
+    fun keys_decision(session_addr: address, session: &Session, attempt: &Attempt, now: u64): (bool, bool) {
+        let set = pq_vss::key_set_snapshot(session_addr, key_holders(session, attempt.reshares_pq));
         let n_nxt = session.nxt_nodes.length();
         let nxt_fresh = pq_vss::key_set_count(&set, &session.nxt_nodes);
         let (cur_all, cur_enough) = if (attempt.reshares_pq) {
@@ -283,11 +282,11 @@ module ace::epoch_change {
         let state_code = Session[session_addr].state_code;
         if (state_code == STATE__DONE) return;
         if (state_code == STATE__AWAIT_KEYS) {
-            let (proceed, fail_now) = keys_decision(&Session[session_addr], &Attempt[session_addr], timestamp::now_microseconds());
+            let now = timestamp::now_microseconds();
+            let (proceed, fail_now) = keys_decision(session_addr, &Session[session_addr], &Attempt[session_addr], now);
             if (proceed) {
                 let holders = key_holders(&Session[session_addr], Attempt[session_addr].reshares_pq);
-                let attempt = &mut Attempt[session_addr];
-                attempt.key_set = pq_vss::key_set_snapshot(attempt.key_epoch, holders);
+                Attempt[session_addr].key_set = pq_vss::key_set_snapshot(session_addr, holders);
                 Session[session_addr].state_code = STATE__START_DKRS;
             } else if (fail_now) {
                 fail(session_addr, FAILURE__KEYS);
@@ -358,7 +357,7 @@ module ace::epoch_change {
 
     /// The attempt's recorded key set (an empty one for sessions without `Attempt`).
     fun key_set(session_addr: address): pq_vss::KeySet {
-        assert!(exists<Attempt>(session_addr), error::invalid_state(E_PQ_REQUIRES_KEY_EPOCH));
+        assert!(exists<Attempt>(session_addr), error::invalid_state(E_PQ_REQUIRES_ATTEMPT));
         Attempt[session_addr].key_set
     }
 
@@ -403,6 +402,12 @@ module ace::epoch_change {
         pq_dkg::is_session(secret) || pq_dkr::is_session(secret)
     }
 
+    #[view]
+    /// True iff `addr` is an epoch-change session (any constructor).
+    public fun is_session(addr: address): bool {
+        exists<Session>(addr)
+    }
+
     public fun completed(session_addr: address): bool {
         let session = &Session[session_addr];
         session.state_code == STATE__DONE
@@ -431,28 +436,29 @@ module ace::epoch_change {
     }
 
     #[view]
-    /// This attempt's PQ key label (`pq_share_key` key_epoch), or 0 if the session has none
-    /// (BLS-only, or created by the legacy `new_session`).
-    public fun pq_key_epoch_of(session_addr: address): u64 {
-        if (exists<Attempt>(session_addr)) Attempt[session_addr].key_epoch else 0
+    /// Whether this attempt needs PQ keys, registered in `pq_share_key` for `session_addr` (its
+    /// epoch-change id): false for BLS-only transitions and for the legacy `new_session`.
+    public fun requires_pq_keys(session_addr: address): bool {
+        exists<Attempt>(session_addr) && Attempt[session_addr].involves_pq
     }
 
     #[view]
-    /// Whether `node` must register an epoch key under `pq_key_epoch_of(session_addr)`: it is in
-    /// `nxt_nodes`, or in `cur_nodes` and a PQ secret is reshared. Always false for transitions
-    /// without a PQ secret.
+    /// Whether `node` must register an epoch key for `session_addr`: it is in `nxt_nodes`, or in
+    /// `cur_nodes` and a PQ secret is reshared. Always false for transitions without a PQ
+    /// secret.
     public fun pq_needs_key(session_addr: address, node: address): bool {
-        if (pq_key_epoch_of(session_addr) == 0) return false;
+        if (!requires_pq_keys(session_addr)) return false;
         let session = &Session[session_addr];
         session.nxt_nodes.contains(&node) || (Attempt[session_addr].reshares_pq && session.cur_nodes.contains(&node))
     }
 
     #[view]
-    /// The attempt's key set: (label, nodes, key_epochs); key_epochs[i] is the label or
-    /// `pq_vss::no_key_epoch()`. Empty until AWAIT_KEYS ends.
-    public fun key_set_of(session_addr: address): (u64, vector<address>, vector<u64>) {
-        if (!exists<Attempt>(session_addr)) return (0, vector[], vector[]);
-        pq_vss::key_set_fields(&Attempt[session_addr].key_set)
+    /// The attempt's key set: (nodes, has_key); has_key[i] is true iff nodes[i] had a key
+    /// registered for `session_addr` when AWAIT_KEYS ended. Empty until then.
+    public fun key_set_of(session_addr: address): (vector<address>, vector<bool>) {
+        if (!exists<Attempt>(session_addr)) return (vector[], vector[]);
+        let (_, nodes, has_key) = pq_vss::key_set_fields(&Attempt[session_addr].key_set);
+        (nodes, has_key)
     }
 
     #[view]
@@ -481,8 +487,8 @@ module ace::epoch_change {
         (session.nxt_nodes, session.nxt_threshold, secrets, session.nxt_epoch_duration_micros)
     }
 
-    // ── Tests ────────────────────────────────────────────────────────────────
-
+    #[test_only]
+    use std::option::{none, some};
     #[test_only]
     use std::signer::address_of;
     #[test_only]
@@ -512,8 +518,9 @@ module ace::epoch_change {
     }
 
     #[test_only]
-    fun register(ws: &vector<signer>, idx: vector<u64>, label: u64) {
-        idx.for_each(|i| pq_share_key::register(&ws[i], label, pq_share_key::test_xwing_ek_bytes((label as u8))));
+    /// ws[i] registers a key for epoch change `ec`, for each i in `idx`.
+    fun register(ws: &vector<signer>, idx: vector<u64>, ec: address) {
+        idx.for_each(|i| pq_share_key::register(&ws[i], ec, pq_share_key::test_xwing_ek_bytes((i as u8))));
     }
 
     #[test_only]
@@ -527,13 +534,19 @@ module ace::epoch_change {
     }
 
     #[test_only]
-    /// A completed pq_dkg among `nodes` (= ws[0..n)) pinning their keys under `label`: every
-    /// dealer completes and every holder ACKs, so it finishes at once.
-    fun completed_pq_secret(framework: &signer, ws: &vector<signer>, nodes: vector<address>, label: u64): address {
+    /// `n` copies of `some(ec)`.
+    fun pinned(ec: address, n: u64): vector<std::option::Option<address>> {
+        range(0, n).map(|_| some(ec))
+    }
+
+    #[test_only]
+    /// A completed pq_dkg among `nodes` (= ws[0..n)) pinning their keys registered for `ec`:
+    /// every dealer completes and every holder ACKs, so it finishes at once.
+    fun completed_pq_secret(framework: &signer, ws: &vector<signer>, nodes: vector<address>, ec: address): address {
         let n = nodes.length();
         let pq = pq_dkg::new_session(
             framework, nodes, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"),
-            pq_vss::key_set_snapshot(label, nodes),
+            pq_vss::key_set_snapshot(ec, nodes),
         );
         range(0, n + 1).for_each(|_| pq_dkg::touch(pq));
         let vss = pq_dkg::vss_sessions_for_testing(pq);
@@ -566,29 +579,19 @@ module ace::epoch_change {
         assert!(pq_vss::failed(vss), 902);
     }
 
-    #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5)]
-    /// A PQ secret request goes to pq_dkg (threshold derived, nxt_threshold ignored); resharing
-    /// it goes to pq_dkr; the epoch change waits for both. Every attempt has its own key label
-    /// and every sub-session pins the attempt's key set.
-    fun test_epoch_change_dispatches_pq_secrets(
-        framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer, e: signer,
-    ) {
-        setup_time(&framework);
-        let ws = vector[a, b, c, d, e];
-        register(&ws, vector[0, 1, 2, 3, 4], 1);
-        let all = addrs(&ws, 0, 5);
-        let four = addrs(&ws, 0, 4);
-
-        // Epoch change 1 (label 1): create a PQ secret on 4 nodes. nxt_threshold = 3 is the BLS
-        // value. Every key is already registered, so AWAIT_KEYS ends on the first touch.
-        let ec1 = new_session_with_key_epoch(&ace, 1, four, 3, four, 3, 60_000_000, vector[], vector[pq_request()]);
-        assert!(awaiting_keys(ec1) && pq_key_epoch_of(ec1) == 1, 20);
-        let (_, set_nodes, _) = key_set_of(ec1);
+    #[test_only]
+    /// Epoch change 1 of `test_epoch_change_dispatches_pq_secrets`: a PQ secret on `four`.
+    fun create_pq_secret(ace: &signer, ws: &vector<signer>, four: vector<address>): address {
+        // nxt_threshold = 3 is the BLS value.
+        let ec1 = new_attempt(ace, four, 3, four, 3, 60_000_000, vector[], vector[pq_request()]);
+        assert!(awaiting_keys(ec1) && requires_pq_keys(ec1) && is_session(ec1), 20);
+        let (set_nodes, _) = key_set_of(ec1);
         assert!(set_nodes.is_empty(), 24); // no key set before AWAIT_KEYS ends
-        touch(ec1); // AWAIT_KEYS -> START_DKRS
+        register(ws, vector[0, 1, 2, 3], ec1);
+        touch(ec1); // every key present: AWAIT_KEYS -> START_DKRS
         assert!(!awaiting_keys(ec1), 21);
-        let (set_label, set_nodes, set_pins) = key_set_of(ec1);
-        assert!(set_label == 1 && set_nodes == four && set_pins == vector[1, 1, 1, 1], 25);
+        let (set_nodes, has_key) = key_set_of(ec1);
+        assert!(set_nodes == four && has_key == vector[true, true, true, true], 25);
         touch(ec1); // no DKRs
         touch(ec1); // creates the pq_dkg
         touch(ec1); // -> AWAIT
@@ -599,18 +602,33 @@ module ace::epoch_change {
         range(0, 5).for_each(|_| pq_dkg::touch(pq));
         let vss = pq_dkg::vss_sessions_for_testing(pq);
         assert!(pq_vss::threshold(vss[0]) == 2, 2); // derived from n = 4, not 3
-        assert!(pq_vss::recipient_key_epochs(vss[0]) == vector[1, 1, 1, 1], 22);
-        range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
+        assert!(pq_vss::recipient_keys(vss[0]) == pinned(ec1, 4), 22);
+        range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], ws));
         pq_dkg::touch(pq); // every session closed: DONE with Q = all four
         touch(ec1);
         assert!(completed(ec1) && !failed(ec1) && failure_reason(ec1) == 0, 3);
         let (_, _, secrets, _) = results(ec1);
         assert!(secrets == vector[pq], 4);
         assert!(is_pq_secret(pq), 5);
+        pq
+    }
 
-        // Epoch change 2 (label 2): reshare it to 5 nodes, after every node registered key 2.
-        register(&ws, vector[0, 1, 2, 3, 4], 2);
-        let ec2 = new_session_with_key_epoch(&ace, 2, four, 3, all, 3, 60_000_000, vector[pq], vector[]);
+    #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5)]
+    /// A PQ secret request goes to pq_dkg (threshold derived, nxt_threshold ignored); resharing
+    /// it goes to pq_dkr; the epoch change waits for both. Every attempt's keys are registered
+    /// for its own session address and every sub-session pins the attempt's key set.
+    fun test_epoch_change_dispatches_pq_secrets(
+        framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer, e: signer,
+    ) {
+        setup_time(&framework);
+        let ws = vector[a, b, c, d, e];
+        let all = addrs(&ws, 0, 5);
+        let four = addrs(&ws, 0, 4);
+        let pq = create_pq_secret(&ace, &ws, four);
+
+        // Epoch change 2: reshare it to 5 nodes, after every node registered a key for it.
+        let ec2 = new_attempt(&ace, four, 3, all, 3, 60_000_000, vector[pq], vector[]);
+        register(&ws, vector[0, 1, 2, 3, 4], ec2);
         touch(ec2); // AWAIT_KEYS -> START_DKRS
         touch(ec2); // creates the pq_dkr
         touch(ec2); // no more DKRs
@@ -620,7 +638,7 @@ module ace::epoch_change {
         range(0, 5).for_each(|_| pq_dkr::touch(pq2));
         let vss2 = pq_dkr::vss_sessions_for_testing(pq2);
         assert!(pq_vss::is_dual(vss2[0]), 10); // old 4 -> new 5
-        assert!(pq_vss::recipient_key_epochs(vss2[0]) == range(0, 9).map(|_| 2), 23);
+        assert!(pq_vss::recipient_keys(vss2[0]) == pinned(ec2, 9), 23);
         pq_vss::deal_and_ack_for_testing(&ws[0], vss2[0], &ws);
         pq_vss::deal_and_ack_for_testing(&ws[3], vss2[3], &ws);
         pq_vss::deal_and_ack_for_testing(&ws[1], vss2[1], &ws);
@@ -655,21 +673,21 @@ module ace::epoch_change {
         let ws = vector[a, b, c, d, e];
         // cur = [a, b, c, d], nxt = [b, c, d, e]: e is only in nxt, a only in cur.
         let nxt = addrs(&ws, 1, 5);
-        let ec = new_session_with_key_epoch(&ace, 7, addrs(&ws, 0, 4), 3, nxt, 3, 60_000_000, vector[], vector[pq_request()]);
+        let ec = new_attempt(&ace, addrs(&ws, 0, 4), 3, nxt, 3, 60_000_000, vector[], vector[pq_request()]);
         assert!(!pq_needs_key(ec, address_of(&ws[0])) && pq_needs_key(ec, address_of(&ws[4])), 0);
-        register(&ws, vector[1, 2, 3], 7);
+        register(&ws, vector[1, 2, 3], ec);
         touch(ec);
         assert!(awaiting_keys(ec) && Session[ec].dkgs.is_empty(), 1); // e missing
-        register(&ws, vector[4], 7);
+        register(&ws, vector[4], ec);
         touch(ec);
         assert!(!awaiting_keys(ec), 2);
-        let (_, set_nodes, set_pins) = key_set_of(ec);
-        assert!(set_nodes == nxt && set_pins == vector[7, 7, 7, 7], 3);
+        let (set_nodes, has_key) = key_set_of(ec);
+        assert!(set_nodes == nxt && has_key == vector[true, true, true, true], 3);
         create_subsessions(ec);
         let g = Session[ec].dkgs[0];
         range(0, 5).for_each(|_| pq_dkg::touch(g));
         let vss = pq_dkg::vss_sessions_for_testing(g);
-        assert!(vss.all(|v| pq_vss::recipient_key_epochs(*v) == vector[7, 7, 7, 7]), 4);
+        assert!(vss.all(|v| pq_vss::recipient_keys(*v) == pinned(ec, 4)), 4);
     }
 
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5)]
@@ -680,90 +698,90 @@ module ace::epoch_change {
     ) {
         setup_time(&framework);
         let ws = vector[a, b, c, d, e];
-        register(&ws, vector[0, 1, 2, 3], 1);
+        register(&ws, vector[0, 1, 2, 3], @0xec1);
         let four = addrs(&ws, 0, 4);
-        let pq = completed_pq_secret(&framework, &ws, four, 1);
+        let pq = completed_pq_secret(&framework, &ws, four, @0xec1);
         let nxt = addrs(&ws, 1, 5);
-        let ec = new_session_with_key_epoch(&ace, 2, four, 3, nxt, 3, 60_000_000, vector[pq], vector[]);
+        let ec = new_attempt(&ace, four, 3, nxt, 3, 60_000_000, vector[pq], vector[]);
         assert!(pq_needs_key(ec, address_of(&ws[0])) && pq_needs_key(ec, address_of(&ws[4])), 0);
-        register(&ws, vector[1, 2, 3, 4], 2); // everyone but a (old committee only)
+        register(&ws, vector[1, 2, 3, 4], ec); // everyone but a (old committee only)
         touch(ec);
         assert!(awaiting_keys(ec), 1);
         timestamp::fast_forward_seconds(599);
         touch(ec);
         assert!(awaiting_keys(ec), 2);
-        register(&ws, vector[0], 2);
+        register(&ws, vector[0], ec);
         touch(ec);
         assert!(!awaiting_keys(ec), 3);
-        let (_, set_nodes, set_pins) = key_set_of(ec);
+        let (set_nodes, has_key) = key_set_of(ec);
         let want_nodes = nxt;
         want_nodes.push_back(address_of(&ws[0]));
-        assert!(set_nodes == want_nodes && set_pins == vector[2, 2, 2, 2, 2], 4);
+        assert!(set_nodes == want_nodes && has_key == vector[true, true, true, true, true], 4);
         create_subsessions(ec);
         let r = Session[ec].dkrs[0];
         range(0, 5).for_each(|_| pq_dkr::touch(r));
         let dual = pq_dkr::vss_sessions_for_testing(r);
-        assert!(dual.all(|v| pq_vss::recipient_key_epochs(*v) == range(0, 8).map(|_| 2)), 5);
+        assert!(dual.all(|v| pq_vss::recipient_keys(*v) == pinned(ec, 8)), 5);
     }
 
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// After the deadline AWAIT_KEYS settles for n - f old and n' - f' new keys (here
-    /// n = n' = 4, f = 1). The key set is recorded then, with exactly this attempt's label: the
-    /// missing node is NO_KEY in every VSS session of the DKR and the DKG (and cannot ACK), even
-    /// though it registers before the sub-sessions are created. A node that registered a later
-    /// label too is still pinned at the attempt's label.
+    /// n = n' = 4, f = 1). The key set is recorded then, for exactly this attempt's epoch change:
+    /// the missing node has no key in every VSS session of the DKR and the DKG (and cannot ACK),
+    /// even though it registers before the sub-sessions are created. A node that also registered
+    /// a key for another epoch change is still pinned at this attempt's.
     fun test_await_keys_deadline_snapshot_ignores_late_keys(
         framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer,
     ) {
         setup_time(&framework);
         let ws = vector[a, b, c, d];
-        register(&ws, vector[0, 1, 2, 3], 1);
+        register(&ws, vector[0, 1, 2, 3], @0xec1);
         let four = addrs(&ws, 0, 4);
-        let pq = completed_pq_secret(&framework, &ws, four, 1);
-        let ec = new_session_with_key_epoch(&ace, 2, four, 3, four, 3, 60_000_000, vector[pq], vector[pq_request()]);
-        register(&ws, vector[0, 1, 2], 2);
+        let pq = completed_pq_secret(&framework, &ws, four, @0xec1);
+        let ec = new_attempt(&ace, four, 3, four, 3, 60_000_000, vector[pq], vector[pq_request()]);
+        register(&ws, vector[0, 1, 2], ec);
         touch(ec);
-        register(&ws, vector[2], 3);
+        register(&ws, vector[2], @0xec3);
         touch(ec);
-        assert!(awaiting_keys(ec), 0); // d has only its old key 1
+        assert!(awaiting_keys(ec), 0); // d has only its old key
         timestamp::fast_forward_seconds(600);
         touch(ec); // deadline: 3 of 4 in both committees = n - f
         assert!(!awaiting_keys(ec) && !failed(ec), 1);
-        let no_key = pq_vss::no_key_epoch();
-        let (_, _, set_pins) = key_set_of(ec);
-        assert!(set_pins == vector[2, 2, 2, no_key], 6);
-        register(&ws, vector[3], 2); // too late: ignored
+        let (_, has_key) = key_set_of(ec);
+        assert!(has_key == vector[true, true, true, false], 6);
+        register(&ws, vector[3], ec); // too late: ignored
         create_subsessions(ec);
 
+        let k = some(ec);
         let r = Session[ec].dkrs[0];
         range(0, 5).for_each(|_| pq_dkr::touch(r));
         let dual = pq_dkr::vss_sessions_for_testing(r);
         assert!(dual.length() == 4, 2);
-        let want_dual = vector[2, 2, 2, no_key, 2, 2, 2, no_key];
-        assert!(dual.all(|v| pq_vss::recipient_key_epochs(*v) == want_dual), 3);
+        let want_dual = vector[k, k, k, none(), k, k, k, none()];
+        assert!(dual.all(|v| pq_vss::recipient_keys(*v) == want_dual), 3);
 
         let g = Session[ec].dkgs[0];
         range(0, 5).for_each(|_| pq_dkg::touch(g));
         let single = pq_dkg::vss_sessions_for_testing(g);
-        assert!(single.all(|v| pq_vss::recipient_key_epochs(*v) == vector[2, 2, 2, no_key]), 4);
+        assert!(single.all(|v| pq_vss::recipient_keys(*v) == vector[k, k, k, none()]), 4);
 
-        // d is NO_KEY: the ACK helper skips it, so the dealer must reveal d's opening.
+        // d has no key: the ACK helper skips it, so the dealer must reveal d's opening.
         pq_vss::deal_and_ack_for_testing(&ws[0], single[0], &ws);
         assert!(!pq_vss::completed(single[0]), 5);
     }
 
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x30012, location = ace::pq_vss)]
-    /// A holder whose position is NO_KEY cannot ACK (it received no ciphertext).
+    /// A holder whose position has no key cannot ACK (it received no ciphertext).
     fun test_unpinned_holder_cannot_ack(
         framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer,
     ) {
         setup_time(&framework);
         let ws = vector[a, b, c, d];
-        register(&ws, vector[0, 1, 2, 3], 1);
+        register(&ws, vector[0, 1, 2, 3], @0xec1);
         let four = addrs(&ws, 0, 4);
-        let ec = new_session_with_key_epoch(&ace, 2, four, 3, four, 3, 60_000_000, vector[], vector[pq_request()]);
-        register(&ws, vector[0, 1, 2], 2);
+        let ec = new_attempt(&ace, four, 3, four, 3, 60_000_000, vector[], vector[pq_request()]);
+        register(&ws, vector[0, 1, 2], ec);
         timestamp::fast_forward_seconds(600);
         create_subsessions(ec);
         let g = Session[ec].dkgs[0];
@@ -775,16 +793,16 @@ module ace::epoch_change {
 
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5)]
     /// Below n' - f' new keys at the AWAIT_KEYS deadline: FAILED (reason 1), no sub-session. Here
-    /// n' = 5, f' = 1 and only 3 registered. A key under another label does not count. FAILED is
-    /// terminal: a key registered afterwards changes nothing.
+    /// n' = 5, f' = 1 and only 3 registered. A key for another epoch change does not count.
+    /// FAILED is terminal: a key registered afterwards changes nothing.
     fun test_await_keys_below_threshold_fails(
         framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer, e: signer,
     ) {
         setup_time(&framework);
         let ws = vector[a, b, c, d, e];
-        let ec = new_session_with_key_epoch(&ace, 4, addrs(&ws, 0, 4), 3, addrs(&ws, 0, 5), 3, 60_000_000, vector[], vector[pq_request()]);
-        register(&ws, vector[0, 1, 2], 4);
-        register(&ws, vector[3], 3); // wrong label
+        let ec = new_attempt(&ace, addrs(&ws, 0, 4), 3, addrs(&ws, 0, 5), 3, 60_000_000, vector[], vector[pq_request()]);
+        register(&ws, vector[0, 1, 2], ec);
+        register(&ws, vector[3], @0xec3); // another epoch change
         timestamp::fast_forward_seconds(599);
         touch(ec);
         assert!(awaiting_keys(ec) && !failed(ec), 0);
@@ -792,7 +810,7 @@ module ace::epoch_change {
         touch(ec);
         assert!(failed(ec) && failure_reason(ec) == 1 && !awaiting_keys(ec) && !completed(ec), 1);
         assert!(Session[ec].dkgs.is_empty() && Session[ec].dkrs.is_empty(), 2);
-        register(&ws, vector[3, 4], 4);
+        register(&ws, vector[3, 4], ec);
         range(0, 3).for_each(|_| touch(ec));
         assert!(failed(ec) && Session[ec].dkgs.is_empty(), 3);
     }
@@ -806,15 +824,15 @@ module ace::epoch_change {
     ) {
         setup_time(&framework);
         let ws = vector[a, b, c, d, e, f];
-        register(&ws, vector[0, 1, 2, 3], 1);
+        register(&ws, vector[0, 1, 2, 3], @0xec1);
         let cur = addrs(&ws, 0, 4);
-        let pq = completed_pq_secret(&framework, &ws, cur, 1);
-        let ec = new_session_with_key_epoch(&ace, 2, cur, 3, addrs(&ws, 1, 5), 3, 60_000_000, vector[pq], vector[]);
-        register(&ws, vector[1, 2, 3, 4], 2);
+        let pq = completed_pq_secret(&framework, &ws, cur, @0xec1);
+        let ec = new_attempt(&ace, cur, 3, addrs(&ws, 1, 5), 3, 60_000_000, vector[pq], vector[]);
+        register(&ws, vector[1, 2, 3, 4], ec);
         touch(ec);
         assert!(awaiting_keys(ec), 0); // before the deadline it waits for a
-        let ec3 = new_session_with_key_epoch(&ace, 3, cur, 3, addrs(&ws, 2, 6), 3, 60_000_000, vector[pq], vector[]);
-        register(&ws, vector[2, 3, 4, 5], 3);
+        let ec3 = new_attempt(&ace, cur, 3, addrs(&ws, 2, 6), 3, 60_000_000, vector[pq], vector[]);
+        register(&ws, vector[2, 3, 4, 5], ec3);
         timestamp::fast_forward_seconds(600);
         touch(ec);
         assert!(!awaiting_keys(ec) && !failed(ec), 1);
@@ -829,7 +847,7 @@ module ace::epoch_change {
         setup_time(&framework);
         let ws = vector[a, b, c, d];
         let four = addrs(&ws, 0, 4);
-        let ec = new_session_with_key_epoch(&ace, 1, four, 3, four, 3, 60_000_000, vector[], vector[pq_request()]);
+        let ec = new_attempt(&ace, four, 3, four, 3, 60_000_000, vector[], vector[pq_request()]);
         timestamp::fast_forward_seconds(600);
         touch(ec);
         assert!(failed(ec), 0);
@@ -843,9 +861,9 @@ module ace::epoch_change {
     fun test_subsession_failure_fails_attempt(framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer) {
         setup_time(&framework);
         let ws = vector[a, b, c, d];
-        register(&ws, vector[0, 1, 2, 3], 1);
         let four = addrs(&ws, 0, 4);
-        let ec = new_session_with_key_epoch(&ace, 1, four, 3, four, 3, 60_000_000, vector[], vector[pq_request(), pq_request()]);
+        let ec = new_attempt(&ace, four, 3, four, 3, 60_000_000, vector[], vector[pq_request(), pq_request()]);
+        register(&ws, vector[0, 1, 2, 3], ec);
         create_subsessions(ec);
         let g0 = Session[ec].dkgs[0];
         let g1 = Session[ec].dkgs[1];
@@ -867,10 +885,10 @@ module ace::epoch_change {
     fun test_overall_deadline_fails_attempt(framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer) {
         setup_time(&framework);
         let ws = vector[a, b, c, d];
-        register(&ws, vector[0, 1, 2, 3], 1);
         let four = addrs(&ws, 0, 4);
         let start = timestamp::now_microseconds();
-        let ec = new_session_with_key_epoch(&ace, 1, four, 3, four, 3, 60_000_000, vector[], vector[pq_request()]);
+        let ec = new_attempt(&ace, four, 3, four, 3, 60_000_000, vector[], vector[pq_request()]);
+        register(&ws, vector[0, 1, 2, 3], ec);
         let (key_deadline, total_deadline) = deadlines_micros(ec);
         assert!(key_deadline == start + KEY_WAIT_DEADLINE_MICROS && total_deadline == start + TRANSITION_DEADLINE_MICROS, 0);
         create_subsessions(ec);
@@ -894,15 +912,16 @@ module ace::epoch_change {
     }
 
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3)]
-    /// A BLS-only transition (no PQ secret involved) skips AWAIT_KEYS and records no label, even
+    /// A BLS-only transition (no PQ secret involved) skips AWAIT_KEYS and needs no PQ keys, even
     /// when no node has a PQ key at all. It still has the overall deadline; the legacy
     /// constructor's sessions have none.
     fun test_bls_only_transition_skips_await_keys(framework: signer, ace: signer, a: signer, b: signer, c: signer) {
         setup_time(&framework);
         let ws = vector[a, b, c];
         let nodes = addrs(&ws, 0, 3);
-        let ec = new_session_with_key_epoch(&ace, 5, nodes, 2, nodes, 2, 60_000_000, vector[], vector[]);
-        assert!(!awaiting_keys(ec) && pq_key_epoch_of(ec) == 0 && !pq_needs_key(ec, address_of(&ws[0])), 0);
+        let ec = new_attempt(&ace, nodes, 2, nodes, 2, 60_000_000, vector[], vector[]);
+        assert!(!awaiting_keys(ec) && !requires_pq_keys(ec) && !pq_needs_key(ec, address_of(&ws[0])), 0);
+        assert!(is_session(ec) && !is_session(@0x0) && !is_session(address_of(&ws[0])), 6);
         let (_, total) = deadlines_micros(ec);
         assert!(total == TRANSITION_DEADLINE_MICROS, 3);
         touch(ec); // no DKRs -> START_DKGS
@@ -919,25 +938,17 @@ module ace::epoch_change {
         touch(legacy);
         touch(legacy);
         touch(legacy);
-        assert!(completed(legacy) && pq_key_epoch_of(legacy) == 0, 2);
+        assert!(completed(legacy) && !requires_pq_keys(legacy) && is_session(legacy), 2);
     }
 
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x10002, location = Self)]
-    /// The legacy constructor has no key label, so it refuses PQ transitions.
+    /// The legacy constructor creates no `Attempt`, so it refuses PQ transitions.
     fun test_legacy_constructor_rejects_pq(framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer) {
         setup_time(&framework);
         let ws = vector[a, b, c, d];
         let four = addrs(&ws, 0, 4);
         new_session(&ace, four, 3, four, 3, 60_000_000, vector[], vector[pq_request()]);
-    }
-
-    #[test(framework = @0x1, ace = @0xcafe)]
-    #[expected_failure(abort_code = 0x10003, location = Self)]
-    /// Label 0 is the bootstrap label and cannot name an attempt.
-    fun test_key_epoch_zero_rejected(framework: signer, ace: signer) {
-        setup_time(&framework);
-        new_session_with_key_epoch(&ace, 0, vector[@0xa1], 1, vector[@0xa1], 1, 60_000_000, vector[], vector[]);
     }
 
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3)]
@@ -947,6 +958,6 @@ module ace::epoch_change {
         setup_time(&framework);
         let ws = vector[a, b, c];
         let three = addrs(&ws, 0, 3);
-        new_session_with_key_epoch(&ace, 1, three, 2, three, 2, 60_000_000, vector[], vector[pq_request()]);
+        new_attempt(&ace, three, 2, three, 2, 60_000_000, vector[], vector[pq_request()]);
     }
 }

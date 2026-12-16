@@ -46,9 +46,9 @@ module ace::network {
     const E_PQ_COMMITTEE_SIZE_UNSUPPORTED: u64 = 21;
     /// A proposal involving a post-quantum secret includes a node with no `pq_share_key`.
     const E_PQ_NODE_WITHOUT_SHARE_KEY: u64 = 22;
-    /// A proposal involving a post-quantum secret before the admin ran `init_pq_label_guard`
+    /// A proposal involving a post-quantum secret before the admin ran `init_pq_retention_guard`
     /// (needed to keep the active and in-progress epoch keys from being pruned).
-    const E_PQ_LABEL_GUARD_MISSING: u64 = 23;
+    const E_PQ_RETENTION_GUARD_MISSING: u64 = 23;
 
     struct ProposalState has store, drop {
         proposal: ProposedEpochConfig,
@@ -60,37 +60,36 @@ module ace::network {
         session_addr: address,
     }
 
-    /// Labels (`pq_share_key` key_epoch) of the workers' per-epoch X-Wing keys. Every epoch-change
-    /// attempt gets the next value of a monotonic counter (unique per attempt, starting at 1; 0
-    /// means "none" and is the nodes' bootstrap label). At DONE the successful attempt's label
-    /// becomes `current`: each worker's key under it is the request-envelope key for the epoch.
-    /// A separate resource (lazily created at the service account) keeps `State`'s layout
-    /// upgrade-compatible.
-    struct PqKeyLabels has key {
-        /// Label of the most recent attempt (0 = none yet).
-        last_assigned: u64,
-        /// Label of the attempt that started the current epoch (0 = none: epoch 0, or the epoch
+    /// The PQ epoch changes in effect, each named by its epoch-change id (the address of the
+    /// attempt's `epoch_change` session; `@0x0` = none). Each worker registers its per-epoch
+    /// X-Wing key in `pq_share_key` for an attempt's epoch-change id; at DONE the successful
+    /// attempt becomes `current`, and each worker's key for it is the request-envelope key for
+    /// the epoch. A separate resource (created at the service account at the first DONE that
+    /// involves PQ keys) keeps `State`'s layout upgrade-compatible.
+    struct PqEpochChanges has key {
+        /// The attempt that started the current epoch (`@0x0`: none, i.e. epoch 0, or the epoch
         /// was entered without a PQ secret).
-        current: u64,
+        current: address,
         /// `current` of the previous epoch (buffer window).
-        previous: u64,
+        previous: address,
     }
 
-    /// Capability to set `pq_share_key`'s protected labels (the keys that registration never
-    /// prunes). Stored at @ace by `start_initial_epoch` or, for a network started before PQ
-    /// support, by the admin's one-time `init_pq_label_guard`.
-    struct PqLabelGuard has key {
-        guard: pq_share_key::LabelGuard,
+    /// Capability to set `pq_share_key`'s protected epoch changes (the keys that registration
+    /// never prunes). `pq_share_key` is in a package this one depends on, so it cannot read which
+    /// epoch changes are current, previous or running; `network` pushes them through this
+    /// guard. Stored at @ace (minting it needs @ace's signer) by `start_initial_epoch` or, for a
+    /// network started before PQ support, by the admin's one-time `init_pq_retention_guard`.
+    struct PqRetentionGuard has key {
+        guard: pq_share_key::RetentionGuard,
     }
 
     #[event]
     /// An epoch-change attempt FAILED: the network stays in epoch `epoch` with its committee and
-    /// secrets, does not record the attempt's key label, and may start a new attempt (which gets
-    /// a new label). `triggering_proposal_idx` is the dropped proposal slot, if any.
+    /// secrets, does not record the attempt as current, and may start a new attempt (a new
+    /// session). `triggering_proposal_idx` is the dropped proposal slot, if any.
     struct EpochChangeAbandoned has drop, store {
         epoch: u64,
         session_addr: address,
-        key_label: u64,
         triggering_proposal_idx: Option<u64>,
     }
 
@@ -351,7 +350,7 @@ module ace::network {
         move_to(ace, SignerStore {
             extend_ref,
         });
-        init_pq_label_guard(ace);
+        init_pq_retention_guard(ace);
 
         let epoch_start_time_micros = timestamp::now_microseconds();
         move_to(ace, State {
@@ -366,28 +365,23 @@ module ace::network {
         });
     }
 
-    /// Admin, idempotent: store the `pq_share_key` label guard at @ace. `start_initial_epoch`
+    /// Admin, idempotent: store the `pq_share_key` retention guard at @ace. `start_initial_epoch`
     /// does this; a network started before PQ support needs it once before its first PQ proposal.
-    entry fun init_pq_label_guard(ace: &signer) {
+    entry fun init_pq_retention_guard(ace: &signer) {
         assert!(@ace == ace.address_of(), error::invalid_argument(E_ONLY_ADMIN_CAN_DO_THIS));
-        if (!exists<PqLabelGuard>(@ace)) {
-            move_to(ace, PqLabelGuard { guard: pq_share_key::new_label_guard(ace) });
+        if (!exists<PqRetentionGuard>(@ace)) {
+            move_to(ace, PqRetentionGuard { guard: pq_share_key::new_retention_guard(ace) });
         };
     }
 
-    /// Keep the epoch keys under the current, previous and pending labels from being pruned
+    /// Keep the epoch keys of the current, previous and pending epoch changes from being pruned
     /// (`pq_share_key` retention): the active request-envelope key, the buffer-window key and
     /// the running attempt's key. Keys of failed attempts lose protection. Called when an attempt
     /// starts, at DONE and at FAILED. No-op without the guard (then no PQ secret exists).
-    fun sync_protected_labels(pending: u64) {
-        if (!exists<PqLabelGuard>(@ace)) return;
-        let addr = service_account_addr();
-        let (current, previous) = if (exists<PqKeyLabels>(addr)) {
-            (PqKeyLabels[addr].current, PqKeyLabels[addr].previous)
-        } else {
-            (0, 0)
-        };
-        pq_share_key::set_protected_labels(&PqLabelGuard[@ace].guard, vector[current, previous, pending]);
+    fun sync_protected_epoch_changes(pending: address) {
+        if (!exists<PqRetentionGuard>(@ace)) return;
+        let (current, previous) = current_and_previous_pq_epoch_changes();
+        pq_share_key::set_protected_epoch_changes(&PqRetentionGuard[@ace].guard, vector[current, previous, pending]);
     }
 
     fun original_dkg_session(secret_addr: address): address {
@@ -403,47 +397,68 @@ module ace::network {
         object::address_from_extend_ref(&SignerStore[@ace].extend_ref)
     }
 
-    /// The key label of a new epoch-change attempt.
-    fun next_pq_key_label(service_account: &signer): u64 {
+    /// At DONE: `session` becomes the current PQ epoch change if it involved PQ keys (else the
+    /// current one becomes `@0x0`), and the old current one becomes `previous`.
+    fun record_pq_epoch_change(session: address) {
+        let service_account = SignerStore[@ace].extend_ref.generate_signer_for_extending();
         let addr = service_account.address_of();
-        if (!exists<PqKeyLabels>(addr)) {
-            move_to(service_account, PqKeyLabels { last_assigned: 0, current: 0, previous: 0 });
+        let current = if (epoch_change::requires_pq_keys(session)) session else @0x0;
+        if (!exists<PqEpochChanges>(addr)) {
+            if (current == @0x0) return; // (none, none) stays (none, none)
+            move_to(&service_account, PqEpochChanges { current: @0x0, previous: @0x0 });
         };
-        let labels = &mut PqKeyLabels[addr];
-        labels.last_assigned += 1;
-        labels.last_assigned
+        let ecs = &mut PqEpochChanges[addr];
+        ecs.previous = ecs.current;
+        ecs.current = current;
     }
 
-    /// At DONE: the attempt's label (0 for a BLS-only transition) becomes the current one.
-    fun record_pq_key_label(label: u64) {
+    fun current_and_previous_pq_epoch_changes(): (address, address) {
         let addr = service_account_addr();
-        if (!exists<PqKeyLabels>(addr)) return; // only for sessions created before PqKeyLabels
-        let labels = &mut PqKeyLabels[addr];
-        labels.previous = labels.current;
-        labels.current = label;
+        if (!exists<PqEpochChanges>(addr)) return (@0x0, @0x0);
+        let ecs = &PqEpochChanges[addr];
+        (ecs.current, ecs.previous)
+    }
+
+    /// `session` if it needs PQ keys (the value `pending` takes while it runs), else `@0x0`.
+    fun pq_pending_of(session: address): address {
+        if (epoch_change::requires_pq_keys(session)) session else @0x0
     }
 
     #[view]
-    /// (current, previous, pending) PQ key labels (`pq_share_key` key_epoch; 0 = none).
-    /// `current`: each worker's key under this label is its X-Wing key for the current epoch (the
-    /// request-envelope key; do not use the worker's latest key, which may belong to a running
-    /// transition). `previous`: the previous epoch's (buffer window). `pending`: the label of the
-    /// running epoch-change attempt (0 if none, if it involves no PQ secret, or if it FAILED);
-    /// `epoch_change::pq_needs_key` tells which nodes must register a key under it.
-    /// Any label above max(current, previous) other than `pending` belongs to an abandoned
-    /// attempt: its keys and seeds may be erased.
-    public fun pq_key_labels(): (u64, u64, u64) {
-        let state = &State[@ace];
-        let pending = if (state.epoch_change_info.is_some()) {
-            let session = state.epoch_change_info.borrow().session_addr;
-            if (epoch_change::failed(session)) 0 else epoch_change::pq_key_epoch_of(session)
+    /// (current, previous, pending) PQ epoch changes, each an epoch-change id (the address of
+    /// an `epoch_change` session; `@0x0` = none).
+    /// `current`: each worker's key registered for it is its X-Wing key for the current epoch
+    /// (the request-envelope key; do not use the worker's latest key, which may belong to a
+    /// running transition). `previous`: the previous epoch's (buffer window). `pending`: the
+    /// running epoch-change attempt if it needs PQ keys and has not FAILED;
+    /// `epoch_change::pq_needs_key` tells which nodes must register a key for it.
+    public fun pq_epoch_changes(): (address, address, address) {
+        let info = &State[@ace].epoch_change_info;
+        let pending = if (info.is_some()) {
+            let session = info.borrow().session_addr;
+            if (epoch_change::failed(session)) @0x0 else pq_pending_of(session)
         } else {
-            0
+            @0x0
         };
-        let addr = service_account_addr();
-        if (!exists<PqKeyLabels>(addr)) return (0, 0, pending);
-        let labels = &PqKeyLabels[addr];
-        (labels.current, labels.previous, pending)
+        let (current, previous) = current_and_previous_pq_epoch_changes();
+        (current, previous, pending)
+    }
+
+    #[view]
+    /// Whether workers may erase their material (seed, shares, scratch) for `epoch_change`: true
+    /// iff that `epoch_change` session FAILED, or it reached DONE and is none of current,
+    /// previous and pending (`pq_epoch_changes`). False for any address that is not an
+    /// epoch-change session (`@0x0` included). Read in one view, so the terminal state and the
+    /// membership checks come from the same ledger version. Once true it stays true: FAILED is
+    /// terminal, and a DONE attempt that has left (current, previous, pending) never re-enters
+    /// it (new attempts are new sessions). So a worker may act on it even while its other reads
+    /// lag.
+    public fun pq_attempt_erasable(epoch_change: address): bool {
+        if (!epoch_change::is_session(epoch_change)) return false;
+        if (epoch_change::failed(epoch_change)) return true;
+        if (!epoch_change::completed(epoch_change)) return false;
+        let (current, previous, pending) = pq_epoch_changes();
+        epoch_change != current && epoch_change != previous && epoch_change != pending
     }
 
     #[randomness]
@@ -451,7 +466,7 @@ module ace::network {
     ///
     /// With an epoch change running: at DONE, switch to the new epoch; at FAILED (including the
     /// epoch change's overall deadline, applied here), roll back: stay in the current epoch with
-    /// its committee, threshold and secrets, do not record the attempt's key label, drop the
+    /// its committee, threshold and secrets, do not record the attempt as current, drop the
     /// triggering proposal (its proposer may propose again), and clear the epoch change so a new
     /// attempt can start (a new proposal, or the scheduled resharing on a later `touch`).
     entry fun touch() {
@@ -461,7 +476,7 @@ module ace::network {
             let session = state.epoch_change_info.borrow().session_addr;
             if (epoch_change::completed(session)) {
                 let (nodes, threshold, secrets, epoch_duration_micros) = epoch_change::results(session);
-                record_pq_key_label(epoch_change::pq_key_epoch_of(session));
+                record_pq_epoch_change(session);
                 state.epoch += 1;
                 state.epoch_start_time_micros = now_micros;
                 state.cur_nodes = nodes;
@@ -470,7 +485,7 @@ module ace::network {
                 state.epoch_duration_micros = epoch_duration_micros;
                 state.proposals = range(0, nodes.length()+1).map(|_| option::none());
                 state.epoch_change_info = option::none();
-                sync_protected_labels(0);
+                sync_protected_epoch_changes(@0x0);
             } else if (epoch_change::check_failed(session)) {
                 let EpochChangeInfo { triggering_proposal_idx, session_addr } = state.epoch_change_info.extract();
                 if (triggering_proposal_idx.is_some()) {
@@ -479,10 +494,9 @@ module ace::network {
                 event::emit(EpochChangeAbandoned {
                     epoch: state.epoch,
                     session_addr,
-                    key_label: epoch_change::pq_key_epoch_of(session_addr),
                     triggering_proposal_idx,
                 });
-                sync_protected_labels(0);
+                sync_protected_epoch_changes(@0x0);
             }
         } else {
             // Touch all voting sessions.
@@ -511,9 +525,8 @@ module ace::network {
                 // Create a new epoch change session.
                 let signer_store = &SignerStore[@ace];
                 let service_account = signer_store.extend_ref.generate_signer_for_extending();
-                let session = epoch_change::new_session_with_key_epoch(
+                let session = epoch_change::new_attempt(
                     &service_account,
-                    next_pq_key_label(&service_account),
                     state.cur_nodes,
                     state.cur_threshold,
                     proposed_epoch_config.nodes,
@@ -526,15 +539,14 @@ module ace::network {
                     triggering_proposal_idx: option::some(approved_proposal_idx),
                     session_addr: session,
                 });
-                sync_protected_labels(epoch_change::pq_key_epoch_of(session));
+                sync_protected_epoch_changes(pq_pending_of(session));
 
 
             } else if (now_micros - state.epoch_start_time_micros >= state.epoch_duration_micros) {
                 let signer_store = &SignerStore[@ace];
                 let service_account = signer_store.extend_ref.generate_signer_for_extending();
-                let epoch_change_session = epoch_change::new_session_with_key_epoch(
+                let epoch_change_session = epoch_change::new_attempt(
                     &service_account,
-                    next_pq_key_label(&service_account),
                     state.cur_nodes,
                     state.cur_threshold,
                     state.cur_nodes, // nxt_nodes
@@ -547,7 +559,7 @@ module ace::network {
                     triggering_proposal_idx: option::none(),
                     session_addr: epoch_change_session,
                 });
-                sync_protected_labels(epoch_change::pq_key_epoch_of(epoch_change_session));
+                sync_protected_epoch_changes(pq_pending_of(epoch_change_session));
             }
         }
     }
@@ -611,12 +623,13 @@ module ace::network {
 
         // Post-quantum secrets: the threshold is derived from n (pq_dkg / pq_dkr ignore
         // `proposal.threshold`), the committee must be in [4, 20], and every node needs a
-        // per-epoch share key to receive PQ shares.
+        // registered `pq_share_key` (any key, e.g. its bootstrap key under `@0x0`), showing it
+        // runs a PQ-capable worker.
         let involves_pq = proposal.secrets_to_retain.any(|secret| epoch_change::is_pq_secret(*secret))
             || proposal.new_secrets.any(|request| secret_usage::request_is_pq(request));
         if (involves_pq) {
             assert!(pq_vss::committee_size_supported(n), error::invalid_argument(E_PQ_COMMITTEE_SIZE_UNSUPPORTED));
-            assert!(exists<PqLabelGuard>(@ace), error::invalid_state(E_PQ_LABEL_GUARD_MISSING));
+            assert!(exists<PqRetentionGuard>(@ace), error::invalid_state(E_PQ_RETENTION_GUARD_MISSING));
         };
 
         proposal.nodes.for_each_ref(|node| {
@@ -639,8 +652,6 @@ module ace::network {
             assert!(state.secrets.contains(secret_addr), error::invalid_argument(E_CAN_ONLY_RETAIN_ACTIVE_SECRET));
         });
     }
-
-    // ── Tests ────────────────────────────────────────────────────────────────
 
     #[test_only]
     fun test_state(nodes: vector<address>, secrets: vector<address>): State {
@@ -691,11 +702,12 @@ module ace::network {
     }
 
     #[test_only]
+    /// Registers the worker's v1 PKE key and, if `pq`, a bootstrap share key (under `@0x0`).
     fun register_worker(w: &signer, pq: bool) {
         let ek = vector[1u8, 32u8];
         range(0, 32).for_each(|_| ek.push_back(7));
         worker_config::register_pke_enc_key(w, ek);
-        if (pq) pq_share_key::register(w, 1, pq_share_key::test_xwing_ek_bytes(1));
+        if (pq) pq_share_key::register(w, @0x0, pq_share_key::test_xwing_ek_bytes(1));
     }
 
     #[test]
@@ -711,7 +723,7 @@ module ace::network {
     /// Retaining an existing PQ secret while growing the committee to 21 is rejected.
     fun test_pq_retained_secret_rejects_21_nodes(framework: signer) {
         let four = many_addrs(4);
-        let pq = pq_dkg::new_session(&framework, four, secret_usage::usage_pilvi_dprf_13824_q318(), string::utf8(b""), pq_vss::empty_key_set(1));
+        let pq = pq_dkg::new_session(&framework, four, secret_usage::usage_pilvi_dprf_13824_q318(), string::utf8(b""), pq_vss::empty_key_set(@0xec1));
         check_proposal(test_state(four, vector[pq]), test_proposal(many_addrs(21), vector[pq], vector[]));
     }
 
@@ -725,8 +737,9 @@ module ace::network {
     }
 
     #[test(ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    /// Bootstrap share keys are enough for a PQ proposal.
     fun test_pq_proposal_accepted(ace: signer, a: signer, b: signer, c: signer, d: signer) {
-        init_pq_label_guard(&ace);
+        init_pq_retention_guard(&ace);
         let ws = vector[a, b, c, d];
         ws.for_each_ref(|w| register_worker(w, true));
         let nodes = ws.map_ref(|w| w.address_of());
@@ -736,7 +749,7 @@ module ace::network {
     #[test(ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x10016, location = Self)]
     fun test_pq_proposal_requires_share_keys(ace: signer, a: signer, b: signer, c: signer, d: signer) {
-        init_pq_label_guard(&ace);
+        init_pq_retention_guard(&ace);
         let ws = vector[a, b, c, d];
         ws.for_each_ref(|w| register_worker(w, false));
         let nodes = ws.map_ref(|w| w.address_of());
@@ -760,7 +773,7 @@ module ace::network {
         let ws = vector[a, b, c, d];
         ws.for_each_ref(|w| register_worker(w, true));
         let nodes = ws.map_ref(|w| w.address_of());
-        let pq = pq_dkg::new_session(&framework, nodes, secret_usage::usage_pilvi_dprf_13824_q318(), string::utf8(b"pq"), pq_vss::empty_key_set(1));
+        let pq = pq_dkg::new_session(&framework, nodes, secret_usage::usage_pilvi_dprf_13824_q318(), string::utf8(b"pq"), pq_vss::empty_key_set(@0xec1));
         move_to(&ace, test_state(nodes, vector[pq]));
         let view = build_state_view_v0();
         assert!(view.secrets.length() == 1, 0);
@@ -772,12 +785,19 @@ module ace::network {
         discovery_view_v0_bcs();
     }
 
+    #[test_only]
+    /// Asserts `pq_epoch_changes() == (current, previous, pending)`.
+    fun assert_pq_epoch_changes(current: address, previous: address, pending: address, code: u64) acquires State, SignerStore, PqEpochChanges {
+        let (c, p, q) = pq_epoch_changes();
+        assert!(c == current && p == previous && q == pending, code);
+    }
+
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    /// Every epoch-change attempt gets a fresh key label (a retry never reuses one); the running
-    /// attempt's label is `pending`; at DONE the successful attempt's label becomes `current`
-    /// and the old one `previous`.
-    fun test_pq_key_labels_per_attempt(framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer)
-    acquires State, SignerStore, PqKeyLabels {
+    /// The running PQ attempt is `pending`; at DONE it becomes `current` and the old current
+    /// one `previous`. A BLS-only epoch change has no PQ keys, so it is never pending and makes
+    /// `current` none.
+    fun test_pq_epoch_changes_per_attempt(framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer)
+    acquires State, SignerStore, PqEpochChanges {
         timestamp::set_time_has_started_for_testing(&framework);
         let ws = vector[a, b, c, d];
         ws.for_each_ref(|w| register_worker(w, true));
@@ -785,32 +805,32 @@ module ace::network {
         let object_ref = object::create_sticky_object(@ace);
         move_to(&ace, SignerStore { extend_ref: object_ref.generate_extend_ref() });
         move_to(&ace, test_state(nodes, vector[]));
-        let (cur, prev, pending) = pq_key_labels();
-        assert!(cur == 0 && prev == 0 && pending == 0, 0);
+        assert_pq_epoch_changes(@0x0, @0x0, @0x0, 0);
 
         let service = SignerStore[@ace].extend_ref.generate_signer_for_extending();
-        assert!(next_pq_key_label(&service) == 1, 1);
-        let label = next_pq_key_label(&service); // an abandoned attempt's retry
-        assert!(label == 2, 2);
-        let ec = epoch_change::new_session_with_key_epoch(&service, label, nodes, 3, nodes, 3, 60_000_000, vector[], vector[pq_request()]);
-        State[@ace].epoch_change_info = option::some(EpochChangeInfo { triggering_proposal_idx: option::none(), session_addr: ec });
-        let (cur, _, pending) = pq_key_labels();
-        assert!(cur == 0 && pending == 2, 3);
-
-        record_pq_key_label(epoch_change::pq_key_epoch_of(ec));
+        let ec1 = epoch_change::new_attempt(&service, nodes, 3, nodes, 3, 60_000_000, vector[], vector[pq_request()]);
+        State[@ace].epoch_change_info = option::some(EpochChangeInfo { triggering_proposal_idx: option::none(), session_addr: ec1 });
+        assert_pq_epoch_changes(@0x0, @0x0, ec1, 1);
+        record_pq_epoch_change(ec1);
         State[@ace].epoch_change_info = option::none();
-        let (cur, prev, pending) = pq_key_labels();
-        assert!(cur == 2 && prev == 0 && pending == 0, 4);
-        assert!(next_pq_key_label(&service) == 3, 5);
-        record_pq_key_label(3);
-        let (cur, prev, _) = pq_key_labels();
-        assert!(cur == 3 && prev == 2, 6);
+        assert_pq_epoch_changes(ec1, @0x0, @0x0, 2);
+
+        let ec2 = epoch_change::new_attempt(&service, nodes, 3, nodes, 3, 60_000_000, vector[], vector[pq_request()]);
+        assert!(ec2 != ec1, 3);
+        record_pq_epoch_change(ec2);
+        assert_pq_epoch_changes(ec2, ec1, @0x0, 4);
+
+        let bls = epoch_change::new_attempt(&service, nodes, 3, nodes, 3, 60_000_000, vector[], vector[]);
+        State[@ace].epoch_change_info = option::some(EpochChangeInfo { triggering_proposal_idx: option::none(), session_addr: bls });
+        assert_pq_epoch_changes(ec2, ec1, @0x0, 5);
+        record_pq_epoch_change(bls);
+        assert_pq_epoch_changes(@0x0, ec2, @0x0, 6);
     }
 
     #[test(a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x30017, location = Self)]
-    /// A PQ proposal needs the label guard (`init_pq_label_guard`).
-    fun test_pq_proposal_requires_label_guard(a: signer, b: signer, c: signer, d: signer) {
+    /// A PQ proposal needs the retention guard (`init_pq_retention_guard`).
+    fun test_pq_proposal_requires_retention_guard(a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
         ws.for_each_ref(|w| register_worker(w, true));
         let nodes = ws.map_ref(|w| w.address_of());
@@ -819,11 +839,11 @@ module ace::network {
 
     #[test(ace = @0xcafe, other = @0xa1)]
     #[expected_failure(abort_code = 0x10001, location = Self)]
-    /// Only the admin can store the label guard; storing it twice is a no-op.
-    fun test_init_pq_label_guard_admin_only(ace: signer, other: signer) {
-        init_pq_label_guard(&ace);
-        init_pq_label_guard(&ace);
-        init_pq_label_guard(&other);
+    /// Only the admin can store the retention guard; storing it twice is a no-op.
+    fun test_init_pq_retention_guard_admin_only(ace: signer, other: signer) {
+        init_pq_retention_guard(&ace);
+        init_pq_retention_guard(&ace);
+        init_pq_retention_guard(&other);
     }
 
     #[test_only]
@@ -835,8 +855,9 @@ module ace::network {
     }
 
     #[test_only]
-    fun register_label(ws: &vector<signer>, label: u64) {
-        ws.for_each_ref(|w| pq_share_key::register(w, label, pq_share_key::test_xwing_ek_bytes((label as u8))));
+    /// Every worker registers a share key for epoch change `ec`.
+    fun register_keys(ws: &vector<signer>, ec: address) {
+        ws.for_each_ref(|w| pq_share_key::register(w, ec, pq_share_key::test_xwing_ek_bytes(2)));
     }
 
     #[test_only]
@@ -844,96 +865,110 @@ module ace::network {
         State[@ace].epoch_change_info.borrow().session_addr
     }
 
+    #[test_only]
+    /// Attempt 2 of `test_failed_attempt_rolls_back_and_retries`: every worker registers a key
+    /// for it and it reaches DONE; returns the new PQ secret.
+    fun complete_pq_attempt(ws: &vector<signer>, ec: address): address acquires State, SignerStore, PqEpochChanges {
+        register_keys(ws, ec);
+        range(0, 4).for_each(|_| epoch_change::touch_for_testing(ec));
+        let (_, dkgs) = epoch_change::subsessions_for_testing(ec);
+        let pq = dkgs[0];
+        range(0, 5).for_each(|_| pq_dkg::touch(pq));
+        let vss = pq_dkg::vss_sessions_for_testing(pq);
+        range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], ws));
+        pq_dkg::touch(pq); // every session closed: DONE with Q = all four
+        epoch_change::touch_for_testing(ec);
+        assert!(epoch_change::completed(ec), 100);
+        assert!(!pq_attempt_erasable(ec), 101); // DONE but still pending
+        assert_pq_epoch_changes(@0x0, @0x0, ec, 102);
+        pq
+    }
+
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    /// FAILED attempts roll the network back and a retry gets a new label:
-    /// 1. A PQ-secret proposal passes; attempt 1 (label 1) waits for keys; nobody registers, so it
-    ///    FAILS at the AWAIT_KEYS deadline. `touch` keeps epoch 0, records no label, drops the
-    ///    proposal (the admin may propose again) and unprotects label 1.
-    /// 2. The admin re-proposes; attempt 2 (label 2) reaches DONE: epoch 1, label 2 current.
+    /// FAILED attempts roll the network back and a retry is a new epoch change:
+    /// 1. A PQ-secret proposal passes; attempt 1 waits for keys; nobody registers, so it FAILS
+    ///    at the AWAIT_KEYS deadline (erasable from then on). `touch` keeps epoch 0, records
+    ///    nothing, drops the proposal (the admin may propose again) and unprotects attempt 1.
+    /// 2. The admin re-proposes; attempt 2 reaches DONE: epoch 1, attempt 2 current.
     /// 3. The scheduled resharing of the PQ secret (attempt 3) stalls and hits the overall
-    ///    deadline: rollback to epoch 1 with its secret and label; the next `touch` starts a
-    ///    new attempt with label 4. Protected labels follow (current, previous, pending), and
-    ///    registration never prunes them.
+    ///    deadline: rollback to epoch 1 with its secret and current epoch change; the next
+    ///    `touch` starts attempt 4. Protected epoch changes follow (current, previous,
+    ///    pending), and registration never prunes them.
+    /// 4. Once two later epochs have passed, attempt 2 is neither current nor previous: erasable.
     fun test_failed_attempt_rolls_back_and_retries(
         framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer,
-    ) {
+    ) acquires State, SignerStore, PqEpochChanges, PqRetentionGuard {
         timestamp::set_time_has_started_for_testing(&framework);
         aptos_framework::randomness::initialize_for_testing(&framework);
         let ws = vector[a, b, c, d];
-        ws.for_each_ref(|w| register_worker(w, false));
-        register_label(&ws, 0); // bootstrap keys (label 0), so the proposal validates
+        ws.for_each_ref(|w| register_worker(w, true)); // bootstrap keys, so the proposal validates
         let nodes = ws.map_ref(|w| w.address_of());
         start_initial_epoch(&ace, nodes, 3, 1_000_000);
         let proposal = test_proposal(nodes, vector[], vector[pq_request()]);
         proposal.threshold = 3;
+        assert!(!pq_attempt_erasable(@0x0) && !pq_attempt_erasable(nodes[0]), 30);
 
         // 1. Attempt 1 fails at the AWAIT_KEYS deadline.
         propose_and_pass(&ace, &ws, proposal);
         touch();
         let ec1 = running_epoch_change();
-        assert!(epoch_change::pq_key_epoch_of(ec1) == 1, 0);
-        let (_, _, pending) = pq_key_labels();
-        assert!(pending == 1 && pq_share_key::protected_labels() == vector[1], 1);
+        assert_pq_epoch_changes(@0x0, @0x0, ec1, 1);
+        assert!(pq_share_key::protected_epoch_changes() == vector[ec1] && !pq_attempt_erasable(ec1), 0);
         timestamp::fast_forward_seconds(600);
         epoch_change::touch_for_testing(ec1);
         assert!(epoch_change::failed(ec1) && epoch_change::failure_reason(ec1) == 1, 2);
-        let (_, _, pending) = pq_key_labels();
-        assert!(pending == 0, 3); // a FAILED attempt is not pending
+        assert_pq_epoch_changes(@0x0, @0x0, @0x0, 3); // a FAILED attempt is not pending
+        assert!(pq_attempt_erasable(ec1), 31);
         touch();
         let state = &State[@ace];
         assert!(state.epoch == 0 && state.epoch_change_info.is_none() && state.secrets.is_empty(), 4);
         assert!(state.cur_nodes == nodes && state.proposals[4].is_none(), 5);
-        let (cur, prev, pending) = pq_key_labels();
-        assert!(cur == 0 && prev == 0 && pending == 0, 6);
-        assert!(pq_share_key::protected_labels().is_empty(), 7);
+        assert_pq_epoch_changes(@0x0, @0x0, @0x0, 6);
+        assert!(pq_share_key::protected_epoch_changes().is_empty() && pq_attempt_erasable(ec1), 7);
 
-        // 2. Retry: a new proposal, attempt 2 with label 2, reaches DONE.
+        // 2. Retry: a new proposal, attempt 2 (a new session), reaches DONE.
         propose_and_pass(&ace, &ws, proposal);
         touch();
         let ec2 = running_epoch_change();
-        assert!(ec2 != ec1 && epoch_change::pq_key_epoch_of(ec2) == 2, 10);
-        assert!(pq_share_key::protected_labels() == vector[2], 11);
-        register_label(&ws, 2);
-        range(0, 4).for_each(|_| epoch_change::touch_for_testing(ec2));
-        let (_, dkgs) = epoch_change::subsessions_for_testing(ec2);
-        let pq = dkgs[0];
-        range(0, 5).for_each(|_| pq_dkg::touch(pq));
-        let vss = pq_dkg::vss_sessions_for_testing(pq);
-        range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
-        pq_dkg::touch(pq); // every session closed: DONE with Q = all four
-        epoch_change::touch_for_testing(ec2);
-        assert!(epoch_change::completed(ec2), 12);
+        assert!(ec2 != ec1 && pq_share_key::protected_epoch_changes() == vector[ec2], 11);
+        let pq = complete_pq_attempt(&ws, ec2);
         touch();
         let state = &State[@ace];
         assert!(state.epoch == 1 && state.secrets == vector[pq] && state.epoch_change_info.is_none(), 13);
-        let (cur, prev, pending) = pq_key_labels();
-        assert!(cur == 2 && prev == 0 && pending == 0, 14);
-        assert!(pq_share_key::protected_labels() == vector[2], 15);
+        assert_pq_epoch_changes(ec2, @0x0, @0x0, 14);
+        assert!(pq_share_key::protected_epoch_changes() == vector[ec2] && !pq_attempt_erasable(ec2), 15);
 
-        // 3. The scheduled resharing (attempt 3) stalls: nobody registers label 3, and nobody
-        //    touches the epoch change; the overall deadline is applied by network::touch.
+        // 3. The scheduled resharing (attempt 3) stalls: nobody registers a key for it, and
+        //    nobody touches the epoch change; the overall deadline is applied by network::touch.
         timestamp::fast_forward_seconds(60);
         touch();
         let ec3 = running_epoch_change();
-        assert!(epoch_change::pq_key_epoch_of(ec3) == 3 && epoch_change::pq_needs_key(ec3, nodes[0]), 20);
-        assert!(pq_share_key::protected_labels() == vector[2, 3], 21);
+        assert!(epoch_change::requires_pq_keys(ec3) && epoch_change::pq_needs_key(ec3, nodes[0]), 20);
+        assert!(pq_share_key::protected_epoch_changes() == vector[ec2, ec3], 21);
         // Registration never prunes protected keys: a registers 4 more (MAX_RETAINED_KEYS = 4).
-        range(4, 8).for_each(|l| pq_share_key::register(&ws[0], l, pq_share_key::test_xwing_ek_bytes((l as u8))));
-        assert!(pq_share_key::has_key_epoch(nodes[0], 2) && !pq_share_key::has_key_epoch(nodes[0], 0), 22);
+        many_addrs(4).for_each(|ec| pq_share_key::register(&ws[0], ec, pq_share_key::test_xwing_ek_bytes(3)));
+        assert!(pq_share_key::has_key_for(nodes[0], ec2) && !pq_share_key::has_key_for(nodes[0], @0x0), 22);
         timestamp::fast_forward_seconds(3599);
         touch();
-        assert!(State[@ace].epoch_change_info.is_some(), 23);
+        assert!(State[@ace].epoch_change_info.is_some() && !pq_attempt_erasable(ec3), 23);
         timestamp::fast_forward_seconds(1);
         touch();
         assert!(epoch_change::failed(ec3) && epoch_change::failure_reason(ec3) == 3, 24);
         let state = &State[@ace];
         assert!(state.epoch == 1 && state.secrets == vector[pq] && state.epoch_change_info.is_none(), 25);
-        let (cur, prev, pending) = pq_key_labels();
-        assert!(cur == 2 && prev == 0 && pending == 0, 26);
-        assert!(pq_share_key::protected_labels() == vector[2], 27);
-        // The epoch is still overdue, so the next touch starts a new attempt with a new label.
+        assert_pq_epoch_changes(ec2, @0x0, @0x0, 26);
+        assert!(pq_share_key::protected_epoch_changes() == vector[ec2] && pq_attempt_erasable(ec3), 27);
+        // The epoch is still overdue, so the next touch starts a new attempt.
         touch();
         let ec4 = running_epoch_change();
-        assert!(epoch_change::pq_key_epoch_of(ec4) == 4, 28);
+        assert!(ec4 != ec3 && ec4 != ec2, 28);
+
+        // 4. Two later epochs (recorded directly here) move attempt 2 out.
+        let service = SignerStore[@ace].extend_ref.generate_signer_for_extending();
+        let bls = epoch_change::new_attempt(&service, nodes, 3, nodes, 3, 60_000_000, vector[], vector[]);
+        record_pq_epoch_change(bls);
+        assert!(!pq_attempt_erasable(ec2), 40); // previous
+        record_pq_epoch_change(bls);
+        assert!(pq_attempt_erasable(ec2) && !pq_attempt_erasable(ec4), 41);
     }
 }

@@ -3,6 +3,7 @@
 
 #[test_only]
 module ace::pq_dkg_tests {
+    use std::option::{none, some};
     use std::signer::address_of;
     use std::string::utf8;
     use std::vector::range;
@@ -14,12 +15,12 @@ module ace::pq_dkg_tests {
 
     fun setup(framework: &signer, workers: &vector<signer>): vector<address> {
         timestamp::set_time_has_started_for_testing(framework);
-        workers.for_each_ref(|w| pq_share_key::register(w, 1, pq_share_key::test_xwing_ek_bytes(1)));
+        workers.for_each_ref(|w| pq_share_key::register(w, @0xec1, pq_share_key::test_xwing_ek_bytes(1)));
         workers.map_ref(|w| address_of(w))
     }
 
     fun key_set(workers: &vector<address>): pq_vss::KeySet {
-        pq_vss::key_set_snapshot(1, *workers)
+        pq_vss::key_set_snapshot(@0xec1, *workers)
     }
 
     fun touch_n(session: address, times: u64) {
@@ -140,24 +141,23 @@ module ace::pq_dkg_tests {
     fun test_dkg_rejects_committee_above_20(framework: signer) {
         timestamp::set_time_has_started_for_testing(&framework);
         let workers = range(0, 21).map(|i| aptos_std::from_bcs::to_address(std::bcs::to_bytes(&((i as u256) + 0x1000))));
-        pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b""), pq_vss::empty_key_set(1));
+        pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b""), pq_vss::empty_key_set(@0xec1));
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    /// Workers without a key in the key set are pinned NO_KEY in every VSS session.
+    /// Workers without a key in the key set are pinned none in every VSS session.
     fun test_dkg_pins_from_key_set(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
         let workers = setup(&framework, &ws);
-        pq_share_key::register(&ws[0], 2, pq_share_key::test_xwing_ek_bytes(2));
-        pq_share_key::register(&ws[2], 2, pq_share_key::test_xwing_ek_bytes(2));
-        pq_share_key::register(&ws[3], 2, pq_share_key::test_xwing_ek_bytes(2));
-        let set = pq_vss::key_set_snapshot(2, workers);
-        pq_share_key::register(&ws[1], 2, pq_share_key::test_xwing_ek_bytes(2)); // too late
+        pq_share_key::register(&ws[0], @0xec2, pq_share_key::test_xwing_ek_bytes(2));
+        pq_share_key::register(&ws[2], @0xec2, pq_share_key::test_xwing_ek_bytes(2));
+        pq_share_key::register(&ws[3], @0xec2, pq_share_key::test_xwing_ek_bytes(2));
+        let set = pq_vss::key_set_snapshot(@0xec2, workers);
+        pq_share_key::register(&ws[1], @0xec2, pq_share_key::test_xwing_ek_bytes(2)); // too late
         let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), set);
         touch_n(session, 5);
-        let no_key = pq_vss::no_key_epoch();
         pq_dkg::vss_sessions_for_testing(session).for_each(|v| {
-            assert!(pq_vss::recipient_key_epochs(v) == vector[2, no_key, 2, 2], 0);
+            assert!(pq_vss::recipient_keys(v) == vector[some(@0xec2), none(), some(@0xec2), some(@0xec2)], 0);
         });
     }
 

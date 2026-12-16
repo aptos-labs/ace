@@ -138,7 +138,7 @@ module ace::pq_vss_kat_tests {
     // ── Replay ───────────────────────────────────────────────────────────────
 
     fun register_keys(holders: &vector<signer>) {
-        holders.for_each_ref(|h| pq_share_key::register(h, 1, pq_share_key::test_xwing_ek_bytes(1)));
+        holders.for_each_ref(|h| pq_share_key::register(h, @0xec1, pq_share_key::test_xwing_ek_bytes(1)));
     }
 
     fun check_session_address(session: address) {

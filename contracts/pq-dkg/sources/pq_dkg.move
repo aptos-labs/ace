@@ -25,12 +25,12 @@
 ///   and the epoch change retries. Privacy needs only t = f + 1 dealings in Q (one honest),
 ///   which n - f implies.
 ///
-/// Recipient keys: every VSS session pins, per worker, the key the transition attempt's key set
-/// records for it (`pq_vss::KeySet`, taken by `ace::epoch_change` when AWAIT_KEYS ends; its label
-/// is the attempt's, a monotonic counter kept by `ace::network`, not the epoch number). A worker
-/// without a key in the set gets no ciphertext and is served by the reveal path (counts toward
-/// f). The pins are copied into `worker_key_epochs` at creation. The share is stored under the
-/// attempt's label (`key_epoch`).
+/// Recipient keys: every VSS session pins, per worker, the key the epoch-change attempt's key
+/// set records for it (`pq_vss::KeySet`, taken by `ace::epoch_change` when AWAIT_KEYS ends; it
+/// names the attempt by its epoch-change id, the address of the attempt's `epoch_change`
+/// session). A worker without a key in the set gets no ciphertext and is served by the reveal
+/// path (counts toward f). The pins are copied into `worker_keys` at creation. The share is
+/// stored under the attempt's epoch-change id (`epoch_change`).
 ///
 /// Client guide: as for `ace::dkg`. Touch the session; for each `vss_sessions[i]`, worker i is
 /// the dealer and everyone else (including worker i) is a recipient. Once DONE, sum the shares
@@ -38,6 +38,7 @@
 module ace::pq_dkg {
     use std::bcs;
     use std::error;
+    use std::option::Option;
     use std::signer::address_of;
     use std::string::String;
     use aptos_framework::event;
@@ -49,8 +50,6 @@ module ace::pq_dkg {
     const E_ONLY_CALLER_CAN_DO_THIS: u64 = 1;
     const E_SESSION_NOT_COMPLETED: u64 = 2;
     const E_NOT_PQ_USAGE: u64 = 3;
-    /// `key_epoch` is the reserved `pq_vss::no_key_epoch()`.
-    const E_INVALID_KEY_EPOCH: u64 = 4;
 
     /// VSS sessions are being created one per touch().
     const STATE__START_VSSS: u8 = 0;
@@ -70,12 +69,11 @@ module ace::pq_dkg {
         vss_sessions: vector<address>,
         /// qualified[i]: vss_sessions[i] is in Q. Empty until DONE.
         qualified: vector<bool>,
-        /// The transition attempt's key label (the key set's label).
-        key_epoch: u64,
-        /// worker_key_epochs[i]: the `pq_share_key` key_epoch every VSS session pins for
-        /// workers[i] (`key_epoch`, or `pq_vss::no_key_epoch()` if the worker has no key in the
-        /// attempt's key set).
-        worker_key_epochs: vector<u64>,
+        /// The epoch-change id of the attempt (the key set's `epoch_change`).
+        epoch_change: address,
+        /// worker_keys[i]: the `pq_share_key` key every VSS session pins for workers[i]
+        /// (`some(epoch_change)`, or `none` if the worker has no key in the attempt's key set).
+        worker_keys: vector<Option<address>>,
         /// Block timestamp at which the session entered VSS_IN_PROGRESS (every VSS session
         /// created): the start of the dealing phase, whose deadline is
         /// `vss_start_micros + pq_vss::dealing_phase_micros()`. 0 before.
@@ -106,9 +104,8 @@ module ace::pq_dkg {
         note: String,
         key_set: pq_vss::KeySet,
     ): address {
-        let key_epoch = pq_vss::key_set_label(&key_set);
-        assert!(key_epoch != pq_vss::no_key_epoch(), error::invalid_argument(E_INVALID_KEY_EPOCH));
-        let worker_key_epochs = pq_vss::key_set_pins(&key_set, &workers);
+        let epoch_change = pq_vss::key_set_epoch_change(&key_set);
+        let worker_keys = pq_vss::key_set_pins(&key_set, &workers);
         secret_usage::validate_metadata(expected_usage, &note);
         assert!(secret_usage::usage_is_pq(expected_usage), error::invalid_argument(E_NOT_PQ_USAGE));
         let threshold = pq_vss::derived_threshold(workers.length());
@@ -127,8 +124,8 @@ module ace::pq_dkg {
             state: STATE__START_VSSS,
             vss_sessions: vector[],
             qualified: vector[],
-            key_epoch,
-            worker_key_epochs,
+            epoch_change,
+            worker_keys,
             vss_start_micros: 0,
         });
         move_to(&object_signer, SignerStore { extend_ref });
@@ -136,10 +133,12 @@ module ace::pq_dkg {
         session_addr
     }
 
-    /// Standalone DKG (outside an epoch change): snapshots the workers' keys under `key_epoch`
-    /// now.
-    entry fun new_session_entry(caller: &signer, workers: vector<address>, expected_usage: u64, note: String, key_epoch: u64) {
-        new_session(caller, workers, expected_usage, note, pq_vss::key_set_snapshot(key_epoch, workers));
+    /// Standalone DKG (outside an epoch change): snapshots the workers' keys registered for
+    /// `epoch_change` now.
+    entry fun new_session_entry(
+        caller: &signer, workers: vector<address>, expected_usage: u64, note: String, epoch_change: address
+    ) {
+        new_session(caller, workers, expected_usage, note, pq_vss::key_set_snapshot(epoch_change, workers));
     }
 
     /// Advances the session: creates the next VSS session, or closes the dealing phase (module
@@ -154,7 +153,7 @@ module ace::pq_dkg {
                 return;
             };
             let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
-            let vss_addr = pq_vss::new_session_with_pins(&caller, session.workers[idx], session.workers, session.worker_key_epochs);
+            let vss_addr = pq_vss::new_session_with_pins(&caller, session.workers[idx], session.workers, session.worker_keys);
             session.vss_sessions.push_back(vss_addr);
         } else if (session.state == STATE__VSS_IN_PROGRESS) {
             let (done, fail) = pq_vss::dealing_phase_result(&session.vss_sessions, session.vss_start_micros);

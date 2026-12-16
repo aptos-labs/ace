@@ -11,10 +11,10 @@
 ///    `new_nodes`): a fresh uniform mask rho_j, shared with the old code (a_j, degree <= t-1) and
 ///    the new code (b_j, degree <= t'-1), a_j(0) = b_j(0). The joint-code Π_LA enforces the shared
 ///    constant. `touch` creates one session per call. Every dual session pins, per holder in
-///    either committee, the key the transition attempt's key set records for it
-///    (`pq_vss::KeySet`, taken by `ace::epoch_change` when AWAIT_KEYS ends; its label is the
-///    attempt's, a monotonic counter kept by `ace::network`, not the epoch number). The pins are
-///    copied into `old_key_epochs` / `new_key_epochs` at creation. A holder without a key in the
+///    either committee, the key the epoch-change attempt's key set records for it
+///    (`pq_vss::KeySet`, taken by `ace::epoch_change` when AWAIT_KEYS ends; it names the attempt
+///    by its epoch-change id, the address of the attempt's `epoch_change` session). The pins are
+///    copied into `old_keys` / `new_keys` at creation. A holder without a key in the
 ///    set gets no ciphertext, cannot ACK, and is served by the reveal path, counting toward that
 ///    segment's reveal cap. Keys registered after AWAIT_KEYS ended are never pinned.
 /// 2. Freeze Q_rho. No race: the dealing phase over the n dual sessions closes by
@@ -58,6 +58,7 @@
 module ace::pq_dkr {
     use std::bcs;
     use std::error;
+    use std::option::Option;
     use std::signer::address_of;
     use std::string::String;
     use std::vector::range;
@@ -74,8 +75,6 @@ module ace::pq_dkr {
     const E_NOT_A_NEW_HOLDER: u64 = 4;
     const E_ALREADY_POSTED: u64 = 5;
     const E_INVALID_DIGEST: u64 = 6;
-    /// `key_epoch` is the reserved `pq_vss::no_key_epoch()`.
-    const E_INVALID_KEY_EPOCH: u64 = 7;
     const E_ONLY_CALLER_CAN_DO_THIS: u64 = 8;
 
     /// Dual VSS sessions are being created, one per touch().
@@ -114,13 +113,13 @@ module ace::pq_dkr {
         new_holder_digests: vector<vector<u8>>,
         /// The digest posted by t' + f' new holders. Empty until DONE.
         agreed_digest: vector<u8>,
-        /// The transition attempt's key label (the key set's label).
-        key_epoch: u64,
-        /// old_key_epochs[i]: the key_epoch every dual session pins for current_nodes[i]
-        /// (`key_epoch`, or `pq_vss::no_key_epoch()` if absent from the attempt's key set).
-        old_key_epochs: vector<u64>,
-        /// new_key_epochs[k]: the same for new_nodes[k].
-        new_key_epochs: vector<u64>,
+        /// The epoch-change id of the attempt (the key set's `epoch_change`).
+        epoch_change: address,
+        /// old_keys[i]: the key every dual session pins for current_nodes[i]
+        /// (`some(epoch_change)`, or `none` if absent from the attempt's key set).
+        old_keys: vector<Option<address>>,
+        /// new_keys[k]: the same for new_nodes[k].
+        new_keys: vector<Option<address>>,
         /// Block timestamp at which the session entered VSS_IN_PROGRESS (every dual session
         /// created): the start of the dealing phase, whose deadline is
         /// `vss_start_micros + pq_vss::dealing_phase_micros()`. 0 before.
@@ -157,8 +156,7 @@ module ace::pq_dkr {
         new_nodes: vector<address>,
         key_set: pq_vss::KeySet,
     ): address acquires Session {
-        let key_epoch = pq_vss::key_set_label(&key_set);
-        assert!(key_epoch != pq_vss::no_key_epoch(), error::invalid_argument(E_INVALID_KEY_EPOCH));
+        let epoch_change = pq_vss::key_set_epoch_change(&key_set);
         let is_dkg = pq_dkg::completed(previous_session);
         let is_dkr = completed(previous_session);
         assert!(is_dkg || is_dkr, error::invalid_argument(E_SECRET_SRC_NOT_COMPLETED));
@@ -176,8 +174,8 @@ module ace::pq_dkr {
             pq_dkg::usage_and_note(previous_session)
         };
         secret_usage::validate_metadata(expected_usage, &note);
-        let old_key_epochs = pq_vss::key_set_pins(&key_set, &current_nodes);
-        let new_key_epochs = pq_vss::key_set_pins(&key_set, &new_nodes);
+        let old_keys = pq_vss::key_set_pins(&key_set, &current_nodes);
+        let new_keys = pq_vss::key_set_pins(&key_set, &new_nodes);
 
         let caller_addr = address_of(caller);
         let object_ref = object::create_sticky_object(caller_addr);
@@ -199,9 +197,9 @@ module ace::pq_dkr {
             q_rho: vector[],
             new_holder_digests: vector[],
             agreed_digest: vector[],
-            key_epoch,
-            old_key_epochs,
-            new_key_epochs,
+            epoch_change,
+            old_keys,
+            new_keys,
             vss_start_micros: 0,
         });
         move_to(&object_signer, SignerStore { extend_ref });
@@ -222,8 +220,8 @@ module ace::pq_dkr {
                 return;
             };
             let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
-            let pins = session.old_key_epochs;
-            pins.append(session.new_key_epochs);
+            let pins = session.old_keys;
+            pins.append(session.new_keys);
             let vss_addr = pq_vss::new_dual_session_with_pins(
                 &caller, session.current_nodes[idx], session.current_nodes, session.new_nodes, pins,
             );
@@ -305,9 +303,11 @@ module ace::pq_dkr {
         touch(session_addr);
     }
 
-    /// Standalone DKR (outside an epoch change): snapshots both committees' keys under
-    /// `key_epoch` now.
-    entry fun new_session_entry(caller: &signer, previous_session: address, new_nodes: vector<address>, key_epoch: u64) acquires Session {
+    /// Standalone DKR (outside an epoch change): snapshots both committees' keys registered for
+    /// `epoch_change` now.
+    entry fun new_session_entry(
+        caller: &signer, previous_session: address, new_nodes: vector<address>, epoch_change: address
+    ) acquires Session {
         let nodes = new_nodes;
         if (completed(previous_session)) {
             nodes.append(Session[previous_session].new_nodes);
@@ -315,7 +315,7 @@ module ace::pq_dkr {
             let (old, _) = pq_dkg::params_for_resharing(previous_session);
             nodes.append(old);
         };
-        new_session(caller, previous_session, new_nodes, pq_vss::key_set_snapshot(key_epoch, nodes));
+        new_session(caller, previous_session, new_nodes, pq_vss::key_set_snapshot(epoch_change, nodes));
     }
 
     // ── Read API ─────────────────────────────────────────────────────────────

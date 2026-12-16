@@ -5,6 +5,7 @@
 module ace::pq_vss_tests {
     use std::bcs;
     use std::hash::sha3_256;
+    use std::option::{none, some};
     use std::signer::address_of;
     use std::vector::range;
     use aptos_framework::timestamp;
@@ -22,7 +23,7 @@ module ace::pq_vss_tests {
     }
 
     fun register_keys(holders: &vector<signer>) {
-        holders.for_each_ref(|h| pq_share_key::register(h, 1, pq_share_key::test_xwing_ek_bytes(1)));
+        holders.for_each_ref(|h| pq_share_key::register(h, @0xec1, pq_share_key::test_xwing_ek_bytes(1)));
     }
 
     fun addrs(holders: &vector<signer>): vector<address> {
@@ -449,7 +450,7 @@ module ace::pq_vss_tests {
         register_keys(&hs);
         timestamp::set_time_has_started_for_testing(&framework);
         let d = aptos_framework::account::create_signer_for_test(@0xa4);
-        pq_share_key::register(&d, 1, pq_share_key::test_xwing_ek_bytes(1));
+        pq_share_key::register(&d, @0xec1, pq_share_key::test_xwing_ek_bytes(1));
         let session = pq_vss::new_session(&framework, @0xd0, vector[@0xa1, @0xa2, @0xa3, @0xa4]);
         let digests = range(0, 4).map(|k| sha3_256(bcs::to_bytes(&k)));
         pq_vss::commit_for_testing(&dealer, session, digests, digests, b"too short");
@@ -467,29 +468,28 @@ module ace::pq_vss_tests {
 
     // ── Key-set sessions (pq_dkg / pq_dkr after epoch_change AWAIT_KEYS) ─────
 
-    /// a: labels 1, 2; b: 1, 3; c: 1 (stale); d: none. Session pinned from the key set of
-    /// attempt 2 (snapshot taken now).
+    /// a: epoch changes 0xec1, 0xec2; b: 0xec1, 0xec3; c: 0xec1 (stale); d: none. Session
+    /// pinned from the key set of attempt 0xec2 (snapshot taken now).
     fun setup_key_set(framework: &signer, hs: &vector<signer>): address {
         timestamp::set_time_has_started_for_testing(framework);
-        pq_share_key::register(&hs[0], 1, pq_share_key::test_xwing_ek_bytes(1));
-        pq_share_key::register(&hs[0], 2, pq_share_key::test_xwing_ek_bytes(2));
-        pq_share_key::register(&hs[1], 1, pq_share_key::test_xwing_ek_bytes(1));
-        pq_share_key::register(&hs[1], 3, pq_share_key::test_xwing_ek_bytes(3));
-        pq_share_key::register(&hs[2], 1, pq_share_key::test_xwing_ek_bytes(1));
-        let set = pq_vss::key_set_snapshot(2, addrs(hs));
+        pq_share_key::register(&hs[0], @0xec1, pq_share_key::test_xwing_ek_bytes(1));
+        pq_share_key::register(&hs[0], @0xec2, pq_share_key::test_xwing_ek_bytes(2));
+        pq_share_key::register(&hs[1], @0xec1, pq_share_key::test_xwing_ek_bytes(1));
+        pq_share_key::register(&hs[1], @0xec3, pq_share_key::test_xwing_ek_bytes(3));
+        pq_share_key::register(&hs[2], @0xec1, pq_share_key::test_xwing_ek_bytes(1));
+        let set = pq_vss::key_set_snapshot(@0xec2, addrs(hs));
         pq_vss::new_session_with_pins(framework, @0xd0, addrs(hs), pq_vss::key_set_pins(&set, &addrs(hs)))
     }
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    /// The key set pins a holder only if it has a key under exactly the attempt's label: a stale
-    /// key (c), a newer label (b) or no key (d) pins NO_KEY. Unpinned positions count as
-    /// non-ACKers: three of them exceed the cap f = 1, so the session cannot take the reveal path.
-    fun test_key_set_pins_exact_label_only(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
+    /// The key set pins a holder only if it has a key for exactly the attempt's epoch change: a
+    /// stale key (c), a key for another epoch change (b) or no key (d) pins none. Unpinned
+    /// positions count as non-ACKers: three of them exceed the cap f = 1, so the session cannot
+    /// take the reveal path.
+    fun test_key_set_pins_exact_epoch_change_only(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
         let hs = vector[a, b, c, d];
         let session = setup_key_set(&framework, &hs);
-        let no_key = pq_vss::no_key_epoch();
-        assert!(no_key == 0xffffffffffffffff, 0);
-        assert!(pq_vss::recipient_key_epochs(session) == vector[2, no_key, no_key, no_key], 1);
+        assert!(pq_vss::recipient_keys(session) == vector[some(@0xec2), none(), none(), none()], 1);
         let dealing = make_dealing(7, 4, 2);
         let z = deal(&dealer, session, &dealing, &dealing.openings, 2);
         pq_vss::on_share_holder_ack(&hs[0], session);
@@ -500,21 +500,28 @@ module ace::pq_vss_tests {
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3)]
-    /// Key-set lookups: a node outside the set, or without a key, gets NO_KEY; a later
+    /// Key-set lookups: a node outside the set, or without a key, gets none; a later
     /// registration does not change a snapshot already taken.
     fun test_key_set_snapshot_ignores_late_registration(framework: signer, a: signer, b: signer, c: signer) {
         timestamp::set_time_has_started_for_testing(&framework);
         let hs = vector[a, b, c];
-        pq_share_key::register(&hs[0], 5, pq_share_key::test_xwing_ek_bytes(5));
-        let set = pq_vss::key_set_snapshot(5, vector[address_of(&hs[0]), address_of(&hs[1])]);
-        pq_share_key::register(&hs[1], 5, pq_share_key::test_xwing_ek_bytes(5)); // late
-        let no_key = pq_vss::no_key_epoch();
-        assert!(pq_vss::key_set_pins(&set, &addrs(&hs)) == vector[5, no_key, no_key], 0);
+        pq_share_key::register(&hs[0], @0xec5, pq_share_key::test_xwing_ek_bytes(5));
+        let set = pq_vss::key_set_snapshot(@0xec5, vector[address_of(&hs[0]), address_of(&hs[1])]);
+        pq_share_key::register(&hs[1], @0xec5, pq_share_key::test_xwing_ek_bytes(5)); // late
+        assert!(pq_vss::key_set_pins(&set, &addrs(&hs)) == vector[some(@0xec5), none(), none()], 0);
         assert!(pq_vss::key_set_count(&set, &addrs(&hs)) == 1, 1);
-        assert!(pq_vss::key_set_label(&set) == 5, 2);
-        let (label, nodes, key_epochs) = pq_vss::key_set_fields(&set);
-        assert!(label == 5 && nodes.length() == 2 && key_epochs == vector[5, no_key], 3);
-        assert!(pq_vss::key_set_pins(&pq_vss::empty_key_set(5), &addrs(&hs)) == vector[no_key, no_key, no_key], 4);
+        assert!(pq_vss::key_set_epoch_change(&set) == @0xec5, 2);
+        let (epoch_change, nodes, has_key) = pq_vss::key_set_fields(&set);
+        assert!(epoch_change == @0xec5 && nodes.length() == 2 && has_key == vector[true, false], 3);
+        assert!(pq_vss::key_set_pins(&pq_vss::empty_key_set(@0xec5), &addrs(&hs)) == vector[none(), none(), none()], 4);
+    }
+
+    #[test(a = @0xa1)]
+    #[expected_failure(abort_code = 0x10013, location = ace::pq_vss)]
+    /// `@0x0` names no attempt (it is the bootstrap key's id), so it cannot be a key set.
+    fun test_key_set_rejects_zero_epoch_change(a: signer) {
+        pq_share_key::register(&a, @0x0, pq_share_key::test_xwing_ek_bytes(1));
+        pq_vss::key_set_snapshot(@0x0, vector[address_of(&a)]);
     }
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
@@ -523,12 +530,12 @@ module ace::pq_vss_tests {
         let hs = vector[a, b, c, d];
         timestamp::set_time_has_started_for_testing(&framework);
         register_keys(&hs);
-        pq_share_key::register(&hs[0], 2, pq_share_key::test_xwing_ek_bytes(2));
-        pq_share_key::register(&hs[1], 2, pq_share_key::test_xwing_ek_bytes(2));
-        pq_share_key::register(&hs[3], 2, pq_share_key::test_xwing_ek_bytes(2));
-        let set = pq_vss::key_set_snapshot(2, addrs(&hs));
+        pq_share_key::register(&hs[0], @0xec2, pq_share_key::test_xwing_ek_bytes(2));
+        pq_share_key::register(&hs[1], @0xec2, pq_share_key::test_xwing_ek_bytes(2));
+        pq_share_key::register(&hs[3], @0xec2, pq_share_key::test_xwing_ek_bytes(2));
+        let set = pq_vss::key_set_snapshot(@0xec2, addrs(&hs));
         let session = pq_vss::new_session_with_pins(&framework, @0xd0, addrs(&hs), pq_vss::key_set_pins(&set, &addrs(&hs)));
-        assert!(pq_vss::recipient_key_epochs(session) == vector[2, 2, pq_vss::no_key_epoch(), 2], 0);
+        assert!(pq_vss::recipient_keys(session) == vector[some(@0xec2), some(@0xec2), none(), some(@0xec2)], 0);
         let dealing = make_dealing_revealing(8, 4, 2, vector[2]);
         let z = deal(&dealer, session, &dealing, &dealing.openings, 2);
         pq_vss::ack_for_testing(session, &hs);
@@ -541,7 +548,7 @@ module ace::pq_vss_tests {
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x30012, location = ace::pq_vss)]
-    /// A holder whose position pins NO_KEY cannot ACK, even if it has (stale) key material.
+    /// A holder whose position pins no key cannot ACK, even if it has (stale) key material.
     fun test_unpinned_holder_cannot_ack(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
         let hs = vector[a, b, c, d];
         let session = setup_key_set(&framework, &hs);
@@ -556,7 +563,7 @@ module ace::pq_vss_tests {
     fun test_pins_length_checked(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let hs = vector[a, b, c, d];
         timestamp::set_time_has_started_for_testing(&framework);
-        pq_vss::new_session_with_pins(&framework, @0xd0, addrs(&hs), vector[1, 1, 1]);
+        pq_vss::new_session_with_pins(&framework, @0xd0, addrs(&hs), vector[some(@0xec1), some(@0xec1), some(@0xec1)]);
     }
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5, f = @0xa6, g = @0xa7, h = @0xa8, i = @0xa9)]
@@ -569,17 +576,18 @@ module ace::pq_vss_tests {
         let ws = vector[a, b, c, d, e, f, g, h, i];
         timestamp::set_time_has_started_for_testing(&framework);
         register_keys(&ws);
-        range(0, 8).for_each(|k| pq_share_key::register(&ws[k], 4, pq_share_key::test_xwing_ek_bytes(4)));
+        range(0, 8).for_each(|k| pq_share_key::register(&ws[k], @0xec4, pq_share_key::test_xwing_ek_bytes(4)));
         let all = addrs(&ws);
         let old = range(0, 4).map(|k| all[k]);
         let new = range(2, 9).map(|k| all[k]);
-        let set = pq_vss::key_set_snapshot(4, all);
+        let set = pq_vss::key_set_snapshot(@0xec4, all);
         let both = old;
         both.append(new);
         let session = pq_vss::new_dual_session_with_pins(&framework, @0xd0, old, new, pq_vss::key_set_pins(&set, &both));
-        let no_key = pq_vss::no_key_epoch();
-        // i (only in the new committee, position 10) kept its stale label 1.
-        assert!(pq_vss::recipient_key_epochs(session) == vector[4, 4, 4, 4, 4, 4, 4, 4, 4, 4, no_key], 0);
+        // i (only in the new committee, position 10) has only its stale key for 0xec1.
+        let pins = range(0, 10).map(|_| some(@0xec4));
+        pins.push_back(none());
+        assert!(pq_vss::recipient_keys(session) == pins, 0);
         pq_vss::deal_dummy_for_testing(&dealer, session);
         pq_vss::on_share_holder_ack_at(&ws[8], session, 10);
     }
@@ -688,7 +696,7 @@ module ace::pq_vss_tests {
     fun test_dual_z_length_and_chunked_upload(framework: signer, dealer: signer) {
         timestamp::set_time_has_started_for_testing(&framework);
         let ws = range(0, 12).map(|j| aptos_framework::account::create_signer_for_test(aptos_std::from_bcs::to_address(bcs::to_bytes(&((j as u256) + 0xb00)))));
-        ws.for_each_ref(|w| pq_share_key::register(w, 1, pq_share_key::test_xwing_ek_bytes(1)));
+        ws.for_each_ref(|w| pq_share_key::register(w, @0xec1, pq_share_key::test_xwing_ek_bytes(1)));
         let all = addrs(&ws);
         let session = pq_vss::new_dual_session(&framework, @0xd0, range(0, 7).map(|j| all[j]), range(2, 12).map(|j| all[j]));
         let (n, t, n_new, t_new) = pq_vss::dual_layout(session);

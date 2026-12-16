@@ -5,6 +5,7 @@
 module ace::pq_dkr_tests {
     use std::bcs;
     use std::hash::sha3_256;
+    use std::option::{none, some};
     use std::signer::address_of;
     use std::string::utf8;
     use std::vector::range;
@@ -22,7 +23,7 @@ module ace::pq_dkr_tests {
     fun setup(framework: &signer, num: u64): vector<signer> {
         timestamp::set_time_has_started_for_testing(framework);
         let ws = range(0, num).map(|i| account::create_signer_for_test(worker_addr(i)));
-        ws.for_each_ref(|w| pq_share_key::register(w, 1, pq_share_key::test_xwing_ek_bytes(1)));
+        ws.for_each_ref(|w| pq_share_key::register(w, @0xec1, pq_share_key::test_xwing_ek_bytes(1)));
         ws
     }
 
@@ -34,9 +35,9 @@ module ace::pq_dkr_tests {
         range(from, to).map(|i| address_of(&ws[i]))
     }
 
-    /// Key set of label 1 over every worker.
+    /// Key set of epoch change 0xec1 over every worker.
     fun all_keys(ws: &vector<signer>): pq_vss::KeySet {
-        pq_vss::key_set_snapshot(1, addrs(ws, 0, ws.length()))
+        pq_vss::key_set_snapshot(@0xec1, addrs(ws, 0, ws.length()))
     }
 
     /// A completed pq_dkg among ws[0..n), every dealer qualified.
@@ -453,20 +454,20 @@ module ace::pq_dkr_tests {
 
     #[test(framework = @0x1)]
     /// The dual sessions pin both committees from the key set: a holder outside it (or with no
-    /// key under its label) is NO_KEY in every segment it belongs to.
+    /// key for its epoch change) is none in every segment it belongs to.
     fun test_dkr_pins_from_key_set(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         // Attempt 2: everyone but ws[1] (old and new committee) and ws[6] (new only) registers.
         range(0, 7).for_each(|i| {
-            if (i != 1 && i != 6) pq_share_key::register(&ws[i], 2, pq_share_key::test_xwing_ek_bytes(2));
+            if (i != 1 && i != 6) pq_share_key::register(&ws[i], @0xec2, pq_share_key::test_xwing_ek_bytes(2));
         });
-        let set = pq_vss::key_set_snapshot(2, addrs(&ws, 0, 7));
+        let set = pq_vss::key_set_snapshot(@0xec2, addrs(&ws, 0, 7));
         let dkr = pq_dkr::new_session(&framework, dkg, addrs(&ws, 0, 7), set);
         range(0, 5).for_each(|_| pq_dkr::touch(dkr));
-        let no_key = pq_vss::no_key_epoch();
-        let want = vector[2, no_key, 2, 2, 2, no_key, 2, 2, 2, 2, no_key];
-        pq_dkr::vss_sessions_for_testing(dkr).for_each(|v| assert!(pq_vss::recipient_key_epochs(v) == want, 0));
+        let k = some(@0xec2);
+        let want = vector[k, none(), k, k, k, none(), k, k, k, k, none()];
+        pq_dkr::vss_sessions_for_testing(dkr).for_each(|v| assert!(pq_vss::recipient_keys(v) == want, 0));
     }
 
     #[test(framework = @0x1)]

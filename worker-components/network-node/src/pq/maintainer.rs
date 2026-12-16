@@ -10,7 +10,8 @@
 //!   ([`PqMaintainer::serve_target`]);
 //! * acts on the maintainer loop's one network snapshot per iteration
 //!   (`network::state_view_v1_bcs`, [`PqMaintainer::on_state`]), unless it is older than one
-//!   already used ([`SnapshotGuard`]);
+//!   already used ([`SnapshotGuard`]); on a contract without that view the loop does not call
+//!   it, so the node does nothing (`state_view::reader`);
 //! * derives the [`PqView`] from it: the running epoch change if it needs PQ keys, has not
 //!   FAILED and `epoch_change::pq_needs_key` says this node must register a key for it, and the
 //!   sessions to work on (the running epoch change's subsessions plus the current PQ secrets, so

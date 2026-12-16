@@ -15,7 +15,7 @@ pub mod sig;
 pub mod sigma_dlog_linear;
 pub mod vss_types;
 
-pub use aptos::{AptosRpc, SubsessionKind, TxnArg};
+pub use aptos::{AptosRpc, SubsessionKind, TxnArg, VersionedView};
 pub use session::Session;
 pub use share_reconstruction::reconstruct_share;
 

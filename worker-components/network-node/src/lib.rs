@@ -558,6 +558,7 @@ async fn run_with_maintainer(
 
     let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut state_reader = state_view::StateViewReader::default();
 
     loop {
         tokio::select! {
@@ -573,19 +574,21 @@ async fn run_with_maintainer(
 
         // The one network-state read of this iteration: every decision below (and the PQ
         // node's) is made from this snapshot.
-        let snapshot = match state_view::fetch_state_view_v1(&rpc, &ace).await {
+        let snapshot = match state_reader.fetch(&rpc, &ace, Instant::now()).await {
             Ok(s) => s,
             Err(e) => {
                 wlog!("network-node: fetch state view error: {:#}", e);
                 continue;
             }
         };
-        let state = &snapshot.view.v0;
+        let state = &snapshot.v0;
 
         // PQ node: view, erasure of what is no longer needed (by epoch change:
-        // one per attempt, not by epoch number), epoch decryption keys for `/secrets`.
-        if let Some(pq) = &pq_maintainer {
-            pq.on_state(&snapshot.pq_observation(), &local).await;
+        // one per attempt, not by epoch number), epoch decryption keys for `/secrets`. Off
+        // while the contract has no `state_view_v1_bcs`: no view (so no key registration and
+        // no work), no erasure, nothing published to `/secrets`.
+        if let (Some(pq), Some(obs)) = (&pq_maintainer, snapshot.pq_observation()) {
+            pq.on_state(&obs, &local).await;
         }
 
         let cur_node_idx = state

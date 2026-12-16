@@ -88,6 +88,31 @@ fn parse_addr(addr: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
+/// Result of [`AptosRpc::call_view_versioned`].
+#[derive(Debug)]
+pub enum VersionedView {
+    /// The view's return values, and the ledger version they were read at (the
+    /// `X-Aptos-Ledger-Version` response header; `None` if it is missing or unparsable).
+    Values(Vec<Value>, Option<u64>),
+    /// The node answered that the module has no view function of that name (see
+    /// [`is_missing_view_function`]), e.g. on a contract deployed before the function was added.
+    NoSuchFunction,
+}
+
+/// Whether a failed view call of `function` (`<address>::<module>::<name>`) is the node's answer
+/// that the module has no such view function: HTTP 400 with body
+/// `{"message":"could not find view function by <address>::<module>::<name>","error_code":"invalid_input",…}`.
+/// The node prints the address in its own format, so only `::<module>::<name>` is compared. A
+/// missing module ("Module … can't be found") or any other error does not match.
+fn is_missing_view_function(status: u16, body: &str, function: &str) -> bool {
+    let Some((_, module_and_name)) = function.split_once("::") else { return false };
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
+    let named = v["message"].as_str().and_then(|m| m.strip_prefix("could not find view function by "));
+    status == 400
+        && v["error_code"].as_str() == Some("invalid_input")
+        && named.is_some_and(|n| n.ends_with(&format!("::{}", module_and_name)))
+}
+
 /// The `X-Aptos-Ledger-Version` header of a REST API response: the ledger version the request
 /// was served at.
 fn ledger_version_header(headers: &reqwest::header::HeaderMap) -> Result<u64> {
@@ -733,17 +758,29 @@ impl AptosRpc {
 
     /// Call a Move view function and return the JSON response values.
     pub async fn call_view(&self, function: &str, args: &[Value]) -> Result<Vec<Value>> {
-        Ok(self.post_view(function, args).await?.json::<Vec<Value>>().await?)
+        let resp = self.post_view(function, args).await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("view call failed: {}", resp.text().await?));
+        }
+        Ok(resp.json::<Vec<Value>>().await?)
     }
 
-    /// [`AptosRpc::call_view`], plus the ledger version the view was evaluated at (the
-    /// `X-Aptos-Ledger-Version` response header; `None` if it is missing or unparsable). Reads
-    /// through a load balancer may hit fullnodes at different versions; the version tells which
-    /// of two results is newer.
-    pub async fn call_view_with_ledger_version(&self, function: &str, args: &[Value]) -> Result<(Vec<Value>, Option<u64>)> {
+    /// [`AptosRpc::call_view`], plus the ledger version the view was evaluated at, and with the
+    /// node's "no such view function" answer as [`VersionedView::NoSuchFunction`] instead of an
+    /// error. Reads through a load balancer may hit fullnodes at different versions; the
+    /// version tells which of two results is newer.
+    pub async fn call_view_versioned(&self, function: &str, args: &[Value]) -> Result<VersionedView> {
         let resp = self.post_view(function, args).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await?;
+            if is_missing_view_function(status.as_u16(), &body, function) {
+                return Ok(VersionedView::NoSuchFunction);
+            }
+            return Err(anyhow!("view call failed: {}", body));
+        }
         let version = ledger_version_header(resp.headers()).ok();
-        Ok((resp.json::<Vec<Value>>().await?, version))
+        Ok(VersionedView::Values(resp.json::<Vec<Value>>().await?, version))
     }
 
     async fn post_view(&self, function: &str, args: &[Value]) -> Result<reqwest::Response> {
@@ -753,12 +790,7 @@ impl AptosRpc {
             "type_arguments": [],
             "arguments": args
         });
-        let resp = self.client.post(&url).json(&body).send().await?;
-        if !resp.status().is_success() {
-            let body_text = resp.text().await?;
-            return Err(anyhow!("view call failed: {}", body_text));
-        }
-        Ok(resp)
+        Ok(self.client.post(&url).json(&body).send().await?)
     }
 
     /// Fetch a worker's PKE encryption key via the `get_pke_enc_key_bcs` view function.
@@ -841,6 +873,25 @@ mod tests {
         assert_eq!(ledger_version_header(&h).unwrap(), 123_456_789);
         h.insert("x-aptos-ledger-version", HeaderValue::from_static("12a"));
         assert!(ledger_version_header(&h).is_err());
+    }
+
+    /// The bodies are what localnet, testnet and mainnet fullnodes return.
+    #[test]
+    fn missing_view_function_is_told_apart_from_other_errors() {
+        let f = "0x147e4d3a5b10eaed2a93536e284c23096dfcea9ac61f0a8420e5d01fbd8f0ea8::network::state_view_v1_bcs";
+        let missing = r#"{"message":"could not find view function by 0x147e4d3a5b10eaed2a93536e284c23096dfcea9ac61f0a8420e5d01fbd8f0ea8::network::state_view_v1_bcs","error_code":"invalid_input","vm_error_code":null}"#;
+        assert!(is_missing_view_function(400, missing, f));
+        let short = r#"{"message":"could not find view function by 0x1::coin::no_such_view_fn","error_code":"invalid_input","vm_error_code":null}"#;
+        assert!(is_missing_view_function(400, short, "0x0001::coin::no_such_view_fn"), "address printed differently");
+        assert!(!is_missing_view_function(400, short, f), "another function");
+        assert!(!is_missing_view_function(500, missing, f), "not a 400");
+        let no_module = r#"{"message":"Module ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000001, name: Identifier(\"network\") } can't be found","error_code":"invalid_input","vm_error_code":null}"#;
+        assert!(!is_missing_view_function(400, no_module, f), "missing module");
+        let abort = r#"{"message":"Move abort in 0x1::network: 0x1","error_code":"invalid_input","vm_error_code":4016}"#;
+        assert!(!is_missing_view_function(400, abort, f));
+        assert!(!is_missing_view_function(400, "rate limited", f));
+        let other_code = missing.replace("invalid_input", "internal_error");
+        assert!(!is_missing_view_function(400, &other_code, f));
     }
 
     /// Pins the exact BCS layout of `TransactionPayload::Payload(V1(...))` for an

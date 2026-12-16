@@ -480,7 +480,7 @@ Key invariants:
 
 - `state_bcs() → Vec<u8>`: full `State` BCS.
 - `state_view_v0_bcs() → Vec<u8>`: a richer composed snapshot. For each secret, fetches `(keypair_id, scheme)` via `dkg::keypair_id_and_scheme` or `dkr::keypair_id_and_scheme`. For each proposal, fetches `(votes, threshold)` via `voting::session_votes_and_threshold`. For an in-flight epoch change, includes `(nxt_nodes, nxt_threshold)` via `epoch_change::nxt_nodes_and_threshold`.
-- `state_view_v1_bcs() → Vec<u8>`: the `state_view_v0_bcs()` bytes followed by the PQ epoch changes in effect (`PqEpochChanges { current, previous }`, `@0x0` for none) and, for the running epoch change, `epoch_change::requires_pq_keys` and `epoch_change::failed` (wire-formats §7). The network node reads it once per maintainer iteration and makes every network-level decision of that iteration from it, PQ key registration and erasure included (§9.5); the PQ client reads the current epoch change from it.
+- `state_view_v1_bcs() → Vec<u8>`: the `state_view_v0_bcs()` bytes followed by the PQ epoch changes in effect (`PqEpochChanges { current, previous }`, `@0x0` for none) and, for the running epoch change, `epoch_change::requires_pq_keys` and `epoch_change::failed` (wire-formats §7). The network node reads it once per maintainer iteration and makes every network-level decision of that iteration from it, PQ key registration and erasure included (§9.5); the PQ client reads the current epoch change from it. On a contract that does not have this view yet, the network node reads `state_view_v0_bcs` instead and runs as v5, with no PQ work (no key registration, no erasure, nothing served), and looks for v1 again every 60 s.
 
 `state_view_v0_bcs` is the SDK's primary read path (`ts-sdk/src/network/index.ts`).
 

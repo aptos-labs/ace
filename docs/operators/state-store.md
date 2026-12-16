@@ -4,6 +4,8 @@ Post-quantum secrets keep a little worker state that cannot be re-read from chai
 
 **Status.** The flag is optional. If you leave it unset, the worker behaves exactly like v5. With it, the maintainer runs the PQ node: it registers the worker's per-epoch X-Wing key (one transaction per epoch-change attempt that involves a PQ secret, plus a one-time bootstrap key), takes part in PQ DKG/DKR (see [PQ traffic](#pq-traffic-nodes-serve-recipients-fetch)), and hands the epoch decryption key to its handlers over `/secrets`. The PQ contracts (`pq_share_key`, `pq_vss`, `pq_dkg`, `pq_dkr`) must be deployed for that; until they are, the key registration fails and is retried quietly.
 
+**Rollout order.** Upgrade the worker binaries first, then the contracts. This release's binary works on both. While the network contract has no `network::state_view_v1_bcs` (the fullnode answers `could not find view function by …::network::state_view_v1_bcs`), the worker reads `network::state_view_v0_bcs` and runs exactly like v5, and the PQ node stays off even with `--state-store`: it registers no key, deletes nothing and serves no PQ keys or shares (log: `the network contract has no state_view_v1_bcs: reading state_view_v0_bcs, PQ work off`). The worker looks for `state_view_v1_bcs` again every 60 seconds and turns PQ on once the contract upgrade has landed, without a restart (log: `the network contract now has state_view_v1_bcs`).
+
 ## What is stored
 
 Entries are grouped by **epoch change**: the address of the epoch-change attempt's `epoch_change` session that the worker's X-Wing key is registered for (`network::state_view_v1_bcs()` names the current, previous and running ones; every attempt has its own, and it is not the epoch number). Keys write it as 64 lowercase hex digits, `<ec>`. The all-zero id holds the seed of the worker's bootstrap key, which is not tied to any epoch change.
@@ -193,5 +195,7 @@ v5 secrets are unaffected: they are still recovered from chain ciphertexts with 
 If the worker can't decrypt the store at startup, it refuses to start. This happens after an account-key change or if the store was tampered with. To recover, point `--state-store` at an empty location, or wipe the old one, and accept the sit-out above.
 
 ## Upgrading an existing network
+
+Upgrade the worker binaries before the contracts (see **Rollout order** above): the new binary runs like v5 until the network contract has `state_view_v1_bcs`.
 
 A network upgraded from an earlier release needs one admin transaction before its first proposal that involves a PQ secret: `network::init_pq_retention_guard`, signed by the account the ACE contracts are published at (`@ace`, the same account that calls `start_initial_epoch`). It creates the record of which worker keys must not be pruned (those of the current, previous and running epoch changes) and the capability the network contract updates it with. The `pq_share_key` module can't read the network's state, so the network contract has to push that record, and both live at `@ace`, so only that account can create them. Until it runs, such proposals are rejected with `E_PQ_RETENTION_GUARD_MISSING`. A network started with this release's `start_initial_epoch` already has it; running it twice is harmless.

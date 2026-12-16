@@ -33,14 +33,7 @@ jobs:
         uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4
         with:
           name: rust-binaries
-          path: |
-            target/debug/vss-dealer
-            target/debug/vss-recipient
-            target/debug/dkg-worker
-            target/debug/dkr-src
-            target/debug/dkr-dst
-            target/debug/network-node
-            target/debug/rust-sdk-custom-flow-client
+          path: target/debug/network-node
           retention-days: 1
 
   typecheck-scenarios:
@@ -122,7 +115,7 @@ jobs:
         working-directory: python-sdk
         run: |
           .venv/bin/python -m pytest -q
-          .venv/bin/python -m compileall -q src tests benchmarks ../scenarios/python-sdk-custom-flow-client.py
+          .venv/bin/python -m compileall -q src tests benchmarks
           .venv/bin/python -m pip check
           .venv/bin/python -m pip wheel . --no-deps -w /tmp/ace-python-sdk-wheel-check
 
@@ -149,33 +142,10 @@ jobs:
     strategy:
       matrix:
         scenario:
-          - test-vss-protocol
-          - test-vss-protocol-g1
-          - test-dkg-protocol
-          - test-dkg-protocol-g1
-          - test-dkr-protocol
-          - test-dkr-protocol-g1
-          - test-threshold-vrf-derive-flow
-          - test-network-protocol
-          - test-network-protocol-shortpk
-          - full-happy-path
-          - test-access-failures
-          - test-access-failures-keyless
-          - test-access-failures-federated-keyless
-          - test-access-failures-anypub-ed25519
-          - test-access-failures-anypub-secp256k1
-          - test-access-failures-anypub-secp256r1
-          - test-access-failures-anypub-keyless
-          - test-access-failures-anypub-federated-keyless
-          - test-access-failures-multi-key
-          - test-access-failures-multi-ed25519
-          - test-fault-tolerance
-          - test-auto-epoch-change
-          - test-epoch-buffer
-          - large-committee
-          - test-custom-flow-aptos
-          - test-python-sdk-custom-flow
-          - test-rust-sdk-custom-flow
+          - test-pq-dkg-derive
+          - test-pq-dkr-derive
+          - test-pq-fault-tolerance
+          - test-pq-version-switch
       fail-fast: false
     runs-on: ubuntu-latest
     timeout-minutes: 60

@@ -3,6 +3,9 @@ name = "ThresholdVrfOriginDemo"
 version = "1.0.0"
 
 [addresses]
+admin = "_"
+
+[dev-addresses]
 admin = "0xcafe"
 
 [dependencies.AptosFramework]

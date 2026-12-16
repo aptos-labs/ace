@@ -164,11 +164,57 @@ module ace::network {
         epoch_change_info: Option<EpochChangeView>,
     }
 
+    /// `StateViewV0` plus what PQ nodes and clients need to decide locally: the PQ epoch changes
+    /// in effect and the status of the running epoch change. A struct of its own, so that
+    /// `StateViewV0` (decoded strictly by v5 workers, and embedded in `DiscoveryViewV0`) keeps
+    /// its layout.
+    struct StateViewV1 has drop {
+        /// Byte-identical to `state_view_v0_bcs()` at the same ledger version.
+        v0: StateViewV0,
+        /// The epoch change that set up the current epoch: each worker's key registered for it
+        /// in `pq_share_key` is its request-envelope key for the epoch. `@0x0`: none (epoch 0,
+        /// or the epoch was entered without a PQ secret).
+        pq_current_epoch_change: address,
+        /// `pq_current_epoch_change` of the previous epoch (buffer window). `@0x0`: none.
+        pq_previous_epoch_change: address,
+        /// Whether the running epoch change (`v0.epoch_change_info`) needs PQ keys
+        /// (`epoch_change::requires_pq_keys`). False when none runs.
+        epoch_change_requires_pq_keys: bool,
+        /// Whether the running epoch change has FAILED (final; the next `touch` rolls the
+        /// network back and clears `epoch_change_info`). False when none runs.
+        epoch_change_failed: bool,
+    }
+
     // Single BCS-encoded snapshot covering network::State plus all sub-protocol data nodes
     // need to make local decisions (touch, epoch-change-nxt membership, proposal vote status).
     #[view]
     public fun state_view_v0_bcs(): vector<u8> {
         bcs::to_bytes(&build_state_view_v0())
+    }
+
+    // `state_view_v0_bcs` plus the PQ epoch changes (see `StateViewV1`): what PQ nodes read each
+    // tick, and what PQ clients read for the current epoch change.
+    #[view]
+    public fun state_view_v1_bcs(): vector<u8> {
+        bcs::to_bytes(&build_state_view_v1())
+    }
+
+    fun build_state_view_v1(): StateViewV1 {
+        let v0 = build_state_view_v0();
+        let (current, previous) = current_and_previous_pq_epoch_changes();
+        let (requires_pq_keys, failed) = if (v0.epoch_change_info.is_some()) {
+            let session = v0.epoch_change_info.borrow().session_addr;
+            (epoch_change::requires_pq_keys(session), epoch_change::failed(session))
+        } else {
+            (false, false)
+        };
+        StateViewV1 {
+            v0,
+            pq_current_epoch_change: current,
+            pq_previous_epoch_change: previous,
+            epoch_change_requires_pq_keys: requires_pq_keys,
+            epoch_change_failed: failed,
+        }
     }
 
     fun build_state_view_v0(): StateViewV0 {
@@ -419,46 +465,9 @@ module ace::network {
         (ecs.current, ecs.previous)
     }
 
-    /// `session` if it needs PQ keys (the value `pending` takes while it runs), else `@0x0`.
+    /// `session` if it needs PQ keys (the running attempt whose keys are protected), else `@0x0`.
     fun pq_pending_of(session: address): address {
         if (epoch_change::requires_pq_keys(session)) session else @0x0
-    }
-
-    #[view]
-    /// (current, previous, pending) PQ epoch changes, each an epoch-change id (the address of
-    /// an `epoch_change` session; `@0x0` = none).
-    /// `current`: each worker's key registered for it is its X-Wing key for the current epoch
-    /// (the request-envelope key; do not use the worker's latest key, which may belong to a
-    /// running transition). `previous`: the previous epoch's (buffer window). `pending`: the
-    /// running epoch-change attempt if it needs PQ keys and has not FAILED;
-    /// `epoch_change::pq_needs_key` tells which nodes must register a key for it.
-    public fun pq_epoch_changes(): (address, address, address) {
-        let info = &State[@ace].epoch_change_info;
-        let pending = if (info.is_some()) {
-            let session = info.borrow().session_addr;
-            if (epoch_change::failed(session)) @0x0 else pq_pending_of(session)
-        } else {
-            @0x0
-        };
-        let (current, previous) = current_and_previous_pq_epoch_changes();
-        (current, previous, pending)
-    }
-
-    #[view]
-    /// Whether workers may erase their material (seed, shares, scratch) for `epoch_change`: true
-    /// iff that `epoch_change` session FAILED, or it reached DONE and is none of current,
-    /// previous and pending (`pq_epoch_changes`). False for any address that is not an
-    /// epoch-change session (`@0x0` included). Read in one view, so the terminal state and the
-    /// membership checks come from the same ledger version. Once true it stays true: FAILED is
-    /// terminal, and a DONE attempt that has left (current, previous, pending) never re-enters
-    /// it (new attempts are new sessions). So a worker may act on it even while its other reads
-    /// lag.
-    public fun pq_attempt_erasable(epoch_change: address): bool {
-        if (!epoch_change::is_session(epoch_change)) return false;
-        if (epoch_change::failed(epoch_change)) return true;
-        if (!epoch_change::completed(epoch_change)) return false;
-        let (current, previous, pending) = pq_epoch_changes();
-        epoch_change != current && epoch_change != previous && epoch_change != pending
     }
 
     #[randomness]
@@ -786,17 +795,23 @@ module ace::network {
     }
 
     #[test_only]
-    /// Asserts `pq_epoch_changes() == (current, previous, pending)`.
-    fun assert_pq_epoch_changes(current: address, previous: address, pending: address, code: u64) acquires State, SignerStore, PqEpochChanges {
-        let (c, p, q) = pq_epoch_changes();
-        assert!(c == current && p == previous && q == pending, code);
+    /// Asserts the PQ fields of `state_view_v1_bcs`: (current, previous) PQ epoch changes and,
+    /// for the running epoch change (`@0x0`: none runs), whether it needs PQ keys and whether
+    /// it FAILED.
+    fun assert_pq_view(
+        current: address, previous: address, running: address, requires_pq_keys: bool, failed: bool, code: u64,
+    ) acquires State, SignerStore, PqEpochChanges {
+        let v = build_state_view_v1();
+        let r = if (v.v0.epoch_change_info.is_some()) v.v0.epoch_change_info.borrow().session_addr else @0x0;
+        assert!(v.pq_current_epoch_change == current && v.pq_previous_epoch_change == previous && r == running, code);
+        assert!(v.epoch_change_requires_pq_keys == requires_pq_keys && v.epoch_change_failed == failed, code);
     }
 
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    /// The running PQ attempt is `pending`; at DONE it becomes `current` and the old current
-    /// one `previous`. A BLS-only epoch change has no PQ keys, so it is never pending and makes
-    /// `current` none.
-    fun test_pq_epoch_changes_per_attempt(framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer)
+    /// `state_view_v1_bcs`: the running PQ attempt needs PQ keys; at DONE it becomes current and
+    /// the old current one previous. A BLS-only epoch change needs no PQ keys and makes current
+    /// none. The v1 bytes start with the v0 bytes, followed by the four PQ fields.
+    fun test_state_view_v1_per_attempt(framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer)
     acquires State, SignerStore, PqEpochChanges {
         timestamp::set_time_has_started_for_testing(&framework);
         let ws = vector[a, b, c, d];
@@ -805,26 +820,29 @@ module ace::network {
         let object_ref = object::create_sticky_object(@ace);
         move_to(&ace, SignerStore { extend_ref: object_ref.generate_extend_ref() });
         move_to(&ace, test_state(nodes, vector[]));
-        assert_pq_epoch_changes(@0x0, @0x0, @0x0, 0);
+        assert_pq_view(@0x0, @0x0, @0x0, false, false, 0);
 
         let service = SignerStore[@ace].extend_ref.generate_signer_for_extending();
         let ec1 = epoch_change::new_attempt(&service, nodes, 3, nodes, 3, 60_000_000, vector[], vector[pq_request()]);
         State[@ace].epoch_change_info = option::some(EpochChangeInfo { triggering_proposal_idx: option::none(), session_addr: ec1 });
-        assert_pq_epoch_changes(@0x0, @0x0, ec1, 1);
+        assert_pq_view(@0x0, @0x0, ec1, true, false, 1);
+        let (v0, v1) = (state_view_v0_bcs(), state_view_v1_bcs());
+        assert!(v1.length() == v0.length() + 66 && v1.slice(0, v0.length()) == v0, 7);
         record_pq_epoch_change(ec1);
         State[@ace].epoch_change_info = option::none();
-        assert_pq_epoch_changes(ec1, @0x0, @0x0, 2);
+        assert_pq_view(ec1, @0x0, @0x0, false, false, 2);
 
         let ec2 = epoch_change::new_attempt(&service, nodes, 3, nodes, 3, 60_000_000, vector[], vector[pq_request()]);
         assert!(ec2 != ec1, 3);
         record_pq_epoch_change(ec2);
-        assert_pq_epoch_changes(ec2, ec1, @0x0, 4);
+        assert_pq_view(ec2, ec1, @0x0, false, false, 4);
 
         let bls = epoch_change::new_attempt(&service, nodes, 3, nodes, 3, 60_000_000, vector[], vector[]);
         State[@ace].epoch_change_info = option::some(EpochChangeInfo { triggering_proposal_idx: option::none(), session_addr: bls });
-        assert_pq_epoch_changes(ec2, ec1, @0x0, 5);
+        assert_pq_view(ec2, ec1, bls, false, false, 5);
         record_pq_epoch_change(bls);
-        assert_pq_epoch_changes(@0x0, ec2, @0x0, 6);
+        State[@ace].epoch_change_info = option::none();
+        assert_pq_view(@0x0, ec2, @0x0, false, false, 6);
     }
 
     #[test(a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
@@ -879,22 +897,22 @@ module ace::network {
         pq_dkg::touch(pq); // every session closed: DONE with Q = all four
         epoch_change::touch_for_testing(ec);
         assert!(epoch_change::completed(ec), 100);
-        assert!(!pq_attempt_erasable(ec), 101); // DONE but still pending
-        assert_pq_epoch_changes(@0x0, @0x0, ec, 102);
+        assert_pq_view(@0x0, @0x0, ec, true, false, 102); // DONE, not yet applied: still running
         pq
     }
 
     #[test(framework = @0x1, ace = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// FAILED attempts roll the network back and a retry is a new epoch change:
     /// 1. A PQ-secret proposal passes; attempt 1 waits for keys; nobody registers, so it FAILS
-    ///    at the AWAIT_KEYS deadline (erasable from then on). `touch` keeps epoch 0, records
-    ///    nothing, drops the proposal (the admin may propose again) and unprotects attempt 1.
+    ///    at the AWAIT_KEYS deadline; `state_view_v1_bcs` shows it FAILED until `touch` keeps
+    ///    epoch 0, records nothing, drops the proposal (the admin may propose again) and
+    ///    unprotects attempt 1.
     /// 2. The admin re-proposes; attempt 2 reaches DONE: epoch 1, attempt 2 current.
     /// 3. The scheduled resharing of the PQ secret (attempt 3) stalls and hits the overall
     ///    deadline: rollback to epoch 1 with its secret and current epoch change; the next
     ///    `touch` starts attempt 4. Protected epoch changes follow (current, previous,
     ///    pending), and registration never prunes them.
-    /// 4. Once two later epochs have passed, attempt 2 is neither current nor previous: erasable.
+    /// 4. Once two later epochs have passed, attempt 2 is neither current nor previous.
     fun test_failed_attempt_rolls_back_and_retries(
         framework: signer, ace: signer, a: signer, b: signer, c: signer, d: signer,
     ) acquires State, SignerStore, PqEpochChanges, PqRetentionGuard {
@@ -906,25 +924,24 @@ module ace::network {
         start_initial_epoch(&ace, nodes, 3, 1_000_000);
         let proposal = test_proposal(nodes, vector[], vector[pq_request()]);
         proposal.threshold = 3;
-        assert!(!pq_attempt_erasable(@0x0) && !pq_attempt_erasable(nodes[0]), 30);
+        assert_pq_view(@0x0, @0x0, @0x0, false, false, 30);
 
         // 1. Attempt 1 fails at the AWAIT_KEYS deadline.
         propose_and_pass(&ace, &ws, proposal);
         touch();
         let ec1 = running_epoch_change();
-        assert_pq_epoch_changes(@0x0, @0x0, ec1, 1);
-        assert!(pq_share_key::protected_epoch_changes() == vector[ec1] && !pq_attempt_erasable(ec1), 0);
+        assert_pq_view(@0x0, @0x0, ec1, true, false, 1);
+        assert!(pq_share_key::protected_epoch_changes() == vector[ec1], 0);
         timestamp::fast_forward_seconds(600);
         epoch_change::touch_for_testing(ec1);
         assert!(epoch_change::failed(ec1) && epoch_change::failure_reason(ec1) == 1, 2);
-        assert_pq_epoch_changes(@0x0, @0x0, @0x0, 3); // a FAILED attempt is not pending
-        assert!(pq_attempt_erasable(ec1), 31);
+        assert_pq_view(@0x0, @0x0, ec1, true, true, 3); // FAILED, not rolled back yet
         touch();
         let state = &State[@ace];
         assert!(state.epoch == 0 && state.epoch_change_info.is_none() && state.secrets.is_empty(), 4);
         assert!(state.cur_nodes == nodes && state.proposals[4].is_none(), 5);
-        assert_pq_epoch_changes(@0x0, @0x0, @0x0, 6);
-        assert!(pq_share_key::protected_epoch_changes().is_empty() && pq_attempt_erasable(ec1), 7);
+        assert_pq_view(@0x0, @0x0, @0x0, false, false, 6);
+        assert!(pq_share_key::protected_epoch_changes().is_empty(), 7);
 
         // 2. Retry: a new proposal, attempt 2 (a new session), reaches DONE.
         propose_and_pass(&ace, &ws, proposal);
@@ -935,8 +952,8 @@ module ace::network {
         touch();
         let state = &State[@ace];
         assert!(state.epoch == 1 && state.secrets == vector[pq] && state.epoch_change_info.is_none(), 13);
-        assert_pq_epoch_changes(ec2, @0x0, @0x0, 14);
-        assert!(pq_share_key::protected_epoch_changes() == vector[ec2] && !pq_attempt_erasable(ec2), 15);
+        assert_pq_view(ec2, @0x0, @0x0, false, false, 14);
+        assert!(pq_share_key::protected_epoch_changes() == vector[ec2], 15);
 
         // 3. The scheduled resharing (attempt 3) stalls: nobody registers a key for it, and
         //    nobody touches the epoch change; the overall deadline is applied by network::touch.
@@ -950,14 +967,14 @@ module ace::network {
         assert!(pq_share_key::has_key_for(nodes[0], ec2) && !pq_share_key::has_key_for(nodes[0], @0x0), 22);
         timestamp::fast_forward_seconds(3599);
         touch();
-        assert!(State[@ace].epoch_change_info.is_some() && !pq_attempt_erasable(ec3), 23);
+        assert_pq_view(ec2, @0x0, ec3, true, false, 23);
         timestamp::fast_forward_seconds(1);
         touch();
         assert!(epoch_change::failed(ec3) && epoch_change::failure_reason(ec3) == 3, 24);
         let state = &State[@ace];
         assert!(state.epoch == 1 && state.secrets == vector[pq] && state.epoch_change_info.is_none(), 25);
-        assert_pq_epoch_changes(ec2, @0x0, @0x0, 26);
-        assert!(pq_share_key::protected_epoch_changes() == vector[ec2] && pq_attempt_erasable(ec3), 27);
+        assert_pq_view(ec2, @0x0, @0x0, false, false, 26);
+        assert!(pq_share_key::protected_epoch_changes() == vector[ec2], 27);
         // The epoch is still overdue, so the next touch starts a new attempt.
         touch();
         let ec4 = running_epoch_change();
@@ -967,8 +984,8 @@ module ace::network {
         let service = SignerStore[@ace].extend_ref.generate_signer_for_extending();
         let bls = epoch_change::new_attempt(&service, nodes, 3, nodes, 3, 60_000_000, vector[], vector[]);
         record_pq_epoch_change(bls);
-        assert!(!pq_attempt_erasable(ec2), 40); // previous
+        assert_pq_view(@0x0, ec2, ec4, true, false, 40); // previous
         record_pq_epoch_change(bls);
-        assert!(pq_attempt_erasable(ec2) && !pq_attempt_erasable(ec4), 41);
+        assert_pq_view(@0x0, @0x0, ec4, true, false, 41);
     }
 }

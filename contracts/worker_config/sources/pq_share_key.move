@@ -15,7 +15,7 @@
 /// registration changes nothing. That one key receives every PQ share dealt in the transition
 /// (`ace::pq_vss` dealers encrypt off chain, point to point, to the pinned key) and the DKR masked
 /// openings; if the attempt reaches DONE it is also the worker's request-envelope key for the
-/// whole epoch (`ace::network::pq_epoch_changes` names the current epoch change). Because the
+/// whole epoch (`ace::network::state_view_v1_bcs` names the current epoch change). Because the
 /// decryption key is erased one buffer window after the epoch ends (or once the attempt FAILED),
 /// recorded ciphertexts stop being decryptable even if the account key later leaks (forward
 /// security).

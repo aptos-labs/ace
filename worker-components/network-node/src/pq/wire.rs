@@ -39,7 +39,7 @@
 //! that `current_nodes[sender_pos] == sender`. Without this an outsider could inject more than
 //! `f` openings and defeat RS decoding. `ct` is BCS(`pke::Ciphertext::XWing`) of the pilvi
 //! masked-opening wire object (kind `0x03`, header index `sender_pos`) under the recipient's
-//! share key for `recipient_key_epoch`, with AD [`opening_ad`] (defense in depth).
+//! share key for `recipient_epoch_change`, with AD [`opening_ad`] (defense in depth).
 
 use super::types::Addr;
 use anyhow::{anyhow, Result};
@@ -137,8 +137,9 @@ pub struct OpeningMsg {
     pub recipient: Addr,
     /// New committee index k (= `new_nodes` index).
     pub recipient_pos: u64,
-    /// `pq_share_key` label of the recipient key `ct` is encrypted to.
-    pub recipient_key_epoch: u64,
+    /// Epoch change of the recipient's `pq_share_key` key that `ct` is encrypted to (its pin,
+    /// `pq_dkr::Session.new_keys[recipient_pos]`).
+    pub recipient_epoch_change: Addr,
     /// BCS(`pke::Ciphertext`) of the pilvi masked opening (kind 0x03).
     pub ct: Vec<u8>,
     /// Sender's Ed25519 public key (32 bytes).
@@ -234,7 +235,7 @@ impl OpeningMsg {
         sender_pos: u64,
         recipient: Addr,
         recipient_pos: u64,
-        recipient_key_epoch: u64,
+        recipient_epoch_change: Addr,
         ct: Vec<u8>,
     ) -> Self {
         let sig = sk.sign(&opening_signing_message(&dkr_session, sender_pos, &recipient, &ct));
@@ -245,7 +246,7 @@ impl OpeningMsg {
             sender_pos,
             recipient,
             recipient_pos,
-            recipient_key_epoch,
+            recipient_epoch_change,
             ct,
             sender_pk: sk.verifying_key().to_bytes().to_vec(),
             sig: sig.to_bytes().to_vec(),
@@ -315,7 +316,7 @@ mod tests {
     fn signed_opening_round_trip_and_tamper() {
         let k = sk(1);
         let auth = ed25519_auth_key(&k.verifying_key().to_bytes());
-        let m = OpeningMsg::signed(&k, [9; 32], [1; 32], 2, [5; 32], 3, 7, vec![1, 2, 3]);
+        let m = OpeningMsg::signed(&k, [9; 32], [1; 32], 2, [5; 32], 3, [7; 32], vec![1, 2, 3]);
         let m2 = decode_opening(&encode(&m)).unwrap();
         assert_eq!(m, m2);
         m2.verify_signature(&auth).unwrap();

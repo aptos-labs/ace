@@ -5,8 +5,9 @@
  * Post-quantum threshold PRF derive (`WorkerRequest::PqPrf`, docs/auditor/wire-formats.md §2.9).
  * Same request shape and authorization as the threshold VRF (`VRF_Aptos`), but:
  *
- * - each request is X-Wing-encrypted to the worker's per-epoch `pq_share_key` under the current
- *   key label, with associated data binding the label;
+ * - each request is X-Wing-encrypted to the worker's per-epoch `pq_share_key` registered for the
+ *   current epoch change (`network::pq_epoch_changes().current`, the address of the attempt's
+ *   `epoch_change` session), with associated data binding that epoch-change id;
  * - each worker answers with a Pilvi partial (pilvi SPEC.md §4), X-Wing-encrypted to the
  *   session's response key with associated data binding the exact request;
  * - the client robust-decodes the partials (SPEC.md §5): a value is accepted only if some set of
@@ -67,21 +68,16 @@ function concat(...parts: Uint8Array[]): Uint8Array {
     return out;
 }
 
-function u64le(v: bigint): Uint8Array {
-    const s = new Serializer();
-    s.serializeU64(v);
-    return s.toUint8Array();
-}
-
-/** Request associated data: `"ACE-PQPRF-v1/request" ‖ u64 LE key_label`. */
-export function requestAd(keyLabel: bigint): Uint8Array {
-    return concat(REQUEST_AD_DST, u64le(keyLabel));
+/** Request associated data: `"ACE-PQPRF-v1/request" ‖ epoch_change` (32 bytes). */
+export function requestAd(epochChange: AccountAddress): Uint8Array {
+    return concat(REQUEST_AD_DST, epochChange.toUint8Array());
 }
 
 export class PqPrfRequestPayload {
     keypairId: AccountAddress;
-    /** `network::pq_key_labels().current` when the request was built. */
-    keyLabel: bigint;
+    /** `network::pq_epoch_changes().current` when the request was built: the epoch-change id
+     *  (address of the attempt's `epoch_change` session) whose worker keys encrypt the request. */
+    epochChange: AccountAddress;
     contractId: ContractID;
     label: Uint8Array;
     accountAddress: AccountAddress;
@@ -90,14 +86,14 @@ export class PqPrfRequestPayload {
 
     constructor(args: {
         keypairId: AccountAddress;
-        keyLabel: bigint;
+        epochChange: AccountAddress;
         contractId: ContractID;
         label: Uint8Array;
         accountAddress: AccountAddress;
         responseEncKey: pke.EncryptionKey;
     }) {
         this.keypairId = args.keypairId;
-        this.keyLabel = args.keyLabel;
+        this.epochChange = args.epochChange;
         this.contractId = args.contractId;
         this.label = args.label;
         this.accountAddress = args.accountAddress;
@@ -106,7 +102,7 @@ export class PqPrfRequestPayload {
 
     serialize(serializer: Serializer): void {
         this.keypairId.serialize(serializer);
-        serializer.serializeU64(this.keyLabel);
+        this.epochChange.serialize(serializer);
         this.contractId.serialize(serializer);
         serializer.serializeBytes(this.label);
         this.accountAddress.serialize(serializer);
@@ -121,14 +117,14 @@ export class PqPrfRequestPayload {
 
     static deserialize(deserializer: Deserializer): PqPrfRequestPayload {
         const keypairId = AccountAddress.deserialize(deserializer);
-        const keyLabel = deserializer.deserializeU64();
+        const epochChange = AccountAddress.deserialize(deserializer);
         const contractId = ContractID.deserialize(deserializer)
             .unwrapOrThrow("PqPrfRequestPayload.deserialize: contractId");
         const label = deserializer.deserializeBytes();
         const accountAddress = AccountAddress.deserialize(deserializer);
         const responseEncKey = pke.EncryptionKey.deserialize(deserializer)
             .unwrapOrThrow("PqPrfRequestPayload.deserialize: responseEncKey");
-        return new PqPrfRequestPayload({ keypairId, keyLabel, contractId, label, accountAddress, responseEncKey });
+        return new PqPrfRequestPayload({ keypairId, epochChange, contractId, label, accountAddress, responseEncKey });
     }
 
     static fromBytes(bytes: Uint8Array): PqPrfRequestPayload {
@@ -184,7 +180,7 @@ export class PqPrfRequest {
 /** The HTTP body of a request to one worker: `hex(BCS(Ciphertext::XWing(Enc(ek, req, ad_req))))`. */
 export async function encryptRequest(args: {
     workerPqKey: pke.EncryptionKey;
-    keyLabel: bigint;
+    epochChange: AccountAddress;
     requestBytes: Uint8Array;
 }): Promise<string> {
     if (args.workerPqKey.scheme !== pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305) {
@@ -193,7 +189,7 @@ export async function encryptRequest(args: {
     const ct = await pke.encrypt({
         encryptionKey: args.workerPqKey,
         plaintext: args.requestBytes,
-        aad: requestAd(args.keyLabel),
+        aad: requestAd(args.epochChange),
     });
     return ct.toHex();
 }
@@ -222,31 +218,45 @@ export async function openResponse(args: {
     return partial;
 }
 
-/** `network::pq_key_labels()` → (current, previous, pending). */
-export async function fetchPqKeyLabels(aceDeployment: AceDeployment): Promise<{ current: bigint; previous: bigint; pending: bigint }> {
+/** PQ epoch changes in effect (each an epoch-change id; `undefined` = none). */
+export interface PqEpochChanges {
+    current: AccountAddress | undefined;
+    previous: AccountAddress | undefined;
+    pending: AccountAddress | undefined;
+}
+
+function epochChangeOrNone(value: unknown): AccountAddress | undefined {
+    const addr = AccountAddress.from(value as string);
+    return addr.equals(AccountAddress.ZERO) ? undefined : addr;
+}
+
+/** `network::pq_epoch_changes()` → (current, previous, pending); `@0x0` reads as `undefined`. */
+export async function fetchPqEpochChanges(aceDeployment: AceDeployment): Promise<PqEpochChanges> {
     const aptos = createAptos(aceDeployment);
     const out = await aptos.view({
         payload: {
-            function: `${aceDeployment.contractAddr.toStringLong()}::network::pq_key_labels`,
+            function: `${aceDeployment.contractAddr.toStringLong()}::network::pq_epoch_changes`,
             typeArguments: [],
             functionArguments: [],
         },
     });
-    return { current: BigInt(out[0] as string), previous: BigInt(out[1] as string), pending: BigInt(out[2] as string) };
+    return { current: epochChangeOrNone(out[0]), previous: epochChangeOrNone(out[1]), pending: epochChangeOrNone(out[2]) };
 }
 
-/** `pq_share_key::get_key_bcs(worker, label)`: the worker's X-Wing key for that label. */
-export async function fetchWorkerPqKey(aceDeployment: AceDeployment, worker: string, keyLabel: bigint): Promise<pke.EncryptionKey> {
+/** `pq_share_key::get_key_bcs(worker, epoch_change)`: the worker's X-Wing key for that epoch change. */
+export async function fetchWorkerPqKey(
+    aceDeployment: AceDeployment, worker: string, epochChange: AccountAddress,
+): Promise<pke.EncryptionKey> {
     const aptos = createAptos(aceDeployment);
     const [hex] = await aptos.view({
         payload: {
             function: `${aceDeployment.contractAddr.toStringLong()}::pq_share_key::get_key_bcs`,
             typeArguments: [],
-            functionArguments: [worker, keyLabel.toString()],
+            functionArguments: [worker, epochChange.toStringLong()],
         },
     });
     return pke.EncryptionKey.fromBytes(hexToBytes((hex as string).replace(/^0x/, "")))
-        .unwrapOrThrow(`ACE.PQPRF_Aptos: parse pq_share_key of ${worker} under label ${keyLabel}`);
+        .unwrapOrThrow(`ACE.PQPRF_Aptos: parse pq_share_key of ${worker} for epoch change ${epochChange.toStringLong()}`);
 }
 
 export interface RequestToSignArgs {
@@ -268,7 +278,7 @@ export class DerivationSession {
     responseEncryptionKey: pke.EncryptionKey;
     responseDecryptionKey: pke.DecryptionKey;
     networkState: NetworkState | undefined;
-    keyLabel: bigint | undefined;
+    epochChange: AccountAddress | undefined;
     payload: PqPrfRequestPayload | undefined;
     message: string | undefined;
     private reader: ChainReader | undefined;
@@ -296,12 +306,13 @@ export class DerivationSession {
 
     private async refreshPayload(): Promise<PqPrfRequestPayload> {
         const reader = getChainReader(this.aceDeployment);
-        const [networkState, labels] = await Promise.all([
+        const [networkState, epochChanges] = await Promise.all([
             reader.networkState(),
-            fetchPqKeyLabels(this.aceDeployment),
+            fetchPqEpochChanges(this.aceDeployment),
         ]);
-        if (labels.current === 0n) {
-            throw new Error("ACE.PQPRF_Aptos: the current epoch has no PQ key label (no post-quantum secret yet)");
+        const epochChange = epochChanges.current;
+        if (epochChange === undefined) {
+            throw new Error("ACE.PQPRF_Aptos: the current epoch has no PQ epoch change (no post-quantum secret yet)");
         }
         const kid = this.keypairId.toStringLong();
         const secret = networkState.secrets.find((s) => s.keypairId.toStringLong() === kid);
@@ -314,7 +325,7 @@ export class DerivationSession {
         pilvi.thresholdForCommittee(networkState.curNodes.length);
         const payload = new PqPrfRequestPayload({
             keypairId: this.keypairId,
-            keyLabel: labels.current,
+            epochChange,
             contractId: this.contractId,
             label: this.label,
             accountAddress: this.accountAddress,
@@ -322,7 +333,7 @@ export class DerivationSession {
         });
         this.reader = reader;
         this.networkState = networkState;
-        this.keyLabel = labels.current;
+        this.epochChange = epochChange;
         this.payload = payload;
         this.message = "0x" + bytesToHex(payload.toBytes());
         return payload;
@@ -343,8 +354,8 @@ export class DerivationSession {
         const where = "ACE.PQPRF_Aptos.DerivationSession.deriveWithSignature";
         const payload = this.payload;
         const networkState = this.networkState;
-        const keyLabel = this.keyLabel;
-        if (payload === undefined || networkState === undefined || keyLabel === undefined) {
+        const epochChange = this.epochChange;
+        if (payload === undefined || networkState === undefined || epochChange === undefined) {
             throw new Error(`${where}: call getRequestToSign() first`);
         }
         const authProof = new AptosAccountSignatureProof({
@@ -380,7 +391,7 @@ export class DerivationSession {
             };
             networkState.curNodes.forEach((node, slot) => {
                 const nodeAddr = node.toStringLong();
-                this.queryWorker({ nodeAddr, slot, keyLabel, payload, requestBytes })
+                this.queryWorker({ nodeAddr, slot, epochChange, payload, requestBytes })
                     .then((partial) => {
                         responses.push({ slot, partial });
                         // Try as soon as t + f responses are in (the common, all-honest case);
@@ -413,16 +424,16 @@ export class DerivationSession {
     private async queryWorker(args: {
         nodeAddr: string;
         slot: number;
-        keyLabel: bigint;
+        epochChange: AccountAddress;
         payload: PqPrfRequestPayload;
         requestBytes: Uint8Array;
     }): Promise<pilvi.Partial> {
-        const { nodeAddr, slot, keyLabel, payload, requestBytes } = args;
+        const { nodeAddr, slot, epochChange, payload, requestBytes } = args;
         const [endpoint, workerPqKey] = await Promise.all([
             this.reader!.workerEndpoint(nodeAddr),
-            fetchWorkerPqKey(this.aceDeployment, nodeAddr, keyLabel),
+            fetchWorkerPqKey(this.aceDeployment, nodeAddr, epochChange),
         ]);
-        const body = await encryptRequest({ workerPqKey, keyLabel, requestBytes });
+        const body = await encryptRequest({ workerPqKey, epochChange, requestBytes });
         const ctrl = new AbortController();
         const tid = setTimeout(() => ctrl.abort(), WORKER_TIMEOUT_MS);
         let resp: Response;

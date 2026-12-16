@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Chain bindings for the PQ flows: `ace::pq_share_key`, `ace::pq_vss`, `ace::pq_dkg`,
-//! `ace::pq_dkr`, and the `ace::epoch_change` attempt views (formats in wire-formats §11).
+//! `ace::pq_dkr`, the `ace::epoch_change` attempt views and `network::pq_attempt_erasable`
+//! (formats in wire-formats §11).
 //!
 //! [`PqChain`] is bound to one signer (this node's account). [`AptosPqChain`] implements it over
 //! the Aptos REST API with the same submission path as the v5 workers
@@ -38,10 +39,6 @@ pub const DKR_STATE_DONE: u8 = 2;
 pub const DKR_STATE_FAIL: u8 = 3;
 pub const DKR_STATE_AWAIT_DIGESTS: u8 = 4;
 
-/// `pq_vss::no_key_epoch()`: the `recipient_key_epochs` entry of a position whose holder has no
-/// key in the attempt's key set (no ciphertext, no ACK; served by the reveal path).
-pub const NO_KEY_EPOCH: u64 = u64::MAX;
-
 /// `pq_vss::ACK_WINDOW_MICROS` (5 minutes; the reasoning is in `pq_vss`).
 pub const ACK_WINDOW_MICROS: u64 = 300_000_000;
 /// `pq_vss::DEALING_PHASE_MICROS` (20 minutes): `pq_dkg` / `pq_dkr` close their dealing phase
@@ -58,7 +55,10 @@ pub struct PqVssSessionBcs {
     pub dealer: Addr,
     pub share_holders: Vec<Addr>,
     pub threshold: u64,
-    pub recipient_key_epochs: Vec<u64>,
+    /// Per position, the epoch change whose key of `share_holders[p]` the position's ciphertext
+    /// is encrypted to (the key set's pin); `None`: the holder has no key in the attempt's key
+    /// set (no ciphertext, no ACK; served by the reveal path).
+    pub recipient_keys: Vec<Option<Addr>>,
     pub state_code: u8,
     pub deal_time_micros: u64,
     pub commitments: Vec<Vec<u8>>,
@@ -117,12 +117,12 @@ pub struct PqDkgSession {
     pub state: u8,
     pub vss_sessions: Vec<Addr>,
     pub qualified: Vec<bool>,
-    /// The transition attempt's key label (the label of its key set); the output share is
-    /// stored under it.
-    pub key_epoch: u64,
-    /// `worker_key_epochs[i]`: what every VSS session pins for `workers[i]`: `key_epoch`, or
-    /// [`NO_KEY_EPOCH`] if the worker has no key in the attempt's key set.
-    pub worker_key_epochs: Vec<u64>,
+    /// The epoch-change id of the attempt that created the session (the address of its
+    /// `epoch_change` session); the output share is stored under it.
+    pub epoch_change: Addr,
+    /// `worker_keys[i]`: what every VSS session pins for `workers[i]`: `Some(epoch_change)`, or
+    /// `None` if the worker has no key in the attempt's key set.
+    pub worker_keys: Vec<Option<Addr>>,
     /// Start of the dealing phase (the move to VSS_IN_PROGRESS); 0 before.
     pub vss_start_micros: u64,
 }
@@ -151,12 +151,12 @@ pub struct PqDkrSession {
     pub q_rho: Vec<u64>,
     pub new_holder_digests: Vec<Vec<u8>>,
     pub agreed_digest: Vec<u8>,
-    /// The transition attempt's key label (as for [`PqDkgSession::key_epoch`]).
-    pub key_epoch: u64,
+    /// The attempt's epoch-change id (as for [`PqDkgSession::epoch_change`]).
+    pub epoch_change: Addr,
     /// Pins of `current_nodes` / `new_nodes` in every dual session (as for
-    /// [`PqDkgSession::worker_key_epochs`]).
-    pub old_key_epochs: Vec<u64>,
-    pub new_key_epochs: Vec<u64>,
+    /// [`PqDkgSession::worker_keys`]).
+    pub old_keys: Vec<Option<Addr>>,
+    pub new_keys: Vec<Option<Addr>>,
     /// Start of the dealing phase (the move to VSS_IN_PROGRESS); 0 before.
     pub vss_start_micros: u64,
 }
@@ -194,22 +194,24 @@ pub trait PqChain: Send + Sync {
     /// `worker_config::get_endpoint`, if registered.
     async fn endpoint(&self, worker: &Addr) -> Result<Option<String>>;
 
-    /// `pq_share_key::get_all_keys_bcs`: `(key_epoch, ek)` ascending.
-    async fn share_keys(&self, worker: &Addr) -> Result<Vec<(u64, pke_xwing::EncryptionKey)>>;
-    /// `pq_share_key::get_key_bcs`.
-    async fn share_key(&self, worker: &Addr, key_epoch: u64) -> Result<pke_xwing::EncryptionKey>;
-    /// `pq_share_key::register(key_epoch, ek)`.
-    async fn register_share_key(&self, key_epoch: u64, ek: &pke_xwing::EncryptionKey) -> Result<()>;
+    /// `pq_share_key::get_all_keys_bcs`: `(epoch_change, ek)` in registration order.
+    async fn share_keys(&self, worker: &Addr) -> Result<Vec<(Addr, pke_xwing::EncryptionKey)>>;
+    /// `pq_share_key::get_key_bcs(worker, epoch_change)`.
+    async fn share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<pke_xwing::EncryptionKey>;
+    /// `pq_share_key::register(epoch_change, ek)`.
+    async fn register_share_key(&self, epoch_change: &Addr, ek: &pke_xwing::EncryptionKey) -> Result<()>;
 
     /// Whether `addr` is a `pq_dkg` / `pq_dkr` session.
     async fn session_kind(&self, addr: &Addr) -> Result<SessionKind>;
     /// `epoch_change::Session` → `(dkrs, dkgs)`.
     async fn epoch_change_subsessions(&self, epoch_change: &Addr) -> Result<(Vec<Addr>, Vec<Addr>)>;
-    /// `epoch_change::failed`: the attempt was abandoned (terminal). Reads lag but never show a
-    /// FAILED attempt as running and then FAILED again, so `true` is final.
-    async fn epoch_change_failed(&self, epoch_change: &Addr) -> Result<bool>;
-    /// `epoch_change::pq_needs_key(epoch_change, me)`: this node must register a key under the
-    /// attempt's label (it is in `nxt_nodes`, or in `cur_nodes` and a PQ secret is reshared).
+    /// `network::pq_attempt_erasable(epoch_change)`: the attempt FAILED, or it reached DONE and is
+    /// none of `network::pq_epoch_changes()` (current, previous, pending); `false` for an address
+    /// that is not an `epoch_change` session. One atomic view, and once `true` it stays `true`,
+    /// so a lagging read never says `true` too early.
+    async fn attempt_erasable(&self, epoch_change: &Addr) -> Result<bool>;
+    /// `epoch_change::pq_needs_key(epoch_change, me)`: this node must register a key for the
+    /// attempt (it is in `nxt_nodes`, or in `cur_nodes` and a PQ secret is reshared).
     async fn epoch_change_needs_key(&self, epoch_change: &Addr) -> Result<bool>;
     async fn pq_dkg(&self, addr: &Addr) -> Result<PqDkgSession>;
     async fn pq_dkr(&self, addr: &Addr) -> Result<PqDkrSession>;
@@ -384,21 +386,22 @@ impl PqChain for AptosPqChain {
         }
     }
 
-    async fn share_keys(&self, worker: &Addr) -> Result<Vec<(u64, pke_xwing::EncryptionKey)>> {
+    async fn share_keys(&self, worker: &Addr) -> Result<Vec<(Addr, pke_xwing::EncryptionKey)>> {
         let b = self.view_bytes("pq_share_key::get_all_keys_bcs", &[a(worker)]).await?;
-        let keys: Vec<(u64, pke::EncryptionKey)> =
+        let keys: Vec<(Addr, pke::EncryptionKey)> =
             bcs::from_bytes(&b).map_err(|e| anyhow!("ShareKeys BCS: {e}"))?;
         keys.into_iter().map(|(e, k)| Ok((e, xwing_from_pke(k)?))).collect()
     }
 
-    async fn share_key(&self, worker: &Addr, key_epoch: u64) -> Result<pke_xwing::EncryptionKey> {
-        let b = self.view_bytes("pq_share_key::get_key_bcs", &[a(worker), u(key_epoch)]).await?;
+    async fn share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<pke_xwing::EncryptionKey> {
+        let b = self.view_bytes("pq_share_key::get_key_bcs", &[a(worker), a(epoch_change)]).await?;
         xwing_from_pke(bcs::from_bytes(&b).map_err(|e| anyhow!("EncryptionKey BCS: {e}"))?)
     }
 
-    async fn register_share_key(&self, key_epoch: u64, ek: &pke_xwing::EncryptionKey) -> Result<()> {
+    async fn register_share_key(&self, epoch_change: &Addr, ek: &pke_xwing::EncryptionKey) -> Result<()> {
         let bytes = bcs::to_bytes(&pke::EncryptionKey::XWing(ek.clone()))?;
-        self.submit("pq_share_key::register", &[TxnArg::U64(key_epoch), TxnArg::Bytes(&bytes)]).await
+        let ec = addr_hex(epoch_change);
+        self.submit("pq_share_key::register", &[TxnArg::Address(&ec), TxnArg::Bytes(&bytes)]).await
     }
 
     async fn session_kind(&self, addr: &Addr) -> Result<SessionKind> {
@@ -427,8 +430,8 @@ impl PqChain for AptosPqChain {
         Ok((json_addrs(&data, "dkrs")?, json_addrs(&data, "dkgs")?))
     }
 
-    async fn epoch_change_failed(&self, epoch_change: &Addr) -> Result<bool> {
-        self.view_bool("epoch_change::failed", &[a(epoch_change)]).await
+    async fn attempt_erasable(&self, epoch_change: &Addr) -> Result<bool> {
+        self.view_bool("network::pq_attempt_erasable", &[a(epoch_change)]).await
     }
 
     async fn epoch_change_needs_key(&self, epoch_change: &Addr) -> Result<bool> {
@@ -566,7 +569,7 @@ mod tests {
             dealer: Addr,
             share_holders: Vec<Addr>,
             threshold: u64,
-            recipient_key_epochs: Vec<u64>,
+            recipient_keys: Vec<Option<Addr>>,
             state_code: u8,
             deal_time_micros: u64,
             commitments: Vec<Vec<u8>>,
@@ -580,7 +583,7 @@ mod tests {
             dealer: [1; 32],
             share_holders: vec![[2; 32], [3; 32]],
             threshold: 2,
-            recipient_key_epochs: vec![5, 6],
+            recipient_keys: vec![Some([5; 32]), None],
             state_code: 2,
             deal_time_micros: 77,
             commitments: vec![vec![9; 32]; 2],
@@ -591,7 +594,7 @@ mod tests {
             reveal_verified: vec![false, false],
         };
         let s: PqVssSessionBcs = bcs::from_bytes(&bcs::to_bytes(&m).unwrap()).unwrap();
-        assert_eq!(s.recipient_key_epochs, vec![5, 6]);
+        assert_eq!(s.recipient_keys, vec![Some([5; 32]), None]);
         assert_eq!(s.deal_time_micros, 77);
         assert_eq!(s.share_holder_acks, vec![true, false]);
     }
@@ -609,8 +612,8 @@ mod tests {
             state: u8,
             vss_sessions: Vec<Addr>,
             qualified: Vec<bool>,
-            key_epoch: u64,
-            worker_key_epochs: Vec<u64>,
+            epoch_change: Addr,
+            worker_keys: Vec<Option<Addr>>,
             vss_start_micros: u64,
         }
         let g = Dkg {
@@ -622,12 +625,13 @@ mod tests {
             state: 1,
             vss_sessions: vec![[3; 32]],
             qualified: vec![],
-            key_epoch: 9,
-            worker_key_epochs: vec![9, 9, 9, NO_KEY_EPOCH],
+            epoch_change: [9; 32],
+            worker_keys: vec![Some([9; 32]), Some([9; 32]), Some([9; 32]), None],
             vss_start_micros: 1234,
         };
         let back: PqDkgSession = bcs::from_bytes(&bcs::to_bytes(&g).unwrap()).unwrap();
-        assert_eq!((back.key_epoch, &back.worker_key_epochs), (9, &vec![9, 9, 9, NO_KEY_EPOCH]));
+        assert_eq!(back.epoch_change, [9; 32]);
+        assert_eq!(back.worker_keys, vec![Some([9; 32]), Some([9; 32]), Some([9; 32]), None]);
         assert_eq!(back.vss_start_micros, 1234);
         assert!(!back.dealing_phase_expired(1234 + DEALING_PHASE_MICROS - 1));
         assert!(back.dealing_phase_expired(1234 + DEALING_PHASE_MICROS));
@@ -648,9 +652,9 @@ mod tests {
             q_rho: Vec<u64>,
             new_holder_digests: Vec<Vec<u8>>,
             agreed_digest: Vec<u8>,
-            key_epoch: u64,
-            old_key_epochs: Vec<u64>,
-            new_key_epochs: Vec<u64>,
+            epoch_change: Addr,
+            old_keys: Vec<Option<Addr>>,
+            new_keys: Vec<Option<Addr>>,
             vss_start_micros: u64,
         }
         let d = Dkr {
@@ -668,14 +672,15 @@ mod tests {
             q_rho: vec![0, 3],
             new_holder_digests: vec![vec![]; 4],
             agreed_digest: vec![],
-            key_epoch: 5,
-            old_key_epochs: vec![5, NO_KEY_EPOCH, 5, 5],
-            new_key_epochs: vec![5; 4],
+            epoch_change: [5; 32],
+            old_keys: vec![Some([5; 32]), None, Some([5; 32]), Some([5; 32])],
+            new_keys: vec![Some([5; 32]); 4],
             vss_start_micros: 77,
         };
         let back: PqDkrSession = bcs::from_bytes(&bcs::to_bytes(&d).unwrap()).unwrap();
-        assert_eq!(back.old_key_epochs, vec![5, NO_KEY_EPOCH, 5, 5]);
-        assert_eq!(back.new_key_epochs, vec![5; 4]);
+        assert_eq!(back.epoch_change, [5; 32]);
+        assert_eq!(back.old_keys, vec![Some([5; 32]), None, Some([5; 32]), Some([5; 32])]);
+        assert_eq!(back.new_keys, vec![Some([5; 32]); 4]);
         assert_eq!(back.vss_start_micros, 77);
         // AWAIT_DIGESTS: the dealing phase is over, whatever the time.
         assert!(!back.dealing_phase_expired(u64::MAX));
@@ -684,9 +689,9 @@ mod tests {
     #[test]
     fn share_keys_bcs_decodes_pke_enum() {
         let (ek, _) = super::super::keys::share_keypair(&[1u8; 32]);
-        let keys = vec![(3u64, pke::EncryptionKey::XWing(ek.clone()))];
+        let keys = vec![([3u8; 32], pke::EncryptionKey::XWing(ek.clone()))];
         let b = bcs::to_bytes(&keys).unwrap();
-        let back: Vec<(u64, pke::EncryptionKey)> = bcs::from_bytes(&b).unwrap();
+        let back: Vec<(Addr, pke::EncryptionKey)> = bcs::from_bytes(&b).unwrap();
         assert_eq!(back.len(), 1);
         assert_eq!(xwing_from_pke(back.into_iter().next().unwrap().1).unwrap(), ek);
         // 1219-byte encoding as pinned by pq_share_key::register's doc comment.

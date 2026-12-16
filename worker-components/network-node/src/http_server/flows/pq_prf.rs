@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `WorkerRequest::PqPrf`: one partial evaluation of a post-quantum threshold PRF secret
-//! (wire-formats §2.9). The envelope was opened with the epoch key of
-//! `key_label` (`request::parse`); this flow does steps 2–5.
+//! (wire-formats §2.9). The envelope was opened with the epoch key registered for
+//! `epoch_change` (`request::parse`); this flow does steps 2–5.
 
 use std::time::Instant;
 
@@ -15,17 +15,17 @@ use super::super::shares::keypair_id_str;
 use super::super::state::AppState;
 use super::forbidden;
 use crate::secret_usage;
-use crate::secrets::{PqShareEntry, Snapshot};
+use crate::secrets::{epoch_change_str, PqShareEntry, Snapshot};
 use crate::verify::{self, ContractId, PqPrfRequest, PqPrfRequestPayload};
 
 pub(crate) async fn handle_pq_prf(
     state: &AppState,
     snapshot: &Snapshot,
     req: PqPrfRequest,
-    key_label: u64,
+    epoch_change: &[u8; 32],
     ctx: &mut RequestContext,
 ) -> Outcome {
-    let entry = match preflight(snapshot, &req.payload, key_label) {
+    let entry = match preflight(snapshot, &req.payload, epoch_change) {
         Ok(entry) => entry,
         Err(outcome) => return outcome,
     };
@@ -41,18 +41,19 @@ pub(crate) async fn handle_pq_prf(
     outcome
 }
 
-/// Step 2: this node's share of `(keypair_id, key_label)`, and the request's static checks.
+/// Step 2: this node's share of `(keypair_id, epoch_change)`, and the request's static checks.
 pub(crate) fn preflight(
     snapshot: &Snapshot,
     payload: &PqPrfRequestPayload,
-    key_label: u64,
+    epoch_change: &[u8; 32],
 ) -> Result<PqShareEntry, Outcome> {
     let keypair_id = keypair_id_str(&payload.keypair_id);
-    let Some(entry) = snapshot.pq_share(&keypair_id, key_label) else {
+    let Some(entry) = snapshot.pq_share(&keypair_id, epoch_change) else {
         let body = format!(
-            "this node holds no share of {} under key label {}; it sits out of this secret \
+            "this node holds no share of {} under epoch change {}; it sits out of this secret \
              until the next resharing",
-            keypair_id, key_label
+            keypair_id,
+            epoch_change_str(epoch_change)
         );
         return Err(Outcome::RejectedWithBody {
             reason: Reason::NotFound,

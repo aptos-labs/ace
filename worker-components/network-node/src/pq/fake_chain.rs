@@ -7,10 +7,11 @@
 //! The state machines mirror the Move modules (states, aborts, ACK window, reveal cap, the
 //! dealing phase of `pq_dkg` / `pq_dkr` with its deadline, Q / Q_ρ = every successful session
 //! and cancellation of the rest, digest quorum, the attempt's key set, cancel on FAILED,
-//! protected key labels). Reveal verification is delegated to the VSS backend's `share_from_reveal` (the
-//! real backend runs the same commitment and relation checks as `pq_vss::on_dealer_reveal`).
-//! The epoch change itself is not simulated: tests play its part (key set snapshot, creating
-//! sub-sessions, FAILED → cancel).
+//! protected epoch changes, `network::pq_attempt_erasable`). Reveal verification is delegated
+//! to the VSS backend's `share_from_reveal` (the real backend runs the same commitment and
+//! relation checks as `pq_vss::on_dealer_reveal`). The epoch change itself is not simulated:
+//! tests play its part (key set snapshot, creating sub-sessions, FAILED → cancel, DONE) and set
+//! `network::pq_epoch_changes()`.
 
 use super::chain::*;
 use super::transport::{FetchError, PqServe, PqTransport, ServeError};
@@ -31,18 +32,27 @@ struct Vss {
     reveals: HashMap<u64, ([u8; 32], Vec<Vec<u64>>)>,
 }
 
-/// `pq_vss::KeySet`: an attempt's label and, per node, the label if it had a key under exactly
-/// that label when the snapshot was taken (AWAIT_KEYS ended), `NO_KEY_EPOCH` otherwise.
+/// `pq_vss::KeySet`: an attempt's epoch change and the nodes that had a key registered for
+/// exactly that epoch change when the snapshot was taken (AWAIT_KEYS ended).
 #[derive(Clone, Debug)]
 pub struct KeySet {
-    pub label: u64,
-    pins: HashMap<Addr, u64>,
+    pub epoch_change: Addr,
+    has_key: HashSet<Addr>,
 }
 
 impl KeySet {
-    fn pins(&self, nodes: &[Addr]) -> Vec<u64> {
-        nodes.iter().map(|n| self.pins.get(n).copied().unwrap_or(NO_KEY_EPOCH)).collect()
+    /// `pq_vss::key_set_pins`: `Some(epoch_change)` for a node with a key, `None` otherwise.
+    fn pins(&self, nodes: &[Addr]) -> Vec<Option<Addr>> {
+        nodes.iter().map(|n| self.has_key.contains(n).then_some(self.epoch_change)).collect()
     }
+}
+
+/// Where an epoch-change session is (only what `network::pq_attempt_erasable` needs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EcState {
+    Running,
+    Failed,
+    Done,
 }
 
 #[derive(Default)]
@@ -50,11 +60,12 @@ struct State {
     now: u64,
     next_addr: u64,
     auth: HashMap<Addr, [u8; 32]>,
-    keys: HashMap<Addr, Vec<(u64, pke_xwing::EncryptionKey)>>,
-    /// `pq_share_key::protected_labels` (set by `network`; empty in these tests).
-    protected: Vec<u64>,
-    /// Epoch-change session → FAILED.
-    epoch_changes: HashMap<Addr, bool>,
+    keys: HashMap<Addr, Vec<(Addr, pke_xwing::EncryptionKey)>>,
+    /// `pq_share_key::protected_epoch_changes` (set by `network`; empty in these tests).
+    protected: Vec<Addr>,
+    epoch_changes: HashMap<Addr, EcState>,
+    /// `network::pq_epoch_changes()`: (current, previous, pending).
+    network: (Option<Addr>, Option<Addr>, Option<Addr>),
     dkgs: HashMap<Addr, PqDkgSession>,
     dkrs: HashMap<Addr, PqDkrSession>,
     vss: HashMap<Addr, Vss>,
@@ -103,7 +114,7 @@ impl State {
     }
 
     /// `pq_vss::new_session_with_pins` / `new_dual_session_with_pins`.
-    fn create_vss(&mut self, dealer: Addr, holders: Vec<Addr>, layout: VssLayout, pins: Vec<u64>) -> Result<Addr> {
+    fn create_vss(&mut self, dealer: Addr, holders: Vec<Addr>, layout: VssLayout, pins: Vec<Option<Addr>>) -> Result<Addr> {
         ensure!(pins.len() == holders.len(), "E_INVALID_PINS");
         let n = holders.len();
         let t = match layout {
@@ -118,7 +129,7 @@ impl State {
                     dealer,
                     share_holders: holders,
                     threshold: t as u64,
-                    recipient_key_epochs: pins,
+                    recipient_keys: pins,
                     state_code: VSS_STATE_DEALER_COMMIT,
                     deal_time_micros: 0,
                     commitments: vec![],
@@ -232,30 +243,41 @@ impl FakeWorld {
         self.st.lock().unwrap().txns
     }
 
-    /// `pq_vss::key_set_snapshot(label, nodes)`: taken by the epoch change when AWAIT_KEYS ends.
-    pub fn key_set_snapshot(&self, label: u64, nodes: &[Addr]) -> KeySet {
+    /// `pq_vss::key_set_snapshot(epoch_change, nodes)`: taken by the epoch change when
+    /// AWAIT_KEYS ends.
+    pub fn key_set_snapshot(&self, epoch_change: &Addr, nodes: &[Addr]) -> KeySet {
         let st = self.st.lock().unwrap();
-        let pins = nodes
+        let has_key = nodes
             .iter()
-            .filter(|n| st.keys.get(*n).is_some_and(|ks| ks.iter().any(|(e, _)| *e == label)))
-            .map(|n| (*n, label))
+            .filter(|n| st.keys.get(*n).is_some_and(|ks| ks.iter().any(|(e, _)| e == epoch_change)))
+            .copied()
             .collect();
-        KeySet { label, pins }
+        KeySet { epoch_change: *epoch_change, has_key }
     }
 
-    /// An epoch-change session of an attempt (only its FAILED flag is simulated).
+    /// A running epoch-change session of an attempt (only its state is simulated).
     pub fn new_epoch_change(&self) -> Addr {
         let mut st = self.st.lock().unwrap();
         let a = st.new_addr(4);
-        st.epoch_changes.insert(a, false);
+        st.epoch_changes.insert(a, EcState::Running);
         a
+    }
+
+    /// The epoch change reaches DONE.
+    pub fn finish_epoch_change(&self, ec: &Addr) {
+        self.st.lock().unwrap().epoch_changes.insert(*ec, EcState::Done);
+    }
+
+    /// Set `network::pq_epoch_changes()`.
+    pub fn set_network(&self, current: Option<Addr>, previous: Option<Addr>, pending: Option<Addr>) {
+        self.st.lock().unwrap().network = (current, previous, pending);
     }
 
     /// The epoch change goes to FAILED: every unfinished sub-session is cancelled
     /// (`pq_dkg::cancel` / `pq_dkr::cancel`).
     pub fn fail_epoch_change(&self, ec: &Addr, dkgs: &[Addr], dkrs: &[Addr]) {
         let mut st = self.st.lock().unwrap();
-        st.epoch_changes.insert(*ec, true);
+        st.epoch_changes.insert(*ec, EcState::Failed);
         for g in dkgs {
             let Some(mut s) = st.dkgs.get(g).cloned() else { continue };
             if s.state != DKG_STATE_DONE {
@@ -276,9 +298,8 @@ impl FakeWorld {
 
     /// `pq_dkg::new_session` (the epoch change's caller) with the attempt's key set.
     pub fn new_pq_dkg(&self, workers: Vec<Addr>, key_set: &KeySet) -> Addr {
-        let key_epoch = key_set.label;
-        assert!(key_epoch > 0, "E_INVALID_KEY_EPOCH");
-        let worker_key_epochs = key_set.pins(&workers);
+        let epoch_change = key_set.epoch_change;
+        let worker_keys = key_set.pins(&workers);
         let mut st = self.st.lock().unwrap();
         let addr = st.new_addr(2);
         let t = threshold(workers.len()) as u64;
@@ -293,8 +314,8 @@ impl FakeWorld {
                 state: DKG_STATE_START_VSSS,
                 vss_sessions: vec![],
                 qualified: vec![],
-                key_epoch,
-                worker_key_epochs,
+                epoch_change,
+                worker_keys,
                 vss_start_micros: 0,
             },
         );
@@ -303,8 +324,7 @@ impl FakeWorld {
 
     /// `pq_dkr::new_session` with the attempt's key set.
     pub fn new_pq_dkr(&self, previous: Addr, new_nodes: Vec<Addr>, key_set: &KeySet) -> Result<Addr> {
-        let key_epoch = key_set.label;
-        ensure!(key_epoch > 0, "E_INVALID_KEY_EPOCH");
+        let epoch_change = key_set.epoch_change;
         let mut st = self.st.lock().unwrap();
         let (original, current, t) = if let Some(g) = st.dkgs.get(&previous) {
             ensure!(g.state == DKG_STATE_DONE, "E_SECRET_SRC_NOT_COMPLETED");
@@ -317,8 +337,8 @@ impl FakeWorld {
         };
         let addr = st.new_addr(3);
         let nt = threshold(new_nodes.len()) as u64;
-        let old_key_epochs = key_set.pins(&current);
-        let new_key_epochs = key_set.pins(&new_nodes);
+        let old_keys = key_set.pins(&current);
+        let new_keys = key_set.pins(&new_nodes);
         st.dkrs.insert(
             addr,
             PqDkrSession {
@@ -336,9 +356,9 @@ impl FakeWorld {
                 q_rho: vec![],
                 new_holder_digests: vec![],
                 agreed_digest: vec![],
-                key_epoch,
-                old_key_epochs,
-                new_key_epochs,
+                epoch_change,
+                old_keys,
+                new_keys,
                 vss_start_micros: 0,
             },
         );
@@ -373,7 +393,7 @@ impl FakeWorld {
                 g.vss_start_micros = st.now;
             } else {
                 let n = g.workers.len();
-                let pins = g.worker_key_epochs.clone();
+                let pins = g.worker_keys.clone();
                 let v = st.create_vss(g.workers[idx], g.workers.clone(), VssLayout::Single { n, t: threshold(n) }, pins)?;
                 g.vss_sessions.push(v);
             }
@@ -409,8 +429,8 @@ impl FakeWorld {
                     n_new: d.new_nodes.len(),
                     t_new: d.new_threshold as usize,
                 };
-                let mut pins = d.old_key_epochs.clone();
-                pins.extend(d.new_key_epochs.iter().copied());
+                let mut pins = d.old_keys.clone();
+                pins.extend(d.new_keys.iter().copied());
                 let v = st.create_vss(d.current_nodes[idx], holders, layout, pins)?;
                 d.vss_sessions.push(v);
             }
@@ -477,27 +497,25 @@ impl PqChain for FakeChain {
         Ok(None)
     }
 
-    async fn share_keys(&self, worker: &Addr) -> Result<Vec<(u64, pke_xwing::EncryptionKey)>> {
+    async fn share_keys(&self, worker: &Addr) -> Result<Vec<(Addr, pke_xwing::EncryptionKey)>> {
         Ok(self.world.st.lock().unwrap().keys.get(worker).cloned().unwrap_or_default())
     }
 
-    async fn share_key(&self, worker: &Addr, key_epoch: u64) -> Result<pke_xwing::EncryptionKey> {
+    async fn share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<pke_xwing::EncryptionKey> {
         let st = self.world.st.lock().unwrap();
         st.keys
             .get(worker)
-            .and_then(|ks| ks.iter().find(|(e, _)| *e == key_epoch))
+            .and_then(|ks| ks.iter().find(|(e, _)| e == epoch_change))
             .map(|(_, k)| k.clone())
             .ok_or_else(|| anyhow!("E_KEY_NOT_FOUND"))
     }
 
-    async fn register_share_key(&self, key_epoch: u64, ek: &pke_xwing::EncryptionKey) -> Result<()> {
+    async fn register_share_key(&self, epoch_change: &Addr, ek: &pke_xwing::EncryptionKey) -> Result<()> {
         self.txn(TxnKind::RegisterKey, self.me, |st| {
             let protected = st.protected.clone();
             let ks = st.keys.entry(self.me).or_default();
-            if let Some((latest, _)) = ks.last() {
-                ensure!(key_epoch > *latest, "E_KEY_EPOCH_NOT_INCREASING");
-            }
-            ks.push((key_epoch, ek.clone()));
+            ensure!(!ks.iter().any(|(e, _)| e == epoch_change), "E_ALREADY_REGISTERED");
+            ks.push((*epoch_change, ek.clone()));
             // MAX_RETAINED_KEYS = 4: prune the oldest unprotected key, never the one just registered.
             while ks.len() > 4 {
                 match ks.iter().position(|(e, _)| !protected.contains(e)) {
@@ -527,9 +545,15 @@ impl PqChain for FakeChain {
         bail!("not simulated")
     }
 
-    async fn epoch_change_failed(&self, epoch_change: &Addr) -> Result<bool> {
+    async fn attempt_erasable(&self, epoch_change: &Addr) -> Result<bool> {
         let st = self.world.st.lock().unwrap();
-        st.epoch_changes.get(epoch_change).copied().ok_or_else(|| anyhow!("no epoch_change"))
+        let (current, previous, pending) = st.network;
+        let in_window = [current, previous, pending].contains(&Some(*epoch_change));
+        Ok(match st.epoch_changes.get(epoch_change) {
+            Some(EcState::Failed) => true,
+            Some(EcState::Done) => !in_window,
+            Some(EcState::Running) | None => false,
+        })
     }
 
     async fn epoch_change_needs_key(&self, _epoch_change: &Addr) -> Result<bool> {
@@ -612,7 +636,7 @@ impl PqChain for FakeChain {
                     p
                 }
             };
-            ensure!(v.s.recipient_key_epochs[p] != NO_KEY_EPOCH, "E_NO_KEY_PINNED");
+            ensure!(v.s.recipient_keys[p].is_some(), "E_NO_KEY_PINNED");
             ensure!(!v.s.share_holder_acks[p], "E_ALREADY_ACKED");
             v.s.share_holder_acks[p] = true;
             if v.s.share_holder_acks.iter().all(|a| *a) {

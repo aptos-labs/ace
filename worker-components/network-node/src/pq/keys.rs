@@ -3,16 +3,18 @@
 
 //! Per-epoch secrets (docs/auditor/protocols.md §9.5).
 //!
-//! **One X-Wing key per worker per epoch.** When a transition attempt that involves a PQ secret
-//! starts (`epoch_change` state AWAIT_KEYS), the maintainer of every node that must take part
-//! (`epoch_change::pq_needs_key`: the new committee, plus the old committee if a PQ secret is
-//! reshared) samples a fresh 32-byte `epoch_seed`, persists it in the state store, and registers
-//! the X-Wing key derived from it with `ace::pq_share_key::register` (a transaction signed by
-//! the account key) under the attempt's label. If the key is in the attempt's key set (recorded
-//! on chain when AWAIT_KEYS ends), it receives every share dealt in the transition and the DKR
-//! masked openings; if the attempt reaches DONE it is the worker's request-envelope key for the
-//! whole epoch (`network::pq_key_labels().current` names it, and the handlers get its decryption
-//! key through the `/secrets` snapshot). Everything else is derived on demand and never stored:
+//! **One X-Wing key per worker per epoch change.** When an epoch-change attempt that involves a
+//! PQ secret starts (`epoch_change` state AWAIT_KEYS), the maintainer of every node that must
+//! take part (`epoch_change::pq_needs_key`: the new committee, plus the old committee if a PQ
+//! secret is reshared) samples a fresh 32-byte `epoch_seed`, persists it in the state store, and
+//! registers the X-Wing key derived from it with `ace::pq_share_key::register` (a transaction
+//! signed by the account key) for the attempt's epoch-change id: the address of the attempt's
+//! `epoch_change` session. If the key is in the attempt's key set (recorded on chain when
+//! AWAIT_KEYS ends), it receives every share dealt in the epoch change and the DKR masked
+//! openings; if the attempt reaches DONE it is the worker's request-envelope key for the whole
+//! epoch (`network::pq_epoch_changes().current` names the attempt, and the handlers get its
+//! decryption key through the `/secrets` snapshot). Everything else is derived on demand and
+//! never stored:
 //!
 //! | Derived | KDF |
 //! |---|---|
@@ -22,34 +24,34 @@
 //!
 //! **DKR dealing seed.** A DKR dealer's dual polynomials must die no later than
 //! its old share, but `epoch_seed` lives through the epoch it starts. So each attempt has a
-//! separate random `dkr_seed`, stored as scratch [`dkr_seed_name`] under the DKR's *old* label
-//! (the label of the old share): it is erased with the old share, or with the attempt's other
-//! material if the attempt FAILS. It is sampled and persisted before the first dual dealing of
-//! the attempt is committed, and only read afterwards.
+//! separate random `dkr_seed`, stored as scratch [`dkr_seed_name`] under the DKR's *old* epoch
+//! change (the one whose share it reshares): it is erased with the old share, or with the
+//! attempt's other material if the attempt FAILS. It is sampled and persisted before the first
+//! dual dealing of the attempt is committed, and only read afterwards.
 //!
 //! `KDF` is `vss_common::crypto::kdf` (SHA3-256 blocks over BCS(seed) ‖ BCS(dst) ‖ len ‖ idx).
 //! Everything inside a dealing (polynomials, mask, salts, and the X-Wing `eseed` per position)
 //! is derived from the dealing seed by the VSS backend (pilvi SPEC.md §11.3). There is no
 //! separate request key.
 //!
-//! **Labels.** A seed is stored under its `pq_share_key` label (`key_epoch`): the transition
-//! attempt's label, a monotonic counter kept by `ace::network` (unique per attempt, so a retry
-//! after a FAILED attempt gets new keys; it is not the epoch number). The key set pins exactly
-//! that label. Labels must strictly increase per worker and the next label belongs to the next
-//! attempt, so a node that loses its seed after registering cannot re-register within the
-//! attempt: its key is unusable for this transition (it does not ACK and its positions are
-//! revealed, which `n ≥ t + 2f` tolerates; see the state-loss table in
+//! **Epoch changes.** A seed is stored under the epoch change its key is registered for. Every
+//! attempt is a session of its own, so a retry after a FAILED attempt has a new epoch-change id
+//! and gets new keys. The key set pins exactly that id. `pq_share_key` registers a (worker,
+//! epoch change) pair once, so a node that loses its seed after registering cannot re-register
+//! within the attempt: its key is unusable for this epoch change (it does not ACK and its
+//! positions are revealed, which `n ≥ t + 2f` tolerates; see the state-loss table in
 //! `docs/operators/state-store.md`). It sits out until the next attempt, where it registers a
-//! key from a new seed. A node with no key at all registers a
-//! bootstrap key under label 0 (attempt labels start at 1) so it passes `network`'s proposal
-//! check; that key is never pinned.
+//! key from a new seed. A node with no key at all registers a bootstrap key for
+//! [`BOOTSTRAP_EPOCH_CHANGE`] (no `epoch_change` session has the all-zero address) so it passes
+//! `network`'s proposal check; that key is never pinned.
 //!
-//! **Erasure.** Seeds are deleted by `PqState::gc` once their label falls out of the current +
-//! previous epoch window (labels of `network::pq_key_labels`), in the same pass as the old
-//! shares stored under the same label, and immediately (with everything else of the attempt)
-//! when their attempt FAILED (`PqNode::erase_attempt`).
+//! **Erasure.** A seed is deleted with everything else stored under its epoch change once that
+//! epoch change is neither the current, the previous (during the buffer window) nor the running
+//! one and is finished, and at once when its attempt FAILED (`maintainer::retention`,
+//! `PqNode::erase_attempt`).
 
 use super::chain::PqChain;
+use super::types::Addr;
 use anyhow::{Context, Result};
 use ace_state_store::PqState;
 use rand::RngCore;
@@ -61,26 +63,28 @@ use zeroize::Zeroizing;
 pub const EPOCH_DK_LABEL: &[u8] = b"xwing-epoch-dk";
 /// X-Wing associated-data prefix of a dealing ciphertext.
 pub const DEALING_AD_DST: &[u8] = b"ACE-PQVSS-v1/dealing-ct";
-/// Label of a node's bootstrap key (attempt labels start at 1).
-pub const BOOTSTRAP_LABEL: u64 = 0;
+/// The epoch change a node's bootstrap key is registered for: the all-zero address, which no
+/// `epoch_change` session has, so the key is never pinned or protected.
+pub const BOOTSTRAP_EPOCH_CHANGE: Addr = [0u8; 32];
 
-/// Scratch-name prefix of everything attempt `attempt` stores under a label other than its own
-/// (the old-segment shares `a_j(β_i)` and the `dkr_seed`, both under the DKR's old label), so
-/// that a FAILED attempt's material can be found and erased under any label.
-pub fn attempt_prefix(attempt: u64) -> String {
-    format!("att/{attempt:020}/")
+/// Scratch-name prefix of everything attempt `attempt` (an epoch-change id) stores under another
+/// epoch change (the old-segment shares `a_j(β_i)` and the `dkr_seed`, both under the DKR's old
+/// epoch change), so that a FAILED attempt's material can be found and erased wherever it is.
+pub fn attempt_prefix(attempt: &Addr) -> String {
+    format!("att/{}/", hex::encode(attempt))
 }
 
-/// Scratch name of attempt `attempt`'s `dkr_seed` (stored under the DKR's old label).
-pub fn dkr_seed_name(attempt: u64) -> String {
+/// Scratch name of attempt `attempt`'s `dkr_seed` (stored under the DKR's old epoch change).
+pub fn dkr_seed_name(attempt: &Addr) -> String {
     format!("{}dkr-seed", attempt_prefix(attempt))
 }
 
-/// The `dkr_seed` of attempt `attempt`, stored under `old_label`. If absent: with `create`, sample
-/// and persist a fresh one first (store before use); without, `None` (lost or never created).
-pub async fn dkr_seed(store: &PqState, old_label: u64, attempt: u64, create: bool) -> Result<Option<Zeroizing<[u8; 32]>>> {
+/// The `dkr_seed` of attempt `attempt`, stored under the old epoch change `old`. If absent: with
+/// `create`, sample and persist a fresh one first (store before use); without, `None` (lost or
+/// never created).
+pub async fn dkr_seed(store: &PqState, old: &Addr, attempt: &Addr, create: bool) -> Result<Option<Zeroizing<[u8; 32]>>> {
     let name = dkr_seed_name(attempt);
-    if let Some(b) = store.get_scratch(old_label, &name).await? {
+    if let Some(b) = store.get_scratch(old, &name).await? {
         let mut out = Zeroizing::new([0u8; 32]);
         if b.len() != 32 {
             anyhow::bail!("stored dkr_seed is not 32 bytes");
@@ -93,7 +97,7 @@ pub async fn dkr_seed(store: &PqState, old_label: u64, attempt: u64, create: boo
     }
     let mut seed = Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng.fill_bytes(seed.as_mut());
-    store.put_scratch(old_label, &name, seed.as_ref()).await.context("persist dkr_seed")?;
+    store.put_scratch(old, &name, seed.as_ref()).await.context("persist dkr_seed")?;
     Ok(Some(seed))
 }
 
@@ -124,78 +128,67 @@ pub fn dealing_ad(session: &[u8; 32], position: u64) -> Vec<u8> {
     ad
 }
 
-/// Load the X-Wing decryption key for `label` from the store.
-pub async fn share_dk_for_label(store: &PqState, label: u64) -> Result<Option<pke_xwing::DecryptionKey>> {
-    Ok(store.get_epoch_seed(label).await?.map(|seed| share_keypair(&seed).1))
+/// Load the X-Wing decryption key registered for epoch change `ec` from the store.
+pub async fn share_dk(store: &PqState, ec: &Addr) -> Result<Option<pke_xwing::DecryptionKey>> {
+    Ok(store.get_epoch_seed(ec).await?.map(|seed| share_keypair(&seed).1))
 }
 
 /// Outcome of [`ensure_attempt_key`] / [`ensure_bootstrap_key`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
-    /// The key registered under exactly the target label is backed by a seed we hold.
-    Existing { label: u64 },
-    /// A key was registered on chain under `label` (`fresh_seed = false`: a seed persisted
-    /// before a crash was re-registered).
-    Registered { label: u64, fresh_seed: bool },
-    /// No usable key under the target `label` and none can be registered: the registered key
-    /// under it is not backed by a seed we hold (lost store), or a later label is already
-    /// registered (labels only increase). The node sits the transition out as a recipient.
-    Unusable { label: u64 },
+    /// The key registered for exactly the target epoch change is backed by a seed we hold.
+    Existing { epoch_change: Addr },
+    /// A key was registered on chain for `epoch_change` (`fresh_seed = false`: a seed persisted
+    /// before a crash was registered).
+    Registered { epoch_change: Addr, fresh_seed: bool },
+    /// The key registered for the target `epoch_change` is not backed by a seed we hold (lost
+    /// store), and a pair is registered only once. The node sits the epoch change out as a
+    /// recipient.
+    Unusable { epoch_change: Addr },
 }
 
-impl KeyAction {
-    pub fn label(&self) -> u64 {
-        match *self {
-            KeyAction::Existing { label } | KeyAction::Registered { label, .. } | KeyAction::Unusable { label } => label,
-        }
-    }
-}
-
-/// Make sure this node has a key registered under exactly `label` (the running attempt's label;
-/// the key set pins nothing else) that is backed by a persisted seed.
+/// Make sure this node has a key registered for exactly `ec` (the running attempt; the key set
+/// pins nothing else) that is backed by a persisted seed.
 ///
 /// Order is "store before chain": the seed is persisted before the registration transaction, so
-/// a crash in between re-registers the same seed on restart instead of losing it.
-pub async fn ensure_attempt_key(chain: &dyn PqChain, store: &PqState, label: u64) -> Result<KeyAction> {
+/// a crash in between registers the same seed on restart instead of losing it.
+pub async fn ensure_attempt_key(chain: &dyn PqChain, store: &PqState, ec: &Addr) -> Result<KeyAction> {
     let me = chain.me();
     let registered = chain.share_keys(&me).await.context("read pq_share_key")?;
-    if let Some((_, ek)) = registered.iter().find(|(l, _)| *l == label) {
-        if let Some(seed) = store.get_epoch_seed(label).await? {
-            if share_keypair(&seed).0 == *ek {
-                return Ok(KeyAction::Existing { label });
-            }
+    let Some((_, ek)) = registered.iter().find(|(e, _)| e == ec) else {
+        return register_key(chain, store, ec).await;
+    };
+    if let Some(seed) = store.get_epoch_seed(ec).await? {
+        if share_keypair(&seed).0 == *ek {
+            return Ok(KeyAction::Existing { epoch_change: *ec });
         }
-        return Ok(KeyAction::Unusable { label });
     }
-    if registered.last().is_some_and(|(latest, _)| *latest > label) {
-        return Ok(KeyAction::Unusable { label });
-    }
-    register_label(chain, store, label).await
+    Ok(KeyAction::Unusable { epoch_change: *ec })
 }
 
-/// Register a bootstrap key (label 0) if this node has no `pq_share_key` at all. `None` if it
-/// already has one.
+/// Register a bootstrap key ([`BOOTSTRAP_EPOCH_CHANGE`]) if this node has no `pq_share_key` at
+/// all. `None` if it already has one.
 pub async fn ensure_bootstrap_key(chain: &dyn PqChain, store: &PqState) -> Result<Option<KeyAction>> {
     let me = chain.me();
     if !chain.share_keys(&me).await.context("read pq_share_key")?.is_empty() {
         return Ok(None);
     }
-    register_label(chain, store, BOOTSTRAP_LABEL).await.map(Some)
+    register_key(chain, store, &BOOTSTRAP_EPOCH_CHANGE).await.map(Some)
 }
 
-async fn register_label(chain: &dyn PqChain, store: &PqState, label: u64) -> Result<KeyAction> {
+async fn register_key(chain: &dyn PqChain, store: &PqState, ec: &Addr) -> Result<KeyAction> {
     // A seed may already be persisted if we crashed between storing it and registering it.
-    if let Some(seed) = store.get_epoch_seed(label).await? {
+    if let Some(seed) = store.get_epoch_seed(ec).await? {
         let (ek, _) = share_keypair(&seed);
-        chain.register_share_key(label, &ek).await?;
-        return Ok(KeyAction::Registered { label, fresh_seed: false });
+        chain.register_share_key(ec, &ek).await?;
+        return Ok(KeyAction::Registered { epoch_change: *ec, fresh_seed: false });
     }
     let mut seed = Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng.fill_bytes(seed.as_mut());
-    store.put_epoch_seed(label, &seed).await.context("persist epoch seed")?;
+    store.put_epoch_seed(ec, &seed).await.context("persist epoch seed")?;
     let (ek, _) = share_keypair(&seed);
-    chain.register_share_key(label, &ek).await?;
-    Ok(KeyAction::Registered { label, fresh_seed: true })
+    chain.register_share_key(ec, &ek).await?;
+    Ok(KeyAction::Registered { epoch_change: *ec, fresh_seed: true })
 }
 
 #[cfg(test)]

@@ -28,16 +28,22 @@ use crate::verify::{
     AptosSignatureMaterial, ContractId, PqPrfRequest, PqPrfRequestPayload, WorkerRequest,
 };
 
-const LABEL: u64 = 7;
-const PREV_LABEL: u64 = 6;
+/// The current epoch change (the attempt that set up the current epoch).
+const EC: [u8; 32] = [0x07; 32];
+/// The previous epoch change (its key is still held during the buffer window).
+const PREV_EC: [u8; 32] = [0x06; 32];
 const N: usize = 4;
 const T: usize = 2;
 const F: usize = 1;
 const FIXTURE_PATH: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../test-fixtures/pq-prf-wire-v1.json");
 
-fn epoch_key(label: u64) -> (pke_xwing::EncryptionKey, pke_xwing::DecryptionKey) {
-    pke_xwing::keygen_from_seed(&[0x10 + label as u8; 32])
+fn epoch_key_seed(ec: &[u8; 32]) -> [u8; 32] {
+    [0x10 + ec[0]; 32]
+}
+
+fn epoch_key(ec: &[u8; 32]) -> (pke_xwing::EncryptionKey, pke_xwing::DecryptionKey) {
+    pke_xwing::keygen_from_seed(&epoch_key_seed(ec))
 }
 
 fn response_key() -> (pke_xwing::EncryptionKey, pke_xwing::DecryptionKey) {
@@ -56,10 +62,10 @@ fn kid_str() -> String {
     format!("0x{}", hex::encode(keypair_id()))
 }
 
-fn payload(key_label: u64) -> PqPrfRequestPayload {
+fn payload(epoch_change: [u8; 32]) -> PqPrfRequestPayload {
     PqPrfRequestPayload {
         keypair_id: keypair_id(),
-        key_label,
+        epoch_change,
         contract_id: ContractId::Aptos(AptosContractId {
             chain_id: 4,
             module_addr: [0x0c; 32],
@@ -81,9 +87,9 @@ fn proof() -> AptosProofOfPermission {
     }
 }
 
-fn request(key_label: u64) -> PqPrfRequest {
+fn request(epoch_change: [u8; 32]) -> PqPrfRequest {
     PqPrfRequest {
-        payload: payload(key_label),
+        payload: payload(epoch_change),
         auth_proof: proof(),
     }
 }
@@ -100,15 +106,13 @@ fn entry(share: &pilvi::Share, usage: u64) -> PqShareEntry {
     PqShareEntry::new(pilvi::deserialize_share(&bytes).unwrap(), usage)
 }
 
-/// Snapshot of node `i`: epoch keys of `LABEL` and `PREV_LABEL`, its share under `LABEL`.
+/// Snapshot of node `i`: epoch keys of `EC` (current) and `PREV_EC`, its share under `EC`.
 fn snapshot_of(i: usize) -> Snapshot {
     let (_, sh) = shares();
-    let mut keys = HashMap::new();
-    keys.insert(LABEL, epoch_key(LABEL).1);
-    keys.insert(PREV_LABEL, epoch_key(PREV_LABEL).1);
+    let keys = vec![(EC, epoch_key(&EC).1), (PREV_EC, epoch_key(&PREV_EC).1)];
     let mut pq = HashMap::new();
     pq.insert(
-        (kid_str(), LABEL),
+        (kid_str(), EC),
         entry(&sh[i], secret_usage::USAGE_PILVI_DPRF_13824_Q318),
     );
     Snapshot {
@@ -154,19 +158,15 @@ fn ok_hex(outcome: Outcome) -> String {
 // ── Envelope routing ──────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn pq_envelope_opens_with_current_label_and_serves_the_partial() {
+async fn pq_envelope_opens_with_current_key_and_serves_the_partial() {
     let snap = snapshot_of(1);
-    let body = envelope(
-        &epoch_key(LABEL).0,
-        WorkerRequest::PqPrf(request(LABEL)),
-        &pq_prf_request_ad(LABEL),
-    );
+    let body = envelope(&epoch_key(&EC).0, WorkerRequest::PqPrf(request(EC)), &pq_prf_request_ad(&EC));
     let ct = hex::decode(&body).unwrap();
     assert_eq!(&ct[..3], &[0x02, 0xe0, 0x08], "scheme 2, ULEB(1120)");
     let mut ctx = Default::default();
-    let (req, label) = super::request::test_open_pq(&snap, &ct, &mut ctx).unwrap_or_else(|_| panic!("open"));
-    assert_eq!(label, LABEL);
-    let e = preflight(&snap, &req.payload, label).unwrap_or_else(|_| panic!("preflight"));
+    let (req, ec) = super::request::test_open_pq(&snap, &ct, &mut ctx).unwrap_or_else(|_| panic!("open"));
+    assert_eq!(ec, EC);
+    let e = preflight(&snap, &req.payload, &ec).unwrap_or_else(|_| panic!("preflight"));
     let resp = ok_hex(respond(&req.payload, &e));
     assert_eq!(resp.len(), 2 * 4184, "response body size (wire-formats §2.9)");
     let partial = open_response(&resp, &req.payload, 1).expect("response opens");
@@ -176,41 +176,32 @@ async fn pq_envelope_opens_with_current_label_and_serves_the_partial() {
 }
 
 #[tokio::test]
-async fn previous_label_opens_but_without_a_share_the_node_sits_out_with_404() {
+async fn previous_key_opens_but_without_a_share_the_node_sits_out_with_404() {
     let snap = snapshot_of(0);
     let state = app_state(&snap).await;
-    let body = envelope(
-        &epoch_key(PREV_LABEL).0,
-        WorkerRequest::PqPrf(request(PREV_LABEL)),
-        &pq_prf_request_ad(PREV_LABEL),
-    );
+    let body = envelope(&epoch_key(&PREV_EC).0, WorkerRequest::PqPrf(request(PREV_EC)), &pq_prf_request_ad(&PREV_EC));
     let (status, text) = post(state, body).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(text.contains("holds no share") && text.contains("label 6"), "{text}");
+    let prev = format!("epoch change 0x{}", "06".repeat(32));
+    assert!(text.contains("holds no share") && text.contains(&prev), "{text}");
 }
 
 #[tokio::test]
-async fn label_mismatch_wrong_ad_and_missing_keys_are_rejected() {
+async fn epoch_change_mismatch_wrong_ad_and_missing_keys_are_rejected() {
     let snap = snapshot_of(0);
-    // The payload names the previous label but the envelope is to the current key: 400.
-    let body = envelope(
-        &epoch_key(LABEL).0,
-        WorkerRequest::PqPrf(request(PREV_LABEL)),
-        &pq_prf_request_ad(LABEL),
-    );
+    // The payload names the previous epoch change but the envelope is to the current key: 400.
+    let body = envelope(&epoch_key(&EC).0, WorkerRequest::PqPrf(request(PREV_EC)), &pq_prf_request_ad(&EC));
     let (status, text) = post(app_state(&snap).await, body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(text.is_empty());
 
-    // The AD names another label: no key opens it, 503 with a body naming the labels held.
-    let body = envelope(
-        &epoch_key(LABEL).0,
-        WorkerRequest::PqPrf(request(LABEL)),
-        &pq_prf_request_ad(PREV_LABEL),
-    );
+    // The AD names another epoch change: no key opens it, 503 with a body naming the epoch
+    // changes held, current first.
+    let body = envelope(&epoch_key(&EC).0, WorkerRequest::PqPrf(request(EC)), &pq_prf_request_ad(&PREV_EC));
     let (status, text) = post(app_state(&snap).await, body.clone()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(text.contains("[7, 6]"), "{text}");
+    let held = format!("epoch changes held: 0x{}, 0x{}", "07".repeat(32), "06".repeat(32));
+    assert!(text.contains(&held), "{text}");
 
     // A node without any epoch key (its seed was lost): 503, says it sits out.
     let (status, text) = post(app_state(&Snapshot::default()).await, body).await;
@@ -226,20 +217,20 @@ async fn tags_and_envelopes_must_match() {
         payload: crate::verify::ThresholdVrfRequestPayload {
             keypair_id: keypair_id(),
             epoch: 1,
-            contract_id: payload(LABEL).contract_id,
+            contract_id: payload(EC).contract_id,
             label: b"l".to_vec(),
             account_address: [0x0a; 32],
-            response_enc_key: payload(LABEL).response_enc_key,
+            response_enc_key: payload(EC).response_enc_key,
         },
         auth_proof: proof(),
     };
-    let body = envelope(&epoch_key(LABEL).0, WorkerRequest::ThresholdVrf(vrf), &pq_prf_request_ad(LABEL));
+    let body = envelope(&epoch_key(&EC).0, WorkerRequest::ThresholdVrf(vrf), &pq_prf_request_ad(&EC));
     let (status, _) = post(app_state(&snap).await, body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // A PqPrf (tag 4) inside a v1 (HPKE) envelope: 400, empty body like every v1 rejection.
     let (ek, dk) = hpke::keygen();
-    let pt = bcs::to_bytes(&WorkerRequest::PqPrf(request(LABEL))).unwrap();
+    let pt = bcs::to_bytes(&WorkerRequest::PqPrf(request(EC))).unwrap();
     let ct = hpke::encrypt(&ek, &pt, b"").unwrap();
     let body = hex::encode(bcs::to_bytes(&Ciphertext::HpkeX25519ChaCha20Poly1305(ct)).unwrap());
     let mut state = app_state(&snap).await;
@@ -261,7 +252,7 @@ async fn a_valid_request_reaches_the_policy_check() {
     // Everything but the proof is valid: the request gets past steps 1–2 and fails at the
     // account-proof check (the dummy RPC is unreachable / the signature is bogus): 403.
     let snap = snapshot_of(0);
-    let body = envelope(&epoch_key(LABEL).0, WorkerRequest::PqPrf(request(LABEL)), &pq_prf_request_ad(LABEL));
+    let body = envelope(&epoch_key(&EC).0, WorkerRequest::PqPrf(request(EC)), &pq_prf_request_ad(&EC));
     let (status, _) = post(app_state(&snap).await, body).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
@@ -271,22 +262,22 @@ fn preflight_rejects_wrong_usage_key_scheme_and_contract() {
     let (_, sh) = shares();
     let mut snap = snapshot_of(0);
     let mut pq = HashMap::new();
-    pq.insert((kid_str(), LABEL), entry(&sh[0], secret_usage::USAGE_BLS12381_THRESHOLD_VRF));
+    pq.insert((kid_str(), EC), entry(&sh[0], secret_usage::USAGE_BLS12381_THRESHOLD_VRF));
     snap.pq_shares = Arc::new(pq);
     assert!(matches!(
-        preflight(&snap, &payload(LABEL), LABEL),
+        preflight(&snap, &payload(EC), &EC),
         Err(Outcome::Rejected { reason: Reason::BadRequest, .. })
     ));
 
     let snap = snapshot_of(0);
-    let mut p = payload(LABEL);
+    let mut p = payload(EC);
     p.response_enc_key = EncryptionKey::HpkeX25519ChaCha20Poly1305(hpke::EncryptionKey { pk: vec![0; 32] });
     assert!(matches!(
-        preflight(&snap, &p, LABEL),
+        preflight(&snap, &p, &EC),
         Err(Outcome::Rejected { reason: Reason::BadRequest, .. })
     ));
 
-    let mut p = payload(LABEL);
+    let mut p = payload(EC);
     // ContractId::Solana { known_chain_name: "devnet", program_id: [1; 32] }, from its BCS.
     let mut solana = vec![1u8, 6];
     solana.extend_from_slice(b"devnet");
@@ -295,12 +286,12 @@ fn preflight_rejects_wrong_usage_key_scheme_and_contract() {
     p.contract_id = bcs::from_bytes(&solana).unwrap();
     assert!(matches!(p.contract_id, ContractId::Solana(_)));
     assert!(matches!(
-        preflight(&snap, &p, LABEL),
+        preflight(&snap, &p, &EC),
         Err(Outcome::Rejected { reason: Reason::BadRequest, .. })
     ));
 
     assert!(matches!(
-        preflight(&snap, &payload(LABEL), PREV_LABEL),
+        preflight(&snap, &payload(EC), &PREV_EC),
         Err(Outcome::RejectedWithBody { reason: Reason::NotFound, .. })
     ));
 }
@@ -310,12 +301,12 @@ fn preflight_rejects_wrong_usage_key_scheme_and_contract() {
 #[test]
 fn robust_decoding_of_all_responses_gives_the_dealt_key_value() {
     let (key, _) = shares();
-    let p = payload(LABEL);
+    let p = payload(EC);
     let x = p.derivation_input();
     let mut responses: Vec<(u8, pilvi::Partial)> = Vec::new();
     for i in 0..N {
         let snap = snapshot_of(i);
-        let e = preflight(&snap, &p, LABEL).unwrap_or_else(|_| panic!("preflight"));
+        let e = preflight(&snap, &p, &EC).unwrap_or_else(|_| panic!("preflight"));
         let partial = open_response(&ok_hex(respond(&p, &e)), &p, i).unwrap();
         responses.push((i as u8, partial));
     }
@@ -324,10 +315,10 @@ fn robust_decoding_of_all_responses_gives_the_dealt_key_value() {
     assert_eq!(v.as_bytes(), expected.as_bytes());
 
     // A response whose header slot is not the responder's committee index is dropped.
-    let e1 = preflight(&snapshot_of(1), &p, LABEL).unwrap_or_else(|_| panic!("preflight"));
+    let e1 = preflight(&snapshot_of(1), &p, &EC).unwrap_or_else(|_| panic!("preflight"));
     assert!(open_response(&ok_hex(respond(&p, &e1)), &p, 2).is_none());
     // A response for another request (different label, so different ad_resp) does not open.
-    let mut other = payload(LABEL);
+    let mut other = payload(EC);
     other.label = b"other".to_vec();
     assert!(open_response(&ok_hex(respond(&other, &e1)), &p, 1).is_none());
     // Another x gives another value.
@@ -348,13 +339,13 @@ fn eseed(tag: u8) -> [u8; 64] {
 /// The fixture as this code produces it (deterministic: `encrypt_derand` with fixed seeds).
 fn build_fixture() -> Value {
     let (key, sh) = shares();
-    let req = request(LABEL);
+    let req = request(EC);
     let p = &req.payload;
     let x = p.derivation_input();
-    let (epoch_ek, epoch_dk) = epoch_key(LABEL);
+    let (epoch_ek, epoch_dk) = epoch_key(&EC);
     let (resp_ek, resp_dk) = response_key();
-    let req_bytes = bcs::to_bytes(&WorkerRequest::PqPrf(request(LABEL))).unwrap();
-    let ad_req = pq_prf_request_ad(LABEL);
+    let req_bytes = bcs::to_bytes(&WorkerRequest::PqPrf(request(EC))).unwrap();
+    let ad_req = pq_prf_request_ad(&EC);
     let ct_req = pke_xwing::encrypt_derand(&epoch_ek, &req_bytes, &ad_req, &eseed(0)).unwrap();
     let body_req = bcs::to_bytes(&Ciphertext::XWing(ct_req)).unwrap();
     let mut responses = Vec::new();
@@ -385,8 +376,8 @@ fn build_fixture() -> Value {
             X-Wing keys are keygen_from_seed(seed); ciphertexts are encrypt_derand(eseed). \
             Shares are pilvi::deal_from_seed(\"ace-pq-prf-wire-v1\", 4, 2) (test dealer).",
         "n": N, "t": T, "f": F,
-        "key_label": LABEL,
-        "epoch_key_seed_hex": hex::encode([0x10 + LABEL as u8; 32]),
+        "epoch_change_hex": hex::encode(EC),
+        "epoch_key_seed_hex": hex::encode(epoch_key_seed(&EC)),
         "epoch_ek_bcs_hex": hex::encode(bcs::to_bytes(&EncryptionKey::XWing(epoch_ek)).unwrap()),
         "epoch_dk_inner_hex": hex::encode(epoch_dk.to_bytes()),
         "response_key_seed_hex": hex::encode([0x22u8; 32]),
@@ -394,7 +385,7 @@ fn build_fixture() -> Value {
         "response_dk_inner_hex": hex::encode(resp_dk.to_bytes()),
         "payload": {
             "keypair_id_hex": hex::encode(p.keypair_id),
-            "key_label": p.key_label,
+            "epoch_change_hex": hex::encode(p.epoch_change),
             "chain_id": contract.chain_id,
             "module_addr_hex": hex::encode(contract.module_addr),
             "module_name": contract.module_name,
@@ -424,13 +415,11 @@ fn pq_prf_wire_fixture_matches() {
     .unwrap();
     assert_eq!(on_disk, build_fixture(), "regenerate with `cargo test -p network-node regenerate_pq_prf_wire_fixture -- --ignored`");
     // The worker opens the fixture's request with the epoch key.
-    let mut keys = HashMap::new();
-    keys.insert(LABEL, epoch_key(LABEL).1);
-    let snap = Snapshot { pq_epoch_keys: Arc::new(keys), ..Default::default() };
+    let snap = Snapshot { pq_epoch_keys: Arc::new(vec![(EC, epoch_key(&EC).1)]), ..Default::default() };
     let ct = hex::decode(on_disk["request_body_hex"].as_str().unwrap()).unwrap();
     let mut ctx = Default::default();
-    let (req, label) = super::request::test_open_pq(&snap, &ct, &mut ctx).unwrap_or_else(|_| panic!("open"));
-    assert_eq!(label, LABEL);
+    let (req, ec) = super::request::test_open_pq(&snap, &ct, &mut ctx).unwrap_or_else(|_| panic!("open"));
+    assert_eq!(ec, EC);
     assert_eq!(hex::encode(bcs::to_bytes(&req.payload).unwrap()), on_disk["payload_bcs_hex"].as_str().unwrap());
 }
 

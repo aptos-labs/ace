@@ -59,7 +59,7 @@ export async function deployOriginContract(admin: Account): Promise<ACE.Contract
 
 /**
  * Wait until every worker's PQ agent has registered a `pq_share_key` (the bootstrap key under
- * label 0): `network::validate_proposal` refuses a PQ proposal naming a node without one.
+ * `@0x0`): `network::validate_proposal` refuses a PQ proposal naming a node without one.
  */
 export async function waitForPqKeys(aceAddr: AccountAddress, workers: Account[], timeoutMs = 90_000): Promise<void> {
     await waitFor('every worker registered a pq_share_key', async () => {
@@ -71,10 +71,21 @@ export async function waitForPqKeys(aceAddr: AccountAddress, workers: Account[],
     }, timeoutMs);
 }
 
-/** `network::pq_key_labels()` → (current, previous, pending). */
-export async function pqKeyLabels(aceAddr: AccountAddress): Promise<{ current: bigint; previous: bigint; pending: bigint }> {
-    const out = await view(aceAddr, 'network::pq_key_labels', []);
-    return { current: BigInt(out[0]), previous: BigInt(out[1]), pending: BigInt(out[2]) };
+/** An epoch-change id from a view (long hex), or `undefined` for `@0x0` (none). */
+function epochChangeOrNone(value: string): string | undefined {
+    const addr = AccountAddress.from(value);
+    return addr.equals(AccountAddress.ZERO) ? undefined : addr.toStringLong();
+}
+
+/**
+ * `network::pq_epoch_changes()` → (current, previous, pending), each an epoch-change id (the
+ * address of the attempt's `epoch_change` session) or `undefined` for none.
+ */
+export async function pqEpochChanges(aceAddr: AccountAddress): Promise<{
+    current: string | undefined; previous: string | undefined; pending: string | undefined;
+}> {
+    const out = await view(aceAddr, 'network::pq_epoch_changes', []);
+    return { current: epochChangeOrNone(out[0]), previous: epochChangeOrNone(out[1]), pending: epochChangeOrNone(out[2]) };
 }
 
 /** Propose + approve one new PQ PRF secret and wait for it; returns its keypair id. */
@@ -99,8 +110,8 @@ export async function runPqDkg(opts: {
     if (secret === undefined || secret.scheme !== ACE.network.GROUP_SCHEME_NONE || secret.expectedUsage !== ACE.network.USAGE_PILVI_DPRF_13824_Q318) {
         throw new Error(`expected a PQ PRF secret (scheme 254, usage 16), got ${JSON.stringify(secret, (_, v) => typeof v === 'bigint' ? v.toString() : v)}`);
     }
-    const labels = await pqKeyLabels(opts.adminAccountAddress);
-    if (labels.current === 0n) throw new Error('PQ DKG done but network::pq_key_labels().current is 0');
+    const epochChanges = await pqEpochChanges(opts.adminAccountAddress);
+    if (epochChanges.current === undefined) throw new Error('PQ DKG done but network::pq_epoch_changes().current is none');
     return keypairId;
 }
 

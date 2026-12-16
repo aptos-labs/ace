@@ -456,11 +456,12 @@ pub async fn open_state_store(
                 e
             )
         })?;
+    let held: Vec<String> = state.epoch_changes().await.iter().map(ace_state_store::epoch_change_hex).collect();
     wlog!(
-        "network-node: state store opened (backend={} url={} epochs={:?})",
+        "network-node: state store opened (backend={} url={} epoch_changes={:?})",
         spec.backend.name(),
         spec.redacted(),
-        state.epochs().await
+        held
     );
     Ok(Some(Arc::new(state)))
 }
@@ -485,7 +486,7 @@ async fn run_with_maintainer(
 
     // Optional persistent PQ state (single writer: this process). With it, the
     // PQ node runs: per-epoch X-Wing keys, PQ DKG/DKR roles, state-store GC by
-    // key label, and the epoch decryption keys in the `/secrets` snapshot
+    // epoch change, and the epoch decryption keys in the `/secrets` snapshot
     // (`pq::maintainer`). Without it, v5 behavior is unchanged.
     let pq_state = open_state_store(config.state_store.as_deref(), &sk).await?;
     let pq_maintainer = match &pq_state {
@@ -652,8 +653,8 @@ async fn run_with_maintainer(
             }
         };
 
-        // PQ node: view, state-store GC by key label (not by epoch number:
-        // labels are per transition attempt), epoch decryption keys for `/secrets`.
+        // PQ node: view, erasure of what is no longer needed (by epoch change:
+        // one per attempt, not by epoch number), epoch decryption keys for `/secrets`.
         if let Some(pq) = &pq_maintainer {
             let obs = pq::NetworkObservation {
                 cur_nodes: state.cur_nodes.clone(),
@@ -1021,10 +1022,10 @@ mod tests {
         let url = format!("file://{}", dir.display());
         {
             let st = open_state_store(Some(&url), &test_sk(1)).await.unwrap().unwrap();
-            st.put_epoch_seed(4, &[9u8; 32]).await.unwrap();
+            st.put_epoch_seed(&[4u8; 32], &[9u8; 32]).await.unwrap();
         }
         let st = open_state_store(Some(&url), &test_sk(1)).await.unwrap().unwrap();
-        assert_eq!(*st.get_epoch_seed(4).await.unwrap().unwrap(), [9u8; 32]);
+        assert_eq!(*st.get_epoch_seed(&[4u8; 32]).await.unwrap().unwrap(), [9u8; 32]);
         drop(st);
         // A different account key cannot open (decrypt) the same store.
         let err = open_state_store(Some(&url), &test_sk(2)).await.err().unwrap();

@@ -10,8 +10,8 @@
 //! or a BCS `ThresholdVrfShare` for tVRF.
 //!
 //! Post-quantum threshold PRF (`WorkerRequest::PqPrf`, wire-formats §2.9): the body is instead an
-//! X-Wing ciphertext to this node's per-epoch `pq_share_key` (with associated data binding the key
-//! label), and the response is the pilvi partial (`01 02 i ‖ 3040 B`) X-Wing-encrypted to the
+//! X-Wing ciphertext to this node's per-epoch `pq_share_key` (with associated data binding the
+//! epoch change the key is registered for), and the response is the pilvi partial (`01 02 i ‖ 3040 B`) X-Wing-encrypted to the
 //! client's key. A node without an epoch key or a share answers 503 / 404 with a text body.
 //!
 //! Every request emits one JSON-formatted log line tagged with

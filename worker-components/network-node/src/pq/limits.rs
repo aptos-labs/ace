@@ -99,16 +99,16 @@ impl PqChain for LimitedChain {
         limited(&self.reads, self.inner.endpoint(worker)).await
     }
 
-    async fn share_keys(&self, worker: &Addr) -> Result<Vec<(u64, pke_xwing::EncryptionKey)>> {
+    async fn share_keys(&self, worker: &Addr) -> Result<Vec<(Addr, pke_xwing::EncryptionKey)>> {
         limited(&self.reads, self.inner.share_keys(worker)).await
     }
 
-    async fn share_key(&self, worker: &Addr, key_epoch: u64) -> Result<pke_xwing::EncryptionKey> {
-        limited(&self.reads, self.inner.share_key(worker, key_epoch)).await
+    async fn share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<pke_xwing::EncryptionKey> {
+        limited(&self.reads, self.inner.share_key(worker, epoch_change)).await
     }
 
-    async fn register_share_key(&self, key_epoch: u64, ek: &pke_xwing::EncryptionKey) -> Result<()> {
-        limited(&self.writes, self.inner.register_share_key(key_epoch, ek)).await
+    async fn register_share_key(&self, epoch_change: &Addr, ek: &pke_xwing::EncryptionKey) -> Result<()> {
+        limited(&self.writes, self.inner.register_share_key(epoch_change, ek)).await
     }
 
     async fn session_kind(&self, addr: &Addr) -> Result<SessionKind> {
@@ -119,8 +119,8 @@ impl PqChain for LimitedChain {
         limited(&self.reads, self.inner.epoch_change_subsessions(epoch_change)).await
     }
 
-    async fn epoch_change_failed(&self, epoch_change: &Addr) -> Result<bool> {
-        limited(&self.reads, self.inner.epoch_change_failed(epoch_change)).await
+    async fn attempt_erasable(&self, epoch_change: &Addr) -> Result<bool> {
+        limited(&self.reads, self.inner.attempt_erasable(epoch_change)).await
     }
 
     async fn epoch_change_needs_key(&self, epoch_change: &Addr) -> Result<bool> {

@@ -7,13 +7,12 @@
 //! Layers:
 //!
 //! * [`keys`] — one X-Wing key per worker per epoch (protocols.md §9.5): a fresh seed
-//!   sampled when a transition attempt enters AWAIT_KEYS, persisted in the
+//!   sampled when an epoch-change attempt enters AWAIT_KEYS, persisted in the
 //!   state store, key `KDF(seed, "xwing-epoch-dk")` registered with
-//!   `ace::pq_share_key` under the attempt's label (a monotonic counter kept
-//!   by `ace::network`, not the epoch number). It receives the attempt's
-//!   shares and masked openings and, once the attempt reaches DONE, is the
-//!   epoch's request-envelope key. Per-session dealing seeds
-//!   `KDF(seed, session_addr)`.
+//!   `ace::pq_share_key` for the attempt's epoch change (the address of its
+//!   `epoch_change` session). It receives the attempt's shares and masked
+//!   openings and, once the attempt reaches DONE, is the epoch's
+//!   request-envelope key. Per-session dealing seeds `KDF(seed, session_addr)`.
 //! * [`chain`] — the [`PqChain`] trait: views and entry functions of
 //!   `pq_share_key`, `pq_vss`, `pq_dkg`, `pq_dkr`, plus [`AptosPqChain`], the
 //!   implementation over the Aptos REST API (same submission path as v5).
@@ -37,8 +36,9 @@
 //! * [`limits`] — [`ChainLimits`]: caps on one node's chain reads and
 //!   transactions in flight.
 //! * [`maintainer`] — [`PqMaintainer`]: wires the node into the maintainer
-//!   loop (view from the network state, tick loop, state-store GC by key
-//!   label, epoch decryption keys for the `/secrets` snapshot).
+//!   loop (view from the network state, tick loop, erasure of the epoch
+//!   changes no longer needed, epoch decryption keys for the `/secrets`
+//!   snapshot).
 
 pub mod chain;
 pub mod keys;

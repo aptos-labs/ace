@@ -18,13 +18,13 @@ import * as pilvi from "../src/pilvi";
 
 type Fixture = {
     n: number; t: number; f: number;
-    key_label: number;
+    epoch_change_hex: string;
     epoch_key_seed_hex: string;
     epoch_ek_bcs_hex: string;
     response_key_seed_hex: string;
     response_ek_bcs_hex: string;
     payload: {
-        keypair_id_hex: string; key_label: number; chain_id: number;
+        keypair_id_hex: string; epoch_change_hex: string; chain_id: number;
         module_addr_hex: string; module_name: string; label_hex: string; account_address_hex: string;
     };
     payload_bcs_hex: string;
@@ -42,6 +42,8 @@ type Fixture = {
 };
 
 const fx: Fixture = JSON.parse(readFileSync(resolve(__dirname, "../../test-fixtures/pq-prf-wire-v1.json"), "utf8"));
+/** The fixture's epoch-change id (current epoch change of the fake chain). */
+const EPOCH_CHANGE = AccountAddress.fromString("0x" + fx.epoch_change_hex);
 
 // Fake chain + workers for the session test. Installed through module mocks below.
 const fake = {
@@ -72,9 +74,9 @@ vi.mock("../src/_internal/common", async (importOriginal) => {
         }),
         createAptos: () => ({
             view: async ({ payload }: { payload: { function: string; functionArguments: string[] } }) => {
-                if (payload.function.endsWith("::network::pq_key_labels")) return [String(fx.key_label), "0", "0"];
+                if (payload.function.endsWith("::network::pq_epoch_changes")) return [EPOCH_CHANGE.toStringLong(), "0x0", "0x0"];
                 if (payload.function.endsWith("::pq_share_key::get_key_bcs")) {
-                    expect(payload.functionArguments[1]).toBe(String(fx.key_label));
+                    expect(payload.functionArguments[1]).toBe(EPOCH_CHANGE.toStringLong());
                     return ["0x" + fx.epoch_ek_bcs_hex];
                 }
                 throw new Error(`unexpected view ${payload.function}`);
@@ -93,7 +95,7 @@ const responseDk = new pke.DecryptionKey(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20PO
 function fixturePayload(): InstanceType<typeof PQ.PqPrfRequestPayload> {
     return new PQ.PqPrfRequestPayload({
         keypairId: AccountAddress.fromString("0x" + fx.payload.keypair_id_hex),
-        keyLabel: BigInt(fx.payload.key_label),
+        epochChange: AccountAddress.fromString("0x" + fx.payload.epoch_change_hex),
         contractId: ContractID.newAptos({
             chainId: fx.payload.chain_id,
             moduleAddr: AccountAddress.fromString("0x" + fx.payload.module_addr_hex),
@@ -121,7 +123,7 @@ describe("PqPrf wire format vs the Rust worker (pq-prf-wire-v1.json)", () => {
         expect(bytesToHex(PQ.PqPrfRequestPayload.fromBytes(p.toBytes()).toBytes())).toBe(fx.payload_bcs_hex);
         expect(bytesToHex(p.toWebAuthnChallenge())).toBe(fx.webauthn_challenge_hex);
         expect(bytesToHex(p.derivationInput())).toBe(fx.derivation_input_hex);
-        expect(bytesToHex(PQ.requestAd(BigInt(fx.key_label)))).toBe(fx.request_ad_hex);
+        expect(bytesToHex(PQ.requestAd(EPOCH_CHANGE))).toBe(fx.request_ad_hex);
         expect(bytesToHex(p.responseAd())).toBe(fx.response_ad_hex);
     });
 
@@ -140,26 +142,27 @@ describe("PqPrf wire format vs the Rust worker (pq-prf-wire-v1.json)", () => {
         const ct = xwing.encryptDerand({
             encryptionKey: epochKeys.encryptionKey,
             plaintext: reqBytes,
-            aad: PQ.requestAd(BigInt(fx.key_label)),
+            aad: PQ.requestAd(EPOCH_CHANGE),
             eseed: hexToBytes(fx.request_eseed_hex),
         });
         expect(new pke.Ciphertext(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305, ct).toHex()).toBe(fx.request_body_hex);
     });
 
-    it("a randomized TS envelope opens with the worker's epoch key under the label's AD only", async () => {
+    it("a randomized TS envelope opens with the worker's epoch key under the epoch change's AD only", async () => {
         const epochEk = pke.EncryptionKey.fromBytes(hexToBytes(fx.epoch_ek_bcs_hex)).unwrapOrThrow("epoch ek");
         const reqBytes = hexToBytes(fx.request_bcs_hex);
-        const body = await PQ.encryptRequest({ workerPqKey: epochEk, keyLabel: BigInt(fx.key_label), requestBytes: reqBytes });
+        const body = await PQ.encryptRequest({ workerPqKey: epochEk, epochChange: EPOCH_CHANGE, requestBytes: reqBytes });
         expect(body.slice(0, 6)).toBe("02e008");
         const ct = pke.Ciphertext.fromHex(body).unwrapOrThrow("ct");
         const epochDk = new pke.DecryptionKey(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305, epochKeys.decryptionKey);
-        const pt = (await pke.decrypt({ decryptionKey: epochDk, ciphertext: ct, aad: PQ.requestAd(BigInt(fx.key_label)) }))
+        const pt = (await pke.decrypt({ decryptionKey: epochDk, ciphertext: ct, aad: PQ.requestAd(EPOCH_CHANGE) }))
             .unwrapOrThrow("decrypt");
         expect(bytesToHex(pt)).toBe(fx.request_bcs_hex);
-        const wrong = await pke.decrypt({ decryptionKey: epochDk, ciphertext: ct, aad: PQ.requestAd(BigInt(fx.key_label - 1)) });
+        const other = AccountAddress.fromString("0x" + "06".repeat(32));
+        const wrong = await pke.decrypt({ decryptionKey: epochDk, ciphertext: ct, aad: PQ.requestAd(other) });
         expect(wrong.isOk).toBe(false);
         const hpke = await pke.keygen();
-        await expect(PQ.encryptRequest({ workerPqKey: hpke.encryptionKey, keyLabel: 1n, requestBytes: reqBytes }))
+        await expect(PQ.encryptRequest({ workerPqKey: hpke.encryptionKey, epochChange: EPOCH_CHANGE, requestBytes: reqBytes }))
             .rejects.toThrow(/X-Wing/);
     });
 
@@ -188,17 +191,17 @@ describe("PqPrf wire format vs the Rust worker (pq-prf-wire-v1.json)", () => {
 
 const epochDk = new pke.DecryptionKey(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305, epochKeys.decryptionKey);
 
-/** A fake worker: opens the PQ envelope, checks tag and label, answers with the fixture partial. */
+/** A fake worker: opens the PQ envelope, checks tag and epoch change, answers with the fixture partial. */
 async function fakeWorker(slot: number, body: string): Promise<Response> {
     const behaviour = fake.behaviour.get(slot) ?? "honest";
     if (behaviour === "offline") throw new TypeError("fetch failed (worker offline)");
     const ct = pke.Ciphertext.fromHex(body).unwrapOrThrow("envelope");
-    const pt = (await pke.decrypt({ decryptionKey: epochDk, ciphertext: ct, aad: PQ.requestAd(BigInt(fx.key_label)) }))
+    const pt = (await pke.decrypt({ decryptionKey: epochDk, ciphertext: ct, aad: PQ.requestAd(EPOCH_CHANGE) }))
         .unwrapOrThrow("worker decrypt");
     const d = new Deserializer(pt);
     expect(d.deserializeU8()).toBe(4);
     const payload = PQ.PqPrfRequestPayload.deserialize(d);
-    expect(payload.keyLabel).toBe(BigInt(fx.key_label));
+    expect(payload.epochChange.equals(EPOCH_CHANGE)).toBe(true);
     expect(bytesToHex(payload.derivationInput())).toBe(fx.derivation_input_hex);
     let partial = hexToBytes(fx.responses[slot].partial_hex);
     if (behaviour === "wrong") {

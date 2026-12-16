@@ -141,14 +141,15 @@ pub struct ThresholdVrfRequest {
 }
 
 /// Fields of a post-quantum threshold-PRF request (`WorkerRequest::PqPrf`) that the account
-/// signs over. Same shapes as [`ThresholdVrfRequestPayload`], except that `key_label` (the
-/// `pq_share_key` label of the epoch, `network::pq_key_labels().current`) takes the place of
-/// `epoch`: PQ shares and the request-envelope key are indexed by label. `response_enc_key` must
-/// be X-Wing. Wire format: `docs/auditor/wire-formats.md` §2.9.
+/// signs over. Same shapes as [`ThresholdVrfRequestPayload`], except that `epoch_change` (the
+/// address of the `epoch_change` session that set up the current epoch,
+/// `network::pq_epoch_changes().current`) takes the place of `epoch`: PQ shares and the
+/// request-envelope key are indexed by epoch change. `response_enc_key` must be X-Wing. Wire
+/// format: `docs/auditor/wire-formats.md` §2.9.
 #[derive(Serialize, Deserialize)]
 pub struct PqPrfRequestPayload {
     pub keypair_id: [u8; 32],
-    pub key_label: u64,
+    pub epoch_change: [u8; 32],
     pub contract_id: ContractId,
     pub label: Vec<u8>,
     pub account_address: [u8; 32],
@@ -161,7 +162,7 @@ pub struct PqPrfRequest {
     pub auth_proof: AptosAccountSignatureProof,
 }
 
-/// Domain prefix of the PQ request envelope's X-Wing associated data (`‖ u64 LE key label`).
+/// Domain prefix of the PQ request envelope's X-Wing associated data (`‖ epoch change (32)`).
 pub const PQ_PRF_REQUEST_AD_DST: &[u8] = b"ACE-PQPRF-v1/request";
 /// Domain prefix of the PQ response's X-Wing associated data (`‖ SHA3-256(BCS(payload))`).
 pub const PQ_PRF_RESPONSE_AD_DST: &[u8] = b"ACE-PQPRF-v1/response";
@@ -169,10 +170,11 @@ pub const PQ_PRF_RESPONSE_AD_DST: &[u8] = b"ACE-PQPRF-v1/response";
 /// (wire-formats.md §2.9: `x` is the same bytes as the tVRF input).
 pub const DERIVATION_INPUT_DST: &str = "ace.threshold-vrf.input.v1";
 
-/// X-Wing associated data of a PQ request envelope encrypted to the worker's key under `key_label`.
-pub fn pq_prf_request_ad(key_label: u64) -> Vec<u8> {
+/// X-Wing associated data of a PQ request envelope encrypted to the worker's key registered
+/// for `epoch_change`: `"ACE-PQPRF-v1/request" ‖ epoch_change` (52 bytes).
+pub fn pq_prf_request_ad(epoch_change: &[u8; 32]) -> Vec<u8> {
     let mut ad = PQ_PRF_REQUEST_AD_DST.to_vec();
-    ad.extend_from_slice(&key_label.to_le_bytes());
+    ad.extend_from_slice(epoch_change);
     ad
 }
 

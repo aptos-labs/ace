@@ -13,8 +13,9 @@ use tokio::time::Instant;
 /// How long each transaction of the slow node takes to commit.
 const LATENCY: Duration = Duration::from_secs(2);
 
-fn view(sessions: &[Addr]) -> PqView {
-    PqView { key_label: Some(1), sessions: sessions.to_vec() }
+/// The view of the attempt with epoch change `ec` running `sessions`.
+fn view(ec: &Addr, sessions: &[Addr]) -> PqView {
+    PqView { epoch_change: Some(*ec), sessions: sessions.to_vec() }
 }
 
 /// A `pq_dkg` among `who` with key set `ks`, all its VSS sessions created.
@@ -58,14 +59,14 @@ async fn acks_of_all_sessions_commit_together() {
     const K: usize = 3;
     let all = [0, 1, 2, 3];
     let h = Harness::new(4).await;
-    await_keys(&h, &all, 1).await;
-    let ks = h.world.key_set_snapshot(1, &h.addrs(&all));
+    let ec = begin_attempt(&h, &all).await;
+    let ks = h.world.key_set_snapshot(&ec, &h.addrs(&all));
     let gs: Vec<Addr> = (0..K).map(|_| dkg(&h, &all, &ks)).collect();
-    h.round(&[0, 1, 2], &view(&gs)).await;
+    h.round(&[0, 1, 2], &view(&ec, &gs)).await;
 
     h.world.set_latency(h.nodes[3].addr, LATENCY);
     let start = Instant::now();
-    h.nodes[3].node.tick(&view(&gs)).await;
+    h.nodes[3].node.tick(&view(&ec, &gs)).await;
     h.nodes[3].node.settled().await;
 
     let others = dealt_by(&h, &gs, &[0, 1, 2]).await;
@@ -83,26 +84,26 @@ async fn acks_of_all_sessions_commit_together() {
 async fn reveal_path_does_not_hold_up_acks() {
     let all = [0, 1, 2, 3];
     let mut h = Harness::new(4).await;
-    await_keys(&h, &all, 1).await;
+    let ec = begin_attempt(&h, &all).await;
     h.set_offline(3);
-    let ks = h.world.key_set_snapshot(1, &h.addrs(&all));
+    let ks = h.world.key_set_snapshot(&ec, &h.addrs(&all));
     let g1 = dkg(&h, &all, &ks);
-    h.round(&[0, 1, 2], &view(&[g1])).await;
-    h.round(&[0, 1, 2], &view(&[g1])).await;
+    h.round(&[0, 1, 2], &view(&ec, &[g1])).await;
+    h.round(&[0, 1, 2], &view(&ec, &[g1])).await;
     let s1 = session_dealt_by(&h, &g1, 0).await.unwrap();
     assert_eq!(h.world.vss_state(&s1).1, vec![true, true, true, false]);
     h.world.advance(ACK_WINDOW_MICROS + 1);
     let g2 = dkg(&h, &all, &ks);
-    h.round(&[1, 2], &view(&[g2])).await;
+    h.round(&[1, 2], &view(&ec, &[g2])).await;
 
     h.world.set_latency(h.nodes[0].addr, LATENCY);
     let t0 = Instant::now();
-    h.nodes[0].node.tick(&view(&[g1, g2])).await;
+    h.nodes[0].node.tick(&view(&ec, &[g1, g2])).await;
     tokio::time::sleep(2 * LATENCY).await;
     let g3 = dkg(&h, &all, &ks);
-    h.round(&[1, 2], &view(&[g3])).await;
+    h.round(&[1, 2], &view(&ec, &[g3])).await;
     let t1 = Instant::now();
-    h.nodes[0].node.tick(&view(&[g1, g2, g3])).await;
+    h.nodes[0].node.tick(&view(&ec, &[g1, g2, g3])).await;
     h.nodes[0].node.settled().await;
 
     let acks2 = committed(&h, 0, TxnKind::Ack, &dealt_by(&h, &[g2], &[1, 2]).await);

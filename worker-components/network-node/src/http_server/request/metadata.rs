@@ -40,7 +40,7 @@ pub(crate) fn record_reconstruction(ctx: &mut RequestContext, req: &Reconstructi
 pub(crate) fn record_pq_prf(ctx: &mut RequestContext, req: &PqPrfRequest) {
     ctx.flow = Some(Flow::PqPrf);
     ctx.keypair_short = Some(short_hex(&req.payload.keypair_id));
-    ctx.epoch = Some(req.payload.key_label);
+    ctx.epoch_change = Some(req.payload.epoch_change);
     ctx.enc_pk_hex = enc_pk_to_hex(&req.payload.response_enc_key);
 }
 

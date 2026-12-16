@@ -4,8 +4,8 @@
 //! Persistent state store for the network-node maintainer.
 //!
 //! Holds the post-quantum secret material that cannot be re-derived from the
-//! chain: per-epoch seeds, one share per PQ secret, and pending outbound
-//! dealing metadata (see `docs/operators/state-store.md`).
+//! chain: a seed per epoch change, one share per PQ secret, and pending
+//! outbound dealing metadata (see `docs/operators/state-store.md`).
 //!
 //! Layers, bottom to top:
 //!
@@ -15,8 +15,8 @@
 //! * [`EncryptedStore`] — wraps any [`StateStore`] and AEAD-encrypts every
 //!   value with `k_state = HKDF-SHA256(account_sk, "ace-state-v1")`, binding
 //!   the key name as associated data.
-//! * [`PqState`] — typed accessors (epoch seed, share, pending dealing) plus
-//!   epoch-based garbage collection.
+//! * [`PqState`] — typed accessors (seed, share, scratch, pending dealing),
+//!   each scoped to an epoch change, plus garbage collection.
 //!
 //! **Single writer.** Only the maintainer process opens the store. Request
 //! handlers never touch it; they keep pulling snapshots from the maintainer's
@@ -41,7 +41,7 @@ use std::sync::Arc;
 pub use encrypted::{derive_state_key, EncryptedStore, STATE_KEY_INFO};
 pub use file::FileStore;
 pub use memory::MemoryStore;
-pub use typed::{GcReport, PqState, RETAINED_EPOCHS};
+pub use typed::{epoch_change_hex, GcReport, PqState};
 pub use url_spec::{Backend, StoreUrl};
 
 #[cfg(feature = "redis")]
@@ -69,8 +69,10 @@ pub trait StateStore: Send + Sync {
 }
 
 /// Maximum key length in bytes. Comfortably below every backend's limit
-/// (S3: 1024, file names: 255 per component).
-pub const MAX_KEY_LEN: usize = 200;
+/// (S3: 1024, file names: 255 per component) and above the longest key the
+/// network node writes (about 215 bytes: a scratch name holding two 64-digit
+/// ids under a 64-digit epoch change).
+pub const MAX_KEY_LEN: usize = 256;
 
 /// Keys are `/`-separated segments of `[A-Za-z0-9._-]`, no empty segments and
 /// no segment starting with `.` (rules out `.`, `..`, and backend temp files), no leading or trailing `/`. This keeps them safe as file paths,
@@ -205,7 +207,7 @@ mod tests {
 
     #[test]
     fn key_validation() {
-        for ok in ["a", "v1/manifest", "v1/e/00000000000000000001/share/0xabc", "a.b_c-d"] {
+        for ok in ["a", "v1/manifest", "v1/ec/0a1b/share/0xabc", "a.b_c-d"] {
             validate_key(ok).unwrap();
         }
         for bad in ["", "/a", "a/", "a//b", "a/../b", ".", "..", "a b", "a\\b", "é", "a:b", "a/.hidden"] {

@@ -50,7 +50,7 @@ pub(crate) fn test_open_pq(
     snapshot: &crate::secrets::Snapshot,
     ct_bytes: &[u8],
     ctx: &mut RequestContext,
-) -> Result<(crate::verify::PqPrfRequest, u64), Outcome> {
+) -> Result<(crate::verify::PqPrfRequest, [u8; 32]), Outcome> {
     parse::decrypt_and_parse_pq_request(snapshot, ct_bytes, ctx)
 }
 
@@ -61,10 +61,10 @@ async fn handle_pq_envelope(state: &AppState, ct_bytes: &[u8], ctx: &mut Request
         Ok(snapshot) => snapshot,
         Err(outcome) => return outcome,
     };
-    let (request, key_label) = match parse::decrypt_and_parse_pq_request(&snapshot, ct_bytes, ctx) {
+    let (request, epoch_change) = match parse::decrypt_and_parse_pq_request(&snapshot, ct_bytes, ctx) {
         Ok(r) => r,
         Err(outcome) => return outcome,
     };
     metadata::record_pq_prf(ctx, &request);
-    flows::handle_pq_prf(state, &snapshot, request, key_label, ctx).await
+    flows::handle_pq_prf(state, &snapshot, request, &epoch_change, ctx).await
 }

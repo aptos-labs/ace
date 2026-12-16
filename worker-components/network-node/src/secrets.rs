@@ -16,18 +16,20 @@
 //! material.
 //!
 //! **PQ epoch keys.** With a state store, the snapshot also carries this
-//! worker's per-epoch X-Wing decryption keys (protocols.md §9.5): the key of
-//! the current epoch's label (`network::pq_key_labels().current`), which is the
-//! request-envelope key, and the previous label's key while it is still in the
-//! buffer window. They are per-epoch material like the shares, so this channel
-//! must stay private and authenticated. Old handlers ignore the field; new
-//! handlers read an absent field as "none".
+//! worker's per-epoch X-Wing decryption keys (protocols.md §9.5), each named by
+//! the epoch change it is registered for (the address of the attempt's
+//! `epoch_change` session): the key of the current epoch change
+//! (`network::pq_epoch_changes().current`), which is the request-envelope key,
+//! then the previous one's while it is still in the buffer window. They are
+//! per-epoch material like the shares, so this channel must stay private and
+//! authenticated. Old handlers ignore the field; new handlers read an absent
+//! field as "none".
 //!
 //! **PQ shares.** The snapshot also lists the PQ shares this worker holds under
-//! those two labels, for the `PqPrf` request path. A share is ≈ 538 KiB and immutable under its
-//! `(keypair_id, label)`, so the JSON carries only its SHA3-256; a handler fetches each body once
-//! from `GET {maintainer_url}/pq-share/<keypair_id>/<label>` and caches it while it stays listed
-//! (`docs/auditor/wire-formats.md` §11.9).
+//! those two epoch changes, for the `PqPrf` request path. A share is ≈ 538 KiB and immutable
+//! under its `(keypair_id, epoch_change)`, so the JSON carries only its SHA3-256; a handler
+//! fetches each body once from `GET {maintainer_url}/pq-share/<keypair_id>/<epoch_change>` and
+//! caches it while it stays listed (`docs/auditor/wire-formats.md` §11.9).
 //!
 //! No "in committee" flag: an empty `shares` map means "can't serve" whether
 //! that's because the node is genuinely not in the committee or because URH
@@ -56,22 +58,23 @@ pub enum SecretsSnapshotWire {
     #[serde(rename = "v1")]
     V1 {
         shares: Vec<ShareWire>,
-        /// PQ per-epoch X-Wing decryption keys (absent = none).
+        /// PQ per-epoch X-Wing decryption keys, current epoch change first (absent = none).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pq_epoch_keys: Vec<PqEpochKeyWire>,
-        /// PQ shares held under the current / previous key label, by digest (absent = none).
+        /// PQ shares held under the current / previous epoch change, by digest (absent = none).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pq_shares: Vec<PqShareWire>,
     },
 }
 
 /// Listing of one PQ share in the snapshot. The body is served separately
-/// (`GET {maintainer_url}/pq-share/<keypair_id>/<label>`).
+/// (`GET {maintainer_url}/pq-share/<keypair_id>/<epoch_change>`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PqShareWire {
     pub keypair_id: String,
-    /// `pq_share_key` label the share is stored under (the attempt that produced it).
-    pub label: u64,
+    /// The epoch change the share is stored under (the attempt that produced it), `0x` + 64 hex.
+    #[serde(with = "epoch_change_hex")]
+    pub epoch_change: [u8; 32],
     /// The share's committee slot (0-based).
     pub slot: u8,
     pub expected_usage: u64,
@@ -114,20 +117,56 @@ fn share_digest(wire: &[u8]) -> [u8; 32] {
     Sha3_256::digest(wire).into()
 }
 
-/// `(keypair_id as 0x-hex, key label)`.
-pub type PqShareKey = (String, u64);
+/// `(keypair_id as 0x-hex, epoch change)`.
+pub type PqShareKey = (String, [u8; 32]);
 
-/// One per-epoch X-Wing decryption key, identified by its `pq_share_key` label.
+/// PQ epoch decryption keys by the epoch change they are registered for, current first.
+pub type PqEpochKeys = Vec<([u8; 32], pke_xwing::DecryptionKey)>;
+
+/// One per-epoch X-Wing decryption key, identified by the epoch change it is registered for.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct PqEpochKeyWire {
-    pub label: u64,
+    /// The address of the attempt's `epoch_change` session, `0x` + 64 hex.
+    #[serde(with = "epoch_change_hex")]
+    pub epoch_change: [u8; 32],
     /// The 32-byte X-Wing decapsulation key, `0x`-prefixed hex.
     pub xwing_dk_hex: String,
 }
 
 impl std::fmt::Debug for PqEpochKeyWire {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PqEpochKeyWire").field("label", &self.label).finish_non_exhaustive()
+        f.debug_struct("PqEpochKeyWire")
+            .field("epoch_change", &epoch_change_str(&self.epoch_change))
+            .finish_non_exhaustive()
+    }
+}
+
+/// `0x` + 64 lowercase hex digits.
+pub fn epoch_change_str(ec: &[u8; 32]) -> String {
+    format!("0x{}", hex::encode(ec))
+}
+
+/// Parse an epoch change written as `0x` + 64 hex digits (the `0x` is optional).
+pub fn parse_epoch_change(s: &str) -> Result<[u8; 32]> {
+    let h = s.strip_prefix("0x").unwrap_or(s);
+    if h.len() != 64 {
+        return Err(anyhow!("epoch change {s:?} must be 64 hex digits"));
+    }
+    let b = hex::decode(h).with_context(|| format!("epoch change {s:?}"))?;
+    Ok(b.try_into().expect("64 hex digits are 32 bytes"))
+}
+
+/// Serde of a 32-byte epoch change as `0x` + 64 hex digits.
+mod epoch_change_hex {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(ec: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&super::epoch_change_str(ec))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+        let s = String::deserialize(d)?;
+        super::parse_epoch_change(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -159,9 +198,9 @@ pub struct ShareWire {
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub entries: Arc<HashMap<(String, u64), ShareEntry>>,
-    /// PQ per-epoch X-Wing decryption keys by `pq_share_key` label.
-    pub pq_epoch_keys: Arc<HashMap<u64, pke_xwing::DecryptionKey>>,
-    /// PQ shares by `(keypair_id, label)`.
+    /// PQ per-epoch X-Wing decryption keys by epoch change, current first.
+    pub pq_epoch_keys: Arc<PqEpochKeys>,
+    /// PQ shares by `(keypair_id, epoch change)`.
     pub pq_shares: Arc<HashMap<PqShareKey, PqShareEntry>>,
 }
 
@@ -181,22 +220,20 @@ impl Snapshot {
         self.entries.get(&(keypair_id.to_string(), epoch)).cloned()
     }
 
-    /// This worker's PQ X-Wing decryption key registered under `label` (the request path
-    /// looks up `network::pq_key_labels().current`, or the label a request names).
-    pub fn pq_epoch_dk(&self, label: u64) -> Option<&pke_xwing::DecryptionKey> {
-        self.pq_epoch_keys.get(&label)
+    /// This worker's PQ X-Wing decryption key registered for epoch change `ec`.
+    pub fn pq_epoch_dk(&self, ec: &[u8; 32]) -> Option<&pke_xwing::DecryptionKey> {
+        self.pq_epoch_keys.iter().find(|(e, _)| e == ec).map(|(_, dk)| dk)
     }
 
-    /// Labels of the PQ epoch keys held, newest first (the current label is tried first).
-    pub fn pq_epoch_labels_desc(&self) -> Vec<u64> {
-        let mut l: Vec<u64> = self.pq_epoch_keys.keys().copied().collect();
-        l.sort_unstable_by(|a, b| b.cmp(a));
-        l
+    /// The epoch changes of the PQ epoch keys held, current first (the order the request path
+    /// tries them in).
+    pub fn pq_epoch_changes(&self) -> Vec<[u8; 32]> {
+        self.pq_epoch_keys.iter().map(|(e, _)| *e).collect()
     }
 
-    /// This worker's PQ share of `keypair_id` stored under `label`.
-    pub fn pq_share(&self, keypair_id: &str, label: u64) -> Option<&PqShareEntry> {
-        self.pq_shares.get(&(keypair_id.to_string(), label))
+    /// This worker's PQ share of `keypair_id` stored under epoch change `ec`.
+    pub fn pq_share(&self, keypair_id: &str, ec: &[u8; 32]) -> Option<&PqShareEntry> {
+        self.pq_shares.get(&(keypair_id.to_string(), *ec))
     }
 }
 
@@ -207,11 +244,11 @@ impl Snapshot {
 #[derive(Clone)]
 pub struct LocalSecrets {
     pub shares: Arc<RwLock<HashMap<(String, u64), ShareEntry>>>,
-    /// PQ per-epoch X-Wing decryption keys by label, refreshed by the maintainer loop from the
-    /// state store. Empty without a state store.
-    pub pq_epoch_keys: Arc<RwLock<HashMap<u64, pke_xwing::DecryptionKey>>>,
-    /// PQ shares under the current / previous label, refreshed by the maintainer loop from the
-    /// state store. Empty without a state store.
+    /// PQ per-epoch X-Wing decryption keys by epoch change, current first, refreshed by the
+    /// maintainer loop from the state store. Empty without a state store.
+    pub pq_epoch_keys: Arc<RwLock<PqEpochKeys>>,
+    /// PQ shares under the current / previous epoch change, refreshed by the maintainer loop from
+    /// the state store. Empty without a state store.
     pub pq_shares: Arc<RwLock<HashMap<PqShareKey, PqShareEntry>>>,
 }
 
@@ -219,7 +256,7 @@ impl LocalSecrets {
     pub fn new(shares: Arc<RwLock<HashMap<(String, u64), ShareEntry>>>) -> Self {
         LocalSecrets {
             shares,
-            pq_epoch_keys: Arc::new(RwLock::new(HashMap::new())),
+            pq_epoch_keys: Arc::new(RwLock::new(Vec::new())),
             pq_shares: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -232,9 +269,9 @@ impl LocalSecrets {
         }
     }
 
-    /// Wire bytes of the PQ share of `(keypair_id, label)` (`GET /secrets/pq-share/…`).
-    pub async fn pq_share_body(&self, keypair_id: &str, label: u64) -> Option<zeroize::Zeroizing<Vec<u8>>> {
-        let key = (keypair_id.to_string(), label);
+    /// Wire bytes of the PQ share of `(keypair_id, ec)` (`GET /secrets/pq-share/…`).
+    pub async fn pq_share_body(&self, keypair_id: &str, ec: &[u8; 32]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        let key = (keypair_id.to_string(), *ec);
         let entry = self.pq_shares.read().await.get(&key).cloned()?;
         Some(pilvi::serialize_share(&entry.share))
     }
@@ -255,28 +292,28 @@ impl LocalSecrets {
             .collect();
         shares.sort_by_key(|s| (s.epoch, s.keypair_id.clone()));
         drop(entries);
-        let mut pq_epoch_keys: Vec<PqEpochKeyWire> = self
+        // Keep the order: current epoch change first.
+        let pq_epoch_keys: Vec<PqEpochKeyWire> = self
             .pq_epoch_keys
             .read()
             .await
             .iter()
-            .map(|(label, dk)| PqEpochKeyWire { label: *label, xwing_dk_hex: format!("0x{}", hex::encode(&dk.sk)) })
+            .map(|(ec, dk)| PqEpochKeyWire { epoch_change: *ec, xwing_dk_hex: format!("0x{}", hex::encode(&dk.sk)) })
             .collect();
-        pq_epoch_keys.sort_by_key(|k| k.label);
         let mut pq_shares: Vec<PqShareWire> = self
             .pq_shares
             .read()
             .await
             .iter()
-            .map(|((kid, label), e)| PqShareWire {
+            .map(|((kid, ec), e)| PqShareWire {
                 keypair_id: kid.clone(),
-                label: *label,
+                epoch_change: *ec,
                 slot: e.slot(),
                 expected_usage: e.expected_usage,
                 sha3_256: format!("0x{}", hex::encode(e.digest)),
             })
             .collect();
-        pq_shares.sort_by(|a, b| (a.label, &a.keypair_id).cmp(&(b.label, &b.keypair_id)));
+        pq_shares.sort_by(|a, b| (a.epoch_change, &a.keypair_id).cmp(&(b.epoch_change, &b.keypair_id)));
         SecretsSnapshotWire::V1 { shares, pq_epoch_keys, pq_shares }
     }
 }
@@ -296,7 +333,8 @@ pub struct RemoteSecrets {
     client: reqwest::Client,
     state: RwLock<Option<(Arc<Snapshot>, Instant)>>,
     ttl: Duration,
-    /// Parsed PQ shares by `(keypair_id, label)`, reused while the listing's digest is unchanged.
+    /// Parsed PQ shares by `(keypair_id, epoch change)`, reused while the listing's digest is
+    /// unchanged.
     pq_cache: std::sync::Mutex<HashMap<PqShareKey, PqShareEntry>>,
 }
 
@@ -368,11 +406,12 @@ impl RemoteSecrets {
         let cached = self.pq_cache.lock().unwrap().clone();
         let mut out = HashMap::new();
         for w in listing {
-            let key = (w.keypair_id.clone(), w.label);
+            let key = (w.keypair_id.clone(), w.epoch_change);
             let digest = match parse_digest(&w.sha3_256) {
                 Ok(d) => d,
                 Err(e) => {
-                    crate::wlog!("network-node: [handler] pq share listing {}@{}: {:#}", w.keypair_id, w.label, e);
+                    let ec = epoch_change_str(&w.epoch_change);
+                    crate::wlog!("network-node: [handler] pq share listing {}@{}: {:#}", w.keypair_id, ec, e);
                     continue;
                 }
             };
@@ -387,7 +426,7 @@ impl RemoteSecrets {
                 Err(e) => crate::wlog!(
                     "network-node: [handler] fetch pq share {}@{}: {:#} (retrying on the next refresh)",
                     w.keypair_id,
-                    w.label,
+                    epoch_change_str(&w.epoch_change),
                     e
                 ),
             }
@@ -397,7 +436,7 @@ impl RemoteSecrets {
     }
 
     async fn fetch_pq_share(&self, w: &PqShareWire, digest: &[u8; 32]) -> Result<PqShareEntry> {
-        let url = pq_share_url(&self.maintainer_url, &w.keypair_id, w.label);
+        let url = pq_share_url(&self.maintainer_url, &w.keypair_id, &w.epoch_change);
         let resp = self.client.get(&url).send().await.with_context(|| format!("GET {url}"))?;
         if !resp.status().is_success() {
             return Err(anyhow!("GET {} returned {}", url, resp.status()));
@@ -407,9 +446,10 @@ impl RemoteSecrets {
     }
 }
 
-/// `{maintainer_url}/pq-share/<keypair_id>/<label>` (`maintainer_url` is the `/secrets` URL).
-pub fn pq_share_url(maintainer_url: &str, keypair_id: &str, label: u64) -> String {
-    format!("{}/pq-share/{}/{}", maintainer_url.trim_end_matches('/'), keypair_id, label)
+/// `{maintainer_url}/pq-share/<keypair_id>/<epoch_change>` (`maintainer_url` is the `/secrets`
+/// URL; the epoch change as `0x` + 64 hex).
+pub fn pq_share_url(maintainer_url: &str, keypair_id: &str, ec: &[u8; 32]) -> String {
+    format!("{}/pq-share/{}/{}", maintainer_url.trim_end_matches('/'), keypair_id, epoch_change_str(ec))
 }
 
 fn parse_digest(h: &str) -> Result<[u8; 32]> {
@@ -457,25 +497,27 @@ pub fn snapshot_from_wire(wire: SecretsSnapshotWire) -> Result<Snapshot> {
             },
         );
     }
-    let mut pq = HashMap::new();
-    for k in pq_epoch_keys {
-        let sk = hex::decode(k.xwing_dk_hex.trim_start_matches("0x"))
-            .with_context(|| format!("decode PQ epoch key label={}", k.label))?;
-        if sk.len() != pke_xwing::DECAPSULATION_KEY_BYTES {
-            return Err(anyhow!(
-                "PQ epoch key label={} has length {} (want {})",
-                k.label,
-                sk.len(),
-                pke_xwing::DECAPSULATION_KEY_BYTES
-            ));
-        }
-        pq.insert(k.label, pke_xwing::DecryptionKey { sk });
-    }
+    let pq = pq_epoch_keys.into_iter().map(pq_epoch_key_from_wire).collect::<Result<PqEpochKeys>>()?;
     Ok(Snapshot {
         entries: Arc::new(entries),
         pq_epoch_keys: Arc::new(pq),
         pq_shares: Arc::new(HashMap::new()),
     })
+}
+
+fn pq_epoch_key_from_wire(k: PqEpochKeyWire) -> Result<([u8; 32], pke_xwing::DecryptionKey)> {
+    let ec = epoch_change_str(&k.epoch_change);
+    let sk = hex::decode(k.xwing_dk_hex.trim_start_matches("0x"))
+        .with_context(|| format!("decode PQ epoch key of epoch change {ec}"))?;
+    if sk.len() != pke_xwing::DECAPSULATION_KEY_BYTES {
+        return Err(anyhow!(
+            "PQ epoch key of epoch change {} has length {} (want {})",
+            ec,
+            sk.len(),
+            pke_xwing::DECAPSULATION_KEY_BYTES
+        ));
+    }
+    Ok((k.epoch_change, pke_xwing::DecryptionKey { sk }))
 }
 
 // ── Enum facade used by http_server ──────────────────────────────────────────
@@ -561,34 +603,41 @@ mod tests {
         assert!(pq_epoch_keys.is_empty());
     }
 
-    /// The maintainer → handler channel carries the PQ epoch decryption keys by label.
+    /// The maintainer → handler channel carries the PQ epoch decryption keys by epoch change,
+    /// in the maintainer's order (current first).
     #[tokio::test]
     async fn snapshot_wire_carries_pq_epoch_keys() {
         let local = LocalSecrets::new(Arc::new(RwLock::new(HashMap::new())));
-        let (ek7, dk7) = pke_xwing::keygen_from_seed(&[7u8; 32]);
-        let (_, dk9) = pke_xwing::keygen_from_seed(&[9u8; 32]);
-        local.pq_epoch_keys.write().await.insert(9, dk9.clone());
-        local.pq_epoch_keys.write().await.insert(7, dk7.clone());
+        let (ek9, dk9) = pke_xwing::keygen_from_seed(&[9u8; 32]);
+        let (_, dk7) = pke_xwing::keygen_from_seed(&[7u8; 32]);
+        let (current, previous) = ([0xc9u8; 32], [0xc7u8; 32]);
+        *local.pq_epoch_keys.write().await = vec![(current, dk9.clone()), (previous, dk7.clone())];
 
         let json = serde_json::to_string(&local.snapshot_wire().await).unwrap();
+        assert!(json.contains(&format!("\"epoch_change\":\"0x{}\"", "c9".repeat(32))), "{json}");
         let parsed: SecretsSnapshotWire = serde_json::from_str(&json).unwrap();
         let SecretsSnapshotWire::V1 { pq_epoch_keys, .. } = &parsed;
-        assert_eq!(pq_epoch_keys.iter().map(|k| k.label).collect::<Vec<_>>(), vec![7, 9]);
+        assert_eq!(pq_epoch_keys.iter().map(|k| k.epoch_change).collect::<Vec<_>>(), vec![current, previous]);
         assert!(!format!("{parsed:?}").contains(&hex::encode(&dk7.sk)), "Debug must not print keys");
 
         let snap = snapshot_from_wire(parsed).unwrap();
-        assert_eq!(snap.pq_epoch_dk(7), Some(&dk7));
-        assert_eq!(snap.pq_epoch_dk(9), Some(&dk9));
-        assert!(snap.pq_epoch_dk(8).is_none());
-        let ct = pke_xwing::encrypt(&ek7, b"envelope", b"ad").unwrap();
-        assert_eq!(pke_xwing::decrypt(snap.pq_epoch_dk(7).unwrap(), &ct, b"ad").unwrap(), b"envelope");
+        assert_eq!(snap.pq_epoch_changes(), vec![current, previous]);
+        assert_eq!(snap.pq_epoch_dk(&current), Some(&dk9));
+        assert_eq!(snap.pq_epoch_dk(&previous), Some(&dk7));
+        assert!(snap.pq_epoch_dk(&[8u8; 32]).is_none());
+        let ct = pke_xwing::encrypt(&ek9, b"envelope", b"ad").unwrap();
+        assert_eq!(pke_xwing::decrypt(snap.pq_epoch_dk(&current).unwrap(), &ct, b"ad").unwrap(), b"envelope");
 
         // A v5 maintainer's snapshot (no field) parses as "no PQ keys".
         let old = r#"{"schema":"v1","shares":[]}"#;
         let snap = snapshot_from_wire(serde_json::from_str(old).unwrap()).unwrap();
         assert!(snap.pq_epoch_keys.is_empty());
-        // Malformed key length is rejected.
-        let bad = r#"{"schema":"v1","shares":[],"pq_epoch_keys":[{"label":1,"xwing_dk_hex":"0x00"}]}"#;
-        assert!(snapshot_from_wire(serde_json::from_str(bad).unwrap()).is_err());
+        // Malformed key length or epoch change is rejected.
+        let ec = format!("0x{}", "01".repeat(32));
+        let bad = format!(r#"{{"schema":"v1","shares":[],"pq_epoch_keys":[{{"epoch_change":"{ec}","xwing_dk_hex":"0x00"}}]}}"#);
+        assert!(snapshot_from_wire(serde_json::from_str(&bad).unwrap()).is_err());
+        let dk = format!("0x{}", "00".repeat(32));
+        let bad = format!(r#"{{"schema":"v1","shares":[],"pq_epoch_keys":[{{"epoch_change":"0x1","xwing_dk_hex":"{dk}"}}]}}"#);
+        assert!(serde_json::from_str::<SecretsSnapshotWire>(&bad).is_err());
     }
 }

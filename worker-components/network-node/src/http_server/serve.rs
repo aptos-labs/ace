@@ -65,7 +65,7 @@ fn user_admin_router(state: AppState) -> Router {
 fn secrets_router(state: SecretsServerState) -> Router {
     Router::new()
         .route("/secrets", get(handle_get_secrets))
-        .route("/secrets/pq-share/:kid/:label", get(handle_get_pq_share))
+        .route("/secrets/pq-share/:kid/:epoch_change", get(handle_get_pq_share))
         .route("/healthz", get(handle_secrets_healthz))
         .route("/status", get(handle_secrets_status))
         .with_state(state)
@@ -96,9 +96,12 @@ async fn handle_get_secrets(State(state): State<SecretsServerState>) -> Json<Sec
 /// One PQ share's pilvi wire bytes, listed in `/secrets` by digest (wire-formats §11.9).
 async fn handle_get_pq_share(
     State(state): State<SecretsServerState>,
-    Path((kid, label)): Path<(String, u64)>,
+    Path((kid, epoch_change)): Path<(String, String)>,
 ) -> Response {
-    match state.local.pq_share_body(&kid, label).await {
+    let Ok(ec) = crate::secrets::parse_epoch_change(&epoch_change) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match state.local.pq_share_body(&kid, &ec).await {
         Some(body) => (
             [(header::CONTENT_TYPE, "application/octet-stream")],
             body.to_vec(),
@@ -250,8 +253,8 @@ mod tests {
         );
     }
 
-    /// `/secrets` lists a PQ share by digest; `/secrets/pq-share/<kid>/<label>` serves its bytes,
-    /// which the handler side checks against the listing (wire-formats §11.9).
+    /// `/secrets` lists a PQ share by digest; `/secrets/pq-share/<kid>/<epoch_change>` serves its
+    /// bytes, which the handler side checks against the listing (wire-formats §11.9).
     #[tokio::test]
     async fn pq_share_listing_and_body_route() {
         use crate::secrets::{pq_share_entry_from_body, pq_share_url, PqShareEntry};
@@ -265,7 +268,7 @@ mod tests {
             .pq_shares
             .write()
             .await
-            .insert((kid.clone(), 5), PqShareEntry::new(share, 16));
+            .insert((kid.clone(), [5u8; 32]), PqShareEntry::new(share, 16));
         let app = secrets_router(state);
 
         let resp = app
@@ -278,9 +281,10 @@ mod tests {
         let SecretsSnapshotWire::V1 { pq_shares, .. } = wire;
         assert_eq!(pq_shares.len(), 1);
         let listed = &pq_shares[0];
-        assert_eq!((listed.label, listed.slot, listed.expected_usage), (5, 2, 16));
+        assert_eq!((listed.epoch_change, listed.slot, listed.expected_usage), ([5u8; 32], 2, 16));
 
-        let url = pq_share_url("http://maintainer/secrets", &kid, 5);
+        let url = pq_share_url("http://maintainer/secrets", &kid, &[5u8; 32]);
+        assert!(url.ends_with(&format!("/0x{}", "05".repeat(32))), "{url}");
         let path = url.strip_prefix("http://maintainer").unwrap();
         let resp = app
             .clone()
@@ -300,7 +304,9 @@ mod tests {
         tampered[100] ^= 1;
         assert!(pq_share_entry_from_body(&tampered, listed, &digest).is_err());
 
-        let missing = path.replace("/5", "/6");
-        assert_eq!(get_status(app, &missing).await, StatusCode::NOT_FOUND);
+        let missing = path.replace(&"05".repeat(32), &"06".repeat(32));
+        assert_eq!(get_status(app.clone(), &missing).await, StatusCode::NOT_FOUND);
+        let malformed = path.replace(&format!("0x{}", "05".repeat(32)), "5");
+        assert_eq!(get_status(app, &malformed).await, StatusCode::NOT_FOUND);
     }
 }

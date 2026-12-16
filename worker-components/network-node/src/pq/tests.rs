@@ -10,9 +10,9 @@
 
 use super::chain::*;
 use super::fake_chain::{FakeNet, FakeWorld, KeySet};
-use super::keys::{attempt_prefix, BOOTSTRAP_LABEL};
+use super::keys::{attempt_prefix, BOOTSTRAP_EPOCH_CHANGE};
 use super::limits::ChainLimits;
-use super::maintainer::{attempt_abandoned, publish_view, spawn_tick_loop};
+use super::maintainer::{erase_unretained, publish_view, spawn_tick_loop, PqEpochChanges};
 use super::node::{Faults, PqConfig, PqNode, PqView, TouchPolicy};
 use super::transport::{RateLimit, RetryPolicy, ServeError};
 use super::types::Addr;
@@ -155,8 +155,8 @@ impl Harness {
         self.world.advance(ROUND_MICROS);
     }
 
-    async fn share(&self, i: usize, keypair: &Addr, label: u64) -> Option<(Addr, pilvi::Share)> {
-        self.nodes[i].node.load_share(keypair, label).await.unwrap()
+    async fn share(&self, i: usize, keypair: &Addr, ec: &Addr) -> Option<(Addr, pilvi::Share)> {
+        self.nodes[i].node.load_share(keypair, ec).await.unwrap()
     }
 }
 
@@ -175,7 +175,7 @@ fn derive_via_worker(shares: &[pilvi::Share], n: usize, label: &[u8]) -> [u8; 32
     let th = pilvi::Threshold::for_committee(n).unwrap();
     let payload = PqPrfRequestPayload {
         keypair_id: [0x5a; 32],
-        key_label: 1,
+        epoch_change: [0x07; 32],
         contract_id: ContractId::Aptos(AptosContractId {
             chain_id: 4,
             module_addr: [0x0c; 32],
@@ -209,23 +209,40 @@ fn consistent_prf(shares: &[pilvi::Share], t: usize) -> [u8; 32] {
     first
 }
 
-/// The AWAIT_KEYS phase of transition attempt `label`: every (online) node in `who` registers its
-/// epoch key under `label`.
-async fn await_keys(h: &Harness, who: &[usize], label: u64) {
-    h.round(who, &PqView { key_label: Some(label), sessions: vec![] }).await;
+/// The AWAIT_KEYS phase of the transition attempt with epoch change `ec`: every (online) node
+/// in `who` registers its key for `ec`.
+async fn await_keys(h: &Harness, who: &[usize], ec: &Addr) {
+    h.round(who, &PqView { epoch_change: Some(*ec), sessions: vec![] }).await;
 }
 
-/// The latest `pq_share_key` label of node `i`.
-async fn latest_label(h: &Harness, i: usize) -> Option<u64> {
+/// The epoch changes node `i` has a `pq_share_key` registered for, in registration order.
+async fn key_ids(h: &Harness, i: usize) -> Vec<Addr> {
     let a = h.nodes[i].addr;
-    h.world.client(a).share_keys(&a).await.unwrap().last().map(|(l, _)| *l)
+    h.world.client(a).share_keys(&a).await.unwrap().into_iter().map(|(e, _)| e).collect()
 }
 
-/// Transition attempt `label`: register keys, create a pq_dkg among `members` and run it (output
-/// label `label`). Restarts node `restart` before every round. Every member ends with a share.
-async fn run_dkg(h: &mut Harness, members: &[usize], label: u64, restart: Option<usize>) -> Addr {
-    let g = start_dkg(h, members, label).await;
-    let view = PqView { key_label: Some(label), sessions: vec![g] };
+/// A new transition attempt (its simulated epoch-change session) and its AWAIT_KEYS phase: every
+/// online node in `who` registers its key for it. Returns the epoch change.
+async fn begin_attempt(h: &Harness, who: &[usize]) -> Addr {
+    let ec = h.world.new_epoch_change();
+    await_keys(h, who, &ec).await;
+    ec
+}
+
+/// A new transition attempt that runs a pq_dkg among `members`: AWAIT_KEYS among the online
+/// members, the key set snapshot when it ends, then `pq_dkg::new_session` with it. Returns the
+/// DKG session and the attempt's epoch change.
+async fn start_dkg(h: &mut Harness, members: &[usize]) -> (Addr, Addr) {
+    let ec = begin_attempt(h, members).await;
+    let ks = h.world.key_set_snapshot(&ec, &h.addrs(members));
+    (h.world.new_pq_dkg(h.addrs(members), &ks), ec)
+}
+
+/// [`start_dkg`], then run the DKG to DONE, restarting node `restart` before every round. Every
+/// member ends with a share under the attempt's epoch change. Returns (DKG session, epoch change).
+async fn run_dkg(h: &mut Harness, members: &[usize], restart: Option<usize>) -> (Addr, Addr) {
+    let (g, ec) = start_dkg(h, members).await;
+    let view = PqView { epoch_change: Some(ec), sessions: vec![g] };
     for _ in 0..30 {
         if let Some(i) = restart {
             h.restart(i).await;
@@ -233,62 +250,33 @@ async fn run_dkg(h: &mut Harness, members: &[usize], label: u64, restart: Option
         h.round(members, &view).await;
         let mut all = true;
         for &i in members {
-            all &= h.share(i, &g, label).await.is_some_and(|(s, _)| s == g);
+            all &= h.share(i, &g, &ec).await.is_some_and(|(s, _)| s == g);
         }
         if all {
             assert_eq!(h.world.dkg(&g).state, DKG_STATE_DONE);
-            return g;
+            return (g, ec);
         }
     }
     panic!("DKG did not finish: {:?}", h.world.dkg(&g));
 }
 
-/// AWAIT_KEYS for `label` among the online `members`, the key set snapshot when it ends, then
-/// `pq_dkg::new_session` with it.
-async fn start_dkg(h: &mut Harness, members: &[usize], label: u64) -> Addr {
-    await_keys(h, members, label).await;
-    let ks = h.world.key_set_snapshot(label, &h.addrs(members));
-    h.world.new_pq_dkg(h.addrs(members), &ks)
-}
-
-/// A transition attempt `label` with its (simulated) epoch-change session: every online node in
-/// `who` records it (as the maintainer does) and registers its key (AWAIT_KEYS).
-async fn begin_attempt(h: &Harness, who: &[usize], label: u64) -> Addr {
-    let ec = h.world.new_epoch_change();
-    for &i in who {
-        if !h.offline.contains(&i) {
-            h.nodes[i].node.note_attempt(label, &ec).await.unwrap();
-        }
-    }
-    await_keys(h, who, label).await;
-    ec
-}
-
-/// The maintainer's erasure pass on node `i` (`PqMaintainer::erase_abandoned`) for network
-/// labels `(current, previous, pending)`.
-async fn erase_abandoned(h: &Harness, i: usize, labels: (u64, u64, u64)) -> Vec<u64> {
-    let (current, previous, pending) = labels;
-    let node = &h.nodes[i].node;
+/// The maintainer's erasure pass ([`erase_unretained`]) on node `i`, for the read `net` of
+/// `network::pq_epoch_changes()`, within the buffer window.
+async fn erase_pass(h: &Harness, i: usize, net: &PqEpochChanges) -> Vec<Addr> {
     let chain = h.world.client(h.nodes[i].addr);
-    let mut erased = Vec::new();
-    for (label, ec) in node.attempt_records().await.unwrap() {
-        let failed = match ec {
-            Some(ec) => chain.epoch_change_failed(&ec).await.unwrap(),
-            None => false,
-        };
-        if attempt_abandoned(label, current, previous, pending, failed) {
-            node.erase_attempt(label).await.unwrap();
-            erased.push(label);
-        }
-    }
-    erased
+    erase_unretained(&h.nodes[i].node, chain.as_ref(), net, false).await
 }
 
-/// Whether node `i`'s store holds anything of attempt `label`: its epoch seed, a share or scratch
-/// under the label, or an `att/<label>/` entry under any label.
-async fn holds_attempt(h: &Harness, i: usize, label: u64) -> bool {
+/// `network::pq_epoch_changes()` with only `current` set.
+fn current_is(ec: Addr) -> PqEpochChanges {
+    PqEpochChanges { current: Some(ec), ..Default::default() }
+}
+
+/// Whether node `i`'s store holds anything of attempt `ec`: its epoch seed, a share or scratch
+/// under it, or an `att/<ec>/` entry under any epoch change.
+async fn holds_attempt(h: &Harness, i: usize, ec: &Addr) -> bool {
     let st = h.nodes[i].node.store_for_testing();
-    st.epochs().await.contains(&label) || !st.scratch_entries(&attempt_prefix(label)).await.is_empty()
+    st.epoch_changes().await.contains(ec) || !st.scratch_entries(&attempt_prefix(ec)).await.is_empty()
 }
 
 /// Bring node `i` back online.
@@ -302,31 +290,29 @@ fn set_online(h: &mut Harness, i: usize) {
 #[tokio::test]
 async fn tick_loop_registers_bootstrap_key_on_first_empty_view() {
     let h = Harness::new(1).await;
-    let a = h.nodes[0].addr;
     let tx = spawn_tick_loop(h.nodes[0].node.clone(), Duration::from_secs(3600));
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(latest_label(&h, 0).await, None, "no tick before the first view");
+    assert!(key_ids(&h, 0).await.is_empty(), "no tick before the first view");
 
     publish_view(&tx, PqView::default());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while latest_label(&h, 0).await.is_none() {
+    while key_ids(&h, 0).await.is_empty() {
         assert!(tokio::time::Instant::now() < deadline, "bootstrap key not registered");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let keys = h.world.client(a).share_keys(&a).await.unwrap();
-    assert_eq!(keys.iter().map(|(l, _)| *l).collect::<Vec<_>>(), vec![BOOTSTRAP_LABEL]);
-    assert!(h.nodes[0].node.store_for_testing().get_epoch_seed(BOOTSTRAP_LABEL).await.unwrap().is_some());
+    assert_eq!(key_ids(&h, 0).await, vec![BOOTSTRAP_EPOCH_CHANGE]);
+    assert!(h.nodes[0].node.store_for_testing().get_epoch_seed(&BOOTSTRAP_EPOCH_CHANGE).await.unwrap().is_some());
 }
 
 #[tokio::test]
 async fn dkg_n4_with_restarts_and_rejected_dealing() {
     let mut h = Harness::new(4).await;
     let members = [0, 1, 2, 3];
-    let g = run_dkg(&mut h, &members, 1, Some(1)).await;
+    let (g, ec) = run_dkg(&mut h, &members, Some(1)).await;
 
     let mut shares = Vec::new();
     for i in members {
-        let (from, s) = h.share(i, &g, 1).await.unwrap();
+        let (from, s) = h.share(i, &g, &ec).await.unwrap();
         assert_eq!(from, g);
         assert_eq!(s.index() as usize, i);
         shares.push(s);
@@ -347,60 +333,57 @@ async fn dkg_n4_with_restarts_and_rejected_dealing() {
     assert!(h.nodes[2].node.verify_dealing_for_testing(&v, 2, b"garbage").await.is_err());
 }
 
-/// One epoch key per transition attempt: bootstrap label 0, then exactly the attempt's label;
-/// re-checking is idempotent; a node that lost its seed cannot replace the key within the attempt
-/// but gets a fresh one for the next attempt.
+/// One epoch key per transition attempt: the bootstrap key (`@0x0`), then exactly the attempt's
+/// epoch change; re-checking is idempotent; a key registered for one epoch change is not reused
+/// for another, in whatever order they come; the chain registers a pair once, so a node that lost
+/// its seed cannot replace the key within the attempt but gets a fresh one for the next attempt.
 #[tokio::test]
-async fn epoch_keys_are_per_attempt_label() {
+async fn epoch_keys_are_per_attempt() {
     use super::keys::{ensure_attempt_key, ensure_bootstrap_key, KeyAction};
     async fn open_store(h: &Harness) -> PqState {
         let raw = ace_state_store::open(&format!("file://{}", h.nodes[0].dir.display())).await.unwrap();
         PqState::open_encrypted(raw, &h.nodes[0].sk.to_bytes()).await.unwrap()
     }
     let mut h = Harness::new(1).await;
-    let a = h.nodes[0].addr;
-    let chain = h.world.client(a);
+    let chain = h.world.client(h.nodes[0].addr);
+    let [ec1, ec2, ec3, ec4] = [(); 4].map(|_| h.world.new_epoch_change());
     let st = open_store(&h).await;
-    assert_eq!(
-        ensure_bootstrap_key(chain.as_ref(), &st).await.unwrap(),
-        Some(KeyAction::Registered { label: 0, fresh_seed: true })
-    );
+    let boot = BOOTSTRAP_EPOCH_CHANGE;
+    let registered = |epoch_change| KeyAction::Registered { epoch_change, fresh_seed: true };
+    assert_eq!(ensure_bootstrap_key(chain.as_ref(), &st).await.unwrap(), Some(registered(boot)));
     assert_eq!(ensure_bootstrap_key(chain.as_ref(), &st).await.unwrap(), None);
-    assert_eq!(
-        ensure_attempt_key(chain.as_ref(), &st, 1).await.unwrap(),
-        KeyAction::Registered { label: 1, fresh_seed: true }
-    );
-    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, 1).await.unwrap(), KeyAction::Existing { label: 1 });
-    // The key set pins exactly the attempt's label: a key under an earlier label is not reused.
-    assert_eq!(
-        ensure_attempt_key(chain.as_ref(), &st, 3).await.unwrap(),
-        KeyAction::Registered { label: 3, fresh_seed: true }
-    );
-    // Labels only increase: once 3 is registered, attempt 2 cannot get a key.
-    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, 2).await.unwrap(), KeyAction::Unusable { label: 2 });
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec1).await.unwrap(), registered(ec1));
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec1).await.unwrap(), KeyAction::Existing { epoch_change: ec1 });
+    // The key set pins exactly the attempt's epoch change: the key for ec1 is not reused.
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec3).await.unwrap(), registered(ec3));
+    // Epoch changes have no order: ec2 still gets a key after ec3.
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec2).await.unwrap(), registered(ec2));
+    let again = chain.register_share_key(&ec2, &pke_xwing::keygen().0).await.unwrap_err();
+    assert!(format!("{again:#}").contains("E_ALREADY_REGISTERED"), "{again:#}");
     drop(st);
 
-    // The node's view drives the same logic (no new registration for label 3).
+    // The node's view drives the same logic (no new registration for ec3).
     h.restart(0).await;
     let txns = h.world.txns();
-    h.round(&[0], &PqView { key_label: Some(3), sessions: vec![] }).await;
-    assert_eq!(latest_label(&h, 0).await, Some(3));
+    h.round(&[0], &PqView { epoch_change: Some(ec3), sessions: vec![] }).await;
     assert_eq!(h.world.txns(), txns);
+    assert_eq!(key_ids(&h, 0).await, vec![boot, ec1, ec3, ec2]);
 
-    // Store lost after registering label 3 (seed lost mid-attempt): unusable for attempt 3 (the
-    // node sits it out), fresh key from a new seed for the next attempt (4).
+    // Store lost after registering ec3 (seed lost mid-attempt): unusable for attempt ec3 (the node
+    // sits it out), fresh key from a new seed for the next attempt (ec4). The chain keeps 4 keys:
+    // the oldest one (bootstrap) is pruned.
     std::fs::remove_dir_all(&h.nodes[0].dir).unwrap();
     h.restart(0).await;
     let st = open_store(&h).await;
-    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, 3).await.unwrap(), KeyAction::Unusable { label: 3 });
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec3).await.unwrap(), KeyAction::Unusable { epoch_change: ec3 });
     drop(st);
-    h.round(&[0], &PqView { key_label: Some(4), sessions: vec![] }).await;
-    assert_eq!(latest_label(&h, 0).await, Some(4));
+    h.round(&[0], &PqView { epoch_change: Some(ec4), sessions: vec![] }).await;
+    assert_eq!(key_ids(&h, 0).await, vec![ec1, ec3, ec2, ec4]);
     let st = open_store(&h).await;
-    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, 4).await.unwrap(), KeyAction::Existing { label: 4 });
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec4).await.unwrap(), KeyAction::Existing { epoch_change: ec4 });
 }
 
-/// BFT n = 4 (f = 1): one worker does not register in AWAIT_KEYS (offline), so it is NO_KEY in
+/// BFT n = 4 (f = 1): one worker does not register in AWAIT_KEYS (offline), so it has no key in
 /// the attempt's key set and in every dealing: it gets no ciphertext, cannot ACK, and its
 /// positions are revealed (one per session, within f). It comes back right after the snapshot
 /// and registers: too late, the key is never pinned. It still deals from this attempt's seed;
@@ -410,20 +393,21 @@ async fn dkg_n4_one_node_not_registering_is_revealed() {
     let mut h = Harness::new(4).await;
     let members = [0, 1, 2, 3];
     let stale = 3;
-    h.round(&members, &PqView::default()).await; // bootstrap keys (label 0)
+    h.round(&members, &PqView::default()).await; // bootstrap keys
     h.set_offline(stale);
-    let g = start_dkg(&mut h, &members, 1).await; // snapshot taken here
+    let (g, ec) = start_dkg(&mut h, &members).await; // snapshot taken here
     set_online(&mut h, stale);
-    assert_eq!(latest_label(&h, stale).await, Some(0));
-    assert_eq!(h.world.dkg(&g).worker_key_epochs, vec![1, 1, 1, NO_KEY_EPOCH]);
+    assert_eq!(key_ids(&h, stale).await, vec![BOOTSTRAP_EPOCH_CHANGE]);
+    let pinned = vec![Some(ec), Some(ec), Some(ec), None];
+    assert_eq!(h.world.dkg(&g).worker_keys, pinned);
 
-    let view = PqView { key_label: Some(1), sessions: vec![g] };
+    let view = PqView { epoch_change: Some(ec), sessions: vec![g] };
     let mut done = false;
     for _ in 0..30 {
         h.round(&members, &view).await;
         let mut all = true;
         for &i in &members {
-            all &= h.share(i, &g, 1).await.is_some_and(|(s, _)| s == g);
+            all &= h.share(i, &g, &ec).await.is_some_and(|(s, _)| s == g);
         }
         if all {
             done = true;
@@ -432,10 +416,10 @@ async fn dkg_n4_one_node_not_registering_is_revealed() {
     }
     let dkg = h.world.dkg(&g);
     assert!(done, "DKG did not finish: {dkg:?}");
-    assert_eq!(latest_label(&h, stale).await, Some(1), "late key registered");
+    assert_eq!(key_ids(&h, stale).await.last(), Some(&ec), "late key registered");
     for (j, v) in dkg.vss_sessions.iter().enumerate() {
-        let pins = h.world.client(h.nodes[0].addr).pq_vss(v).await.unwrap().s.recipient_key_epochs;
-        assert_eq!(pins, vec![1, 1, 1, NO_KEY_EPOCH], "session {j}");
+        let pins = h.world.client(h.nodes[0].addr).pq_vss(v).await.unwrap().s.recipient_keys;
+        assert_eq!(pins, pinned, "session {j}");
         let (state, acks, revealed) = h.world.vss_state(v);
         if state == VSS_STATE_SUCCESS {
             assert!(!acks[stale] && revealed[stale]);
@@ -445,7 +429,7 @@ async fn dkg_n4_one_node_not_registering_is_revealed() {
     assert_ne!(state, VSS_STATE_DEALER_COMMIT, "the stale worker still deals from this attempt's seed");
     let mut shares = Vec::new();
     for i in members {
-        shares.push(h.share(i, &g, 1).await.unwrap().1);
+        shares.push(h.share(i, &g, &ec).await.unwrap().1);
     }
     consistent_prf(&shares, 2);
 }
@@ -458,37 +442,37 @@ enum DkrFault {
     /// ACKs, no openings) and returns after DONE: exercises the public reveal path, and Q_ρ
     /// freezing at the dealing phase's deadline (its own session stays open until then).
     Offline(usize),
-    /// Node misses AWAIT_KEYS (its key is registered only after the key set snapshot), so every
-    /// position of it is pinned `NO_KEY_EPOCH`: it deals but cannot ACK, its positions are
+    /// Node misses AWAIT_KEYS (its key is registered only after the key set snapshot), so no
+    /// position of it has a pinned key: it deals but cannot ACK, its positions are
     /// revealed, it withholds its masked opening and sits the DKR out as a new holder.
     StaleKey(usize),
 }
 
-/// DKG among 0..4 (attempt label 1), then DKR 4 → 7 (0..7, attempt label 2) with one fault
+/// DKG among 0..4 (attempt ec1), then DKR 4 → 7 (0..7, attempt ec2) with one fault
 /// (f = 1 for n = 4). Restarts node `restart` before every DKR round.
 async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
     let mut h = Harness::new(7).await;
     let old = [0usize, 1, 2, 3];
     let all = [0usize, 1, 2, 3, 4, 5, 6];
-    let g = run_dkg(&mut h, &old, 1, None).await;
+    let (g, ec1) = run_dkg(&mut h, &old, None).await;
     let mut old_shares = Vec::new();
     for i in old {
-        old_shares.push(h.share(i, &g, 1).await.unwrap().1);
+        old_shares.push(h.share(i, &g, &ec1).await.unwrap().1);
     }
     let value = consistent_prf(&old_shares, 2);
     let derived = derive_via_worker(&old_shares, 4, b"derive-x");
     assert_ne!(derive_via_worker(&old_shares, 4, b"derive-x'"), derived, "another x, another output");
 
-    // AWAIT_KEYS of attempt 2: every node in cur ∪ nxt registers its key under label 2 (a stale
-    // node misses it; the deadline path lets the attempt proceed without it).
+    // AWAIT_KEYS of attempt ec2: every node in cur ∪ nxt registers its key for ec2 (a stale node
+    // misses it; the deadline path lets the attempt proceed without it).
     match fault {
         DkrFault::CorruptOpening(i) => h.set_faults(i, Faults { corrupt_openings: true, ..Default::default() }).await,
         DkrFault::Offline(_) => {}
         DkrFault::StaleKey(i) => h.set_offline(i),
     }
-    await_keys(&h, &all, 2).await;
+    let ec2 = begin_attempt(&h, &all).await;
     // AWAIT_KEYS ends: the key set is fixed now; a key registered later is never pinned.
-    let ks = h.world.key_set_snapshot(2, &h.addrs(&all));
+    let ks = h.world.key_set_snapshot(&ec2, &h.addrs(&all));
     let d = h.world.new_pq_dkr(g, h.addrs(&all), &ks).unwrap();
     match fault {
         DkrFault::Offline(i) => {
@@ -502,7 +486,7 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
         DkrFault::StaleKey(i) => set_online(&mut h, i),
         DkrFault::CorruptOpening(_) => {}
     }
-    let view = PqView { key_label: Some(2), sessions: vec![d] };
+    let view = PqView { epoch_change: Some(ec2), sessions: vec![d] };
     // New holders expected to assemble a share during the DKR.
     let receivers: Vec<usize> = all
         .iter()
@@ -521,7 +505,7 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
         }
         let mut have = true;
         for &i in &receivers {
-            have &= h.share(i, &g, 2).await.is_some_and(|(from, _)| from == d);
+            have &= h.share(i, &g, &ec2).await.is_some_and(|(from, _)| from == d);
         }
         if s.state_code == DKR_STATE_DONE && have {
             done = true;
@@ -541,13 +525,14 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
         _ => assert_eq!(s.q_rho, vec![0, 1, 2, 3]),
     }
     assert!(!forge_checks || forged);
-    // Every Q_rho session pinned exactly this attempt's label, except a stale node's positions.
+    // Every Q_rho session pinned exactly this attempt's epoch change, except a stale node's
+    // positions.
     for &j in &s.q_rho {
-        let pins = h.world.client(h.nodes[0].addr).pq_vss(&s.vss_sessions[j as usize]).await.unwrap().s.recipient_key_epochs;
+        let pins = h.world.client(h.nodes[0].addr).pq_vss(&s.vss_sessions[j as usize]).await.unwrap().s.recipient_keys;
         for (p, pin) in pins.iter().enumerate() {
             let node = if p < 4 { p } else { p - 4 };
             let stale = matches!(fault, DkrFault::StaleKey(s) if s == node);
-            assert_eq!(*pin, if stale { NO_KEY_EPOCH } else { 2 }, "session {j} position {p}");
+            assert_eq!(*pin, (!stale).then_some(ec2), "session {j} position {p}");
         }
     }
     let mut holders = receivers.clone();
@@ -561,9 +546,9 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
     if let DkrFault::StaleKey(i) = fault {
         // It registered its key late (never pinned), withheld its masked opening (its a_j(β_i)
         // are public) and sat the DKR out as a new holder: no digest, no new share.
-        assert_eq!(latest_label(&h, i).await, Some(2));
+        assert_eq!(key_ids(&h, i).await.last(), Some(&ec2));
         assert!(s.new_holder_digests[i].is_empty());
-        assert!(h.share(i, &g, 2).await.is_none());
+        assert!(h.share(i, &g, &ec2).await.is_none());
     }
     if let DkrFault::Offline(i) = fault {
         assert!(!s.q_rho.contains(&(i as u64)), "an offline dealer cannot be in Q_rho");
@@ -574,7 +559,7 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
         let mut back = false;
         for _ in 0..5 {
             h.round(&all, &view).await;
-            if h.share(i, &g, 2).await.is_some_and(|(from, _)| from == d) {
+            if h.share(i, &g, &ec2).await.is_some_and(|(from, _)| from == d) {
                 back = true;
                 break;
             }
@@ -585,7 +570,7 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
 
     let mut new_shares = Vec::new();
     for &k in &holders {
-        let (from, sh) = h.share(k, &g, 2).await.unwrap();
+        let (from, sh) = h.share(k, &g, &ec2).await.unwrap();
         assert_eq!(from, d);
         assert_eq!(sh.index() as usize, k);
         new_shares.push(sh);
@@ -628,8 +613,8 @@ async fn forged_openings_are_rejected(h: &Harness, d: &Addr) {
     let target = &h.nodes[4];
     let k = 4u64;
     let v0 = h.world.client(target.addr).pq_vss(&s.vss_sessions[s.q_rho[0] as usize]).await.unwrap();
-    let label = v0.s.recipient_key_epochs[4 + k as usize];
-    let ek = h.world.client(target.addr).share_key(&target.addr, label).await.unwrap();
+    let pinned = v0.s.recipient_keys[4 + k as usize].expect("new holder 4 has a pinned key");
+    let ek = h.world.client(target.addr).share_key(&target.addr, &pinned).await.unwrap();
     let fake_y = pilvi::serialize_masked_opening(&pilvi::DualPolynomial::from_seed(&[9; 32], 2, 1).unwrap().eval_old(0).unwrap());
     let ct = |i: u64| {
         bcs::to_bytes(&pke::Ciphertext::XWing(pke_xwing::encrypt(&ek, &fake_y, &wire::opening_ad(d, i, k)).unwrap())).unwrap()
@@ -641,23 +626,23 @@ async fn forged_openings_are_rejected(h: &Harness, d: &Addr) {
 
     let cases: Vec<(&str, OpeningMsg)> = vec![
         // Outsider key, claiming to be old holder 0.
-        ("impersonation", OpeningMsg::signed(&outsider, *d, node0.addr, 0, target.addr, k, label, ct(0))),
+        ("impersonation", OpeningMsg::signed(&outsider, *d, node0.addr, 0, target.addr, k, pinned, ct(0))),
         // Outsider signing as itself.
-        ("not an old holder", OpeningMsg::signed(&outsider, *d, outsider_addr, 0, target.addr, k, label, ct(0))),
+        ("not an old holder", OpeningMsg::signed(&outsider, *d, outsider_addr, 0, target.addr, k, pinned, ct(0))),
         // Unsigned.
         ("unsigned", {
-            let mut m = OpeningMsg::signed(&node0.sk, *d, node0.addr, 0, target.addr, k, label, ct(0));
+            let mut m = OpeningMsg::signed(&node0.sk, *d, node0.addr, 0, target.addr, k, pinned, ct(0));
             m.sig = vec![];
             m
         }),
         // Valid signature over a different ciphertext.
         ("tampered", {
-            let mut m = OpeningMsg::signed(&node0.sk, *d, node0.addr, 0, target.addr, k, label, ct(0));
+            let mut m = OpeningMsg::signed(&node0.sk, *d, node0.addr, 0, target.addr, k, pinned, ct(0));
             m.ct = ct(0);
             m
         }),
         // Old holder 1 claiming slot 0.
-        ("wrong slot", OpeningMsg::signed(&h.nodes[1].sk, *d, h.nodes[1].addr, 0, target.addr, k, label, ct(0))),
+        ("wrong slot", OpeningMsg::signed(&h.nodes[1].sk, *d, h.nodes[1].addr, 0, target.addr, k, pinned, ct(0))),
     ];
     for (what, m) in cases {
         let r = target.node.verify_opening_for_testing(d, 0, k as usize, &wire::encode(&m)).await;
@@ -669,62 +654,66 @@ async fn forged_openings_are_rejected(h: &Harness, d: &Addr) {
 
 /// More than f nodes fail: n = 4 (f = 1), attempt 1's DKG stalls once nodes 2 and 3 crash after
 /// AWAIT_KEYS (no dealer can reach the n - f ACKs needed to reveal; within its dealing phase it
-/// just waits). The epoch change goes to FAILED and cancels the DKG. Every node erases the attempt's material (its
-/// epoch seed and the dealings it received), and stops working on it. Attempt 2 (a new label)
-/// with every node back reaches DONE.
+/// just waits). The epoch change goes to FAILED and cancels the DKG. Every node erases the
+/// attempt's material (its epoch seed and the dealings it received), and stops working on it.
+/// Attempt ec2 (a new epoch change) with every node back reaches DONE.
 #[tokio::test]
 async fn dkg_more_than_f_failing_fails_then_retry_succeeds() {
     let mut h = Harness::new(4).await;
     let members = [0, 1, 2, 3];
-    let ec1 = begin_attempt(&h, &members, 1).await;
-    let ks = h.world.key_set_snapshot(1, &h.addrs(&members));
+    let ec1 = begin_attempt(&h, &members).await;
+    let ks = h.world.key_set_snapshot(&ec1, &h.addrs(&members));
     let g1 = h.world.new_pq_dkg(h.addrs(&members), &ks);
     h.set_offline(2);
     h.set_offline(3);
-    let view1 = PqView { key_label: Some(1), sessions: vec![g1] };
+    let view1 = PqView { epoch_change: Some(ec1), sessions: vec![g1] };
     for _ in 0..8 {
         h.round(&members, &view1).await;
     }
     assert_eq!(h.world.dkg(&g1).state, DKG_STATE_VSS_IN_PROGRESS, "stalled, not failed by itself");
     for i in [0, 1] {
-        assert!(holds_attempt(&h, i, 1).await, "node {i} has attempt-1 material");
-        assert!(h.nodes[i].node.store_for_testing().get_epoch_seed(1).await.unwrap().is_some());
+        assert!(holds_attempt(&h, i, &ec1).await, "node {i} has material of attempt ec1");
+        assert!(h.nodes[i].node.store_for_testing().get_epoch_seed(&ec1).await.unwrap().is_some());
     }
 
-    // FAILED: the sub-sessions are cancelled; network stays in the old epoch (no label recorded,
-    // nothing pending). A pass that has not seen FAILED keeps everything.
-    assert!(erase_abandoned(&h, 0, (0, 0, 0)).await.is_empty());
+    // FAILED: the sub-sessions are cancelled; the network stays in the old epoch (no PQ epoch yet,
+    // nothing pending). A pass that has not seen FAILED keeps everything, whether its read shows
+    // the attempt as pending or lags behind it.
+    let none = PqEpochChanges::default();
+    let running = PqEpochChanges { pending: Some(ec1), ..Default::default() };
+    assert!(erase_pass(&h, 0, &running).await.is_empty());
+    assert!(erase_pass(&h, 0, &none).await.is_empty());
     h.world.fail_epoch_change(&ec1, &[g1], &[]);
     assert_eq!(h.world.dkg(&g1).state, DKG_STATE_FAIL);
     for i in [0, 1] {
-        assert_eq!(erase_abandoned(&h, i, (0, 0, 0)).await, vec![1]);
-        assert!(!holds_attempt(&h, i, 1).await, "node {i} erased attempt 1");
+        assert_eq!(erase_pass(&h, i, &none).await, vec![ec1]);
+        assert!(!holds_attempt(&h, i, &ec1).await, "node {i} erased attempt ec1");
     }
-    // The returning nodes erase too (their seed for label 1).
+    // The returning nodes erase too (their seed for ec1).
     set_online(&mut h, 2);
     set_online(&mut h, 3);
     for i in [2, 3] {
-        assert!(holds_attempt(&h, i, 1).await);
-        assert_eq!(erase_abandoned(&h, i, (0, 0, 0)).await, vec![1]);
-        assert!(!holds_attempt(&h, i, 1).await);
+        assert!(holds_attempt(&h, i, &ec1).await);
+        assert_eq!(erase_pass(&h, i, &none).await, vec![ec1]);
+        assert!(!holds_attempt(&h, i, &ec1).await);
     }
     // An erased attempt's sessions are not worked on again (nothing is re-created).
-    h.round(&members, &PqView { key_label: None, sessions: vec![g1] }).await;
+    h.round(&members, &PqView { epoch_change: None, sessions: vec![g1] }).await;
     for i in members {
-        assert!(!holds_attempt(&h, i, 1).await);
+        assert!(!holds_attempt(&h, i, &ec1).await);
     }
 
-    // Retry: attempt 2, new label, new keys; DONE.
-    let ec2 = begin_attempt(&h, &members, 2).await;
-    let ks = h.world.key_set_snapshot(2, &h.addrs(&members));
+    // Retry: attempt ec2, new keys; DONE.
+    let ec2 = begin_attempt(&h, &members).await;
+    let ks = h.world.key_set_snapshot(&ec2, &h.addrs(&members));
     let g2 = h.world.new_pq_dkg(h.addrs(&members), &ks);
-    let view2 = PqView { key_label: Some(2), sessions: vec![g2] };
+    let view2 = PqView { epoch_change: Some(ec2), sessions: vec![g2] };
     let mut done = false;
     for _ in 0..30 {
         h.round(&members, &view2).await;
         let mut all = true;
         for &i in &members {
-            all &= h.share(i, &g2, 2).await.is_some_and(|(s, _)| s == g2);
+            all &= h.share(i, &g2, &ec2).await.is_some_and(|(s, _)| s == g2);
         }
         if all {
             done = true;
@@ -732,54 +721,58 @@ async fn dkg_more_than_f_failing_fails_then_retry_succeeds() {
         }
     }
     assert!(done, "retry did not finish: {:?}", h.world.dkg(&g2));
-    assert!(!h.world.client(h.nodes[0].addr).epoch_change_failed(&ec2).await.unwrap());
+    assert!(!h.world.client(h.nodes[0].addr).attempt_erasable(&ec2).await.unwrap());
     let mut shares = Vec::new();
     for i in members {
-        shares.push(h.share(i, &g2, 2).await.unwrap().1);
+        shares.push(h.share(i, &g2, &ec2).await.unwrap().1);
     }
     consistent_prf(&shares, 2);
-    // At DONE, label 2 becomes current: nothing of attempt 2 is erased.
+    // At DONE, ec2 becomes current: nothing of attempt ec2 is erased, whether the read shows it
+    // as current or lags behind.
+    h.world.finish_epoch_change(&ec2);
+    h.world.set_network(Some(ec2), None, None);
     for i in members {
-        assert!(erase_abandoned(&h, i, (2, 0, 0)).await.is_empty());
+        assert!(erase_pass(&h, i, &current_is(ec2)).await.is_empty());
+        assert!(erase_pass(&h, i, &none).await.is_empty());
     }
 }
 
-/// DKR 4 → 4. Attempt 2 stalls (old holders 2 and 3 crash after AWAIT_KEYS, more than f) and goes
-/// to FAILED: every node erases the attempt's material, including what it keeps under the old
-/// label (its `dkr_seed` and the old-segment shares `a_j(β_i)`), while the old shares stay. The
-/// retry (attempt 3) reaches DONE and the new shares give the old PRF value.
+/// DKR 4 → 4. Attempt ec2 stalls (old holders 2 and 3 crash after AWAIT_KEYS, more than f) and
+/// goes to FAILED: every node erases the attempt's material, including what it keeps under the
+/// old epoch change (its `dkr_seed` and the old-segment shares `a_j(β_i)`), while the old shares
+/// stay. The retry (attempt ec3) reaches DONE and the new shares give the old PRF value.
 #[tokio::test]
 async fn dkr_4_to_4_failed_attempt_is_erased_then_retry_succeeds() {
     let mut h = Harness::new(4).await;
     let nodes = [0usize, 1, 2, 3];
-    let g = run_dkg(&mut h, &nodes, 1, None).await;
+    let (g, ec1) = run_dkg(&mut h, &nodes, None).await;
     let mut old_shares = Vec::new();
     for i in nodes {
-        old_shares.push(h.share(i, &g, 1).await.unwrap().1);
+        old_shares.push(h.share(i, &g, &ec1).await.unwrap().1);
     }
     let value = consistent_prf(&old_shares, 2);
 
-    // Attempt 2: DKR 4 → 4; old holders 2 and 3 crash once the dual sessions exist.
-    let ec2 = begin_attempt(&h, &nodes, 2).await;
-    let ks = h.world.key_set_snapshot(2, &h.addrs(&nodes));
+    // Attempt ec2: DKR 4 → 4; old holders 2 and 3 crash once the dual sessions exist.
+    let ec2 = begin_attempt(&h, &nodes).await;
+    let ks = h.world.key_set_snapshot(&ec2, &h.addrs(&nodes));
     let d2 = h.world.new_pq_dkr(g, h.addrs(&nodes), &ks).unwrap();
-    assert_eq!((h.world.dkr(&d2).old_key_epochs, h.world.dkr(&d2).new_key_epochs), (vec![2; 4], vec![2; 4]));
+    assert_eq!((h.world.dkr(&d2).old_keys, h.world.dkr(&d2).new_keys), (vec![Some(ec2); 4], vec![Some(ec2); 4]));
     let c = h.world.client(h.nodes[0].addr);
     while h.world.dkr(&d2).state_code == DKR_STATE_START_VSSS {
         c.touch_pq_dkr(&d2).await.unwrap();
     }
     h.set_offline(2);
     h.set_offline(3);
-    let view2 = PqView { key_label: Some(2), sessions: vec![d2] };
+    let view2 = PqView { epoch_change: Some(ec2), sessions: vec![d2] };
     for _ in 0..8 {
         h.round(&nodes, &view2).await;
     }
     assert!(!h.world.dkr(&d2).frozen(), "Q_rho cannot freeze with 2 of 4 old holders");
     for i in [0, 1] {
         let st = h.nodes[i].node.store_for_testing();
-        let att = st.scratch_entries(&attempt_prefix(2)).await;
-        // Besides the attempt record (`att/<A>/ec`, under label 2) it all lives under the old label.
-        assert!(att.iter().all(|(l, n)| *l == 1 || (*l == 2 && n.ends_with("/ec"))), "{att:?}");
+        let att = st.scratch_entries(&attempt_prefix(&ec2)).await;
+        // It all lives under the old epoch change.
+        assert!(att.iter().all(|(e, _)| *e == ec1), "{att:?}");
         assert!(att.iter().any(|(_, n)| n.ends_with("dkr-seed")), "node {i} has its dkr_seed");
         assert!(att.iter().any(|(_, n)| n.contains("/vss/")), "node {i} has old-segment shares");
     }
@@ -788,25 +781,28 @@ async fn dkr_4_to_4_failed_attempt_is_erased_then_retry_succeeds() {
     assert_eq!(h.world.dkr(&d2).state_code, DKR_STATE_FAIL);
     set_online(&mut h, 2);
     set_online(&mut h, 3);
+    // `network::pq_epoch_changes()` after the rollback: current ec1 (the DKG's attempt), nothing
+    // pending.
+    h.world.finish_epoch_change(&ec1);
+    h.world.set_network(Some(ec1), None, None);
     for i in nodes {
-        // Network labels after the rollback: current 1 (the DKG's attempt), nothing pending.
-        assert_eq!(erase_abandoned(&h, i, (1, 0, 0)).await, vec![2]);
-        assert!(!holds_attempt(&h, i, 2).await, "node {i} erased attempt 2");
+        assert_eq!(erase_pass(&h, i, &current_is(ec1)).await, vec![ec2]);
+        assert!(!holds_attempt(&h, i, &ec2).await, "node {i} erased attempt ec2");
         // Old shares are never erased before DONE.
-        assert!(h.share(i, &g, 1).await.is_some_and(|(from, _)| from == g));
+        assert!(h.share(i, &g, &ec1).await.is_some_and(|(from, _)| from == g));
     }
 
-    // Retry: attempt 3, DKR 4 → 4 to DONE.
-    begin_attempt(&h, &nodes, 3).await;
-    let ks = h.world.key_set_snapshot(3, &h.addrs(&nodes));
+    // Retry: attempt ec3, DKR 4 → 4 to DONE.
+    let ec3 = begin_attempt(&h, &nodes).await;
+    let ks = h.world.key_set_snapshot(&ec3, &h.addrs(&nodes));
     let d3 = h.world.new_pq_dkr(g, h.addrs(&nodes), &ks).unwrap();
-    let view3 = PqView { key_label: Some(3), sessions: vec![d3] };
+    let view3 = PqView { epoch_change: Some(ec3), sessions: vec![d3] };
     let mut done = false;
     for _ in 0..40 {
         h.round(&nodes, &view3).await;
         let mut have = true;
         for &i in &nodes {
-            have &= h.share(i, &g, 3).await.is_some_and(|(from, _)| from == d3);
+            have &= h.share(i, &g, &ec3).await.is_some_and(|(from, _)| from == d3);
         }
         if h.world.dkr(&d3).state_code == DKR_STATE_DONE && have {
             done = true;
@@ -816,7 +812,7 @@ async fn dkr_4_to_4_failed_attempt_is_erased_then_retry_succeeds() {
     assert!(done, "DKR retry did not finish: {:?}", h.world.dkr(&d3));
     let mut new_shares = Vec::new();
     for i in nodes {
-        new_shares.push(h.share(i, &g, 3).await.unwrap().1);
+        new_shares.push(h.share(i, &g, &ec3).await.unwrap().1);
     }
     assert_eq!(consistent_prf(&new_shares, 2), value);
 }
@@ -840,10 +836,10 @@ async fn dkr_malicious_dealer_revealing_an_honest_holder_cannot_stall() {
     let nodes = [0usize, 1, 2, 3];
     let honest = [0usize, 1, 2];
     let (m, victim) = (3usize, 0usize);
-    let g = run_dkg(&mut h, &nodes, 1, None).await;
+    let (g, ec1) = run_dkg(&mut h, &nodes, None).await;
     let mut old_shares = Vec::new();
     for i in nodes {
-        old_shares.push(h.share(i, &g, 1).await.unwrap().1);
+        old_shares.push(h.share(i, &g, &ec1).await.unwrap().1);
     }
     let value = consistent_prf(&old_shares, 2);
 
@@ -860,16 +856,16 @@ async fn dkr_malicious_dealer_revealing_an_honest_holder_cannot_stall() {
         },
     )
     .await;
-    await_keys(&h, &nodes, 2).await;
-    let ks = h.world.key_set_snapshot(2, &h.addrs(&nodes));
+    let ec2 = begin_attempt(&h, &nodes).await;
+    let ks = h.world.key_set_snapshot(&ec2, &h.addrs(&nodes));
     let d = h.world.new_pq_dkr(g, h.addrs(&nodes), &ks).unwrap();
-    let view = PqView { key_label: Some(2), sessions: vec![d] };
+    let view = PqView { epoch_change: Some(ec2), sessions: vec![d] };
     let mut done = false;
     for _ in 0..PHASE_ROUNDS {
         h.round(&nodes, &view).await;
         let mut have = true;
         for &i in &honest {
-            have &= h.share(i, &g, 2).await.is_some_and(|(from, _)| from == d);
+            have &= h.share(i, &g, &ec2).await.is_some_and(|(from, _)| from == d);
         }
         if h.world.dkr(&d).state_code == DKR_STATE_DONE && have {
             done = true;
@@ -894,7 +890,7 @@ async fn dkr_malicious_dealer_revealing_an_honest_holder_cannot_stall() {
     // although its position was revealed in a Q_ρ session.
     let mut new_shares = Vec::new();
     for k in honest {
-        new_shares.push(h.share(k, &g, 2).await.unwrap().1);
+        new_shares.push(h.share(k, &g, &ec2).await.unwrap().1);
     }
     assert_eq!(consistent_prf(&new_shares, 2), value);
 }
@@ -937,11 +933,11 @@ fn outsider(h: &Harness) -> (SigningKey, Addr) {
 async fn pull_serving_rules_and_dealer_restart_serves_identical_bytes() {
     let mut h = Harness::new(4).await;
     let members = [0, 1, 2, 3];
-    let g = start_dkg(&mut h, &members, 1).await;
+    let (g, ec) = start_dkg(&mut h, &members).await;
     // Node 3 stops ticking: it never pulls or ACKs, so node 0's session stays in RECIPIENT_ACK
     // for the next rounds (the ACK window lasts 10 rounds).
     h.set_offline(3);
-    let view = PqView { key_label: Some(1), sessions: vec![g] };
+    let view = PqView { epoch_change: Some(ec), sessions: vec![g] };
     let mut v = None;
     for _ in 0..3 {
         h.round(&members, &view).await;
@@ -1009,11 +1005,11 @@ async fn pull_serving_rules_and_dealer_restart_serves_identical_bytes() {
 async fn recipient_restart_repulls_and_acks() {
     let mut h = Harness::new(4).await;
     let members = [0, 1, 2, 3];
-    let g = start_dkg(&mut h, &members, 1).await;
+    let (g, ec) = start_dkg(&mut h, &members).await;
     // Dealers 1 and 3 are unreachable for one round (they still tick): every pull from them fails.
     h.net.set_offline(h.nodes[1].addr, true);
     h.net.set_offline(h.nodes[3].addr, true);
-    let view = PqView { key_label: Some(1), sessions: vec![g] };
+    let view = PqView { epoch_change: Some(ec), sessions: vec![g] };
     h.round(&members, &view).await;
     let v0 = session_dealt_by(&h, &g, 0).await.unwrap();
     assert!(h.world.vss_state(&v0).1[2], "node 2 pulled and ACKed node 0's dealing");
@@ -1030,7 +1026,7 @@ async fn recipient_restart_repulls_and_acks() {
         h.round(&members, &view).await;
         let mut all = true;
         for &i in &members {
-            all &= h.share(i, &g, 1).await.is_some_and(|(s, _)| s == g);
+            all &= h.share(i, &g, &ec).await.is_some_and(|(s, _)| s == g);
         }
         if all {
             done = true;
@@ -1046,7 +1042,7 @@ async fn recipient_restart_repulls_and_acks() {
     }
     let mut shares = Vec::new();
     for i in members {
-        shares.push(h.share(i, &g, 1).await.unwrap().1);
+        shares.push(h.share(i, &g, &ec).await.unwrap().1);
     }
     consistent_prf(&shares, 2);
 }
@@ -1062,24 +1058,24 @@ async fn late_new_holder_pulls_openings_until_old_share_is_erased() {
     let old = [0usize, 1, 2, 3];
     let all = [0usize, 1, 2, 3, 4, 5, 6];
     let late = 6usize;
-    let g = run_dkg(&mut h, &old, 1, None).await;
+    let (g, ec1) = run_dkg(&mut h, &old, None).await;
     let mut old_shares = Vec::new();
     for i in old {
-        old_shares.push(h.share(i, &g, 1).await.unwrap().1);
+        old_shares.push(h.share(i, &g, &ec1).await.unwrap().1);
     }
     let value = consistent_prf(&old_shares, 2);
 
-    await_keys(&h, &all, 2).await;
-    let ks = h.world.key_set_snapshot(2, &h.addrs(&all));
+    let ec2 = begin_attempt(&h, &all).await;
+    let ks = h.world.key_set_snapshot(&ec2, &h.addrs(&all));
     let d = h.world.new_pq_dkr(g, h.addrs(&all), &ks).unwrap();
     h.set_offline(late);
-    let view = PqView { key_label: Some(2), sessions: vec![d] };
+    let view = PqView { epoch_change: Some(ec2), sessions: vec![d] };
     let mut done = false;
     for _ in 0..40 {
         h.round(&all, &view).await;
         let mut have = true;
         for i in 0..late {
-            have &= h.share(i, &g, 2).await.is_some_and(|(from, _)| from == d);
+            have &= h.share(i, &g, &ec2).await.is_some_and(|(from, _)| from == d);
         }
         if h.world.dkr(&d).state_code == DKR_STATE_DONE && have {
             done = true;
@@ -1087,14 +1083,14 @@ async fn late_new_holder_pulls_openings_until_old_share_is_erased() {
         }
     }
     assert!(done, "DKR did not finish: {:?}", h.world.dkr(&d));
-    assert!(h.share(late, &g, 2).await.is_none());
+    assert!(h.share(late, &g, &ec2).await.is_none());
     assert_eq!(old.iter().map(|&i| pulls(&h, late, i)).sum::<usize>(), 0);
 
     set_online(&mut h, late);
     let mut back = false;
     for _ in 0..5 {
         h.round(&all, &view).await;
-        if h.share(late, &g, 2).await.is_some_and(|(from, _)| from == d) {
+        if h.share(late, &g, &ec2).await.is_some_and(|(from, _)| from == d) {
             back = true;
             break;
         }
@@ -1103,7 +1099,7 @@ async fn late_new_holder_pulls_openings_until_old_share_is_erased() {
     assert!(old.iter().all(|&i| pulls(&h, late, i) > 0), "it pulled from every old holder");
     let mut new_shares = Vec::new();
     for k in all {
-        new_shares.push(h.share(k, &g, 2).await.unwrap().1);
+        new_shares.push(h.share(k, &g, &ec2).await.unwrap().1);
     }
     assert_eq!(consistent_prf(&new_shares, 3), value);
 
@@ -1124,8 +1120,8 @@ async fn late_new_holder_pulls_openings_until_old_share_is_erased() {
     let r = h.nodes[5].node.serve(&h.pull_req(&sk6, n6, MsgKind::Opening, d, late as u64, 5)).await;
     assert!(matches!(r, Err(ServeError::Rejected(_))), "node 5 is not an old holder: {r:?}");
 
-    // Old holder 0's old share (label 1) is erased: it stops serving.
-    h.nodes[0].node.store_for_testing().gc_where(|l| l != 1).await.unwrap();
+    // Old holder 0's old share (under ec1) is erased: it stops serving.
+    h.nodes[0].node.store_for_testing().gc_where(|e| *e != ec1).await.unwrap();
     let r = h.nodes[0].node.serve(&h.pull_req(&sk6, n6, MsgKind::Opening, d, late as u64, 0)).await;
     assert!(matches!(r, Err(ServeError::Gone(_))), "{r:?}");
 }

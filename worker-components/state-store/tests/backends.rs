@@ -41,36 +41,37 @@ async fn exercise(url: &str) {
     // Fresh namespace per run is not possible for the manifest key, so start
     // by GC'ing everything a previous run may have left behind.
     let st = PqState::open_encrypted(raw.clone(), &sk).await.expect("open typed");
-    st.gc(u64::MAX).await.unwrap();
+    st.gc_where(|_| false).await.unwrap();
     for k in st.pending_keys().await {
         st.delete_pending(&k).await.unwrap();
     }
-    st.put_epoch_seed(1, &[1u8; 32]).await.unwrap();
-    st.put_epoch_seed(2, &[2u8; 32]).await.unwrap();
-    st.put_epoch_seed(3, &[3u8; 32]).await.unwrap();
+    let (ec1, ec2, ec3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    st.put_epoch_seed(&ec1, &[1u8; 32]).await.unwrap();
+    st.put_epoch_seed(&ec2, &[2u8; 32]).await.unwrap();
+    st.put_epoch_seed(&ec3, &[3u8; 32]).await.unwrap();
     let share = vec![0x5Au8; 487 * 1024];
-    st.put_share("0xsecret", 1, &share).await.unwrap();
-    st.put_share("0xsecret", 3, &share).await.unwrap();
+    st.put_share("0xsecret", &ec1, &share).await.unwrap();
+    st.put_share("0xsecret", &ec3, &share).await.unwrap();
     st.put_pending("dkr/0xsession", b"pending").await.unwrap();
     drop(st);
 
     let raw = open(url).await.expect("reopen backend");
     let st = PqState::open_encrypted(raw.clone(), &sk).await.expect("reopen typed");
-    assert_eq!(st.epochs().await, vec![1, 2, 3]);
-    assert_eq!(&**st.get_share("0xsecret", 3).await.unwrap().unwrap(), &share[..]);
-    let r = st.gc(3).await.unwrap();
-    assert_eq!(r.seeds_deleted, vec![1]);
-    assert_eq!(r.shares_deleted, vec![("0xsecret".to_string(), 1)]);
-    assert!(st.get_share("0xsecret", 1).await.unwrap().is_none());
-    assert_eq!(*st.get_epoch_seed(2).await.unwrap().unwrap(), [2u8; 32]);
+    assert_eq!(st.epoch_changes().await, vec![ec1, ec2, ec3]);
+    assert_eq!(&**st.get_share("0xsecret", &ec3).await.unwrap().unwrap(), &share[..]);
+    let r = st.gc_where(|e| *e != ec1).await.unwrap();
+    assert_eq!(r.seeds_deleted, vec![ec1]);
+    assert_eq!(r.shares_deleted, vec![("0xsecret".to_string(), ec1)]);
+    assert!(st.get_share("0xsecret", &ec1).await.unwrap().is_none());
+    assert_eq!(*st.get_epoch_seed(&ec2).await.unwrap().unwrap(), [2u8; 32]);
 
     // Wrong account key cannot read anything.
     assert!(PqState::open_encrypted(raw.clone(), &[0x43u8; 32]).await.is_err());
 
     // Clean up.
-    st.gc(u64::MAX).await.unwrap();
+    st.gc_where(|_| false).await.unwrap();
     st.delete_pending("dkr/0xsession").await.unwrap();
-    assert!(st.epochs().await.is_empty());
+    assert!(st.epoch_changes().await.is_empty());
 }
 
 #[cfg(feature = "redis")]

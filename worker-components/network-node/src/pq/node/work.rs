@@ -36,7 +36,7 @@ use tokio::sync::watch;
 /// A unit of work, keyed by session and role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Work {
-    /// Register this node's epoch key for the view's key label.
+    /// Register this node's epoch key for the view's epoch change.
     Key,
     /// A `pq_dkg` / `pq_dkr` session.
     Session(Addr),
@@ -91,8 +91,8 @@ impl Drop for Claim {
 /// What the items of a VSS session need from its parent DKG / DKR.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct VssCtx {
-    /// The parent's attempt label: nothing is done for an abandoned attempt.
-    pub(super) attempt: u64,
+    /// The parent's attempt (its epoch change): nothing is done once it is erased.
+    pub(super) attempt: Addr,
     /// Where this node takes its dealing seed from if it deals the session; `None`: do not deal.
     pub(super) seed: Option<SeedSource>,
 }
@@ -102,7 +102,7 @@ impl PqNode {
     /// waiting for that work; errors are logged per item.
     pub async fn tick(self: &Arc<Self>, view: &PqView) {
         self.prune_opening_caches().await;
-        let target = view.key_label;
+        let target = view.epoch_change;
         if *self.key_target_done.lock().unwrap() != Some(target) {
             let n = self.clone();
             self.start(Work::Key, async move { n.key_step(target).await });
@@ -129,27 +129,30 @@ impl PqNode {
         }
     }
 
-    /// Make sure this node's epoch key for `target` is registered: `Some(label)` the running
-    /// attempt's label, `None` any key (bootstrap; `keys`).
-    async fn key_step(&self, target: Option<u64>) {
-        let r = match target {
-            Some(label) => keys::ensure_attempt_key(self.chain.as_ref(), &self.store, label).await.map(Some),
+    /// Make sure this node's epoch key for `target` is registered: `Some(ec)` the running
+    /// attempt's epoch change, `None` any key (bootstrap; `keys`).
+    async fn key_step(&self, target: Option<Addr>) {
+        let r = match &target {
+            Some(ec) => keys::ensure_attempt_key(self.chain.as_ref(), &self.store, ec).await.map(Some),
             None => keys::ensure_bootstrap_key(self.chain.as_ref(), &self.store).await,
         };
+        let target_hex = target.as_ref().map(addr_hex);
         match r {
-            Ok(Some(KeyAction::Registered { label, fresh_seed })) => {
-                wlog!("pq: registered X-Wing epoch key label={} (fresh_seed={})", label, fresh_seed)
-            }
-            Ok(Some(KeyAction::Unusable { label })) => wlog!(
-                "pq: WARNING: registered key label={} has no epoch seed in the store (lost?); \
-                 this node cannot receive shares in this transition",
-                label
+            Ok(Some(KeyAction::Registered { epoch_change, fresh_seed })) => wlog!(
+                "pq: registered X-Wing epoch key for epoch change {} (fresh_seed={})",
+                addr_hex(&epoch_change),
+                fresh_seed
+            ),
+            Ok(Some(KeyAction::Unusable { epoch_change })) => wlog!(
+                "pq: WARNING: the key registered for epoch change {} has no epoch seed in the store \
+                 (lost?); this node cannot receive shares in this epoch change",
+                addr_hex(&epoch_change)
             ),
             Ok(_) => {}
             // Retried every tick; logged once per target (e.g. pq_share_key not deployed).
             Err(e) => {
-                return self.warn_once(format!("key/{target:?}"), || {
-                    format!("pq: epoch key (target label {target:?}): {e:#} (retrying)")
+                return self.warn_once(format!("key/{target_hex:?}"), || {
+                    format!("pq: epoch key (target epoch change {target_hex:?}): {e:#} (retrying)")
                 })
             }
         }
@@ -181,7 +184,7 @@ impl PqNode {
     }
 
     async fn vss_item(self: &Arc<Self>, v_addr: &Addr, ctx: VssCtx) {
-        if self.is_abandoned(ctx.attempt) {
+        if self.is_erased(&ctx.attempt) {
             return;
         }
         let r = match self.chain.pq_vss(v_addr).await {
@@ -195,10 +198,10 @@ impl PqNode {
 
     /// Start the dealer item of `v`, which this node deals. It reads the session afresh: an item
     /// that just finished may have moved it on.
-    pub(super) fn start_dealer(self: &Arc<Self>, v: Addr, src: SeedSource, attempt: u64) {
+    pub(super) fn start_dealer(self: &Arc<Self>, v: Addr, src: SeedSource, attempt: Addr) {
         let n = self.clone();
         self.start(Work::Dealer(v), async move {
-            if n.is_abandoned(attempt) {
+            if n.is_erased(&attempt) {
                 return;
             }
             let r = match n.chain.pq_vss(&v).await {
@@ -213,20 +216,20 @@ impl PqNode {
     }
 
     /// Start the old-holder item of frozen DKR `d` (this node is old holder `i`).
-    pub(super) fn start_old_holder(self: &Arc<Self>, d_addr: Addr, d: &PqDkrSession, i: usize, old_label: u64) {
+    pub(super) fn start_old_holder(self: &Arc<Self>, d_addr: Addr, d: &PqDkrSession, i: usize, old: Addr) {
         let (n, d) = (self.clone(), d.clone());
         self.start(Work::OldHolder(d_addr), async move {
-            if let Err(e) = n.old_holder_step(&d_addr, &d, i, old_label).await {
+            if let Err(e) = n.old_holder_step(&d_addr, &d, i, &old).await {
                 wlog!("pq: [dkr {}] old holder {}: {:#}", short(&d_addr), i, e);
             }
         });
     }
 
     /// Start the new-holder item of frozen DKR `d` (this node is new holder `k`).
-    pub(super) fn start_new_holder(self: &Arc<Self>, d_addr: Addr, d: &PqDkrSession, k: usize, label: u64) {
+    pub(super) fn start_new_holder(self: &Arc<Self>, d_addr: Addr, d: &PqDkrSession, k: usize, ec: Addr) {
         let (n, d) = (self.clone(), d.clone());
         self.start(Work::NewHolder(d_addr), async move {
-            if let Err(e) = n.new_holder_step(&d_addr, &d, k, label).await {
+            if let Err(e) = n.new_holder_step(&d_addr, &d, k, &ec).await {
                 wlog!("pq: [dkr {}] new holder {}: {:#}", short(&d_addr), k, e);
             }
         });

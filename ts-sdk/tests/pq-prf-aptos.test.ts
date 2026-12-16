@@ -4,12 +4,13 @@
 // WorkerRequest::PqPrf client side (docs/auditor/wire-formats.md §3):
 // - byte-for-byte against the Rust worker's fixture test-fixtures/pq-prf-wire-v1.json;
 // - the DerivationSession flow end to end against fake chain reads and fake workers that answer
-//   with the fixture's partials (honest, wrong, offline).
+//   with the fixture's partials (honest, wrong, offline) behind a hook that binds the response key.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { AccountAddress, Deserializer, Ed25519PublicKey, Ed25519Signature, Serializer } from "@aptos-labs/ts-sdk";
+import { AccountAddress, Deserializer, Serializer } from "@aptos-labs/ts-sdk";
+import { sha3_256 } from "@noble/hashes/sha3";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
 
 import * as pke from "../src/pke";
@@ -25,11 +26,9 @@ type Fixture = {
     response_ek_bcs_hex: string;
     payload: {
         keypair_id_hex: string; epoch_change_hex: string; chain_id: number;
-        module_addr_hex: string; module_name: string; label_hex: string; account_address_hex: string;
+        module_addr_hex: string; module_name: string; label_hex: string; proof_hex: string;
     };
     payload_bcs_hex: string;
-    auth_proof_bcs_hex: string;
-    webauthn_challenge_hex: string;
     derivation_input_hex: string;
     request_bcs_hex: string;
     request_ad_hex: string;
@@ -50,6 +49,13 @@ const fake = {
     workers: [] as string[],
     behaviour: new Map<number, "honest" | "wrong" | "offline" | "wrong-slot" | "no-key">(),
 };
+/** The fake app's proof: `SHA3-256(BCS(label) ‖ response_enc_key)`, so it binds the response key. */
+function appProof(label: Uint8Array, responseEncKey: Uint8Array): Uint8Array {
+    const s = new Serializer();
+    s.serializeBytes(label);
+    s.serializeFixedBytes(responseEncKey);
+    return sha3_256(s.toUint8Array());
+}
 const CORE = AccountAddress.fromString("0x" + "ac".repeat(32));
 const VERSION = AccountAddress.fromString("0x" + "0b".repeat(32));
 
@@ -121,36 +127,24 @@ function fixturePayload(): InstanceType<typeof PQ.PqPrfRequestPayload> {
             moduleName: fx.payload.module_name,
         }),
         label: hexToBytes(fx.payload.label_hex),
-        accountAddress: AccountAddress.fromString("0x" + fx.payload.account_address_hex),
         responseEncKey: pke.EncryptionKey.fromBytes(hexToBytes(fx.response_ek_bcs_hex)).unwrapOrThrow("ek"),
-    });
-}
-
-function fixtureProof() {
-    return new PQ.AptosAccountSignatureProof({
-        userAddr: AccountAddress.fromString("0x" + fx.payload.account_address_hex),
-        publicKey: new Ed25519PublicKey(new Uint8Array(32).fill(0x01)),
-        signature: new Ed25519Signature(new Uint8Array(64).fill(0x02)),
-        fullMessage: "APTOS\nmessage: pq-prf fixture\nnonce: 0",
+        proof: hexToBytes(fx.payload.proof_hex),
     });
 }
 
 describe("PqPrf wire format vs the Rust worker (pq-prf-wire-v1.json)", () => {
-    it("payload BCS, WebAuthn challenge, derivation input and both ADs", () => {
+    it("payload BCS, derivation input and both ADs", () => {
         const p = fixturePayload();
         expect(bytesToHex(p.toBytes())).toBe(fx.payload_bcs_hex);
         expect(bytesToHex(PQ.PqPrfRequestPayload.fromBytes(p.toBytes()).toBytes())).toBe(fx.payload_bcs_hex);
-        expect(bytesToHex(p.toWebAuthnChallenge())).toBe(fx.webauthn_challenge_hex);
         expect(bytesToHex(p.derivationInput())).toBe(fx.derivation_input_hex);
+        expect(new TextDecoder().decode(p.derivationInput().slice(1, 19))).toBe(PQ.DERIVATION_INPUT_DST);
         expect(bytesToHex(PQ.requestAd(EPOCH_CHANGE))).toBe(fx.request_ad_hex);
         expect(bytesToHex(p.responseAd())).toBe(fx.response_ad_hex);
     });
 
     it("WorkerRequest::PqPrf (tag 4) and the request envelope", () => {
-        const proof = fixtureProof();
-        expect(bytesToHex(proof.toBytes())).toBe(fx.auth_proof_bcs_hex);
-        const req = WorkerRequest.newPqPrf(new PQ.PqPrfRequest({ payload: fixturePayload(), authProof: proof }));
-        const reqBytes = req.toBytes();
+        const reqBytes = WorkerRequest.newPqPrf(fixturePayload()).toBytes();
         expect(bytesToHex(reqBytes)).toBe(fx.request_bcs_hex);
         expect(reqBytes[0]).toBe(4);
 
@@ -208,7 +202,8 @@ describe("PqPrf wire format vs the Rust worker (pq-prf-wire-v1.json)", () => {
 
 const epochDk = new pke.DecryptionKey(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305, epochKeys.decryptionKey);
 
-/** A fake worker: opens the PQ envelope, checks tag and epoch change, answers with the fixture partial. */
+/** A fake worker: opens the PQ envelope, checks tag and epoch change, asks the fake app's hook
+ *  (403 unless the proof binds the label and response key), answers with the fixture partial. */
 async function fakeWorker(slot: number, body: string): Promise<Response> {
     const behaviour = fake.behaviour.get(slot) ?? "honest";
     if (behaviour === "offline") throw new TypeError("fetch failed (worker offline)");
@@ -220,6 +215,9 @@ async function fakeWorker(slot: number, body: string): Promise<Response> {
     const payload = PQ.PqPrfRequestPayload.deserialize(d);
     expect(payload.epochChange.equals(EPOCH_CHANGE)).toBe(true);
     expect(bytesToHex(payload.derivationInput())).toBe(fx.derivation_input_hex);
+    if (bytesToHex(payload.proof) !== bytesToHex(appProof(payload.label, payload.responseEncKey.toBytes()))) {
+        return new Response("", { status: 403 });
+    }
     let partial = hexToBytes(fx.responses[slot].partial_hex);
     if (behaviour === "wrong") {
         partial = partial.slice();
@@ -238,23 +236,18 @@ const fakeFetch: typeof globalThis.fetch = async (input, init) => {
     return fakeWorker(slot, String(init?.body));
 };
 
-async function runDerive(label: Uint8Array = hexToBytes(fx.payload.label_hex)): Promise<Uint8Array> {
+type Prove = (responseEncKey: Uint8Array) => Uint8Array;
+const honestProve: Prove = (ek) => appProof(hexToBytes(fx.payload.label_hex), ek);
+
+async function runDerive(prove: Prove = honestProve): Promise<Uint8Array> {
     return PQ.derive({
         aceDeployment: { contractAddr: CORE, apiEndpoint: "http://fullnode.invalid/v1" } as any,
         keypairId: AccountAddress.fromString("0x" + fx.payload.keypair_id_hex),
         chainId: fx.payload.chain_id,
         moduleAddr: AccountAddress.fromString("0x" + fx.payload.module_addr_hex),
         moduleName: fx.payload.module_name,
-        label,
-        accountAddress: AccountAddress.fromString("0x" + fx.payload.account_address_hex),
-        sign: async (msg) => {
-            expect(msg.startsWith("0x")).toBe(true);
-            return {
-                pubKey: new Ed25519PublicKey(new Uint8Array(32).fill(0x01)),
-                signature: new Ed25519Signature(new Uint8Array(64).fill(0x02)),
-                fullMessage: `APTOS\nmessage: ${msg}\nnonce: 0`,
-            };
-        },
+        label: hexToBytes(fx.payload.label_hex),
+        prove,
         fetch: fakeFetch,
     });
 }
@@ -288,15 +281,35 @@ describe("PQPRF_Aptos.derive against fake workers (n = 4, t = 2, f = 1)", () => 
         }
     });
 
+    it("the hook gets the session's response key: a proof over another key is refused by every worker", async () => {
+        const other = (await pke.keygen(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305)).encryptionKey.toBytes();
+        let given: Uint8Array | undefined;
+        expect(bytesToHex(await runDerive((ek) => { given = ek; return honestProve(ek); }))).toBe(fx.output_hex);
+        expect(given!.length).toBe(1219);
+        expect(bytesToHex(given!.slice(0, 3))).toBe("02c009");
+        await expect(runDerive(() => honestProve(other))).rejects.toThrow(/HTTP 403.*refusing to output a value|refusing to output a value.*HTTP 403/);
+    });
+
+    it("getResponseEncKey is the BCS of the session's X-Wing key", async () => {
+        const session = await PQ.DerivationSession.create({
+            aceDeployment: { contractAddr: CORE } as any,
+            keypairId: AccountAddress.fromString("0x" + fx.payload.keypair_id_hex),
+            contractId: ContractID.newAptos({ chainId: 4, moduleAddr: AccountAddress.fromString("0x" + "0c".repeat(32)), moduleName: "m" }),
+            label: new Uint8Array([1]),
+        });
+        const ek = session.getResponseEncKey();
+        expect(bytesToHex(ek)).toBe(session.responseEncryptionKey.toHex());
+        expect(pke.EncryptionKey.fromBytes(ek).unwrapOrThrow("ek").scheme).toBe(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305);
+    });
+
     it("rejects a keypair that is not a PQ PRF secret", async () => {
         const session = await PQ.DerivationSession.create({
             aceDeployment: { contractAddr: CORE } as any,
             keypairId: AccountAddress.fromString("0x" + "cd".repeat(32)),
             contractId: ContractID.newAptos({ chainId: 4, moduleAddr: AccountAddress.fromString("0x" + "0c".repeat(32)), moduleName: "m" }),
             label: new Uint8Array([1]),
-            accountAddress: AccountAddress.fromString("0x" + "0a".repeat(32)),
             fetch: fakeFetch,
         });
-        await expect(session.getRequestToSign()).rejects.toThrow(/not a secret of the current epoch/);
+        await expect(session.derive(new Uint8Array())).rejects.toThrow(/not a secret of the current epoch/);
     });
 });

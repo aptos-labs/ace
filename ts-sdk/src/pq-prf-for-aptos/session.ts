@@ -1,57 +1,55 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-import {
-    AccountAddress,
-    AnyPublicKey,
-    AnySignature,
-    PublicKey,
-    Secp256r1PublicKey,
-    Signature,
-    WebAuthnSignature,
-} from "@aptos-labs/ts-sdk";
-import { p256 } from "@noble/curves/p256";
-import { sha256 } from "@noble/hashes/sha256";
-import { bytesToHex } from "@noble/hashes/utils";
+import { AccountAddress } from "@aptos-labs/ts-sdk";
 
 import * as pke from "../pke";
 import * as pilvi from "../pilvi";
 import { AceDeployment, ContractID, WorkerRequest } from "../_internal/common";
 import type * as networkView from "../network-view";
-import { AptosAccountSignatureProof } from "../vrf-for-aptos";
 import { fetchStateView, requestEpochChange } from "./chain";
 import { collectAndDecode, decodeFailure } from "./decode";
 import { encryptRequest, openResponse } from "./envelope";
-import { concat, PqPrfRequest, PqPrfRequestPayload } from "./payload";
+import { PqPrfRequestPayload } from "./payload";
 
 const WORKER_TIMEOUT_MS = 8000;
 
-export interface RequestToSignArgs {
+export interface DerivationSessionArgs {
     aceDeployment: AceDeployment;
     keypairId: AccountAddress;
     contractId: ContractID;
     label: Uint8Array;
-    accountAddress: AccountAddress;
     /** Custom `fetch` for the worker requests (proxies, tests). Defaults to the global `fetch`. */
     fetch?: typeof globalThis.fetch;
 }
 
+/**
+ * One derivation for `(keypairId, contractId, label)` with a fresh X-Wing response key.
+ *
+ * 1. `getResponseEncKey()`: the bytes every node passes to the app's
+ *    `on_ace_prf_request(label, response_enc_key, proof)` view as `response_enc_key`.
+ * 2. The app builds a proof that **binds those bytes** (and the label).
+ * 3. `derive(proof)`: reads the network, sends the request to every node and robust-decodes
+ *    the partials into 32 bytes.
+ *
+ * The binding in step 2 is the app's job and is required: a node sees every request it serves,
+ * so if the hook accepted the proof with any response key, a node could replay it to the other
+ * nodes with a key of its own and learn the output.
+ */
 export class DerivationSession {
-    aceDeployment: AceDeployment;
-    keypairId: AccountAddress;
-    contractId: ContractID;
-    label: Uint8Array;
-    accountAddress: AccountAddress;
-    responseEncryptionKey: pke.EncryptionKey;
-    responseDecryptionKey: pke.DecryptionKey;
-    /** The snapshot the request was built from: committee, endpoints and epoch keys. */
+    readonly aceDeployment: AceDeployment;
+    readonly keypairId: AccountAddress;
+    readonly contractId: ContractID;
+    readonly label: Uint8Array;
+    readonly responseEncryptionKey: pke.EncryptionKey;
+    readonly responseDecryptionKey: pke.DecryptionKey;
+    /** The snapshot the last request was built from: committee, endpoints and epoch keys. */
     stateView: networkView.StateView | undefined;
-    epochChange: AccountAddress | undefined;
+    /** The last request sent. */
     payload: PqPrfRequestPayload | undefined;
-    message: string | undefined;
     private readonly fetchImpl: typeof globalThis.fetch;
 
-    private constructor(args: RequestToSignArgs & {
+    private constructor(args: DerivationSessionArgs & {
         responseEncryptionKey: pke.EncryptionKey;
         responseDecryptionKey: pke.DecryptionKey;
     }) {
@@ -59,19 +57,48 @@ export class DerivationSession {
         this.keypairId = args.keypairId;
         this.contractId = args.contractId;
         this.label = args.label;
-        this.accountAddress = args.accountAddress;
         this.responseEncryptionKey = args.responseEncryptionKey;
         this.responseDecryptionKey = args.responseDecryptionKey;
         this.fetchImpl = args.fetch ?? ((input, init) => globalThis.fetch(input, init));
     }
 
-    /** A session with a fresh X-Wing response key (one per derivation session). */
-    static async create(args: RequestToSignArgs): Promise<DerivationSession> {
+    /** A session with a fresh X-Wing response key. */
+    static async create(args: DerivationSessionArgs): Promise<DerivationSession> {
         const { encryptionKey, decryptionKey } = await pke.keygen(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305);
         return new DerivationSession({ ...args, responseEncryptionKey: encryptionKey, responseDecryptionKey: decryptionKey });
     }
 
-    private async refreshPayload(): Promise<PqPrfRequestPayload> {
+    /**
+     * `BCS(pke::EncryptionKey)` of the session's response key (`02 c0 09 ‖ 1216 B`): exactly the
+     * `response_enc_key` the app's `on_ace_prf_request` view receives. The app's proof must bind it.
+     */
+    getResponseEncKey(): Uint8Array {
+        return this.responseEncryptionKey.toBytes();
+    }
+
+    /** Derive with the app's `proof` (built over `getResponseEncKey()`). Returns 32 bytes. */
+    async derive(proof: Uint8Array): Promise<Uint8Array> {
+        const where = "ACE.PQPRF_Aptos.DerivationSession.derive";
+        const { view, epochChange, payload } = await this.buildRequest(proof);
+        const requestBytes = WorkerRequest.newPqPrf(payload).toBytes();
+        const committee = pilvi.thresholdForCommittee(view.nodes.length);
+        const collected = await collectAndDecode(
+            committee,
+            (slot) => this.queryWorker({ node: view.nodes[slot]!, slot, epochChange, payload, requestBytes }),
+            (slot) => view.nodes[slot]!.addr.toStringLong(),
+        );
+        if (collected.decoded === undefined) {
+            throw new Error(`${where}: ${decodeFailure(collected, committee)}`);
+        }
+        return pilvi.deriveOutput(collected.decoded, payload.derivationInput());
+    }
+
+    /** Read the network and build the payload for the current epoch change. */
+    private async buildRequest(proof: Uint8Array): Promise<{
+        view: networkView.StateView;
+        epochChange: AccountAddress;
+        payload: PqPrfRequestPayload;
+    }> {
         const view = await fetchStateView(this.aceDeployment);
         const epochChange = requestEpochChange(view, this.keypairId);
         const payload = new PqPrfRequestPayload({
@@ -79,50 +106,12 @@ export class DerivationSession {
             epochChange,
             contractId: this.contractId,
             label: this.label,
-            accountAddress: this.accountAddress,
             responseEncKey: this.responseEncryptionKey,
+            proof,
         });
         this.stateView = view;
-        this.epochChange = epochChange;
         this.payload = payload;
-        this.message = "0x" + bytesToHex(payload.toBytes());
-        return payload;
-    }
-
-    /** The message to sign: `"0x" ‖ hex(BCS(payload))`. */
-    async getRequestToSign(): Promise<string> {
-        const payload = await this.refreshPayload();
-        return "0x" + bytesToHex(payload.toBytes());
-    }
-
-    async getRequestToSignForWebAuthn(): Promise<Uint8Array> {
-        const payload = await this.refreshPayload();
-        return payload.toWebAuthnChallenge();
-    }
-
-    async deriveWithSignature(args: { pubKey: PublicKey; signature: Signature; fullMessage: string }): Promise<Uint8Array> {
-        const where = "ACE.PQPRF_Aptos.DerivationSession.deriveWithSignature";
-        const { payload, stateView, epochChange } = this;
-        if (payload === undefined || stateView === undefined || epochChange === undefined) {
-            throw new Error(`${where}: call getRequestToSign() first`);
-        }
-        const authProof = new AptosAccountSignatureProof({
-            userAddr: this.accountAddress,
-            publicKey: args.pubKey,
-            signature: args.signature,
-            fullMessage: args.fullMessage,
-        });
-        const requestBytes = WorkerRequest.newPqPrf(new PqPrfRequest({ payload, authProof })).toBytes();
-        const committee = pilvi.thresholdForCommittee(stateView.nodes.length);
-        const collected = await collectAndDecode(
-            committee,
-            (slot) => this.queryWorker({ node: stateView.nodes[slot]!, slot, epochChange, payload, requestBytes }),
-            (slot) => stateView.nodes[slot]!.addr.toStringLong(),
-        );
-        if (collected.decoded === undefined) {
-            throw new Error(`${where}: ${decodeFailure(collected, committee)}`);
-        }
-        return pilvi.deriveOutput(collected.decoded, payload.derivationInput());
+        return { view, epochChange, payload };
     }
 
     private async queryWorker(args: {
@@ -161,29 +150,11 @@ export class DerivationSession {
             clearTimeout(tid);
         }
     }
-
-    async deriveWithWebAuthnAssertion(args: {
-        pubKey: Secp256r1PublicKey;
-        authenticatorData: Uint8Array;
-        clientDataJSON: Uint8Array;
-        signature: Uint8Array;
-    }): Promise<Uint8Array> {
-        if (this.payload === undefined) {
-            throw new Error("ACE.PQPRF_Aptos.DerivationSession.deriveWithWebAuthnAssertion: call getRequestToSignForWebAuthn() first");
-        }
-        const sigRs = p256.Signature.fromDER(args.signature).normalizeS().toCompactRawBytes();
-        const preimage = concat(args.authenticatorData, sha256(args.clientDataJSON));
-        return this.deriveWithSignature({
-            pubKey: new AnyPublicKey(args.pubKey),
-            signature: new AnySignature(new WebAuthnSignature(sigRs, args.authenticatorData, args.clientDataJSON)),
-            fullMessage: bytesToHex(preimage),
-        });
-    }
 }
 
 /**
- * One-shot PQ PRF derive (same shape as `VRF_Aptos.derive`): `DerivationSession.create →
- * getRequestToSign → deriveWithSignature`. Returns 32 bytes.
+ * One-shot PQ PRF derive: `DerivationSession.create`, then `prove(responseEncKey)` for the app's
+ * proof over the session's response key, then `derive(proof)`. Returns 32 bytes.
  */
 export async function derive(args: {
     aceDeployment: AceDeployment;
@@ -192,8 +163,8 @@ export async function derive(args: {
     moduleAddr: AccountAddress;
     moduleName: string;
     label: Uint8Array;
-    accountAddress: AccountAddress;
-    sign: (msgToSign: string) => Promise<{ pubKey: PublicKey; signature: Signature; fullMessage: string }>;
+    /** Builds the app's proof; it must bind `responseEncKey` (see `DerivationSession`). */
+    prove: (responseEncKey: Uint8Array) => Promise<Uint8Array> | Uint8Array;
     fetch?: typeof globalThis.fetch;
 }): Promise<Uint8Array> {
     const session = await DerivationSession.create({
@@ -201,9 +172,7 @@ export async function derive(args: {
         keypairId: args.keypairId,
         contractId: ContractID.newAptos({ chainId: args.chainId, moduleAddr: args.moduleAddr, moduleName: args.moduleName }),
         label: args.label,
-        accountAddress: args.accountAddress,
         fetch: args.fetch,
     });
-    const message = await session.getRequestToSign();
-    return session.deriveWithSignature(await args.sign(message));
+    return session.derive(await args.prove(session.getResponseEncKey()));
 }

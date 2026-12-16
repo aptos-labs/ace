@@ -3,7 +3,14 @@
 
 /**
  * Post-quantum threshold PRF derive (`WorkerRequest::PqPrf`, docs/auditor/wire-formats.md §3).
- * Same request shape and authorization as the threshold VRF (`VRF_Aptos`), but:
+ * ACE does not authenticate the requester: the app alone decides. Every node calls the app's
+ * Aptos view `on_ace_prf_request(label: vector<u8>, response_enc_key: vector<u8>, proof:
+ * vector<u8>): bool` and serves only on `true`.
+ *
+ * **The app's proof must bind `response_enc_key`** (`DerivationSession.getResponseEncKey()`).
+ * A node sees every request it serves; if the hook accepted the proof with any response key, a
+ * node could replay it to the other nodes with a key of its own and learn the output. ACE cannot
+ * prevent that without the app's check.
  *
  * - `aceDeployment.contractAddr` is the network's core address C. Each request reads
  *   `C::core::current()` → X, then `X::network::state_view_bcs()` (`fetchStateView`): the
@@ -19,14 +26,13 @@
  *   f = ⌊(n−1)/3⌋ derived from the committee size n. Otherwise it fails; it never returns a
  *   value that up to f faulty workers could have chosen.
  *
- * Output: `SHA3-256("ACE-PQPRF-v1/KDF" ‖ V ‖ x)`, 32 bytes.
+ * Output: `SHA3-256("ACE-PQPRF-v1/KDF" ‖ V ‖ x)`, 32 bytes, with
+ * `x = BCS("ACE-PQPRF-v1/input") ‖ keypair_id ‖ BCS(contract_id) ‖ BCS(label)`. The output does
+ * not depend on who asks: per-user separation is the app's, through the label.
  */
 
-export { buildAptosWalletFullMessage } from "../ibe-for-aptos/aptos-wallet-message";
-export { AptosAccountSignatureProof } from "../vrf-for-aptos";
 export {
     DERIVATION_INPUT_DST,
-    PqPrfRequest,
     PqPrfRequestPayload,
     REQUEST_AD_DST,
     RESPONSE_AD_DST,
@@ -35,4 +41,4 @@ export {
 export { encryptRequest, openResponse } from "./envelope";
 export { fetchStateView, fetchWorkerPqKey } from "./chain";
 export { DerivationSession, derive } from "./session";
-export type { RequestToSignArgs } from "./session";
+export type { DerivationSessionArgs } from "./session";

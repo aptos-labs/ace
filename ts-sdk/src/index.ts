@@ -59,7 +59,7 @@ export * as StreamIBE_Solana from "./ibe-for-solana-stream";
 // Threshold VRF (derive deterministic bytes from owner + label)
 export * as VRF_Aptos from "./vrf-for-aptos";
 
-// Post-quantum threshold PRF (derive 32 bytes from owner + label; Pilvi dPRF, robust decoding)
+// Post-quantum threshold PRF (derive 32 bytes for an app label, gated by the app's proof; Pilvi dPRF, robust decoding)
 export * as PQPRF_Aptos from "./pq-prf-for-aptos";
 
 // Pilvi dPRF client math (partials, reconstruction, robust decoding, output KDF)

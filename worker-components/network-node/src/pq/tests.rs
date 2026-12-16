@@ -10,7 +10,7 @@
 
 use super::chain::*;
 use super::fake_chain::{FakeNet, FakeWorld, KeySet};
-use super::keys::{attempt_prefix, BOOTSTRAP_EPOCH_CHANGE};
+use super::keys::attempt_prefix;
 use super::limits::ChainLimits;
 use super::maintainer::{publish_view, spawn_tick_loop};
 use super::node::{Faults, PqConfig, PqNode, PqView, TouchPolicy};
@@ -168,7 +168,7 @@ fn prf(shares: &[&pilvi::Share], x: &[u8]) -> [u8; 32] {
     *pilvi::reconstruct(&parts).unwrap().as_bytes()
 }
 
-/// The worker's PQ derive path over the `shares` of a committee of `n` (wire-formats §2.9): every
+/// The worker's PQ derive path over the `shares` of a committee of `n` (wire-formats §3.5): every
 /// holder answers with its partial's wire bytes (`http_server` PqPrf flow), the client parses them
 /// and robust-decodes with the committee's derived (t, f); returns `SHA3-256(KDF ‖ V ‖ x)`.
 fn derive_via_worker(shares: &[pilvi::Share], n: usize, label: &[u8]) -> [u8; 32] {
@@ -219,8 +219,7 @@ async fn await_keys(h: &Harness, who: &[usize], ec: &Addr) {
 
 /// The epoch changes node `i` has a `pq_share_key` registered for, in registration order.
 async fn key_ids(h: &Harness, i: usize) -> Vec<Addr> {
-    let a = h.nodes[i].addr;
-    h.world.client(a).share_keys(&a).await.unwrap().into_iter().map(|(e, _)| e).collect()
+    h.world.key_epoch_changes(&h.nodes[i].addr)
 }
 
 /// A new transition attempt (its simulated epoch-change session) and its AWAIT_KEYS phase: every
@@ -303,23 +302,24 @@ fn set_online(h: &mut Harness, i: usize) {
     h.net.set_offline(h.nodes[i].addr, false);
 }
 
-/// The maintainer's tick loop runs on the first published view even when it is the empty
-/// bootstrap view (no epoch change, no sessions): the node registers its bootstrap key.
+/// The maintainer's tick loop runs as soon as the first view is published: the node registers
+/// its key for the view's epoch change.
 #[tokio::test]
-async fn tick_loop_registers_bootstrap_key_on_first_empty_view() {
+async fn tick_loop_registers_attempt_key_on_first_view() {
     let h = Harness::new(1).await;
+    let ec = h.world.new_epoch_change();
     let tx = spawn_tick_loop(h.nodes[0].node.clone(), Duration::from_secs(3600));
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(key_ids(&h, 0).await.is_empty(), "no tick before the first view");
 
-    publish_view(&tx, PqView::default());
+    publish_view(&tx, PqView { epoch_change: Some(ec), sessions: vec![] });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while key_ids(&h, 0).await.is_empty() {
-        assert!(tokio::time::Instant::now() < deadline, "bootstrap key not registered");
+        assert!(tokio::time::Instant::now() < deadline, "attempt key not registered");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(key_ids(&h, 0).await, vec![BOOTSTRAP_EPOCH_CHANGE]);
-    assert!(h.nodes[0].node.store_for_testing().get_epoch_seed(&BOOTSTRAP_EPOCH_CHANGE).await.unwrap().is_some());
+    assert_eq!(key_ids(&h, 0).await, vec![ec]);
+    assert!(h.nodes[0].node.store_for_testing().get_epoch_seed(&ec).await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -351,25 +351,21 @@ async fn dkg_n4_with_restarts_and_rejected_dealing() {
     assert!(h.nodes[2].node.verify_dealing_for_testing(&v, 2, b"garbage").await.is_err());
 }
 
-/// One epoch key per transition attempt: the bootstrap key (`@0x0`), then exactly the attempt's
-/// epoch change; re-checking is idempotent; a key registered for one epoch change is not reused
+/// One epoch key per transition attempt, for exactly the attempt's epoch change; re-checking is idempotent; a key registered for one epoch change is not reused
 /// for another, in whatever order they come; the chain registers a pair once, so a node that lost
 /// its seed cannot replace the key within the attempt but gets a fresh one for the next attempt.
 #[tokio::test]
 async fn epoch_keys_are_per_attempt() {
-    use super::keys::{ensure_attempt_key, ensure_bootstrap_key, KeyAction};
+    use super::keys::{ensure_attempt_key, KeyAction};
     async fn open_store(h: &Harness) -> PqState {
         let raw = ace_state_store::open(&format!("file://{}", h.nodes[0].dir.display())).await.unwrap();
         PqState::open_encrypted(raw, &h.nodes[0].sk.to_bytes()).await.unwrap()
     }
     let mut h = Harness::new(1).await;
     let chain = h.world.client(h.nodes[0].addr);
-    let [ec1, ec2, ec3, ec4] = [(); 4].map(|_| h.world.new_epoch_change());
+    let [ec1, ec2, ec3, ec4, ec5] = [(); 5].map(|_| h.world.new_epoch_change());
     let st = open_store(&h).await;
-    let boot = BOOTSTRAP_EPOCH_CHANGE;
     let registered = |epoch_change| KeyAction::Registered { epoch_change, fresh_seed: true };
-    assert_eq!(ensure_bootstrap_key(chain.as_ref(), &st).await.unwrap(), Some(registered(boot)));
-    assert_eq!(ensure_bootstrap_key(chain.as_ref(), &st).await.unwrap(), None);
     assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec1).await.unwrap(), registered(ec1));
     assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec1).await.unwrap(), KeyAction::Existing { epoch_change: ec1 });
     // The key set pins exactly the attempt's epoch change: the key for ec1 is not reused.
@@ -385,11 +381,10 @@ async fn epoch_keys_are_per_attempt() {
     let txns = h.world.txns();
     h.round(&[0], &PqView { epoch_change: Some(ec3), sessions: vec![] }).await;
     assert_eq!(h.world.txns(), txns);
-    assert_eq!(key_ids(&h, 0).await, vec![boot, ec1, ec3, ec2]);
+    assert_eq!(key_ids(&h, 0).await, vec![ec1, ec3, ec2]);
 
     // Store lost after registering ec3 (seed lost mid-attempt): unusable for attempt ec3 (the node
-    // sits it out), fresh key from a new seed for the next attempt (ec4). The chain keeps 4 keys:
-    // the oldest one (bootstrap) is pruned.
+    // sits it out), fresh key from a new seed for the next attempt (ec4).
     std::fs::remove_dir_all(&h.nodes[0].dir).unwrap();
     h.restart(0).await;
     let st = open_store(&h).await;
@@ -399,6 +394,11 @@ async fn epoch_keys_are_per_attempt() {
     assert_eq!(key_ids(&h, 0).await, vec![ec1, ec3, ec2, ec4]);
     let st = open_store(&h).await;
     assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec4).await.unwrap(), KeyAction::Existing { epoch_change: ec4 });
+    drop(st);
+
+    // The chain keeps 4 keys per node: registering a fifth prunes the oldest one (ec1).
+    h.round(&[0], &PqView { epoch_change: Some(ec5), sessions: vec![] }).await;
+    assert_eq!(key_ids(&h, 0).await, vec![ec3, ec2, ec4, ec5]);
 }
 
 /// BFT n = 4 (f = 1): one worker does not register in AWAIT_KEYS (offline), so it has no key in
@@ -411,11 +411,10 @@ async fn dkg_n4_one_node_not_registering_is_revealed() {
     let mut h = Harness::new(4).await;
     let members = [0, 1, 2, 3];
     let stale = 3;
-    h.round(&members, &PqView::default()).await; // bootstrap keys
     h.set_offline(stale);
     let (g, ec) = start_dkg(&mut h, &members).await; // snapshot taken here
     set_online(&mut h, stale);
-    assert_eq!(key_ids(&h, stale).await, vec![BOOTSTRAP_EPOCH_CHANGE]);
+    assert!(key_ids(&h, stale).await.is_empty());
     let pinned = vec![Some(ec), Some(ec), Some(ec), None];
     assert_eq!(h.world.dkg(&g).worker_keys, pinned);
 
@@ -833,7 +832,7 @@ async fn dkr_4_to_4_failed_attempt_is_erased_then_retry_succeeds() {
     assert_eq!(consistent_prf(&new_shares, 2), value);
 }
 
-/// Regression for the Q_ρ race (protocols.md §9.4). DKR 4 → 4 (f = 1) with one malicious old
+/// Regression for the Q_ρ race (protocols.md §6.4). DKR 4 → 4 (f = 1) with one malicious old
 /// holder M = 3:
 /// - M does not serve its dealing to honest old holder H = 0, so H cannot ACK M's session, and
 ///   M reveals H's old-segment position as soon as the ACK window allows (no grace);
@@ -941,7 +940,7 @@ fn outsider(h: &Harness) -> (SigningKey, Addr) {
     (sk, addr)
 }
 
-/// Serving rules (protocols.md §9.6): node 0 serves its ciphertext for position 3 only to the
+/// Serving rules (protocols.md §6.6): node 0 serves its ciphertext for position 3 only to the
 /// holder of position 3, only on a request signed by that holder's account key and addressed to
 /// node 0, and rate-limits per requester. After a restart it regenerates byte-identical
 /// ciphertexts from its seed (it stores nothing extra).

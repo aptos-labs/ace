@@ -5,7 +5,7 @@
 name = "network-node"
 version = "0.1.0"
 edition = "2021"
-description = "Network node: URH, HTTP, and network::touch. Epoch-change DKR/DKG runs in epoch-change-cur / epoch-change-nxt."
+description = "ACE network node: post-quantum threshold-PRF secrets (PQ DKG/DKR, state store), the request server, version activation and network::touch."
 
 [[bin]]
 name = "network-node"
@@ -33,10 +33,7 @@ ace-state-store = { path = "../state-store" }
 pilvi = { path = "../pilvi" }
 async-trait = "0.1"
 rand = "0.8"
-ace-anchor-kit = { path = "../../ace-anchor-kit" }
 vss-common = { path = "../vss-common" }
-epoch-change-cur = { path = "../epoch-change-cur" }
-epoch-change-nxt = { path = "../epoch-change-nxt" }
 aptos-keyless-common = { path = "../aptos-keyless-common" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -48,10 +45,6 @@ serde_json = "1"
 axum = { version = "0.7", features = ["http1"] }
 tower-http = { version = "0.6", features = ["cors"] }
 hex = "0.4"
-ark-bls12-381 = { version = "0.4", default-features = false, features = ["curve"] }
-ark-ec = { version = "0.4", default-features = false }
-ark-ff = { version = "0.4", default-features = false }
-ark-serialize = { version = "0.4", default-features = false }
 sha2 = "0.10"
 sha3 = "0.10"
 ed25519-dalek = "3"

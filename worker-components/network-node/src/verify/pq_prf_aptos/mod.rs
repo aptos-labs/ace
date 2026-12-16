@@ -1,11 +1,10 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Policy check of a PQ threshold-PRF request (`WorkerRequest::PqPrf`). Same checks as the
-//! threshold-VRF derive (`vrf_aptos`), over the PQ payload: the account proof signs the payload,
-//! the proof's account is the payload's account, the key is still that account's on-chain auth
-//! key, and the app's `on_ace_vrf_request(label, account, origin)` view returns `true`
-//! (wire-formats.md §2.9, worker step 3).
+//! Policy check of a PQ threshold-PRF request (`WorkerRequest::PqPrf`): the account proof
+//! signs the payload, the proof's account is the payload's account, the key is still that
+//! account's on-chain auth key, and the app's `on_ace_vrf_request(label, account, origin)` view
+//! returns `true` (wire-formats.md §3.5, step 3).
 
 use anyhow::{anyhow, Result};
 

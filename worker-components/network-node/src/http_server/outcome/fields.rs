@@ -9,9 +9,6 @@ pub(crate) fn add_optional_fields(log: &mut serde_json::Value, ctx: &RequestCont
     if let Some(kp) = ctx.keypair_short.as_deref() {
         log["keypair"] = json!(kp);
     }
-    if let Some(e) = ctx.epoch {
-        log["epoch"] = json!(e);
-    }
     if let Some(ec) = &ctx.epoch_change {
         log["epoch_change"] = json!(format!("0x{}", hex::encode(ec)));
     }

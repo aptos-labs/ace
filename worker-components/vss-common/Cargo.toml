@@ -5,7 +5,7 @@
 name = "vss-common"
 version = "0.1.0"
 edition = "2021"
-description = "Shared Aptos REST + on-chain VSS Session parsing for vss-dealer / vss-recipient."
+description = "Shared ACE worker utilities: Aptos REST client and transaction submission, PKE schemes (X-Wing for PQ epoch keys and responses), address helpers."
 
 [dependencies]
 anyhow = "1"

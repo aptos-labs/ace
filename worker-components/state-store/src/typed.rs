@@ -6,8 +6,7 @@
 //!
 //! Everything except pending dealings is scoped to an **epoch change**: the
 //! 32-byte address of an `epoch_change` session on chain (written below as
-//! 64 lowercase hex digits, `<ec>`). The all-zero id stands for material not
-//! tied to any epoch change.
+//! 64 lowercase hex digits, `<ec>`).
 //!
 //! Key layout (all under `v1/`):
 //!

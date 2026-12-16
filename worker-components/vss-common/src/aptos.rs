@@ -13,7 +13,7 @@ use crate::session::Session;
 
 /// Process-global nonce counter for orderless transactions.
 /// Seeded from the current time in nanoseconds so that separate OS processes
-/// (e.g. dkr-src and dkr-dst running as the same account) start at different offsets
+/// (e.g. two processes signing as the same account) start at different offsets
 /// and don't collide.
 fn txn_nonce() -> &'static AtomicU64 {
     static TXN_NONCE: OnceLock<AtomicU64> = OnceLock::new();
@@ -25,8 +25,6 @@ fn txn_nonce() -> &'static AtomicU64 {
         AtomicU64::new(seed)
     })
 }
-
-// ── TxnArg ───────────────────────────────────────────────────────────────────
 
 /// Typed entry-function argument.
 ///
@@ -123,7 +121,6 @@ fn ledger_version_header(headers: &reqwest::header::HeaderMap) -> Result<u64> {
     s.trim().parse().map_err(|e| anyhow!("X-Aptos-Ledger-Version {:?}: {}", s, e))
 }
 
-// ── BCS mirror types ─────────────────────────────────────────────────────────
 //
 // These mirror the on-chain Aptos transaction types (the same shapes the Move
 // VM and `aptos-types` define). Every type derives `Serialize` so the wire
@@ -247,8 +244,6 @@ struct GasStationTransactionBody {
 /// is carried in `TransactionExtraConfig::V1.replay_protection_nonce`.
 const ORDERLESS_SEQUENCE_NUMBER: u64 = 0x0000_0000_DEAD_BEEF;
 
-// ── Transaction builders ─────────────────────────────────────────────────────
-
 fn build_orderless_payload(
     function: &str,
     args: &[TxnArg<'_>],
@@ -288,8 +283,6 @@ fn fee_payer_signing_input(fee_payer_txn_bcs: &[u8]) -> Vec<u8> {
     result.extend_from_slice(fee_payer_txn_bcs);
     result
 }
-
-// ── AptosRpc ─────────────────────────────────────────────────────────────────
 
 #[derive(Clone)]
 pub struct AptosRpc {
@@ -719,27 +712,25 @@ impl AptosRpc {
         bcs::from_bytes(&bytes).map_err(|e| anyhow!("bcs decode BcsSession: {}", e))
     }
 
-    /// Fetch and BCS-decode the VSS feature config snapshot for `session_addr`.
-    pub async fn get_feature_configs_bcs_decoded(
-        &self,
-        ace: &str,
-        session_addr: &str,
-    ) -> Result<crate::session::FeatureConfigs> {
-        let result = self
-            .call_view(
-                &format!("{}::vss::feature_configs_bcs", ace),
-                &[serde_json::json!(session_addr)],
-            )
-            .await?;
-        let hex = result
-            .first()
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("expected string in feature_configs_bcs result"))?;
-        let bytes = hex::decode(hex.trim_start_matches("0x"))?;
-        bcs::from_bytes(&bytes).map_err(|e| anyhow!("bcs decode FeatureConfigs: {}", e))
+    /// Fetch the inner `data` object of an Aptos resource at `(addr, resource_type)`.
+    /// The types of the resources at `addr` as the REST API prints them (e.g.
+    /// `0x…::pq_dkg::Session`), from `GET /accounts/{addr}/resources`.
+    pub async fn get_resource_types(&self, addr: &str) -> Result<Vec<String>> {
+        let url = format!(
+            "{}/accounts/{}/resources",
+            self.base_url.trim_end_matches('/'),
+            addr.trim()
+        );
+        let resp = self.client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            let body = resp.text().await?;
+            return Err(anyhow!("get resources of {} failed: {}", addr, body));
+        }
+        let v: Value = resp.json().await?;
+        let items = v.as_array().ok_or_else(|| anyhow!("resources of {}: expected an array", addr))?;
+        Ok(items.iter().filter_map(|r| r["type"].as_str().map(str::to_string)).collect())
     }
 
-    /// Fetch the inner `data` object of an Aptos resource at `(addr, resource_type)`.
     pub async fn get_resource_data(&self, addr: &str, resource_type: &str) -> Result<Value> {
         let url = format!(
             "{}/accounts/{}/resource/{}",
@@ -857,8 +848,6 @@ impl AptosRpc {
         Err(anyhow!("timeout waiting for transaction {}", hash))
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

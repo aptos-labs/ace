@@ -1,149 +1,100 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-use super::reader::{ViewSource, V1_RECHECK};
-use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
-use vss_common::VersionedView;
+//! State-view tests: decoding `network::state_view_bcs` and `core::handoff()` (built byte by
+//! byte in Move field order), and the reader over a fake view source.
 
-/// BCS of a `StateViewV0`: epoch 3, two nodes, one PQ secret, an epoch change running.
-fn v0_bytes() -> Vec<u8> {
-    #[derive(serde::Serialize)]
-    struct Ec(Option<u64>, [u8; 32], Vec<[u8; 32]>, u64);
-    #[derive(serde::Serialize)]
-    struct Secret([u8; 32], [u8; 32], u8, u64, String);
-    #[derive(serde::Serialize)]
-    struct V0(u64, u64, u64, Vec<[u8; 32]>, u64, Vec<Secret>, Vec<Option<u8>>, Option<Ec>);
-    bcs::to_bytes(&V0(
-        3,
-        10,
-        20,
-        vec![[1; 32], [2; 32]],
-        2,
-        vec![Secret([5; 32], [6; 32], GROUP_SCHEME_NONE, 16, "pq".into())],
-        vec![None, None, None],
-        Some(Ec(None, [0xec; 32], vec![[1; 32], [3; 32]], 2)),
-    ))
-    .unwrap()
-}
+mod handoff;
+mod reader;
+mod view;
 
-/// BCS of a `StateViewV1`: [`v0_bytes`], current `0xc1…`, no previous, the running epoch change
-/// needs PQ keys and has not FAILED.
-fn v1_bytes() -> Vec<u8> {
-    let mut bytes = v0_bytes();
-    bytes.extend_from_slice(&[0xc1; 32]);
-    bytes.extend_from_slice(&[0u8; 32]);
-    bytes.extend_from_slice(&[1, 0]);
-    bytes
-}
+use serde_json::{json, Value};
 
-fn values(bytes: &[u8]) -> Vec<Value> {
-    vec![Value::String(format!("0x{}", hex::encode(bytes)))]
-}
+struct Bcs(Vec<u8>);
 
-/// A network contract with or without `state_view_v1_bcs`.
-struct FakeContract {
-    has_v1: AtomicBool,
-    v1_fails: AtomicBool,
-    ledger_version: Option<u64>,
-    calls: Mutex<Vec<&'static str>>,
-}
-
-impl FakeContract {
-    fn new(has_v1: bool, ledger_version: Option<u64>) -> Self {
-        FakeContract { has_v1: has_v1.into(), v1_fails: false.into(), ledger_version, calls: Mutex::new(vec![]) }
+impl Bcs {
+    fn new() -> Self {
+        Bcs(Vec::new())
     }
-
-    fn take_calls(&self) -> Vec<&'static str> {
-        std::mem::take(&mut *self.calls.lock().unwrap())
-    }
-}
-
-impl ViewSource for FakeContract {
-    async fn view(&self, function: &str) -> anyhow::Result<VersionedView> {
-        if function.ends_with("::network::state_view_v1_bcs") {
-            self.calls.lock().unwrap().push("v1");
-            if self.v1_fails.load(Ordering::SeqCst) {
-                anyhow::bail!("view call failed: 503");
+    fn uleb(&mut self, mut n: usize) -> &mut Self {
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                self.0.push(byte);
+                return self;
             }
-            if !self.has_v1.load(Ordering::SeqCst) {
-                return Ok(VersionedView::NoSuchFunction);
-            }
-            return Ok(VersionedView::Values(values(&v1_bytes()), self.ledger_version));
+            self.0.push(byte | 0x80);
         }
-        assert!(function.ends_with("::network::state_view_v0_bcs"), "{function}");
-        self.calls.lock().unwrap().push("v0");
-        Ok(VersionedView::Values(values(&v0_bytes()), self.ledger_version))
+    }
+    fn addr(&mut self, b: u8) -> &mut Self {
+        self.0.extend([b; 32]);
+        self
+    }
+    fn u64(&mut self, v: u64) -> &mut Self {
+        self.0.extend(v.to_le_bytes());
+        self
+    }
+    fn byte(&mut self, b: u8) -> &mut Self {
+        self.0.push(b);
+        self
+    }
+    fn string(&mut self, s: &str) -> &mut Self {
+        self.uleb(s.len());
+        self.0.extend(s.as_bytes());
+        self
+    }
+    /// `Option<pke::EncryptionKey>`: `Some(XWing { pk })`.
+    fn xwing_key(&mut self, pk: &[u8]) -> &mut Self {
+        self.byte(1).byte(2).uleb(pk.len());
+        self.0.extend(pk);
+        self
+    }
+    /// One `secret_usage::Secret`.
+    fn secret(&mut self, keypair_id: u8, session: u8, usage: u64, note: &str) -> &mut Self {
+        self.addr(keypair_id).addr(session).u64(usage).string(note)
+    }
+    /// The view-result form: the bytes as a `0x` hex string.
+    fn values(&self) -> Vec<Value> {
+        vec![json!(format!("0x{}", hex::encode(&self.0)))]
     }
 }
 
-/// `StateViewV1` is the `StateViewV0` bytes followed by two addresses and two bools; the
-/// decoder is strict (no trailing bytes).
-#[test]
-fn state_view_v1_decodes_v0_prefix_and_pq_fields() {
-    let mut bytes = v1_bytes();
-    let obs = Snapshot::from_v1(&values(&bytes), Some(42)).unwrap().pq_observation().unwrap();
-    assert_eq!((obs.ledger_version, obs.pq_current, obs.pq_previous), (Some(42), Some([0xc1; 32]), None));
-    let ec = obs.epoch_change.unwrap();
-    assert_eq!((ec.session, ec.nxt_nodes, ec.requires_pq_keys, ec.failed), ([0xec; 32], vec![[1; 32], [3; 32]], true, false));
-    assert_eq!((obs.pq_secret_sessions, obs.pq_secrets), (vec![[5; 32]], vec![([6; 32], 16)]));
-    bytes.push(0);
-    assert!(Snapshot::from_v1(&values(&bytes), Some(42)).is_err(), "trailing byte");
+/// A proposal slot: `Some(ProposalView)` with an `EpochSpec::V1`.
+fn proposal(b: &mut Bcs, passed: bool) {
+    b.byte(1).uleb(0).addr(0xA2).uleb(1).addr(0x03).u64(3600);
+    b.uleb(1).addr(0x51).uleb(1).u64(16).string("new");
+    b.string("desc").u64(8).addr(0x71).uleb(2).byte(1).byte(0).byte(passed as u8);
 }
 
-#[tokio::test]
-async fn v1_present_is_read_with_its_pq_fields() {
-    let chain = FakeContract::new(true, Some(42));
-    let mut reader = StateViewReader::default();
-    let s = reader.fetch(&chain, "0xace", Instant::now()).await.unwrap();
-    assert_eq!(chain.take_calls(), vec!["v1"]);
-    assert_eq!((s.v0.epoch, s.v0.cur_nodes.len(), s.ledger_version), (3, 2, Some(42)));
-    assert!(s.pq_observation().is_some());
-}
-
-/// A contract deployed before v1: the BLS state comes from v0 and PQ work is off; v1 is looked
-/// for again after [`V1_RECHECK`] and used once the contract has it.
-#[tokio::test]
-async fn v1_missing_falls_back_to_v0_and_is_picked_up_after_the_upgrade() {
-    let chain = FakeContract::new(false, Some(42));
-    let mut reader = StateViewReader::default();
-    let t0 = Instant::now();
-    let s = reader.fetch(&chain, "0xace", t0).await.unwrap();
-    assert_eq!(chain.take_calls(), vec!["v1", "v0"]);
-    assert_eq!((s.v0.epoch, s.v0.cur_nodes.len(), s.ledger_version), (3, 2, Some(42)));
-    assert!(s.pq.is_none() && s.pq_observation().is_none(), "PQ work off");
-
-    reader.fetch(&chain, "0xace", t0 + Duration::from_secs(5)).await.unwrap();
-    assert_eq!(chain.take_calls(), vec!["v0"], "within the recheck window: v0 only");
-
-    chain.has_v1.store(true, Ordering::SeqCst);
-    let s = reader.fetch(&chain, "0xace", t0 + V1_RECHECK).await.unwrap();
-    assert_eq!(chain.take_calls(), vec!["v1"]);
-    assert!(s.pq_observation().is_some(), "PQ work on after the upgrade");
-    reader.fetch(&chain, "0xace", t0 + V1_RECHECK + Duration::from_secs(5)).await.unwrap();
-    assert_eq!(chain.take_calls(), vec!["v1"]);
-}
-
-/// Any other v1 error fails the read (the loop skips the iteration); it is not a fallback.
-#[tokio::test]
-async fn other_v1_errors_fail_the_read() {
-    let chain = FakeContract::new(true, Some(42));
-    chain.v1_fails.store(true, Ordering::SeqCst);
-    let mut reader = StateViewReader::default();
-    assert!(reader.fetch(&chain, "0xace", Instant::now()).await.is_err());
-    assert_eq!(chain.take_calls(), vec!["v1"]);
-}
-
-/// A response without a usable ledger version still yields the snapshot (the BLS loop runs on
-/// it); only the PQ maintainer's erasure depends on the version.
-#[tokio::test]
-async fn snapshot_without_a_ledger_version_is_still_read() {
-    for has_v1 in [true, false] {
-        let chain = FakeContract::new(has_v1, None);
-        let s = StateViewReader::default().fetch(&chain, "0xace", Instant::now()).await.unwrap();
-        assert_eq!((s.v0.epoch, s.ledger_version), (3, None));
-        assert_eq!(s.pq_observation().map(|o| o.ledger_version), has_v1.then_some(None));
+/// A full `StateView` of version 0xA1: two nodes (one with an epoch key), one secret, an empty
+/// and a passed proposal slot, a running epoch change towards version 0xA2.
+fn state_view(epoch_start: u64, passed: bool, running: bool) -> Bcs {
+    let mut b = Bcs::new();
+    b.addr(0xA1).addr(0).u64(7).u64(epoch_start).u64(5_000);
+    b.uleb(2).addr(0x01).string("http://n1").xwing_key(&[9, 9, 9]);
+    b.addr(0x02).string("http://n2").byte(0);
+    b.uleb(1).secret(0x51, 0x52, 16, "note");
+    b.addr(0xE1).addr(0xE0);
+    b.uleb(2).byte(0);
+    proposal(&mut b, passed);
+    if running {
+        b.byte(1).byte(1).u64(1).addr(0xE2).uleb(1).addr(0x03).addr(0xA2).byte(1).byte(0);
+    } else {
+        b.byte(0);
     }
+    b
+}
+
+/// `Handoff::V1` of epoch 3: nodes 0x01 (with an epoch key) and 0x02, one secret.
+fn handoff() -> Bcs {
+    let mut b = Bcs::new();
+    b.uleb(0).u64(3).u64(1_000).u64(5_000);
+    b.uleb(2).addr(0x01).addr(0x02);
+    b.uleb(2).string("http://n1").string("http://n2");
+    b.addr(0xE1);
+    b.uleb(2).xwing_key(&[7, 7]).byte(0);
+    b.addr(0xE0);
+    b.uleb(1).secret(0x51, 0x52, 16, "note");
+    b
 }

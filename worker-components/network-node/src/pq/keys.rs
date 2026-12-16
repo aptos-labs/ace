@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Per-epoch secrets (docs/auditor/protocols.md §9.5).
+//! Per-epoch secrets (docs/auditor/protocols.md §6.5).
 //!
 //! **One X-Wing key per worker per epoch change.** When an epoch-change attempt that involves a
 //! PQ secret starts (`epoch_change` state AWAIT_KEYS), the maintainer of every node that must
@@ -12,7 +12,7 @@
 //! `epoch_change` session. If the key is in the attempt's key set (recorded on chain when
 //! AWAIT_KEYS ends), it receives every share dealt in the epoch change and the DKR masked
 //! openings; if the attempt reaches DONE it is the worker's request-envelope key for the whole
-//! epoch (`pq_current_epoch_change` of `network::state_view_v1_bcs` names the attempt, and the
+//! epoch (the `epoch_change` field of `network::state_view_bcs` names the attempt, and the
 //! handlers get its decryption key through the `/secrets` snapshot). Everything else is derived
 //! on demand and never stored:
 //!
@@ -41,9 +41,7 @@
 //! within the attempt: its key is unusable for this epoch change (it does not ACK and its
 //! positions are revealed, which `n ≥ t + 2f` tolerates; see the state-loss table in
 //! `docs/operators/state-store.md`). It sits out until the next attempt, where it registers a
-//! key from a new seed. A node with no key at all registers a bootstrap key for
-//! [`BOOTSTRAP_EPOCH_CHANGE`] (no `epoch_change` session has the all-zero address) so it passes
-//! `network`'s proposal check; that key is never pinned.
+//! key from a new seed.
 //!
 //! **Erasure.** A seed is deleted with everything else stored under its epoch change once the
 //! network snapshot no longer shows that epoch change as current, previous (during the buffer
@@ -59,13 +57,10 @@ use vss_common::crypto::kdf;
 use vss_common::pke_xwing;
 use zeroize::Zeroizing;
 
-/// KDF label of the epoch's X-Wing decryption key (wire-formats §11.7).
+/// KDF label of the epoch's X-Wing decryption key (wire-formats §5.7).
 pub const EPOCH_DK_LABEL: &[u8] = b"xwing-epoch-dk";
 /// X-Wing associated-data prefix of a dealing ciphertext.
 pub const DEALING_AD_DST: &[u8] = b"ACE-PQVSS-v1/dealing-ct";
-/// The epoch change a node's bootstrap key is registered for: the all-zero address, which no
-/// `epoch_change` session has, so the key is never pinned or protected.
-pub const BOOTSTRAP_EPOCH_CHANGE: Addr = [0u8; 32];
 
 /// Scratch-name prefix of everything attempt `attempt` (an epoch-change id) stores under another
 /// epoch change (the old-segment shares `a_j(β_i)` and the `dkr_seed`, both under the DKR's old
@@ -133,7 +128,7 @@ pub async fn share_dk(store: &PqState, ec: &Addr) -> Result<Option<pke_xwing::De
     Ok(store.get_epoch_seed(ec).await?.map(|seed| share_keypair(&seed).1))
 }
 
-/// Outcome of [`ensure_attempt_key`] / [`ensure_bootstrap_key`].
+/// Outcome of [`ensure_attempt_key`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
     /// The key registered for exactly the target epoch change is backed by a seed we hold.
@@ -154,26 +149,15 @@ pub enum KeyAction {
 /// a crash in between registers the same seed on restart instead of losing it.
 pub async fn ensure_attempt_key(chain: &dyn PqChain, store: &PqState, ec: &Addr) -> Result<KeyAction> {
     let me = chain.me();
-    let registered = chain.share_keys(&me).await.context("read pq_share_key")?;
-    let Some((_, ek)) = registered.iter().find(|(e, _)| e == ec) else {
+    let Some(ek) = chain.find_share_key(&me, ec).await.context("read pq_share_key")? else {
         return register_key(chain, store, ec).await;
     };
     if let Some(seed) = store.get_epoch_seed(ec).await? {
-        if share_keypair(&seed).0 == *ek {
+        if share_keypair(&seed).0 == ek {
             return Ok(KeyAction::Existing { epoch_change: *ec });
         }
     }
     Ok(KeyAction::Unusable { epoch_change: *ec })
-}
-
-/// Register a bootstrap key ([`BOOTSTRAP_EPOCH_CHANGE`]) if this node has no `pq_share_key` at
-/// all. `None` if it already has one.
-pub async fn ensure_bootstrap_key(chain: &dyn PqChain, store: &PqState) -> Result<Option<KeyAction>> {
-    let me = chain.me();
-    if !chain.share_keys(&me).await.context("read pq_share_key")?.is_empty() {
-        return Ok(None);
-    }
-    register_key(chain, store, &BOOTSTRAP_EPOCH_CHANGE).await.map(Some)
 }
 
 async fn register_key(chain: &dyn PqChain, store: &PqState, ec: &Addr) -> Result<KeyAction> {

@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Point-to-point PQ messages (off chain, protocols.md §9.6). **Recipients
+//! Point-to-point PQ messages (off chain, protocols.md §6.6). **Recipients
 //! pull**: the dealer (or DKR old holder) serves, the party that is missing something asks and
 //! retries. Nodes accept no unsolicited large uploads.
 //!
@@ -28,7 +28,7 @@
 //! checks z against the on-chain `z_hash`.
 //!
 //! **Masked opening** (response to a [`MsgKind::Opening`] pull; DKR old holder `i` → new holder
-//! `k`, protocols.md §9.4 step 3). Not on chain, so it is **signed** with the sender's account
+//! `k`, protocols.md §6.4 step 3). Not on chain, so it is **signed** with the sender's account
 //! key over
 //!
 //! ```text

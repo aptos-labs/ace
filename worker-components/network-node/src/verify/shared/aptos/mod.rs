@@ -18,7 +18,7 @@ mod proof_serde;
 
 pub(crate) use account::verify_account_proof;
 pub(crate) use binding::AptosPayloadBinding;
-pub(crate) use constants::{APTOS_CUSTOM_DECRYPTION_HOOK, APTOS_DECRYPTION_HOOK, APTOS_VRF_HOOK};
+pub(crate) use constants::APTOS_VRF_HOOK;
 pub(crate) use hooks::check_ace_request_hook;
 pub(crate) use message::extract_request_origin;
 pub use proof::{

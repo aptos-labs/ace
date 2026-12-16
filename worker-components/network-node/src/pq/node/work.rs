@@ -130,11 +130,11 @@ impl PqNode {
     }
 
     /// Make sure this node's epoch key for `target` is registered: `Some(ec)` the running
-    /// attempt's epoch change, `None` any key (bootstrap; `keys`).
+    /// attempt's epoch change; `None` nothing to register.
     async fn key_step(&self, target: Option<Addr>) {
         let r = match &target {
             Some(ec) => keys::ensure_attempt_key(self.chain.as_ref(), &self.store, ec).await.map(Some),
-            None => keys::ensure_bootstrap_key(self.chain.as_ref(), &self.store).await,
+            None => Ok(None),
         };
         let target_hex = target.as_ref().map(addr_hex);
         match r {
@@ -149,7 +149,7 @@ impl PqNode {
                 addr_hex(&epoch_change)
             ),
             Ok(_) => {}
-            // Retried every tick; logged once per target (e.g. pq_share_key not deployed).
+            // Retried every tick; logged once per target.
             Err(e) => {
                 return self.warn_once(format!("key/{target_hex:?}"), || {
                     format!("pq: epoch key (target epoch change {target_hex:?}): {e:#} (retrying)")

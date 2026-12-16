@@ -1,8 +1,11 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
+//! `POST /`: the body is a hex-encoded X-Wing envelope to one of this node's epoch keys holding
+//! a BCS `WorkerRequest::PqPrf` (wire-formats §3.1, §3.4). Any other envelope is refused with 400
+//! and a text body saying so.
+
 mod body;
-mod dispatch;
 mod metadata;
 mod parse;
 
@@ -31,18 +34,10 @@ async fn handle_request_inner(state: &AppState, body: &[u8], ctx: &mut RequestCo
         Ok(bytes) => bytes,
         Err(outcome) => return outcome,
     };
-    if parse::is_pq_envelope(&ct_bytes) {
-        return handle_pq_envelope(state, &ct_bytes, ctx).await;
+    if !parse::is_pq_envelope(&ct_bytes) {
+        return parse::not_a_pq_envelope();
     }
-    let request = match parse::decrypt_and_parse_request(state, &ct_bytes, ctx) {
-        Ok(request) => request,
-        Err(outcome) => return outcome,
-    };
-    let snapshot = match parse::fetch_snapshot(state).await {
-        Ok(snapshot) => snapshot,
-        Err(outcome) => return outcome,
-    };
-    dispatch::dispatch_request(state, &snapshot, request, ctx).await
+    handle_pq_envelope(state, &ct_bytes, ctx).await
 }
 
 #[cfg(test)]
@@ -54,7 +49,7 @@ pub(crate) fn test_open_pq(
     parse::decrypt_and_parse_pq_request(snapshot, ct_bytes, ctx)
 }
 
-/// PQ envelope (wire-formats §2.1, §2.9): a scheme-2 ciphertext to this node's per-epoch X-Wing
+/// PQ envelope (wire-formats §3.1, §3.4): a scheme-2 ciphertext to this node's per-epoch X-Wing
 /// key. The epoch keys live in the secrets snapshot, so it is fetched before decryption.
 async fn handle_pq_envelope(state: &AppState, ct_bytes: &[u8], ctx: &mut RequestContext) -> Outcome {
     let snapshot = match parse::fetch_snapshot(state).await {

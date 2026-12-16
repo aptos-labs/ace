@@ -99,8 +99,8 @@ impl PqChain for LimitedChain {
         limited(&self.reads, self.inner.endpoint(worker)).await
     }
 
-    async fn share_keys(&self, worker: &Addr) -> Result<Vec<(Addr, pke_xwing::EncryptionKey)>> {
-        limited(&self.reads, self.inner.share_keys(worker)).await
+    async fn find_share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<Option<pke_xwing::EncryptionKey>> {
+        limited(&self.reads, self.inner.find_share_key(worker, epoch_change)).await
     }
 
     async fn share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<pke_xwing::EncryptionKey> {

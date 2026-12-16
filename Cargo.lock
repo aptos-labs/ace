@@ -1114,46 +1114,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dkg-worker"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "serde_json",
- "tokio",
- "vss-common",
- "vss-dealer",
- "vss-recipient",
-]
-
-[[package]]
-name = "dkr-dst"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "serde_json",
- "tokio",
- "vss-common",
- "vss-recipient",
-]
-
-[[package]]
-name = "dkr-src"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ark-bls12-381",
- "ark-ff",
- "clap",
- "hex",
- "serde_json",
- "tokio",
- "vss-common",
- "vss-dealer",
-]
-
-[[package]]
 name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1238,31 +1198,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75030f3c4f45dafd7586dd6780965a8c7e8e285a5ecb86713e63a79c5b2766f3"
 dependencies = [
  "cfg-if",
-]
-
-[[package]]
-name = "epoch-change-cur"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "dkr-src",
- "serde_json",
- "tokio",
- "vss-common",
-]
-
-[[package]]
-name = "epoch-change-nxt"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "dkg-worker",
- "dkr-dst",
- "serde_json",
- "tokio",
- "vss-common",
 ]
 
 [[package]]
@@ -2336,22 +2271,15 @@ dependencies = [
 name = "network-node"
 version = "0.1.0"
 dependencies = [
- "ace-anchor-kit",
  "ace-state-store",
  "anyhow",
  "aptos-keyless-common",
- "ark-bls12-381",
- "ark-ec",
- "ark-ff",
- "ark-serialize",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "bcs",
  "clap",
  "ed25519-dalek",
- "epoch-change-cur",
- "epoch-change-nxt",
  "futures",
  "hex",
  "k256",
@@ -4079,38 +4007,6 @@ dependencies = [
  "sha3 0.10.8",
  "tokio",
  "x-wing",
-]
-
-[[package]]
-name = "vss-dealer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ark-bls12-381",
- "ark-ec",
- "ark-ff",
- "ark-serialize",
- "clap",
- "ed25519-dalek",
- "hex",
- "hkdf 0.12.4",
- "rand 0.8.6",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "vss-common",
-]
-
-[[package]]
-name = "vss-recipient"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "hex",
- "serde_json",
- "tokio",
- "vss-common",
 ]
 
 [[package]]

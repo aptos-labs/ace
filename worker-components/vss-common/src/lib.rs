@@ -1,7 +1,8 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared types and utilities for VSS dealer / recipient binaries.
+//! Shared types and utilities of the ACE node (`network-node`) and the Rust SDK's tests: the
+//! Aptos REST client and transaction submission, the PKE schemes, BLS12-381 VSS types and crypto.
 
 pub mod aptos;
 pub mod crypto;

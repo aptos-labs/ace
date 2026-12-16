@@ -1,8 +1,8 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Which epoch changes' material a node keeps (protocols.md §9.5), decided locally from one
-//! `network::state_view_v1_bcs` snapshot, and the guard against stale snapshots.
+//! Which epoch changes' material a node keeps (protocols.md §6.5), decided locally from one
+//! `network::state_view_bcs` snapshot, and the guard against stale snapshots.
 //!
 //! An epoch change's life is one-way: running → FAILED (final), or running → DONE → current →
 //! previous → gone. It never comes back, so a snapshot decides correctly about an epoch change
@@ -20,7 +20,6 @@
 //! A response without a usable ledger version cannot be ordered: the node still uses the
 //! snapshot, but erases nothing on it and records no version from it ([`SnapshotGuard::admit`]).
 
-use super::keys::BOOTSTRAP_EPOCH_CHANGE;
 use super::node::PqNode;
 use super::types::{addr_hex, Addr};
 use crate::wlog;
@@ -50,8 +49,6 @@ pub struct ShownEpochChanges {
 /// - current (this epoch's key and shares): needed;
 /// - running: needed unless it FAILED;
 /// - previous: needed until the buffer window has passed;
-/// - the bootstrap key's seed ([`BOOTSTRAP_EPOCH_CHANGE`]): needed until some PQ epoch change has
-///   reached DONE (the key is never pinned);
 /// - anything else (FAILED and rolled back, older than previous): not needed.
 pub fn needed(ec: &Addr, shown: &ShownEpochChanges, buffer_passed: bool) -> bool {
     if shown.current.as_ref() == Some(ec) {
@@ -62,9 +59,6 @@ pub fn needed(ec: &Addr, shown: &ShownEpochChanges, buffer_passed: bool) -> bool
     }
     if shown.previous.as_ref() == Some(ec) {
         return !buffer_passed;
-    }
-    if *ec == BOOTSTRAP_EPOCH_CHANGE {
-        return shown.current.is_none() && shown.previous.is_none();
     }
     false
 }
@@ -225,19 +219,11 @@ mod tests {
         let s = shown(Some(3), Some(1), None, false);
         assert!(needed(&ec(1), &s, false));
         assert!(!needed(&ec(1), &s, true));
-        // A BLS-only epoch after a PQ one: no current, the PQ one is previous.
+        // An epoch set up without PQ keys (no secret) after a PQ one: no current, the PQ one is
+        // previous.
         let s = shown(None, Some(6), None, false);
         assert!(needed(&ec(6), &s, false));
         assert!(!needed(&ec(6), &s, true));
-    }
-
-    #[test]
-    fn bootstrap_key_is_needed_until_the_first_pq_epoch() {
-        let b = BOOTSTRAP_EPOCH_CHANGE;
-        assert!(needed(&b, &shown(None, None, None, false), true));
-        assert!(needed(&b, &shown(None, None, Some(2), false), true), "first attempt running");
-        assert!(!needed(&b, &shown(Some(2), None, None, false), false));
-        assert!(!needed(&b, &shown(None, Some(2), None, false), false));
     }
 
     #[test]

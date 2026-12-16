@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! [`PqNode`]: the maintainer-side state machine for PQ DKG and DKR (protocols.md §9).
+//! [`PqNode`]: the maintainer-side state machine for PQ DKG and DKR (protocols.md §6).
 //!
 //! Each [`PqNode::tick`] starts the work of every role this node has in the sessions of the
 //! [`PqView`]. Each session and role runs as a task of its own, concurrently with all others
@@ -13,7 +13,7 @@
 //! | `pq_dkr` | old holder `i` | touch (as for `pq_dkg`); commit its dual `pq_vss` dealing (fresh mask; serve it); pull, store, ACK; reveal; after Q_ρ freezes, serve the signed masked opening `y_i = s_i + ρ_i`, `ρ_i` summed over all of Q_ρ, to every new holder |
 //! | `pq_dkr` | new holder `k` | pull, store, ACK its new-segment positions; after Q_ρ freezes, pull the masked openings from every old holder, RS-decode `x = r + ρ`, persist `s'_k = x − Σ_{j∈Q_ρ} b_j(β'_k)`, post the opening digest |
 //!
-//! **Recipients pull** (protocols.md §9.6; [`super::wire`]). A recipient asks the
+//! **Recipients pull** (protocols.md §6.6; [`super::wire`]). A recipient asks the
 //! dealer for its ciphertext once the dealer's commitment is on chain, and keeps asking with
 //! backoff until it has it or the session leaves RECIPIENT_ACK. It stores what it fetched
 //! before it ACKs, so the on-chain ACK means "I verified and durably stored my share". A new
@@ -35,8 +35,8 @@
 //! session (`pq_share_key` keys are registered for it). A session's *attempt* is its
 //! `epoch_change` field (the attempt that created it; every VSS session of it pins exactly that
 //! epoch change, or no key); its output share is stored under it. A DKR's *old epoch change* is
-//! the `epoch_change` of its `previous_session`, under which the old share `s_i` is stored. A DKR
-//! old holder checks that the stored `s_i` was produced by `previous_session`. `<A>` below is the
+//! its `old_epoch_change` field, under which the old share `s_i` is stored. A DKR old holder
+//! checks that the stored `s_i` was produced by `previous_session`. `<A>` below is the
 //! attempt's epoch change as 64 hex digits ([`keys::attempt_prefix`]).
 //!
 //! | Item | Where | Erased |
@@ -51,7 +51,7 @@
 //! Positions with no pinned key (no key in the attempt's key set) have no ciphertext and no
 //! scratch: their share is recomputed from the public reveal when needed.
 //!
-//! **Erasing an epoch change** (protocols.md §9.5). [`PqNode::erase_attempt`] deletes everything
+//! **Erasing an epoch change** (protocols.md §6.5). [`PqNode::erase_attempt`] deletes everything
 //! of an attempt: what is stored under its epoch change (epoch seed, any share assembled in it,
 //! its scratch) and every `att/<A>/` entry under any epoch change (`a_j(β_i)`, `dkr_seed`), plus
 //! the in-memory caches of its sessions (regenerated dealings, the masked opening `y_i`). `ρ_i`,
@@ -62,7 +62,7 @@
 //! **Dealing seeds.** A DKG dealer derives its dealing seed from the epoch seed of the attempt
 //! (this attempt's key, even if it registered too late to be in the key set). A DKR dealer
 //! (an old holder) derives it from the attempt's `dkr_seed` under the old epoch change, so its dual
-//! polynomials `a_j`, `b_j` become unrecoverable no later than its old share (protocols.md §9.5).
+//! polynomials `a_j`, `b_j` become unrecoverable no later than its old share (protocols.md §6.5).
 //! An old holder that does not hold its old share (lost store) does not deal and sits the DKR out.
 //!
 //! **Masked openings.** An old holder serves `y_i` only if it ACKed (was not publicly revealed
@@ -98,12 +98,10 @@ use vss_common::{pke, pke_xwing, should_submit_rotating_touch};
 use work::{InFlight, VssCtx};
 use zeroize::Zeroizing;
 
-// ── Share records and scratch names ──────────────────────────────────────────
-
 /// Version byte of a stored share record.
 pub const SHARE_RECORD_VERSION: u8 = 1;
 
-/// The withholding rule for masked openings (protocols.md §9.4 step 3): old holder `i` serves
+/// The withholding rule for masked openings (protocols.md §6.4 step 3): old holder `i` serves
 /// `y_i = s_i + ρ_i`, `ρ_i = Σ_{j∈Q_ρ} a_j(β_i)`, only if it ACKed at least f + 1 of the Q_ρ
 /// sessions (`acked_in_q_rho`; f of the old committee). At most f Q_ρ dealers are malicious, so
 /// one ACKed session has an honest dealer whose `a_j(β_i)` was never revealed, and `ρ_i` hides
@@ -170,15 +168,13 @@ fn dkr_dealing(state: u8) -> bool {
     state == DKR_STATE_START_VSSS || state == DKR_STATE_VSS_IN_PROGRESS
 }
 
-// ── Configuration and view ───────────────────────────────────────────────────
-
 /// Who submits `pq_dkg::touch_entry` / `pq_dkr::touch_entry`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TouchPolicy {
     /// Every participant on every tick (tests, small committees).
     All,
     /// Every participant while sessions are being created (each touch creates one); afterwards
-    /// one rotating old-committee member per second, as v5's dkg-worker does.
+    /// one rotating old-committee member per second.
     Rotating,
 }
 
@@ -242,7 +238,7 @@ pub struct Faults {
 pub struct PqView {
     /// The running epoch change, if it needs PQ keys, has not FAILED, and this node must
     /// register a key for it (`epoch_change::pq_needs_key`): make sure a key is registered
-    /// for exactly that epoch change. `None`: only make sure some key exists (the bootstrap key).
+    /// for exactly that epoch change. `None`: no key to register.
     pub epoch_change: Option<Addr>,
     /// `pq_dkg` / `pq_dkr` sessions to work on (the running transition's subsessions and the
     /// current secrets).
@@ -276,8 +272,6 @@ struct CachedDealing {
     digests: Vec<[u8; 32]>,
 }
 
-// ── The node ─────────────────────────────────────────────────────────────────
-
 /// How long a requester's on-chain authentication key is cached by the serving side.
 const AUTH_KEY_CACHE_TTL: Duration = Duration::from_secs(60);
 const AUTH_KEY_CACHE_MAX: usize = 4096;
@@ -305,8 +299,6 @@ pub struct PqNode {
     serve_src: Mutex<HashMap<Addr, SeedSource>>,
     auth_keys: Mutex<HashMap<Addr, ([u8; 32], Instant)>>,
     key_target_done: Mutex<Option<Option<Addr>>>,
-    /// DKR → its old epoch change (`previous_session.epoch_change`).
-    old_epoch_changes: Mutex<HashMap<Addr, Addr>>,
     /// Dual VSS session → (old epoch change of its DKR, attempt): where old-segment scratch lives.
     vss_old_epoch_changes: Mutex<HashMap<Addr, (Addr, Addr)>>,
     /// PQ session or VSS session → its attempt (to drop caches of an erased attempt).
@@ -371,7 +363,6 @@ impl PqNode {
             serve_src: Mutex::new(HashMap::new()),
             auth_keys: Mutex::new(HashMap::new()),
             key_target_done: Mutex::new(None),
-            old_epoch_changes: Mutex::new(HashMap::new()),
             vss_old_epoch_changes: Mutex::new(HashMap::new()),
             session_attempts: Mutex::new(HashMap::new()),
             erased: Mutex::new(HashSet::new()),
@@ -446,11 +437,9 @@ impl PqNode {
         }
         let mut src = self.serve_src.lock().unwrap();
         let mut old = self.vss_old_epoch_changes.lock().unwrap();
-        let mut prev = self.old_epoch_changes.lock().unwrap();
         for s in &sessions {
             src.remove(s);
             old.remove(s);
-            prev.remove(s);
         }
     }
 
@@ -482,8 +471,6 @@ impl PqNode {
             m.insert(s, *ec);
         }
     }
-
-    // ── helpers ─────────────────────────────────────────────────────────────
 
     fn is_done(&self, s: &Addr, role: Role) -> bool {
         self.done.lock().unwrap().contains(&(*s, role))
@@ -632,8 +619,6 @@ impl PqNode {
         Ok(None)
     }
 
-    // ── DKG ─────────────────────────────────────────────────────────────────
-
     /// The `pq_dkg` item: touch; start the VSS items; once DONE, sum the contributions.
     async fn dkg_step(self: &Arc<Self>, g_addr: &Addr) -> Result<()> {
         if self.is_done(g_addr, Role::Dkg) {
@@ -773,8 +758,6 @@ impl PqNode {
         }
     }
 
-    // ── pq_vss: recipient ACKs and dealer ───────────────────────────────────
-
     /// The VSS item (called only while the parent session still needs `v`): start the dealer item
     /// if this node deals `v`, then do this node's recipient positions. Marks `v` done once
     /// nothing is left for this node in it.
@@ -832,7 +815,7 @@ impl PqNode {
     }
 
     /// Position `p` of this node in `v`: pull `ct_{j,p}` from the dealer unless it is stored,
-    /// verify, store, ACK (protocols.md §9.6). `true` once nothing is left to do for it.
+    /// verify, store, ACK (protocols.md §6.6). `true` once nothing is left to do for it.
     async fn ack_position(&self, v: &PqVssSession, p: usize) -> Result<bool> {
         if v.s.share_holder_acks[p] {
             return Ok(true);
@@ -1025,23 +1008,6 @@ impl PqNode {
         Ok(Arc::new(CachedDealing { dealing, cts, digests }))
     }
 
-    // ── DKR ─────────────────────────────────────────────────────────────────
-
-    /// The DKR's old epoch change: `epoch_change` of its `previous_session` (cached).
-    async fn old_epoch_change(&self, d_addr: &Addr, d: &PqDkrSession) -> Result<Addr> {
-        if let Some(o) = self.old_epoch_changes.lock().unwrap().get(d_addr) {
-            return Ok(*o);
-        }
-        let prev = &d.previous_session;
-        let o = match self.chain.session_kind(prev).await? {
-            SessionKind::PqDkg => self.chain.pq_dkg(prev).await?.epoch_change,
-            SessionKind::PqDkr => self.chain.pq_dkr(prev).await?.epoch_change,
-            SessionKind::Other => bail!("previous session {} is not a PQ session", addr_hex(prev)),
-        };
-        self.old_epoch_changes.lock().unwrap().insert(*d_addr, o);
-        Ok(o)
-    }
-
     /// The `pq_dkr` item: touch; start the VSS items; after Q_ρ froze, start the old- and
     /// new-holder items.
     async fn dkr_step(self: &Arc<Self>, d_addr: &Addr) -> Result<()> {
@@ -1066,7 +1032,7 @@ impl PqNode {
         if old_i.is_none() && new_k.is_none() {
             return Ok(());
         }
-        let old = self.old_epoch_change(d_addr, &d).await?;
+        let old = d.old_epoch_change;
         self.note_dkr_sessions(d_addr, &d, &old);
         if d.state_code == DKR_STATE_FAIL {
             wlog!("pq: [dkr {}] session failed", short(d_addr));
@@ -1300,7 +1266,7 @@ impl PqNode {
     /// `s'_k = x − Σ_{j∈Q_ρ} b_j(β'_k)`, post the opening digest.
     async fn new_holder_step(&self, d_addr: &Addr, d: &PqDkrSession, k: usize, ec: &Addr) -> Result<()> {
         let Some(open) = self.new_share_pending(d_addr, d, k, ec).await? else { return Ok(()) };
-        // Pull the masked openings still missing, from every old holder (protocols.md §9.6).
+        // Pull the masked openings still missing, from every old holder (protocols.md §6.6).
         self.pull_openings(d_addr, d, k, &open).await;
         let Some((b, b_names)) = self.mask_shares(d_addr, d, k).await? else { return Ok(()) };
         let names = self.store.scratch_names(&open, &opening_prefix(d_addr)).await;
@@ -1412,7 +1378,7 @@ impl PqNode {
         Ok(Some((b, b_names)))
     }
 
-    /// RS-decode `x = r + ρ` from the masked openings stored under `names` (protocols.md §9.4).
+    /// RS-decode `x = r + ρ` from the masked openings stored under `names` (protocols.md §6.4).
     /// `None` while too few have arrived or they do not decode yet.
     async fn decode_openings(
         &self,
@@ -1497,8 +1463,6 @@ impl PqNode {
         })
         .await;
     }
-
-    // ── Checking pulled items ───────────────────────────────────────────────
 
     /// Check a pulled dealing for position `p` of `v` and decrypt and verify it: digest against
     /// the chain, X-Wing under the pinned key, Π_LA against the commitments and `z_hash`.
@@ -1588,8 +1552,6 @@ impl PqNode {
         self.verify_opening(d_addr, &d, i, k, &open, body).await.map(|_| ())
     }
 
-    // ── Serving pulls ───────────────────────────────────────────────────────
-
     /// The requester's on-chain authentication key (cached for [`AUTH_KEY_CACHE_TTL`]).
     async fn requester_auth_key(&self, who: &Addr) -> Result<[u8; 32]> {
         if let Some((k, at)) = self.auth_keys.lock().unwrap().get(who) {
@@ -1606,7 +1568,7 @@ impl PqNode {
         Ok(k)
     }
 
-    /// Answer a pull request (module docs, wire-formats §11.8): decode, check it is for this node,
+    /// Answer a pull request (module docs, wire-formats §5.8): decode, check it is for this node,
     /// check the requester's signature against its on-chain key, rate-limit per requester, then
     /// check the requester's position and serve.
     pub async fn serve(&self, body: &[u8]) -> ServeResult {
@@ -1691,9 +1653,9 @@ impl PqNode {
         if Self::opening_key(&d, k).map_err(rejected)?.is_none() {
             return Err(gone("this new holder has no key in the attempt's key set"));
         }
-        let old = self.old_epoch_change(&d_addr, &d).await.map_err(|e| not_ready(format!("{e:#}")))?;
+        let old = d.old_epoch_change;
         self.note_dkr_sessions(&d_addr, &d, &old);
-        // Serve until the old share is erased (protocols.md §9.4 step 3); then drop the caches.
+        // Serve until the old share is erased (protocols.md §6.4 step 3); then drop the caches.
         if !self.store.share_ids(&old).await.contains(&addr_hex(&d.original_session)) {
             self.drop_opening_caches(&d_addr);
             return Err(gone("old share erased"));

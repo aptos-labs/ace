@@ -93,7 +93,7 @@ async fn handle_get_secrets(State(state): State<SecretsServerState>) -> Json<Sec
     Json(state.local.snapshot_wire().await)
 }
 
-/// One PQ share's pilvi wire bytes, listed in `/secrets` by digest (wire-formats §11.9).
+/// One PQ share's pilvi wire bytes, listed in `/secrets` by digest (wire-formats §5.9).
 async fn handle_get_pq_share(
     State(state): State<SecretsServerState>,
     Path((kid, epoch_change)): Path<(String, String)>,
@@ -151,63 +151,11 @@ async fn serve_addr(addr: String, app: Router, label: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
-
     use axum::{body::Body, http::Request};
-    use tokio::sync::{RwLock, Semaphore};
     use tower::ServiceExt;
-    use vss_common::AptosRpc;
 
-    use super::super::status::{NodeStatus, PublicNodeConfig};
+    use super::super::tests::{app_state, secrets_state};
     use super::*;
-    use crate::secrets::{LocalSecrets, SecretsProvider};
-    use crate::ChainRpcConfig;
-
-    fn rpc(label: &str) -> AptosRpc {
-        AptosRpc::new(format!("https://{}.example/v1", label))
-    }
-
-    fn chain_rpc_config() -> ChainRpcConfig {
-        ChainRpcConfig {
-            aptos_mainnet: rpc("mainnet"),
-            aptos_testnet: rpc("testnet"),
-            aptos_localnet: rpc("localnet"),
-            aptos_shelbynet: rpc("shelbynet"),
-            aptos_shelby_private_beta: Some(rpc("shelby")),
-            solana_mainnet_beta: "https://solana-mainnet.example".to_string(),
-            solana_testnet: "https://solana-testnet.example".to_string(),
-            solana_devnet: "https://solana-devnet.example".to_string(),
-            solana_client: reqwest::Client::new(),
-        }
-    }
-
-    fn local_secrets() -> LocalSecrets {
-        LocalSecrets::new(Arc::new(RwLock::new(HashMap::new())))
-    }
-
-    fn node_status() -> Arc<NodeStatus> {
-        Arc::new(NodeStatus::new(PublicNodeConfig::new("handler"), Vec::new()))
-    }
-
-    fn app_state() -> AppState {
-        AppState {
-            provider: Arc::new(SecretsProvider::Local(local_secrets())),
-            chain_rpc: Arc::new(chain_rpc_config()),
-            concurrency: Arc::new(Semaphore::new(1)),
-            pke_dk_bytes: Arc::new(Vec::new()),
-            status: node_status(),
-            reconstructor_pk: None,
-            ace_addr: None,
-            chain_id: None,
-        }
-    }
-
-    fn secrets_state() -> SecretsServerState {
-        SecretsServerState {
-            local: local_secrets(),
-            status: node_status(),
-        }
-    }
 
     async fn get_status(app: Router, path: &str) -> StatusCode {
         app.oneshot(
@@ -254,7 +202,7 @@ mod tests {
     }
 
     /// `/secrets` lists a PQ share by digest; `/secrets/pq-share/<kid>/<epoch_change>` serves its
-    /// bytes, which the handler side checks against the listing (wire-formats §11.9).
+    /// bytes, which the handler side checks against the listing (wire-formats §5.9).
     #[tokio::test]
     async fn pq_share_listing_and_body_route() {
         use crate::secrets::{pq_share_entry_from_body, pq_share_url, PqShareEntry};

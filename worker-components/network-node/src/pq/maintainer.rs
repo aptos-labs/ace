@@ -8,17 +8,22 @@
 //!   starts the node's work on every session (concurrent tasks, one per session and role, which
 //!   pull what this node is missing), and the node answers peers' pulls
 //!   ([`PqMaintainer::serve_target`]);
+//! * learns the versions of the ACE packages from the maintainer loop every iteration
+//!   ([`PqMaintainer::set_versions`]: the current one, and the one endpoint reads go to), which
+//!   routes the node's chain calls (`chain::versions`);
 //! * acts on the maintainer loop's one network snapshot per iteration
-//!   (`network::state_view_v1_bcs`, [`PqMaintainer::on_state`]), unless it is older than one
-//!   already used ([`SnapshotGuard`]); on a contract without that view the loop does not call
-//!   it, so the node does nothing (`state_view::reader`);
+//!   (`network::state_view_bcs`, [`PqMaintainer::on_state`]), unless it is older than one
+//!   already used ([`SnapshotGuard`]). While the current version is not activated, the snapshot
+//!   is the state that version starts from (the handoff in the core: the predecessor's final
+//!   epoch), so the epoch changes shown, and with them what is kept, do not change across a
+//!   handover;
 //! * derives the [`PqView`] from it: the running epoch change if it needs PQ keys, has not
 //!   FAILED and `epoch_change::pq_needs_key` says this node must register a key for it, and the
 //!   sessions to work on (the running epoch change's subsessions plus the current PQ secrets, so
 //!   a late node can still finish); before handing an epoch change to the node, it stores the
 //!   snapshot's ledger version for it;
 //! * erases the material of every epoch change it no longer needs ([`erase_unneeded`];
-//!   protocols.md §9.5);
+//!   protocols.md §6.5);
 //! * publishes this node's epoch decryption keys and PQ shares (current epoch change, and the
 //!   previous one while it is retained) to the `/secrets` snapshot, for the request path
 //!   (`http_server::flows::pq_prf`).
@@ -45,8 +50,7 @@ pub const TICK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How long the previous epoch change's material (its seed, decryption key, old shares and
 /// their mask shares `A(β_i)`) is kept after this node first sees the new (current, previous)
-/// pair: the v5 buffer window during which previous-epoch shares are still served (the URH
-/// eviction delay).
+/// pair: the buffer window during which previous-epoch shares are still served.
 pub const BUFFER_WINDOW: Duration = Duration::from_secs(30);
 
 struct Watermark {
@@ -66,7 +70,7 @@ pub struct RunningEpochChange {
     pub failed: bool,
 }
 
-/// What the maintainer loop read from `network::state_view_v1_bcs` this iteration.
+/// What the maintainer loop read from `network::state_view_bcs` this iteration.
 pub struct NetworkObservation {
     /// Ledger version the snapshot was read at; `None` if the response had no usable header
     /// (then nothing is erased on it and no version is recorded from it).
@@ -76,9 +80,9 @@ pub struct NetworkObservation {
     /// The epoch change that set up the current epoch, and the one before it.
     pub pq_current: Option<Addr>,
     pub pq_previous: Option<Addr>,
-    /// `current_session` of every current secret with `scheme == GROUP_SCHEME_NONE`.
+    /// `session` of every current secret (the session whose output the committee holds).
     pub pq_secret_sessions: Vec<Addr>,
-    /// `(keypair_id, expected_usage)` of every current secret with `scheme == GROUP_SCHEME_NONE`.
+    /// `(keypair_id, expected_usage)` of every current secret.
     pub pq_secrets: Vec<(Addr, u64)>,
 }
 
@@ -122,8 +126,7 @@ pub struct PqMaintainer {
 }
 
 /// Spawn `node`'s tick loop: the first tick runs as soon as the first view is published
-/// (whatever it is, including the empty bootstrap view, which registers the bootstrap key);
-/// then it ticks every `interval` and whenever the view changes. Feed it with [`publish_view`].
+/// (whatever it is); then it ticks every `interval` and whenever the view changes. Feed it with [`publish_view`].
 ///
 /// A tick only starts the node's work and returns (`PqNode::tick`): the loop never waits for a
 /// slow item, so a new session in the view gets its work started on the next tick. An item still
@@ -165,12 +168,11 @@ impl PqMaintainer {
     /// [`PqMaintainer::on_state`], even if its view is empty.
     pub fn start(
         rpc: AptosRpc,
-        ace: String,
         account_addr: &str,
         sk: ed25519_dalek::SigningKey,
         store: Arc<PqState>,
     ) -> Result<Arc<Self>> {
-        let chain = Arc::new(AptosPqChain::new(rpc, ace, account_addr, sk.clone())?);
+        let chain = Arc::new(AptosPqChain::new(rpc, account_addr, sk.clone())?);
         let transport = Arc::new(HttpTransport::new(chain.clone()));
         let node = Arc::new(PqNode::new(
             chain.clone(),
@@ -190,6 +192,12 @@ impl PqMaintainer {
             watermark: Mutex::new(None),
             guard: SnapshotGuard::default(),
         }))
+    }
+
+    /// Once per maintainer iteration: `current` is `core::current()`, `read` the version
+    /// endpoint reads go to (`None`: the current one).
+    pub fn set_versions(&self, current: Addr, read: Option<Addr>) {
+        self.chain.set_versions(current, read);
     }
 
     /// Who answers this process's PQ pull route (in-process).

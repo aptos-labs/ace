@@ -3,7 +3,7 @@
 
 //! Pilvi distributed (weak) PRF (Cini–Lai–Woo, ePrint 2025/1691, Fig. 7) with the frozen
 //! **ACE-PQPRF-v1** conventions. See `SPEC.md` in this crate for every interoperability
-//! convention and `docs/auditor/protocols.md` §9 for the DKG and DKR protocols that use it.
+//! convention and `docs/auditor/protocols.md` §6 for the DKG and DKR protocols that use it.
 //!
 //! Parameters: `R_q = Z_q[X]/(X^256+1)`, module rank 54, log2 q = 318.24, p = 2^95, u = 2,
 //! K = 32 evaluation points ζ_32^i = X^{16 i}, fixed ξ = 8, committees of n ≤ 20 with

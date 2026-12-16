@@ -430,7 +430,7 @@ The DKR Option C vectors are in a separate file, `test-fixtures/pilvi-dkr-c-kat-
 ## 10. DKR Option C: mask-and-open resharing (off-chain math)
 
 **Status.** This section freezes the off-chain math and encodings of mask-and-open resharing,
-the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §9.4).
+the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §6.4).
 
 **Out of scope here:**
 - the joint-code Π_LA dealing, which is §11;
@@ -666,7 +666,7 @@ sessions (`pq_dkr`, DKR Option C, §10).
 **Normative sources.**
 - **The Move modules `ace::pq_vss` and `ace::pq_rq` are normative** for everything the chain
   stores or checks. These are `contracts/pq-vss/sources/pq_vss.move` and `pq_rq.move`; the
-  auditor docs are `docs/auditor/wire-formats.md` §11 and `protocols.md` §9.
+  auditor docs are `docs/auditor/wire-formats.md` §5 and `protocols.md` §6.
 - §11.1–§11.2 and §11.6 only restate those modules. If they ever disagree with Move, Move wins,
   and this crate must be fixed.
 - §11.3 (dealer randomness) and §11.5 (point-to-point plaintext) are off-chain conventions,

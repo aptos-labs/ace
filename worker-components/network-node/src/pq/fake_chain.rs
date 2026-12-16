@@ -106,9 +106,9 @@ impl State {
     fn create_vss(&mut self, dealer: Addr, holders: Vec<Addr>, layout: VssLayout, pins: Vec<Option<Addr>>) -> Result<Addr> {
         ensure!(pins.len() == holders.len(), "E_INVALID_PINS");
         let n = holders.len();
-        let t = match layout {
-            VssLayout::Single { t, .. } => t,
-            VssLayout::Dual { t_old, .. } => t_old,
+        let (t, old_size, new_threshold) = match layout {
+            VssLayout::Single { t, .. } => (t, 0, 0),
+            VssLayout::Dual { n_old, t_old, t_new, .. } => (t_old, n_old as u64, t_new as u64),
         };
         let addr = self.new_addr(1);
         self.vss.insert(
@@ -127,6 +127,8 @@ impl State {
                     z_hash: vec![],
                     share_holder_acks: vec![false; n],
                     reveal_verified: vec![false; n],
+                    old_size,
+                    new_threshold,
                 },
                 layout,
                 z: vec![],
@@ -301,12 +303,12 @@ impl FakeWorld {
     pub fn new_pq_dkr(&self, previous: Addr, new_nodes: Vec<Addr>, key_set: &KeySet) -> Result<Addr> {
         let epoch_change = key_set.epoch_change;
         let mut st = self.st.lock().unwrap();
-        let (original, current, t) = if let Some(g) = st.dkgs.get(&previous) {
+        let (original, old_epoch_change, current, t) = if let Some(g) = st.dkgs.get(&previous) {
             ensure!(g.state == DKG_STATE_DONE, "E_SECRET_SRC_NOT_COMPLETED");
-            (previous, g.workers.clone(), g.threshold)
+            (previous, g.epoch_change, g.workers.clone(), g.threshold)
         } else if let Some(d) = st.dkrs.get(&previous) {
             ensure!(d.state_code == DKR_STATE_DONE, "E_SECRET_SRC_NOT_COMPLETED");
-            (d.original_session, d.new_nodes.clone(), d.new_threshold)
+            (d.original_session, d.epoch_change, d.new_nodes.clone(), d.new_threshold)
         } else {
             bail!("E_SECRET_SRC_NOT_COMPLETED");
         };
@@ -320,6 +322,7 @@ impl FakeWorld {
                 caller: [0; 32],
                 original_session: original,
                 previous_session: previous,
+                old_epoch_change,
                 expected_usage: 0,
                 note: String::new(),
                 current_nodes: current,
@@ -338,6 +341,12 @@ impl FakeWorld {
             },
         );
         Ok(addr)
+    }
+
+    /// The epoch changes `worker` has a `pq_share_key` key registered for, in registration order.
+    pub fn key_epoch_changes(&self, worker: &Addr) -> Vec<Addr> {
+        let st = self.st.lock().unwrap();
+        st.keys.get(worker).map(|ks| ks.iter().map(|(e, _)| *e).collect()).unwrap_or_default()
     }
 
     pub fn dkg(&self, a: &Addr) -> PqDkgSession {
@@ -472,17 +481,13 @@ impl PqChain for FakeChain {
         Ok(None)
     }
 
-    async fn share_keys(&self, worker: &Addr) -> Result<Vec<(Addr, pke_xwing::EncryptionKey)>> {
-        Ok(self.world.st.lock().unwrap().keys.get(worker).cloned().unwrap_or_default())
+    async fn find_share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<Option<pke_xwing::EncryptionKey>> {
+        let st = self.world.st.lock().unwrap();
+        Ok(st.keys.get(worker).and_then(|ks| ks.iter().find(|(e, _)| e == epoch_change)).map(|(_, k)| k.clone()))
     }
 
     async fn share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<pke_xwing::EncryptionKey> {
-        let st = self.world.st.lock().unwrap();
-        st.keys
-            .get(worker)
-            .and_then(|ks| ks.iter().find(|(e, _)| e == epoch_change))
-            .map(|(_, k)| k.clone())
-            .ok_or_else(|| anyhow!("E_KEY_NOT_FOUND"))
+        self.find_share_key(worker, epoch_change).await?.ok_or_else(|| anyhow!("E_KEY_NOT_FOUND"))
     }
 
     async fn register_share_key(&self, epoch_change: &Addr, ek: &pke_xwing::EncryptionKey) -> Result<()> {
@@ -721,8 +726,6 @@ impl PqChain for FakeChain {
         .await
     }
 }
-
-// ── In-process transport ─────────────────────────────────────────────────────
 
 /// Answers pulls from in-process nodes; offline nodes refuse everything.
 #[derive(Default)]

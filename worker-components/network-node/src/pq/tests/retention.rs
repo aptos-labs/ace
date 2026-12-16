@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Erasure decided locally from one network snapshot, guarded by ledger versions
-//! (`pq/retention.rs`, protocols.md §9.5): a snapshot older than the one a node learned of an
+//! (`pq/retention.rs`, protocols.md §6.5): a snapshot older than the one a node learned of an
 //! epoch change from never erases it, also after a restart; a FAILED attempt and the previous
 //! epoch change after the buffer window are erased; a snapshot without a ledger version erases
 //! nothing.
@@ -59,7 +59,7 @@ async fn previous_is_erased_after_the_buffer_window() {
     assert!(erase_unneeded(node, store, &shown, Some(300), false).await.is_empty(), "within the window");
     assert_eq!(erase_unneeded(node, store, &shown, Some(300), true).await, vec![prev]);
     assert!(!holds_attempt(&h, 0, &prev).await && holds_attempt(&h, 0, &cur).await);
-    // Two epochs later (BLS-only) `cur` is neither current nor previous: erased.
+    // Two epochs later `cur` is neither current nor previous: erased.
     assert_eq!(erase_unneeded(node, store, &ShownEpochChanges::default(), Some(400), false).await, vec![cur]);
 }
 

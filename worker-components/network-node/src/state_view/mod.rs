@@ -1,160 +1,25 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! The maintainer loop's one network-state read per iteration ([`StateViewReader`]):
-//! `network::state_view_v1_bcs` (`StateViewV0` followed by the PQ fields; wire-formats.md §7)
-//! when the network contract has it, else `network::state_view_v0_bcs`, with the ledger version
-//! it was read at. Every network-level decision of the iteration (touch, epoch-change workers,
-//! URH, the PQ node) is made from it; without the PQ fields, PQ work is off.
+//! The maintainer loop's network-state read, once per iteration ([`StateViewReader`]).
+//!
+//! The node holds only the core address C (`--ace-deployment-addr`). Each iteration it reads
+//! `C::core::current()`, the version X that runs the network, and then
+//! `X::network::state_view_bcs` (wire-formats.md §4.5), with the ledger version it was read at.
+//! Every network-level decision of the iteration (activation, `network::touch`, the PQ node) is
+//! made from that read ([`Reading`]).
+//!
+//! Between a handover (or the core's `initialize`) and the activation of the new version X
+//! (`X::network::activate`, which any node may submit), X has no state and its view aborts. The
+//! node then reads the handoff X will start from (`core::handoff()`): the epoch, committee,
+//! epoch keys and secrets as the predecessor left them, which X imports unchanged at activation.
+//! So the PQ node keeps serving and retaining exactly what it did at the end of the predecessor.
 
+mod handoff;
 mod reader;
 #[cfg(test)]
 mod tests;
+mod view;
 
-pub(crate) use reader::StateViewReader;
-
-use crate::pq::{NetworkObservation, RunningEpochChange};
-use crate::secret_usage::GROUP_SCHEME_NONE;
-use anyhow::{anyhow, Result};
-use serde_json::Value;
-
-#[allow(dead_code)]
-#[derive(serde::Deserialize)]
-pub(crate) struct BcsSecretRequest {
-    pub expected_usage: u64,
-    pub note: String,
-}
-
-#[allow(dead_code)]
-#[derive(serde::Deserialize)]
-pub(crate) struct BcsProposedEpochConfig {
-    pub nodes: Vec<[u8; 32]>,
-    pub threshold: u64,
-    pub epoch_duration_micros: u64,
-    pub secrets_to_retain: Vec<[u8; 32]>,
-    pub new_secrets: Vec<BcsSecretRequest>,
-    pub description: String,
-    pub target_epoch: u64,
-}
-
-#[allow(dead_code)]
-#[derive(serde::Deserialize)]
-pub(crate) struct BcsProposalView {
-    pub proposal: BcsProposedEpochConfig,
-    pub voting_session: [u8; 32],
-    pub votes: Vec<bool>,
-    pub voting_passed: bool,
-}
-
-#[derive(serde::Deserialize)]
-pub(crate) struct BcsEpochChangeView {
-    #[allow(dead_code)]
-    pub triggering_proposal_idx: Option<u64>,
-    pub session_addr: [u8; 32],
-    pub nxt_nodes: Vec<[u8; 32]>,
-    #[allow(dead_code)]
-    pub nxt_threshold: u64,
-}
-
-#[allow(dead_code)]
-#[derive(serde::Deserialize)]
-pub(crate) struct BcsSecretInfo {
-    pub current_session: [u8; 32],
-    pub keypair_id: [u8; 32],
-    pub scheme: u8,
-    pub expected_usage: u64,
-    pub note: String,
-}
-
-/// BCS mirror of `ace::network::StateViewV0`.
-#[derive(serde::Deserialize)]
-pub(crate) struct BcsStateViewV0 {
-    pub epoch: u64,
-    pub epoch_start_time_micros: u64,
-    pub epoch_duration_micros: u64,
-    pub cur_nodes: Vec<[u8; 32]>,
-    #[allow(dead_code)]
-    pub cur_threshold: u64,
-    pub secrets: Vec<BcsSecretInfo>,
-    pub proposals: Vec<Option<BcsProposalView>>,
-    pub epoch_change_info: Option<BcsEpochChangeView>,
-}
-
-/// BCS mirror of the fields `ace::network::StateViewV1` appends to `StateViewV0`.
-#[derive(serde::Deserialize)]
-pub(crate) struct BcsPqFields {
-    /// `@0x0`: none.
-    pub pq_current_epoch_change: [u8; 32],
-    /// `@0x0`: none.
-    pub pq_previous_epoch_change: [u8; 32],
-    /// False when no epoch change runs.
-    pub epoch_change_requires_pq_keys: bool,
-    /// False when no epoch change runs.
-    pub epoch_change_failed: bool,
-}
-
-/// BCS mirror of `ace::network::StateViewV1`.
-#[derive(serde::Deserialize)]
-struct BcsStateViewV1 {
-    v0: BcsStateViewV0,
-    pq: BcsPqFields,
-}
-
-/// One network-state snapshot.
-pub(crate) struct Snapshot {
-    /// The network state: what the BLS loop decides on (and what v5 reads).
-    pub v0: BcsStateViewV0,
-    /// The PQ fields of `state_view_v1_bcs`; `None` when the contract has no such view, and PQ
-    /// work is off.
-    pub pq: Option<BcsPqFields>,
-    /// The ledger version it was read at (`X-Aptos-Ledger-Version`); `None` if the response
-    /// had no usable header.
-    pub ledger_version: Option<u64>,
-}
-
-/// The BCS bytes of a `vector<u8>` view result.
-fn view_bytes(values: &[Value], function: &str) -> Result<Vec<u8>> {
-    let hex = values
-        .first()
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("expected string in {} result", function))?;
-    Ok(hex::decode(hex.trim_start_matches("0x"))?)
-}
-
-fn non_zero(a: [u8; 32]) -> Option<[u8; 32]> {
-    (a != [0u8; 32]).then_some(a)
-}
-
-impl Snapshot {
-    fn from_v1(values: &[Value], ledger_version: Option<u64>) -> Result<Self> {
-        let bytes = view_bytes(values, "state_view_v1_bcs")?;
-        let v: BcsStateViewV1 = bcs::from_bytes(&bytes).map_err(|e| anyhow!("bcs decode StateViewV1: {}", e))?;
-        Ok(Snapshot { v0: v.v0, pq: Some(v.pq), ledger_version })
-    }
-
-    fn from_v0(values: &[Value], ledger_version: Option<u64>) -> Result<Self> {
-        let bytes = view_bytes(values, "state_view_v0_bcs")?;
-        let v0 = bcs::from_bytes(&bytes).map_err(|e| anyhow!("bcs decode StateViewV0: {}", e))?;
-        Ok(Snapshot { v0, pq: None, ledger_version })
-    }
-
-    /// What the PQ node reads from the snapshot; `None` without the PQ fields (PQ work off).
-    pub fn pq_observation(&self) -> Option<NetworkObservation> {
-        let (v0, pq) = (&self.v0, self.pq.as_ref()?);
-        let pq_secrets = || v0.secrets.iter().filter(|s| s.scheme == GROUP_SCHEME_NONE);
-        Some(NetworkObservation {
-            ledger_version: self.ledger_version,
-            cur_nodes: v0.cur_nodes.clone(),
-            epoch_change: v0.epoch_change_info.as_ref().map(|i| RunningEpochChange {
-                session: i.session_addr,
-                nxt_nodes: i.nxt_nodes.clone(),
-                requires_pq_keys: pq.epoch_change_requires_pq_keys,
-                failed: pq.epoch_change_failed,
-            }),
-            pq_current: non_zero(pq.pq_current_epoch_change),
-            pq_previous: non_zero(pq.pq_previous_epoch_change),
-            pq_secret_sessions: pq_secrets().map(|s| s.current_session).collect(),
-            pq_secrets: pq_secrets().map(|s| (s.keypair_id, s.expected_usage)).collect(),
-        })
-    }
-}
+pub(crate) use reader::{Reading, StateViewReader};
+pub(crate) use view::Snapshot;

@@ -2,16 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `WorkerRequest::PqPrf`: one partial evaluation of a post-quantum threshold PRF secret
-//! (wire-formats §2.9). The envelope was opened with the epoch key registered for
+//! (wire-formats §3.5). The envelope was opened with the epoch key registered for
 //! `epoch_change` (`request::parse`); this flow does steps 2–5.
 
 use std::time::Instant;
 
 use vss_common::pke::{self, EncryptionKey};
-use vss_common::pke_xwing;
+use vss_common::{normalize_account_addr, pke_xwing};
 
 use super::super::outcome::{Outcome, Reason, RequestContext};
-use super::super::shares::keypair_id_str;
 use super::super::state::AppState;
 use super::forbidden;
 use crate::secret_usage;
@@ -81,6 +80,11 @@ pub(crate) fn preflight(
         ));
     }
     Ok(entry.clone())
+}
+
+/// The keypair id as the secrets snapshot keys it: a normalized `0x…` address.
+fn keypair_id_str(keypair_id: &[u8; 32]) -> String {
+    normalize_account_addr(&format!("0x{}", hex::encode(keypair_id)))
 }
 
 /// Steps 4–5: `P = serialize_partial(i, ParEval(s_i, H(x)))`, encrypted to the client's

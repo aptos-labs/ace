@@ -78,7 +78,7 @@ mod tests {
     #[test]
     fn summary_log_uses_humio_friendly_fields() {
         let ctx = RequestContext {
-            flow: Some(Flow::Custom),
+            flow: Some(Flow::PqPrf),
             keypair_short: Some("50ca2eb8".to_string()),
             ..Default::default()
         };
@@ -89,7 +89,7 @@ mod tests {
         assert_eq!(log["event_name"], REQUEST_HANDLING_SUMMARY_EVENT);
         assert_eq!(log["level"], "info");
         assert_eq!(log["handling_session_id"], "test-session");
-        assert_eq!(log["flow"], "custom");
+        assert_eq!(log["flow"], "pq_prf");
         assert_eq!(log["keypair"], "50ca2eb8");
         assert!(log.get("kind").is_none());
     }

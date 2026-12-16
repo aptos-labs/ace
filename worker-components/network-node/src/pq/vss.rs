@@ -8,7 +8,7 @@
 //! SPEC.md §11), which reproduces `ace::pq_vss` / `ace::pq_rq` bit for bit (Move is normative).
 //! The trait stays as a seam so the node does not depend on pilvi's types beyond `Share`.
 //!
-//! Conventions (wire-formats §11, pilvi SPEC.md §11):
+//! Conventions (wire-formats §5, pilvi SPEC.md §11):
 //! - `params.session` is the `pq_vss` session address; positions are global (dual: old holder
 //!   `i` is position `i`, new holder `k` is position `n + k`) and [`VssLayout::locate`] gives the
 //!   committee-local evaluation index.

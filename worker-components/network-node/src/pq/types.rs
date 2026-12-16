@@ -26,12 +26,12 @@ pub fn parse_addr(s: &str) -> Result<Addr> {
     Ok(out)
 }
 
-/// f = ⌊(n−1)/3⌋ (protocols.md §9).
+/// f = ⌊(n−1)/3⌋ (protocols.md §3.5).
 pub fn fault_bound(n: usize) -> usize {
     n.saturating_sub(1) / 3
 }
 
-/// t = f + 1 (protocols.md §9).
+/// t = f + 1 (protocols.md §3.5).
 pub fn threshold(n: usize) -> usize {
     fault_bound(n) + 1
 }
@@ -47,7 +47,7 @@ pub enum Segment {
     New,
 }
 
-/// Position layout of a `pq_vss` session (wire-formats §11.4).
+/// Position layout of a `pq_vss` session (wire-formats §5.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VssLayout {
     Single { n: usize, t: usize },

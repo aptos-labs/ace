@@ -6,7 +6,7 @@ Post-quantum secrets keep a little worker state that cannot be re-read from chai
 
 ## What is stored
 
-Entries are grouped by **epoch change**: the address of the epoch-change attempt's `epoch_change` session that the worker's X-Wing key is registered for (`network::pq_epoch_changes()`; every attempt has its own, and it is not the epoch number). Keys write it as 64 lowercase hex digits, `<ec>`. The all-zero id holds the seed of the worker's bootstrap key, which is not tied to any epoch change.
+Entries are grouped by **epoch change**: the address of the epoch-change attempt's `epoch_change` session that the worker's X-Wing key is registered for (`network::state_view_v1_bcs()` names the current, previous and running ones; every attempt has its own, and it is not the epoch number). Keys write it as 64 lowercase hex digits, `<ec>`. The all-zero id holds the seed of the worker's bootstrap key, which is not tied to any epoch change.
 
 | Item | Size | Key |
 |---|---|---|
@@ -14,10 +14,14 @@ Entries are grouped by **epoch change**: the address of the epoch-change attempt
 | Share | ≈ 550 KB per PQ secret per epoch change | `v1/ec/<ec>/share/<secret_id>` |
 | Scratch (received dealings, masked openings, digests during a DKG/DKR) | ≈ 0.55–0.7 MB per received value, short-lived | `v1/ec/<ec>/x/<name>` |
 | Attempt scratch kept with an older epoch change: the resharing seed and received old-committee values | 32 B seed, ≈ 0.55–0.7 MB per received value | `v1/ec/<ec>/x/att/<attempt ec>/<name>` |
+| Ledger version of the chain snapshot from which the maintainer learned of the epoch change, written once before anything else for it | 8 B (u64, little endian) per epoch change | `v1/ec/<ec>/ledger-version` |
 | Pending dealing metadata | small, opaque | `v1/pending/<key>` |
 | Manifest (key index) | small | `v1/manifest` |
 
-- **Retention.** The maintainer keeps the current epoch change (this epoch's key and shares) and the running one. The previous epoch change is kept for a 30-second buffer window after the maintainer first sees the new current one, then deleted. The bootstrap key's seed is deleted once the network has completed a PQ epoch change. Anything else is deleted once the chain reports that epoch change failed, or finished and no longer current, previous or running (`network::pq_attempt_erasable`); while that read fails, the entries are kept.
+- **Retention.** Each iteration the maintainer reads one network snapshot (`network::state_view_v1_bcs()`) and decides locally. It keeps the current epoch change (this epoch's key and shares) and the running one unless that one has failed. It keeps the previous epoch change for a 30-second buffer window after it first sees the new current one, then deletes it. It deletes the bootstrap key's seed once the network has completed a PQ epoch change. Anything else the snapshot does not show is no longer needed and is deleted.
+- **Stale reads.** A read can be answered by a fullnode that lags behind an earlier one. Every snapshot comes with its ledger version, and the maintainer:
+  - skips a snapshot older than the newest one it has already used (log: `snapshot at ledger version … is older than one already used (…): skipped`);
+  - before it stores anything for an epoch change, stores the ledger version of the snapshot that showed it (`v1/ec/<ec>/ledger-version`), and deletes that epoch change only on a snapshot at least that new, also after a restart (log: `… older than … where this node learned of it: kept`). The ledger version entry is deleted with the epoch change's other entries. Entries written without one are decided by the next snapshot the maintainer uses; it writes the version for the current and running epoch changes on the first snapshot that shows them.
 - **Failed epoch changes.** When an epoch-change attempt fails (on chain, `epoch_change::failed`), the network stays in the current epoch and later retries as a new epoch change. As soon as the maintainer sees the failure, it deletes everything that belongs to the failed attempt: its own entries and the `att/<attempt ec>/` entries stored under older epoch changes. The current epoch's shares and key are untouched.
 - **Sizing.** Plan for roughly `2 × (number of PQ secrets) × 550 KB`, plus a few MB of scratch per PQ secret during an epoch change.
 - **Encryption at rest.** Every value is encrypted with XChaCha20-Poly1305 under `k_state = HKDF-SHA256(account_sk, "ace-state-v1")`, with the key name as associated data.

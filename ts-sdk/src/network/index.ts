@@ -264,3 +264,53 @@ export class State {
         });
     }
 }
+
+function epochChangeOrNone(addr: AccountAddress): AccountAddress | undefined {
+    return addr.equals(AccountAddress.ZERO) ? undefined : addr;
+}
+
+/**
+ * Mirrors `ace::network::StateViewV1` from `state_view_v1_bcs`: the `StateViewV0` bytes followed
+ * by the PQ epoch changes. Each epoch change is the address of an attempt's `epoch_change`
+ * session; `undefined` stands for `@0x0` (none).
+ */
+export class StateViewV1 {
+    constructor(
+        readonly state: State,
+        /** The epoch change that set up the current epoch: each worker's `pq_share_key` for it is
+         *  its request-envelope key for the epoch. */
+        readonly pqCurrentEpochChange: AccountAddress | undefined,
+        /** The one that set up the previous epoch. */
+        readonly pqPreviousEpochChange: AccountAddress | undefined,
+        /** The running epoch change needs PQ keys (false when none runs). */
+        readonly epochChangeRequiresPqKeys: boolean,
+        /** The running epoch change has FAILED (false when none runs). */
+        readonly epochChangeFailed: boolean,
+    ) {}
+
+    static deserialize(deserializer: Deserializer): Result<StateViewV1> {
+        return Result.capture({
+            recordsExecutionTimeMs: false,
+            task: () => {
+                const state = State.deserialize(deserializer).unwrapOrThrow('StateViewV1: parse v0');
+                const current = epochChangeOrNone(AccountAddress.deserialize(deserializer));
+                const previous = epochChangeOrNone(AccountAddress.deserialize(deserializer));
+                const requiresPqKeys = deserializer.deserializeBool();
+                const failed = deserializer.deserializeBool();
+                return new StateViewV1(state, current, previous, requiresPqKeys, failed);
+            },
+        });
+    }
+
+    static fromBytes(bytes: Uint8Array): Result<StateViewV1> {
+        return Result.capture({
+            recordsExecutionTimeMs: false,
+            task: () => {
+                const deserializer = new Deserializer(bytes);
+                const obj = StateViewV1.deserialize(deserializer).unwrapOrThrow('deserialize failed');
+                if (deserializer.remaining() !== 0) throw 'trailing bytes';
+                return obj;
+            },
+        });
+    }
+}

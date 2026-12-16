@@ -6,8 +6,8 @@
  * Same request shape and authorization as the threshold VRF (`VRF_Aptos`), but:
  *
  * - each request is X-Wing-encrypted to the worker's per-epoch `pq_share_key` registered for the
- *   current epoch change (`network::pq_epoch_changes().current`, the address of the attempt's
- *   `epoch_change` session), with associated data binding that epoch-change id;
+ *   current epoch change (`pq_current_epoch_change` of `network::state_view_v1_bcs`, the address
+ *   of the attempt's `epoch_change` session), with associated data binding that epoch-change id;
  * - each worker answers with a Pilvi partial (pilvi SPEC.md §4), X-Wing-encrypted to the
  *   session's response key with associated data binding the exact request;
  * - the client robust-decodes the partials (SPEC.md §5): a value is accepted only if some set of
@@ -45,7 +45,7 @@ import {
     WorkerRequest,
 } from "../_internal/common";
 import type { ChainReader } from "../_internal/discovery";
-import { GROUP_SCHEME_NONE, USAGE_PILVI_DPRF_13824_Q318 } from "../network";
+import { GROUP_SCHEME_NONE, StateViewV1, USAGE_PILVI_DPRF_13824_Q318 } from "../network";
 import { AptosAccountSignatureProof } from "../vrf-for-aptos";
 
 export { buildAptosWalletFullMessage } from "../ibe-for-aptos/aptos-wallet-message";
@@ -75,8 +75,9 @@ export function requestAd(epochChange: AccountAddress): Uint8Array {
 
 export class PqPrfRequestPayload {
     keypairId: AccountAddress;
-    /** `network::pq_epoch_changes().current` when the request was built: the epoch-change id
-     *  (address of the attempt's `epoch_change` session) whose worker keys encrypt the request. */
+    /** `pq_current_epoch_change` of `network::state_view_v1_bcs` when the request was built: the
+     *  epoch-change id (address of the attempt's `epoch_change` session) whose worker keys
+     *  encrypt the request. */
     epochChange: AccountAddress;
     contractId: ContractID;
     label: Uint8Array;
@@ -218,29 +219,21 @@ export async function openResponse(args: {
     return partial;
 }
 
-/** PQ epoch changes in effect (each an epoch-change id; `undefined` = none). */
-export interface PqEpochChanges {
-    current: AccountAddress | undefined;
-    previous: AccountAddress | undefined;
-    pending: AccountAddress | undefined;
-}
-
-function epochChangeOrNone(value: unknown): AccountAddress | undefined {
-    const addr = AccountAddress.from(value as string);
-    return addr.equals(AccountAddress.ZERO) ? undefined : addr;
-}
-
-/** `network::pq_epoch_changes()` → (current, previous, pending); `@0x0` reads as `undefined`. */
-export async function fetchPqEpochChanges(aceDeployment: AceDeployment): Promise<PqEpochChanges> {
+/**
+ * `network::state_view_v1_bcs` from the fullnode: the network state and the PQ epoch changes in
+ * one snapshot, so the committee and the current epoch change come from the same ledger version.
+ */
+export async function fetchStateViewV1(aceDeployment: AceDeployment): Promise<StateViewV1> {
     const aptos = createAptos(aceDeployment);
-    const out = await aptos.view({
+    const [hex] = await aptos.view({
         payload: {
-            function: `${aceDeployment.contractAddr.toStringLong()}::network::pq_epoch_changes`,
+            function: `${aceDeployment.contractAddr.toStringLong()}::network::state_view_v1_bcs`,
             typeArguments: [],
             functionArguments: [],
         },
     });
-    return { current: epochChangeOrNone(out[0]), previous: epochChangeOrNone(out[1]), pending: epochChangeOrNone(out[2]) };
+    return StateViewV1.fromBytes(hexToBytes((hex as string).replace(/^0x/, "")))
+        .unwrapOrThrow("ACE.PQPRF_Aptos: parse network::state_view_v1_bcs");
 }
 
 /** `pq_share_key::get_key_bcs(worker, epoch_change)`: the worker's X-Wing key for that epoch change. */
@@ -306,11 +299,9 @@ export class DerivationSession {
 
     private async refreshPayload(): Promise<PqPrfRequestPayload> {
         const reader = getChainReader(this.aceDeployment);
-        const [networkState, epochChanges] = await Promise.all([
-            reader.networkState(),
-            fetchPqEpochChanges(this.aceDeployment),
-        ]);
-        const epochChange = epochChanges.current;
+        const view = await fetchStateViewV1(this.aceDeployment);
+        const networkState = view.state;
+        const epochChange = view.pqCurrentEpochChange;
         if (epochChange === undefined) {
             throw new Error("ACE.PQPRF_Aptos: the current epoch has no PQ epoch change (no post-quantum secret yet)");
         }

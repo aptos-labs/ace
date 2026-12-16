@@ -9,7 +9,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { AccountAddress, Deserializer, Ed25519PublicKey, Ed25519Signature } from "@aptos-labs/ts-sdk";
+import { AccountAddress, Deserializer, Ed25519PublicKey, Ed25519Signature, Serializer } from "@aptos-labs/ts-sdk";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
 
 import * as pke from "../src/pke";
@@ -51,30 +51,46 @@ const fake = {
     behaviour: new Map<number, "honest" | "wrong" | "offline" | "wrong-slot">(),
 };
 
+/** BCS of `network::StateViewV1` for the fake chain: committee `fake.workers` (threshold 2), the
+ *  fixture's PQ secret, no proposal, no running epoch change; current epoch change
+ *  `EPOCH_CHANGE`, no previous one. */
+function stateViewV1Hex(): string {
+    const s = new Serializer();
+    s.serializeU64(3); // epoch
+    s.serializeU64(0); // epoch_start_time_micros
+    s.serializeU64(0); // epoch_duration_micros
+    s.serializeU32AsUleb128(fake.workers.length);
+    fake.workers.forEach((w) => AccountAddress.fromString(w).serialize(s));
+    s.serializeU64(2); // cur_threshold
+    s.serializeU32AsUleb128(1); // secrets: one SecretInfo
+    const kid = AccountAddress.fromString("0x" + fx.payload.keypair_id_hex);
+    kid.serialize(s); // current_session
+    kid.serialize(s); // keypair_id
+    s.serializeU8(254); // scheme: GROUP_SCHEME_NONE
+    s.serializeU64(16); // expected_usage
+    s.serializeStr("pq");
+    s.serializeU32AsUleb128(0); // proposals
+    s.serializeU8(0); // epoch_change_info: none
+    EPOCH_CHANGE.serialize(s); // pq_current_epoch_change
+    AccountAddress.ZERO.serialize(s); // pq_previous_epoch_change
+    s.serializeBool(false); // epoch_change_requires_pq_keys
+    s.serializeBool(false); // epoch_change_failed
+    return "0x" + bytesToHex(s.toUint8Array());
+}
+
 vi.mock("../src/_internal/common", async (importOriginal) => {
     const mod = await importOriginal<typeof import("../src/_internal/common")>();
-    const { State: NetworkState, SecretInfo } = await import("../src/network");
     return {
         ...mod,
         getChainReader: () => ({
-            networkState: async () => new NetworkState(
-                3, 0n, 0n,
-                fake.workers.map((w) => AccountAddress.fromString(w)),
-                2,
-                [new SecretInfo(
-                    AccountAddress.fromString("0x" + fx.payload.keypair_id_hex),
-                    AccountAddress.fromString("0x" + fx.payload.keypair_id_hex),
-                    254, 16n, "pq",
-                )],
-                [], null,
-            ),
+            networkState: async () => { throw new Error("PQ requests read the network state from state_view_v1_bcs"); },
             session: async () => { throw new Error("unused"); },
             workerEndpoint: async (addr: string) => `http://worker/${fake.workers.indexOf(AccountAddress.fromString(addr).toStringLong())}`,
             workerEncKey: async () => { throw new Error("PQ requests must not use the long-term key"); },
         }),
         createAptos: () => ({
             view: async ({ payload }: { payload: { function: string; functionArguments: string[] } }) => {
-                if (payload.function.endsWith("::network::pq_epoch_changes")) return [EPOCH_CHANGE.toStringLong(), "0x0", "0x0"];
+                if (payload.function.endsWith("::network::state_view_v1_bcs")) return [stateViewV1Hex()];
                 if (payload.function.endsWith("::pq_share_key::get_key_bcs")) {
                     expect(payload.functionArguments[1]).toBe(EPOCH_CHANGE.toStringLong());
                     return ["0x" + fx.epoch_ek_bcs_hex];
@@ -251,6 +267,19 @@ describe("PQPRF_Aptos.derive against fake workers (n = 4, t = 2, f = 1)", () => 
 
     it("all honest: the fixture's output", async () => {
         expect(bytesToHex(await runDerive())).toBe(fx.output_hex);
+    });
+
+    it("network::state_view_v1_bcs: the StateViewV0 bytes, then the PQ epoch changes", async () => {
+        const { State, StateViewV1 } = await import("../src/network");
+        const bytes = hexToBytes(stateViewV1Hex().slice(2));
+        const v = StateViewV1.fromBytes(bytes).unwrapOrThrow("v1");
+        expect(v.state.curNodes.map((a) => a.toStringLong())).toEqual(fake.workers);
+        expect(v.pqCurrentEpochChange?.equals(EPOCH_CHANGE)).toBe(true);
+        expect([v.pqPreviousEpochChange, v.epochChangeRequiresPqKeys, v.epochChangeFailed]).toEqual([undefined, false, false]);
+        // The v0 prefix decodes on its own; the 66 bytes after it are the PQ fields.
+        expect(State.fromBytes(bytes.slice(0, bytes.length - 66)).isOk).toBe(true);
+        const trailing = new Uint8Array([...bytes, 0]);
+        expect(StateViewV1.fromBytes(trailing).isOk).toBe(false);
     });
 
     it("f = 1 wrong partial, or a wrong-slot partial, or one offline worker: still the same output", async () => {

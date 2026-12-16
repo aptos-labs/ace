@@ -71,21 +71,18 @@ export async function waitForPqKeys(aceAddr: AccountAddress, workers: Account[],
     }, timeoutMs);
 }
 
-/** An epoch-change id from a view (long hex), or `undefined` for `@0x0` (none). */
-function epochChangeOrNone(value: string): string | undefined {
-    const addr = AccountAddress.from(value);
-    return addr.equals(AccountAddress.ZERO) ? undefined : addr.toStringLong();
-}
-
 /**
- * `network::pq_epoch_changes()` → (current, previous, pending), each an epoch-change id (the
- * address of the attempt's `epoch_change` session) or `undefined` for none.
+ * The current and previous PQ epoch changes from `network::state_view_v1_bcs`, each an
+ * epoch-change id (the address of the attempt's `epoch_change` session, long hex) or `undefined`
+ * for none.
  */
 export async function pqEpochChanges(aceAddr: AccountAddress): Promise<{
-    current: string | undefined; previous: string | undefined; pending: string | undefined;
+    current: string | undefined; previous: string | undefined;
 }> {
-    const out = await view(aceAddr, 'network::pq_epoch_changes', []);
-    return { current: epochChangeOrNone(out[0]), previous: epochChangeOrNone(out[1]), pending: epochChangeOrNone(out[2]) };
+    const [hex] = await view(aceAddr, 'network::state_view_v1_bcs', []);
+    const v = ACE.network.StateViewV1.fromBytes(Buffer.from(String(hex).replace(/^0x/, ''), 'hex'))
+        .unwrapOrThrow('parse network::state_view_v1_bcs');
+    return { current: v.pqCurrentEpochChange?.toStringLong(), previous: v.pqPreviousEpochChange?.toStringLong() };
 }
 
 /** Propose + approve one new PQ PRF secret and wait for it; returns its keypair id. */
@@ -111,7 +108,7 @@ export async function runPqDkg(opts: {
         throw new Error(`expected a PQ PRF secret (scheme 254, usage 16), got ${JSON.stringify(secret, (_, v) => typeof v === 'bigint' ? v.toString() : v)}`);
     }
     const epochChanges = await pqEpochChanges(opts.adminAccountAddress);
-    if (epochChanges.current === undefined) throw new Error('PQ DKG done but network::pq_epoch_changes().current is none');
+    if (epochChanges.current === undefined) throw new Error('PQ DKG done but state_view_v1_bcs shows no current PQ epoch change');
     return keypairId;
 }
 

@@ -98,6 +98,16 @@ fn parse_padded_addr(addr: &str) -> Result<[u8; 32]> {
     parse_addr(&format!("{:0>64}", h))
 }
 
+/// The `X-Aptos-Ledger-Version` header of a REST API response: the ledger version the request
+/// was served at.
+fn ledger_version_header(headers: &reqwest::header::HeaderMap) -> Result<u64> {
+    let v = headers
+        .get("x-aptos-ledger-version")
+        .ok_or_else(|| anyhow!("response has no X-Aptos-Ledger-Version header"))?;
+    let s = v.to_str().map_err(|e| anyhow!("X-Aptos-Ledger-Version: {}", e))?;
+    s.trim().parse().map_err(|e| anyhow!("X-Aptos-Ledger-Version {:?}: {}", s, e))
+}
+
 // ── BCS mirror types ─────────────────────────────────────────────────────────
 //
 // These mirror the on-chain Aptos transaction types (the same shapes the Move
@@ -733,6 +743,19 @@ impl AptosRpc {
 
     /// Call a Move view function and return the JSON response values.
     pub async fn call_view(&self, function: &str, args: &[Value]) -> Result<Vec<Value>> {
+        Ok(self.post_view(function, args).await?.json::<Vec<Value>>().await?)
+    }
+
+    /// [`AptosRpc::call_view`], plus the ledger version the view was evaluated at (the
+    /// `X-Aptos-Ledger-Version` response header). Reads through a load balancer may hit
+    /// fullnodes at different versions; the version tells which of two results is newer.
+    pub async fn call_view_with_ledger_version(&self, function: &str, args: &[Value]) -> Result<(Vec<Value>, u64)> {
+        let resp = self.post_view(function, args).await?;
+        let version = ledger_version_header(resp.headers())?;
+        Ok((resp.json::<Vec<Value>>().await?, version))
+    }
+
+    async fn post_view(&self, function: &str, args: &[Value]) -> Result<reqwest::Response> {
         let url = format!("{}/view", self.base_url.trim_end_matches('/'));
         let body = json!({
             "function": function,
@@ -744,7 +767,7 @@ impl AptosRpc {
             let body_text = resp.text().await?;
             return Err(anyhow!("view call failed: {}", body_text));
         }
-        Ok(resp.json::<Vec<Value>>().await?)
+        Ok(resp)
     }
 
     /// Fetch a worker's PKE encryption key via the `get_pke_enc_key_bcs` view function.
@@ -878,6 +901,17 @@ impl AptosRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ledger_version_header_parses_or_errors() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        assert!(ledger_version_header(&h).is_err());
+        h.insert("X-Aptos-Ledger-Version", HeaderValue::from_static("123456789"));
+        assert_eq!(ledger_version_header(&h).unwrap(), 123_456_789);
+        h.insert("x-aptos-ledger-version", HeaderValue::from_static("12a"));
+        assert!(ledger_version_header(&h).is_err());
+    }
 
     #[test]
     fn view_addresses_parse_short_and_full() {

@@ -4,10 +4,10 @@ Audit-oriented technical specifications. These docs are versioned with the code;
 
 | Document | Audience | Covers |
 |----------|----------|--------|
-| [`glossary.md`](./glossary.md) | All readers | Shared definitions of identifiers, roles, cryptographic objects, sub-protocol acronyms, parameters. **Hit an undefined term in any doc? Look here first.** |
-| [`cryptography/`](./cryptography/) | Cryptographic auditor | One file per scheme (PKE, t-IBE, VSS, DKG, DKR, KDF, HMAC, identifiers). Start at [`cryptography/README.md`](./cryptography/README.md). |
-| [`trust-model.md`](./trust-model.md) | Protocol auditor / security reviewer | Actors, threat model, what each adversary class can/cannot do, non-goals |
-| [`protocols.md`](./protocols.md) | Protocol auditor / implementer | On-chain state machines (VSS, DKG, DKR, voting, epoch_change, network), end-to-end decryption-request flow |
+| [`glossary.md`](./glossary.md) | All readers | Shared definitions of deployment terms, identifiers, roles, cryptographic objects, acronyms, parameters. **Hit an undefined term in any doc? Look here first.** |
+| [`cryptography/`](./cryptography/) | Cryptographic auditor | PKE (X-Wing), KDF and HMAC, and pointers to the PQ VSS/PRF specification (`worker-components/pilvi/SPEC.md`). Start at [`cryptography/README.md`](./cryptography/README.md). |
+| [`trust-model.md`](./trust-model.md) | Protocol auditor / security reviewer | Deployment model, actors, threat model, what each adversary class can/cannot do, non-goals |
+| [`protocols.md`](./protocols.md) | Protocol auditor / implementer | Core and versions (handoff, activation, vetting, genesis), on-chain state machines (network, epoch_change, voting, PQ VSS/DKG/DKR), end-to-end PQ PRF request flow |
 | [`wire-formats.md`](./wire-formats.md) | Auditor + cross-implementation reviewer | Byte-level BCS layouts for every type that crosses a chain or network boundary |
 
 **Reading order for a fresh auditor:** trust-model → [`cryptography/`](./cryptography/) → protocols → wire-formats. Each doc cross-references the others where relevant.
@@ -17,5 +17,5 @@ Audit-oriented technical specifications. These docs are versioned with the code;
 ## Out of scope
 
 - App-developer tutorials -> see [`../developers/app-developer-guide/`](../developers/app-developer-guide/) and [`../../examples/`](../../examples/).
-- Operator runbooks -> see [`../../README.md`](../../README.md) "Operator Guide" section and `cli/`.
+- Operator runbooks -> see [`../operators/deployment.md`](../operators/deployment.md), [`../operators/state-store.md`](../operators/state-store.md), the [`../../README.md`](../../README.md) "Operator Guide" section, and `cli/`.
 - API references → see `ts-sdk/src/` JSDoc comments and `cargo doc` for the worker crates.

@@ -215,4 +215,4 @@ Solana custom flow does not automatically carry a browser origin. If your web ap
 
 ## Ready-To-Run Examples
 
-- [`scenarios/custom-flow-solana`](../../../scenarios/custom-flow-solana): Anchor custom ACL with `buildCustomRequestBytes`.
+- [`scenarios/custom-flow-solana`](https://github.com/aptos-labs/ace/tree/release-v5/scenarios/custom-flow-solana) (on the `release-v5` branch): Anchor custom ACL with `buildCustomRequestBytes`.

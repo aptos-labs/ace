@@ -1,5 +1,12 @@
 # Symmetric primitives
 
+| Primitive | Used by |
+|-----------|---------|
+| KDF (§1) | the node's per-epoch derivations ([`../protocols.md`](../protocols.md) §6.5): the epoch X-Wing key `KDF(epoch_seed, "xwing-epoch-dk")` and the dealing seeds `KDF(epoch_seed, s)` / `KDF(dkr_seed, s)` of VSS session `s` (`worker-components/network-node/src/pq/keys.rs`); PKE scheme `0x00` |
+| HMAC-SHA3-256 (§2) | PKE scheme `0x00` only (`worker-components/vss-common/src/{pke.rs,crypto.rs}`, `ts-sdk/src/pke/elgamal_otp_ristretto255.ts`) |
+
+The randomness inside a dealing (polynomials, masks, salts, X-Wing `eseed`s) is derived from the dealing seed by the VSS backend with its own SHAKE-based expansion (`worker-components/pilvi/SPEC.md`), not with this KDF.
+
 ## 1. KDF
 
 A SHA3-256-based deterministic KDF that mirrors `ts-sdk/src/utils.ts::kdf`.
@@ -23,7 +30,7 @@ Source: `worker-components/vss-common/src/crypto.rs:26-48` (Rust), `ts-sdk/src/u
 
 **Audit notes.**
 - Domain separation is provided by `dst`. `seed.len()` is also covered (via the BCS length prefix), so colliding `(seed, dst)` requires colliding the entire SHA3-256 input.
-- `target_len` is included in the per-block hash, so the same `(seed, dst, block_idx)` produces a different block for a different `target_len`. This is non-standard relative to HKDF and serves no obvious security purpose — but it's harmless and matches the TS / on-chain Move spec.
+- `target_len` is included in the per-block hash, so the same `(seed, dst, block_idx)` produces a different block for a different `target_len`. This is non-standard relative to HKDF and serves no obvious security purpose — but it's harmless and matches the TS implementation.
 - SHA3-256 is used (Keccak), not SHA-256. Sponge construction → no length-extension risk.
 
 ## 2. HMAC-SHA3-256

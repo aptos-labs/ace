@@ -2,13 +2,13 @@
 
 Post-quantum secrets keep a little worker state that cannot be re-read from chain: a per-epoch seed and one share per PQ secret. The maintainer stores it in a persistent key/value store chosen with `--state-store <url>`.
 
-**Status.** The flag is optional. If you leave it unset, the worker behaves exactly like v5. With it, the maintainer runs the PQ node: it registers the worker's per-epoch X-Wing key (one transaction per epoch-change attempt that involves a PQ secret, plus a one-time bootstrap key), takes part in PQ DKG/DKR (see [PQ traffic](#pq-traffic-nodes-serve-recipients-fetch)), and hands the epoch decryption key to its handlers over `/secrets`. The PQ contracts (`pq_share_key`, `pq_vss`, `pq_dkg`, `pq_dkr`) must be deployed for that; until they are, the key registration fails and is retried quietly.
+**Without it,** the node holds no secrets: every iteration it still reads the network, activates a new version after a handover and touches the network in its rotating slot ([`deployment.md`](./deployment.md#5-what-node-operators-see)), but it registers no key, takes no part in PQ DKG/DKR and cannot answer requests. A committee member therefore needs a state store.
 
-**Rollout order.** Upgrade the worker binaries first, then the contracts. This release's binary works on both. While the network contract has no `network::state_view_v1_bcs` (the fullnode answers `could not find view function by …::network::state_view_v1_bcs`), the worker reads `network::state_view_v0_bcs` and runs exactly like v5, and the PQ node stays off even with `--state-store`: it registers no key, deletes nothing and serves no PQ keys or shares (log: `the network contract has no state_view_v1_bcs: reading state_view_v0_bcs, PQ work off`). The worker looks for `state_view_v1_bcs` again every 60 seconds and turns PQ on once the contract upgrade has landed, without a restart (log: `the network contract now has state_view_v1_bcs`).
+**With it,** the maintainer runs the PQ node: it registers the node's X-Wing key for every epoch-change attempt that involves a PQ secret (one transaction each), takes part in PQ DKG/DKR (see [PQ traffic](#pq-traffic-nodes-serve-recipients-fetch)), and hands the epoch decryption key and shares to its handlers over `/secrets`.
 
 ## What is stored
 
-Entries are grouped by **epoch change**: the address of the epoch-change attempt's `epoch_change` session that the worker's X-Wing key is registered for (`network::state_view_v1_bcs()` names the current, previous and running ones; every attempt has its own, and it is not the epoch number). Keys write it as 64 lowercase hex digits, `<ec>`. The all-zero id holds the seed of the worker's bootstrap key, which is not tied to any epoch change.
+Entries are grouped by **epoch change**: the address of the epoch-change attempt's `epoch_change` session that the worker's X-Wing key is registered for (`network::state_view_bcs()` of the version that runs the network names the current, previous and running ones; every attempt has its own, and it is not the epoch number). Keys write it as 64 lowercase hex digits, `<ec>`.
 
 | Item | Size | Key |
 |---|---|---|
@@ -20,11 +20,11 @@ Entries are grouped by **epoch change**: the address of the epoch-change attempt
 | Pending dealing metadata | small, opaque | `v1/pending/<key>` |
 | Manifest (key index) | small | `v1/manifest` |
 
-- **Retention.** Each iteration the maintainer reads one network snapshot (`network::state_view_v1_bcs()`) and decides locally. It keeps the current epoch change (this epoch's key and shares) and the running one unless that one has failed. It keeps the previous epoch change for a 30-second buffer window after it first sees the new current one, then deletes it. It deletes the bootstrap key's seed once the network has completed a PQ epoch change. Anything else the snapshot does not show is no longer needed and is deleted.
+- **Retention.** Each iteration the maintainer reads one network snapshot (`network::state_view_bcs()`) and decides locally. It keeps the current epoch change (this epoch's key and shares) and the running one unless that one has failed. It keeps the previous epoch change for a 30-second buffer window after it first sees the new current one, then deletes it. Anything else the snapshot does not show is no longer needed and is deleted.
 - **Stale reads.** A read can be answered by a fullnode that lags behind an earlier one. Every snapshot comes with its ledger version, and the maintainer:
   - skips a snapshot older than the newest one it has already used (log: `snapshot at ledger version … is older than one already used (…): skipped`);
   - before it stores anything for an epoch change, stores the ledger version of the snapshot that showed it (`v1/ec/<ec>/ledger-version`), and deletes that epoch change only on a snapshot at least that new, also after a restart (log: `… older than … where this node learned of it: kept`). The ledger version entry is deleted with the epoch change's other entries. Entries written without one are decided by the next snapshot the maintainer uses; it writes the version for the current and running epoch changes on the first snapshot that shows them.
-  - uses a snapshot whose response has no usable `X-Aptos-Ledger-Version` header as usual, except that it deletes nothing on it and writes no ledger version from it (logged once per process: `a state view response has no usable X-Aptos-Ledger-Version header`). The rest of the worker, the BLS work included, does not depend on the header.
+  - uses a snapshot whose response has no usable `X-Aptos-Ledger-Version` header as usual, except that it deletes nothing on it and writes no ledger version from it (logged once per process: `a state view response has no usable X-Aptos-Ledger-Version header`). The rest of the worker does not depend on the header.
 - **Failed epoch changes.** When an epoch-change attempt fails (on chain, `epoch_change::failed`), the network stays in the current epoch and later retries as a new epoch change. As soon as the maintainer sees the failure, it deletes everything that belongs to the failed attempt: its own entries and the `att/<attempt ec>/` entries stored under older epoch changes. The current epoch's shares and key are untouched.
 - **Sizing.** Plan for roughly `2 × (number of PQ secrets) × 550 KB`, plus a few MB of scratch per PQ secret during an epoch change.
 - **Encryption at rest.** Every value is encrypted with XChaCha20-Poly1305 under `k_state = HKDF-SHA256(account_sk, "ace-state-v1")`, with the key name as associated data.
@@ -40,7 +40,7 @@ During a PQ DKG or resharing, each node fetches what it needs from the others; n
 - **What a node serves.** One route, `POST /pq/v1/fetch`, at the endpoint registered in `worker_config` (the same endpoint clients use). It serves the encrypted shares it dealt (about 0.6–0.7 MB each) and, during a resharing, its masked opening (about 0.55 MB per new committee member). In handler/maintainer deployments the handlers forward the route to the maintainer.
 - **Who may fetch.** Only committee members of that session, each only its own item: requests are signed with the requester's account key and checked against the chain. Requests are small (≤ 1 KiB); there are no large uploads to the node. Each requester is rate-limited (120 requests at once, 4 per second); a node serves at most 8 requests at a time and answers 503 beyond that.
 - **What a node fetches.** Its own shares from every dealer as soon as their commitments are on chain, and, during a resharing, the masked openings from every old committee member. It retries with backoff (1 s to 30 s) until it has them or the session moves on, and again after a restart.
-- **Reachability.** Every committee member must reach every other member's endpoint, as before. A node that peers cannot reach gets no acknowledgements for its shares (its dealing falls back to the slower public reveal) and its masked opening is missing; both are tolerated up to the fault bound `f`.
+- **Reachability.** Every committee member must reach every other member's endpoint. A node that peers cannot reach gets no acknowledgements for its shares (its dealing falls back to the slower public reveal) and its masked opening is missing; both are tolerated up to the fault bound `f`.
 - **Bandwidth.** Per PQ secret and resharing with 20 nodes, an old committee member serves about 39 MB (40 encrypted shares of its dual dealing and 20 masked openings) and a new member fetches about 21–25 MB (20 masked openings, plus its encrypted share, about 0.7 MB, from every dual dealing it acknowledges: at least the n − f = 14 that the resharing uses, normally all 20); a DKG is about 13 MB each way per node.
 
 ## Configuration
@@ -186,16 +186,8 @@ Deleting a key is a real delete in every backend. The worker always writes new s
 | epoch seed | during an epoch change | This node's own dealings fail and its incoming shares aren't acknowledged. The protocol tolerates both (`n ≥ t + 2f`). Its key can't be replaced within the same attempt, so it sits out until the next one. |
 | epoch seed | otherwise | This epoch's key can't be replaced (clients use the key for the current epoch change), so the node can't open PQ request envelopes until the next epoch change. It generates a fresh seed and registers a new key at the next epoch-change attempt. |
 | share | after resharing | The node **sits out until the next resharing**. It stays in the committee, receives a fresh share at the next epoch change, and counts as one of the `f` tolerated faults until then. Operators may trigger an early epoch change to shorten the gap. |
-| whole store, on more than `n − (t + f)` nodes in the same epoch | — | The PQ secret is lost. (v5 has the same property if every PKE key is lost.) |
+| whole store, on more than `n − (t + f)` nodes in the same epoch | — | The PQ secret is lost. |
 
 There is no share-recovery protocol by design. Recovering from peers or from on-chain backups would weaken forward security.
 
-v5 secrets are unaffected: they are still recovered from chain ciphertexts with the PKE key.
-
 If the worker can't decrypt the store at startup, it refuses to start. This happens after an account-key change or if the store was tampered with. To recover, point `--state-store` at an empty location, or wipe the old one, and accept the sit-out above.
-
-## Upgrading an existing network
-
-Upgrade the worker binaries before the contracts (see **Rollout order** above): the new binary runs like v5 until the network contract has `state_view_v1_bcs`.
-
-A network upgraded from an earlier release needs one admin transaction before its first proposal that involves a PQ secret: `network::init_pq_retention_guard`, signed by the account the ACE contracts are published at (`@ace`, the same account that calls `start_initial_epoch`). It creates the record of which worker keys must not be pruned (those of the current, previous and running epoch changes) and the capability the network contract updates it with. The `pq_share_key` module can't read the network's state, so the network contract has to push that record, and both live at `@ace`, so only that account can create them. Until it runs, such proposals are rejected with `E_PQ_RETENTION_GUARD_MISSING`. A network started with this release's `start_initial_epoch` already has it; running it twice is harmless.

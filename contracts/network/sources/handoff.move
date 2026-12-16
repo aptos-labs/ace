@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// What a version hands to its successor through `ace_core::core` (docs/auditor/protocols.md
-/// §10.3): the state the successor needs but cannot read itself, because the predecessor's
+/// §2.3): the state the successor needs but cannot read itself, because the predecessor's
 /// objects have the predecessor's types. The genesis state of a network is a handoff too,
 /// written by the operator at `core::initialize`.
 ///

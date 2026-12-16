@@ -23,8 +23,8 @@
  * the recommended pattern.
  *
  * Prerequisites:
- * - ACE global network running (Aptos localnet + workers):
- *   `cd scenarios && pnpm run-local-network-forever`
+ * - ACE global network running (Aptos localnet + workers), from a checkout of
+ *   the `release-v5` branch: `cd scenarios && pnpm run-local-network-forever`
  *   (wait until the terminal prints "ACE local network is READY")
  * - Then in a second terminal:
  *   `cd examples/pay-to-download-solana && pnpm test:localnet`
@@ -101,7 +101,7 @@ describe("access-control", () => {
     await fundAccounts(connection, [alice, bob], minBalance);
 
     // ========================================================================
-    // Step 2: Setup ACE (read config from run-local-network-forever)
+    // Step 2: Setup ACE (read config from release-v5 run-local-network-forever)
     // ========================================================================
 
     console.log("=== Setting up ACE ===");
@@ -338,7 +338,7 @@ describe("access-control", () => {
 // ============================================================================
 //
 // Solana counterpart to the Aptos 5-step access-failure matrix used by
-// `scenarios/test-access-failures-*.ts`. The worker must reject when:
+// `scenarios/test-access-failures-*.ts` on the `release-v5` branch. The worker must reject when:
 //   A. The `keypair_id` in the request doesn't correspond to any DKG'd secret.
 //   B. The caller has no on-chain access record. (Already covered by "Bob
 //      attempts to decrypt without payment" inside the happy-path test above.)
@@ -708,7 +708,8 @@ function isLocalnetConnection(connection: Connection): boolean {
  *    - testnet: SDK known deployment preview20260610.
  *    - localnet: /tmp/ace-localnet-config.json written by either
  *      `test-solana-example.ts` (writes `keypairIds: string[]`, two entries)
- *      or `run-local-network-forever.ts` (writes `keypairId: string`, one).
+ *      or `run-local-network-forever.ts` (writes `keypairId: string`, one),
+ *      both scenarios of the `release-v5` branch.
  *  Returns a `keypairIds: AccountAddress[]` list; callers index per their own
  *  convention (happy-path uses [0]; failures step A uses [1] when present). */
 function loadAceConfig(connection: Connection): {

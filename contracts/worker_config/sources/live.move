@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-/// Whether this version runs the network (docs/auditor/protocols.md §10): it is live iff
+/// Whether this version runs the network (docs/auditor/protocols.md §2.4): it is live iff
 /// `ace_core::core::current() == @ace` and it has been activated (`ace::network::activate`,
 /// which imports the core's handoff). Every entry function of a version calls `assert_live`, so
 /// a version is read-only before its activation and after it handed over to a successor; its

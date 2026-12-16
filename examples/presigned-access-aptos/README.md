@@ -17,6 +17,8 @@ You will:
    decrypt with no Aptos account of their own.
 4. Rotate the on-chain pubkey and watch the old grant stop working.
 
+> This example uses threshold IBE and threshold VRF, which release-v5 ACE networks serve. For the localnet variant, run the local ACE network from a checkout of the `release-v5` branch.
+
 The demo runs against Aptos testnet by default, using
 `ACE.knownDeployments.preview20260610`.
 
@@ -77,7 +79,7 @@ Three properties:
   as `IBE,VRF`) before running the steps.
 
 - **For localnet:** set `ACE_NETWORK=localnet` or use the `*:localnet` scripts.
-  From the repo root:
+  From the root of a `release-v5` checkout:
 
   ```bash
   pnpm install

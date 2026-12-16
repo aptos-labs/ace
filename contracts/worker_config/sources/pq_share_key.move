@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Per-attempt worker X-Wing keys for post-quantum (PQ) secrets.
-/// See docs/auditor/protocols.md §9.5 and docs/auditor/wire-formats.md §11.7.
+/// See docs/auditor/protocols.md §6.5 and docs/auditor/wire-formats.md §5.7.
 ///
 /// Each key is registered for one epoch-change attempt, named by its epoch-change id: the address
 /// of the attempt's `ace::epoch_change` session object. When an attempt that involves a secret

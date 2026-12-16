@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// The network's state snapshot, `ace::network::state_view_bcs`: one BCS value with everything
-/// nodes, SDKs and the CLI read in one call (docs/auditor/wire-formats.md §12.3).
+/// nodes, SDKs and the CLI read in one call (docs/auditor/wire-formats.md §4.5).
 module ace::network_view {
     use std::bcs;
     use std::option::{Self, Option};

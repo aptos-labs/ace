@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// The network: committee, secrets, proposals and epoch changes of one version
-/// (docs/auditor/protocols.md §6 and §10).
+/// (docs/auditor/protocols.md §2 and §3).
 ///
 /// A version is published at a resource account; this package is published last, and its
 /// `init_module` takes the account's signer capability (which zeroes the account's key), so

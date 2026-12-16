@@ -1,5 +1,5 @@
 /// An epoch change: reshares `secrets_to_reshare` and creates `new_secret_requests` for
-/// `nxt_nodes`. See docs/auditor/protocols.md §6 and §9.5.
+/// `nxt_nodes`. See docs/auditor/protocols.md §4 and §6.5.
 ///
 /// Each attempt is one session object; its address is the attempt's epoch-change id, which names
 /// the attempt's keys, key set, shares and seeds. A retry after FAILED is a new session, so it

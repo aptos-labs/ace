@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Post-quantum VSS session: k-batched Π_LA hash-commitment VSS over R_q, run per CRT slot.
-/// See docs/auditor/protocols.md §9.1-§9.2. No `group::Element` anywhere.
+/// See docs/auditor/protocols.md §6.1-§6.2. No `group::Element` anywhere.
 ///
 /// Shares never touch the chain. The dealer sends `ct_k = X-Wing.Enc(epk_k, opening_k)` and the
 /// public Π_LA polynomial `z` to recipient k point-to-point. On chain go only:
 /// - the dealer contribution (`DealerContributionPq0`, one transaction): per-recipient hash
 ///   commitments `c_k`, per-recipient ciphertext digests `SHA3-256(ct_k)`, and `z_hash`, a
-///   32-byte hash of `z` ("z by hash", docs/auditor/protocols.md §9.1). Every recipient checks the
+///   32-byte hash of `z` ("z by hash", docs/auditor/protocols.md §6.1). Every recipient checks the
 ///   `z` it received against `z_hash` before ACKing;
 /// - ACKs ("I verified and durably stored my share");
 /// - on complaint (missing ACK): first `z` itself (t R_q elements, or t + t' - 1 in a dual
@@ -61,7 +61,7 @@
 /// Derived from the number of recipients n, never configured: f = floor((n-1)/3), t = f+1.
 /// n must be in [MIN_COMMITTEE_SIZE, MAX_COMMITTEE_SIZE] = [4, 20], so t is in [2, 7].
 ///
-/// ## Wire formats (docs/auditor/wire-formats.md §11; must match the off-chain implementation)
+/// ## Wire formats (docs/auditor/wire-formats.md §5; must match the off-chain implementation)
 ///
 /// - R_q element: see `ace::pq_rq` (1280 little-endian u64 limbs, coefficient form, canonical).
 /// - Opening for recipient k (0-based position in `share_holders`, evaluation point
@@ -278,7 +278,7 @@ module ace::pq_vss {
         session_addr: address,
     }
 
-    /// An epoch-change attempt's key set (docs/auditor/protocols.md §9.5, "Key set"), recorded
+    /// An epoch-change attempt's key set (docs/auditor/protocols.md §6.5, "Key set"), recorded
     /// by `ace::epoch_change` when AWAIT_KEYS ends: `has_key[i]` is true iff `nodes[i]` had a key
     /// registered for exactly `epoch_change` (the attempt's epoch-change id) at that moment.
     /// Every PQ sub-session of the attempt pins from it.

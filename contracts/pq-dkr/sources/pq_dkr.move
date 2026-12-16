@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Post-quantum DKR (resharing) for Pilvi dPRF secrets, by mask-and-open resharing ("Option C";
-/// see docs/auditor/protocols.md §9.4). No old holder deals its own share, so there is no
+/// see docs/auditor/protocols.md §6.4). No old holder deals its own share, so there is no
 /// constant term to check.
 ///
 /// Flow (n, t, f: old committee; n', t', f': new committee; all thresholds derived, f = t - 1):

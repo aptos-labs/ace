@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-/// The content of a proposal: what the next epoch should be (docs/auditor/protocols.md §10.2).
+/// The content of a proposal: what the next epoch should be (docs/auditor/protocols.md §2.2).
 ///
 /// Encoded as a BCS enum: ULEB128 variant index, then the variant's fields. This version accepts
 /// variant 0 (`V1`) only and rejects any other index and trailing bytes. A later version may

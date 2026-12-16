@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-/// The fixed entry point of an ACE deployment (docs/auditor/protocols.md §10.1). Published once,
+/// The fixed entry point of an ACE deployment (docs/auditor/protocols.md §2.1). Published once,
 /// immutable, at the operator's account. It records which version runs the network (`current`,
 /// the address of a version's packages) and the handoff that version left for its successor
 /// (`handoff`, opaque bytes: only versions parse them).

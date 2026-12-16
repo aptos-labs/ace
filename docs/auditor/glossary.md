@@ -1,139 +1,133 @@
 # ACE Glossary
 
-Definitions of terms and symbols used across all ACE specification documents. When a doc uses a term without further explanation, this is the source. Each entry notes which doc(s) use the term most.
+Definitions of terms and symbols used across the ACE specification documents. When a doc uses a term without further explanation, this is the source.
+
+---
+
+## Deployment and versions
+
+- **Core** — The package `ace_core::core`, published once and immutable at the deployment operator's account $C$. It records which version runs the network (`current()`) and the handoff that version was given (`handoff()`). Readers hold only $C$. See [`protocols.md`](./protocols.md) §2.1.
+
+- **Version** — The nine immutable packages of the network (`pke` through `network`), published at one resource account $X$ whose authentication key is zero. A version is **live** while the core points at it and it has been activated; only then do its entry functions accept transactions ([`protocols.md`](./protocols.md) §2.4).
+
+- **Handoff** — The BCS value a version writes into the core when it hands the network to its successor, and that the successor imports at activation: epoch, committee, endpoints, epoch keys, epoch-change ids, secrets. The genesis state is a handoff too ([`wire-formats.md`](./wire-formats.md) §4.4).
+
+- **Activation** — `X::network::activate()`, callable by anyone once the core points at $X$: imports the handoff and makes $X$ live.
+
+- **Handover** — The end of an epoch change whose spec names another version: the old version writes the handoff and calls `core::update`, after which it is read-only.
+
+- **Vetting** — The check a node runs before backing a switch: the target address has a zero authentication key, exactly the nine immutable packages, and modules byte-identical to a local rebuild ([`protocols.md`](./protocols.md) §2.7).
+
+- **Genesis** — `core::initialize(first_version, genesis handoff)` by the deployment operator, then `activate`.
 
 ---
 
 ## Identifiers and labels
 
-- **`keypair_id`** — On-chain Aptos address of the **DKG session** that established a particular master secret. Acts as a stable identifier for the `(mpk, master_secret)` pair throughout its lifetime, including across DKR-based reshares: the new DKR session generates fresh share-PKs and updates which committee holds the secret, but the `keypair_id` remains the original DKG's address. Used by the SDK, app contracts, and t-IBE encryption identity. *(Used everywhere.)*
+- **`keypair_id`** — The address of the `pq_dkg` session that created a secret. It names the secret for its whole lifetime, across every resharing and version switch.
 
-- **`contract_id`** — Application-defined tuple identifying the access-control contract that gates decryption.
-  - **Aptos:** `(chain_id: u8, module_addr: address, module_name: string)`. ACE calls fixed hook names inside this module for each flow.
-  - **Solana:** `(known_chain_name: string, program_id: bytes)`. The Anchor program whose instruction the proof-of-permission must call.
+- **Epoch-change id** — The address of one epoch-change attempt's `epoch_change` session object. Keys, key sets, shares, seeds and requests name the attempt by it. A retried attempt has a new id. `0x0` means none. Not the epoch number.
 
-- **`label`** *(also: app-specific label)* — Application-chosen bytes that scope a ciphertext within a `(keypair_id, contract_id)`. Two different labels bound to the same `(keypair_id, contract_id)` produce independent ciphertexts; the contract's view function receives `label` and uses it to look up access records (e.g. "who paid for blob X"). *Wire-format note: the basic-flow request struct names this field `domain` for historical reasons; the Move side has always called it `label`. The spec docs use `label` throughout.*
+- **`epoch`** — A `u64` counter on the network state, incremented each time an epoch change reaches DONE.
 
-- **`identity`** *(IBE identity)* — The bytes hashed to a curve point $Q_{\text{id}}$ in t-IBE. Computed as `keypair_id || BCS(contract_id) || BCS(label)`. Same identity → same $Q_{\text{id}}$; different identities → independent IBE ciphertexts.
+- **`contract_id`** — The app module that decides who may derive: `(chain_id: u8, module_addr: address, module_name: string)` on Aptos. The node calls its `on_ace_vrf_request(label, account, origin)` view.
 
-- **`epoch`** — A `u64` counter on the network state, monotonically incremented each time the orchestrator completes a committee change or auto-resharing. Workers in epoch $e$ hold shares of all currently-active master secrets at epoch $e$; shares from earlier epochs are not interchangeable. The decryption-request flow includes `epoch` so workers can serve stragglers from the just-prior epoch for ~30s after rotation.
+- **`label`** — Application-chosen bytes that scope a derivation within `(keypair_id, contract_id, account)`. The app's view receives it.
 
-- **`ephemeral encryption key`** *(per-request)* — A fresh PKE keypair the decryption requester generates for one decryption flow. IDK shares returned by workers are encrypted to it. Bound into the proof-of-permission so a captured proof cannot be replayed with a substituted ephemeral key.
+- **Derivation input `x`** — `BCS("ace.threshold-vrf.input.v1") ‖ keypair_id ‖ BCS(contract_id) ‖ account_address ‖ BCS(label)`, computed by both client and node from the signed payload ([`wire-formats.md`](./wire-formats.md) §3.4).
 
-- **`account_addr` / `userAddr`** — On-chain account address of the decryption requester (basic flow Aptos). Authenticates via Ed25519 signature; verified against the on-chain `authentication_key`.
+- **Response key** — A fresh X-Wing key pair the client generates per derivation session. Nodes encrypt their partials to it; it is part of the signed payload.
 
 ---
 
 ## Roles and parties
 
-- **App developer** — A team using ACE. Deploys an access-control contract, integrates the SDK. Off-chain only; not a protocol participant.
+- **App developer** — A team using ACE. Deploys the Aptos module with the access policy and integrates the SDK. Not a protocol participant.
 
-- **Encrypter / Decrypter** — End users (or their apps) at the two ends of an ACE flow. The encrypter computes a t-IBE ciphertext bound to a `(keypair_id, contract_id, label)`. The decrypter constructs a proof the contract will accept and runs the decryption-request flow.
+- **Requester** — The end user who signs a derivation request with their Aptos account.
 
-- **Operator / worker** — Synonyms. Runs one worker process; holds an Ed25519 account key + a PKE decryption key + Shamir shares of every currently-active master secret. Participates in DKG, DKR, and serves decryption requests.
+- **Node / worker / operator** — Runs one `network-node` process; holds an Ed25519 account key, one X-Wing key per epoch change, and Shamir shares of every current secret. Deals and receives shares in epoch changes and serves requests. "Worker" and "node" are used interchangeably.
 
-- **Committee** — The set of operators in the current epoch. Size $n$ ($n \ge 2$). Every threshold is derived from $n$ ([`protocols.md`](./protocols.md) §7.5): BLS secrecy/reconstruction threshold $t = \lfloor n/2 \rfloor + 1$ (so $n < 2t$), PQ threshold $f + 1$, proposal quorum $n - f$.
+- **Committee** — The nodes of the current epoch, $4 \le n \le 20$. Every threshold is derived from $n$ ([`protocols.md`](./protocols.md) §3.5).
 
-- **Admin** — Controls the ACE Move package. Bootstraps the initial epoch; can propose committee changes (subject to vote). Holds no shares; cannot decrypt.
+- **Deployment operator** — Publishes the core, deploys the first version and runs genesis. Has no power over the network afterwards.
 
-- **Dealer / recipient** *(in VSS context)* — Per-VSS roles. The dealer is the single party that publishes the Pedersen polynomial commitment + per-recipient opening ciphertexts. Recipients decrypt their openings, Pedersen-verify, and ACK on-chain. In DKG every committee member is a dealer in their own VSS and a recipient in everyone else's.
+- **Version deployer** — Whoever deploys a version (`X::network::deployer()`). Has no power over it afterwards.
+
+- **Dealer / recipient** — Per-`pq_vss` roles. The dealer commits to its polynomials and serves each recipient its opening; recipients verify and ACK on chain. In a DKG every node deals one session and receives in all; in a DKR every old node deals one dual session toward both committees.
 
 ---
 
 ## Cryptographic objects
 
-- **Master secret** ($s$) — The secret the committee jointly holds. Output of a DKG; never instantiated in the clear by any single party. Shamir-shared as $s_i = f(i+1)$ over $\mathbb{F}_r$.
+- **Secret** ($r$) — A key of the Pilvi distributed PRF, a vector over $R_q$ that the committee holds Shamir-shared. Never assembled by any party.
 
-- **Master public key** ($\mathsf{mpk}$) — The public counterpart of $s$, equal to $s \cdot B$ where $B$ is the DKG basepoint. Stored on-chain; the user encrypts under it via t-IBE.
+- **Share** ($s_i$) — Node $i$'s Shamir share of a secret, about 538 KiB. Off chain, in the node's state store, under the epoch change that produced it.
 
-- **Share** ($s_i$) — Committee member $i$'s scalar share of the master secret. Held off-chain. Re-derivable by member $i$ from on-chain VSS messages by decrypting their shares with their PKE decryption key.
+- **Partial** ($c_i$) — `ParEval(s_i, H(x))`, what node $i$ returns for a permitted request (3043 bytes with its header).
 
-- **Share-PK** ($s_i \cdot B$) — Public commitment to a share. Stored on-chain (as `vss::share_pks` after the originating VSS reaches the success state). Used by the SDK to verify that a worker's released IDK share matches the committed share without leaking the share itself.
+- **Epoch key** — A node's X-Wing key registered in `pq_share_key` for one epoch-change id. It receives that transition's dealings and masked openings; after DONE it is the node's request-envelope key for the epoch.
 
-- **Basepoint** ($B$, sometimes $B_{\text{old}}$ / $B_{\text{new}}$) — Group generator (or a deterministic group element) such that $\mathsf{mpk} = s \cdot B$. Sampled fresh per fresh DKG via on-chain randomness; lives in BLS12-381 G1 (legacy path) or G2 (production path). DKR keeps the basepoint of its predecessor session; only DKG samples a new one.
+- **Key set** — The epoch keys registered when an attempt's AWAIT_KEYS ends; every sub-session of the attempt pins exactly those.
 
-- **IDK** *(Identity Decryption Key)* — $s \cdot Q_{\text{id}}$. Reconstructed from $\geq t$ IDK shares via Lagrange interpolation in the appropriate group; consumed by the t-IBE decrypt path.
+- **$R_q$** — $\mathbb{Z}_q[X]/(X^{256}+1)$ with the ACE-PQPRF-v1 prime $q$ ($\log_2 q \approx 318.24$).
 
-- **IDK share** — $s_i \cdot Q_{\text{id}}$. What worker $i$ returns over HTTP for a permitted decryption request. Lives in G2 (legacy t-IBE) or G1 (production t-IBE).
+- **$\beta_i$** — The evaluation point of committee slot $i$, $X^{16 i}$ in $R_q$.
 
-- **Polynomial commitment** ($\{V_i\}_{i=0..n}$) — ACE's Pedersen commitment vector over evaluation positions, where $V_i = p(i)G + r(i)H$. Published on-chain in the dealer's first-round VSS message.
-
-- **Lagrange coefficient** ($\lambda_i$) — Scalar in $\mathbb{F}_r$ that interpolates a polynomial at $x = 0$ from a set of evaluations: $\lambda_i = \prod_{j \neq i} (-x_j) / (x_i - x_j)$. Used to reconstruct the master secret (DKR) or the IDK (t-IBE decrypt).
-
-- **$Q_{\text{id}}$** — The hash-to-curve image of the IBE identity. Lives in G2 (legacy) or G1 (production).
-
-- **$\mathbb{F}_r$** — Scalar field of BLS12-381, prime order $r \approx 2^{252}$.
-
-- **Polynomials.** $f$ is the dealer's secret-bearing polynomial in a VSS; $f(0)$ is the secret. In DKR, $g_j$ is old node $j$'s fresh resharing polynomial with $g_j(0) = s_j$; $F = \sum_j \lambda_j g_j$ is the implicit reshared polynomial with $F(0) = s$.
+- **Mask** ($\rho$) — The fresh uniform value a DKR deals to both committees; old holders open $x = r + \rho$, new holders subtract their share of $\rho$.
 
 ---
 
 ## Sub-protocols and acronyms
 
-- **VSS** — Verifiable Secret Sharing. Single-dealer building block. See [`cryptography/vss.md`](./cryptography/vss.md) and [`protocols.md`](./protocols.md) §2.
+- **VSS** — Verifiable Secret Sharing; here `pq_vss`, single or dual mode. See [`protocols.md`](./protocols.md) §6.1–§6.2.
 
-- **DKG** — Distributed Key Generation. $n$ parallel VSS sessions; output is a fresh master secret jointly held. See [`protocols.md`](./protocols.md) §3.
+- **DKG** — Distributed Key Generation; here `pq_dkg`, which creates a secret. See [`protocols.md`](./protocols.md) §6.3.
 
-- **DKR** — Distributed Key Resharing. $n_{\text{curr}}$ parallel resharing-VSS sessions from old committee to new; the master secret is **the same** as before, just held by a different committee. Acronym: D = Distributed, K = Key, R = Resharing — note "DKR resharing" is redundant. See [`cryptography/dkr.md`](./cryptography/dkr.md), [`protocols.md`](./protocols.md) §4.
+- **DKR** — Distributed Key Resharing; here `pq_dkr`, mask-and-open resharing of a secret from the old committee to the new one ("Option C" in the code and in pilvi `SPEC.md` §10). See [`protocols.md`](./protocols.md) §6.4.
 
-- **PSS / PVSS** — Proactive Secret Sharing / Publicly Verifiable Secret Sharing. Academic umbrella terms; ACE's DKR is a PSS instance.
+- **Π_LA** — The linear-relation check that binds a dealing: a public polynomial $z$ and Fiat–Shamir scalars let anyone check a revealed opening against the commitments.
 
-- **t-IBE** — Threshold Identity-Based Encryption. The user-facing layer; see [`cryptography/t-ibe.md`](./cryptography/t-ibe.md).
+- **Pilvi** — The lattice-based distributed PRF the secrets belong to (ePrint 2025/1691); parameters frozen in `worker-components/pilvi/SPEC.md`.
 
-- **BF-IBE** — Boneh–Franklin IBE. The construction family ACE's t-IBE belongs to.
+- **PKE** — Public-Key Encryption. X-Wing (scheme 2) carries every point-to-point dealing, masked opening, request and response. See [`cryptography/pke.md`](./cryptography/pke.md).
 
-- **PKE** — Public-Key Encryption. The transport layer used inside ACE for VSS share messages and decryption-request bodies. See [`cryptography/pke.md`](./cryptography/pke.md).
-
-- **HPKE** — Hybrid Public Key Encryption (RFC 9180). ACE's production PKE.
+- **X-Wing** — The hybrid ML-KEM-768 + X25519 KEM used for every key of this network.
 
 - **AEAD** — Authenticated Encryption with Associated Data.
 
-- **KEM / KDF / DEM** — Key Encapsulation Mechanism / Key Derivation Function / Data Encapsulation Mechanism. The three layers of an HPKE-style construction.
+- **KEM / KDF** — Key Encapsulation Mechanism / Key Derivation Function.
 
-- **PCS** — Polynomial Commitment Scheme. ACE uses Pedersen commitments over evaluation points, plus an on-chain low-degree check.
-
-- **BCS** — Binary Canonical Serialization (Aptos). The deterministic on-the-wire encoding used by every ACE protocol message. See [`wire-formats.md`](./wire-formats.md) §0.
-
-- **MSM** — Multi-Scalar Multiplication. On-chain operation `Σ_k c_k · P_k` over a group; used by Move for Pedersen degree checks, sigma-proof verification, and share-PK aggregation.
+- **BCS** — Binary Canonical Serialization (Aptos). See [`wire-formats.md`](./wire-formats.md) §1.
 
 ---
 
 ## Proofs
 
-- **Proof-of-permission** — The user-supplied evidence a worker uses to decide whether to release its IDK share.
-  - **Aptos basic flow:** Ed25519 signature over a pretty-printed `DecryptionRequestPayload` covering `(keypair_id, epoch, contract_id, label, ephemeralEncKey)`.
-  - **Solana basic flow:** A structurally-valid (but unsubmitted) Solana transaction calling the configured Anchor program with instruction data containing `FullRequestBytes`. The worker validates structure + simulates with `sigVerify=true`.
-  - **Aptos custom flow:** Arbitrary bytes the contract's `on_ace_decryption_request_custom_flow(label, encPk, payload)` will validate.
-  - **Solana custom flow:** Like basic, but with `CustomFullRequestBytes` and the program's `assert_custom_acl` instruction.
+- **Proof of permission** — An `AptosProofOfPermission`: the requester's signature over the request payload (wallet message or passkey challenge), checked against the account's current authentication key, plus the app's view returning `true` ([`wire-formats.md`](./wire-formats.md) §3.3).
 
-- **Resharing-dealer challenge** — The binding that forces a DKR dealer to reshare a *specific* known share $s_j$ rather than a fresh secret. Realized by a sigma linear-DLog proof tying the child VSS Pedersen commitment \(V_0=s_jG+r_jH\) to the parent share-PK \(P_j=s_jB\). See [`cryptography/dkr.md`](./cryptography/dkr.md) §2.
+- **Opening digest** ($d_k$) — The 32-byte hash a new holder posts after a DKR; the DKR is DONE when $t' + f'$ new holders posted the same one.
 
 ---
 
 ## Numeric constants and parameters
 
-- **$t$, $t'$** — BLS secrecy/reconstruction threshold, current and next epoch: $\lfloor n/2 \rfloor + 1$ and $\lfloor n'/2 \rfloor + 1$, so $n < 2t$. PQ secrets use $f + 1$ ([`protocols.md`](./protocols.md) §9).
-- **$f$** — $\lfloor (n-1)/3 \rfloor$, the faulty nodes a committee of $n$ tolerates. A proposal passes with $n - f$ votes of the current committee.
-- **$n$, $n'$** — Committee size, current and next epoch.
-- **$\Delta$** — Synchrony bound between honest parties (paper notation). In ACE realized as `ACK_WINDOW_MICROS = 10s` (the time a dealer waits for ACKs before opening shares publicly). The post-quantum `pq_vss` has its own, 5 minutes ([`protocols.md`](./protocols.md) §9).
-- **$\kappa$** — Cryptographic security parameter. ACE's primitives target $\kappa \approx 128$ throughout.
-- **`MIN_RESHARING_INTERVAL_SECS = 30`** — Lower bound on the auto-rotation period (`epoch_duration_micros`).
-- **Per-worker HTTP timeout** — 8 seconds in the SDK's decryption fan-out (`AbortController` per fetch).
+- **$n$, $n'$** — Committee size, current and next epoch ($4 \le n \le 20$).
+- **$f$** — $\lfloor (n-1)/3 \rfloor$, the faulty nodes a committee of $n$ tolerates.
+- **$t$** — Secret threshold, $f + 1$. A proposal passes with $n - f$ votes of the current committee.
+- **ACK window** — 5 minutes (`pq_vss::ACK_WINDOW_MICROS`): the synchrony bound for recipients.
+- **Dealing phase** — At most 20 minutes (`pq_vss::DEALING_PHASE_MICROS`).
+- **Key wait** — 10 minutes for epoch keys (`epoch_change::KEY_WAIT_DEADLINE_MICROS`); overall transition deadline 1 hour.
+- **Minimum epoch duration** — 30 seconds.
+- **Buffer window** — 30 seconds after a new epoch during which nodes still serve requests for the previous epoch change.
+- **$\kappa$** — Cryptographic security parameter; the primitives target $\kappa \approx 128$.
+- **Per-node HTTP timeout** — 8 seconds in the SDK's request fan-out.
 
 ---
 
-## Network / chain terms
+## Network and chain terms
 
-- **L1** — Layer-1 blockchain. ACE depends on the Aptos L1 for its orchestration state, BFT consensus, on-chain randomness, and timestamps. Solana appears only as a *target* chain for proof-of-permission verification — ACE itself does not run on Solana.
-- **chain_id** — The Aptos chain identifier (1 = mainnet, 2 = testnet, 4 = local devnet, etc.). Bound into Fiat–Shamir transcripts produced by on-chain Move modules to prevent cross-chain replay.
-- **Aptos `randomness`** — On-chain randomness primitive used to sample fresh DKG basepoints. Itself a threshold protocol; trust assumption: Aptos validator quorum is honest.
-- **`view function`** — Move read-only function callable by RPC. Workers use these to read on-chain state without submitting transactions.
-- **`simulateTransaction`** — Solana RPC call that runs a transaction in a fresh state without committing it. ACE workers use it (with `sigVerify=true`) to verify the user's signed Solana txn without sending it on-chain.
-
----
-
-## How to use this glossary
-
-- The four spec docs link here from their headers. When you hit an undefined term, check here first.
-- This file is the canonical source for cross-doc terms. If a doc redefines a term inconsistently with this glossary, the doc is wrong.
-- Implementation type names (Move struct fields, Rust types, TS classes) are NOT in scope here — see the source for those. This glossary covers protocol-level concepts only.
+- **L1** — The Aptos chain that hosts the core and the versions, orders every transition and provides the clock.
+- **`chain_id`** — The Aptos chain identifier of the app's contract (1 = mainnet, 2 = testnet, 4 = localnet, …); the node calls the app's view on that chain.
+- **View function** — A Move read-only function callable by RPC. Nodes, SDKs and the CLI read the core and the version's `state_view_bcs` this way.
+- **Ledger version** — The chain version a view was read at (`X-Aptos-Ledger-Version`); nodes use it to ignore stale reads before erasing anything.

@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-/// Post-quantum DKG for Pilvi dPRF secrets. See docs/auditor/protocols.md §9.3.
+/// Post-quantum DKG for Pilvi dPRF secrets. See docs/auditor/protocols.md §6.3.
 ///
 /// Every worker deals one `ace::pq_vss` session toward all workers, and the root secret is
 /// r = sum_{j in Q} f_j(0), with share s_k = sum_{j in Q} f_j(beta_k) computed off-chain by each
@@ -9,7 +9,7 @@
 /// - The threshold is derived from the worker count (t = floor((n-1)/3) + 1, 4 <= n <= 20); there
 ///   is no threshold parameter. No public key is produced.
 /// - No race to finalize: the dealing phase closes by `pq_vss::dealing_phase_result`, the same
-///   rule `pq_dkr` uses (docs/auditor/protocols.md §9.3). It starts when the last VSS session
+///   rule `pq_dkr` uses (docs/auditor/protocols.md §6.3). It starts when the last VSS session
 ///   is created (`vss_start_micros`) and lasts at most `pq_vss::dealing_phase_micros()`, f being
 ///   floor((n-1)/3) of the n workers:
 ///   - DONE once at least n - f sessions succeeded and none is still open, or at the deadline

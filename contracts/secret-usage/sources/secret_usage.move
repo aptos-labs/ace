@@ -5,7 +5,7 @@
 ///
 /// Primitive id `i` corresponds to bit `1 << i` in a secret usage mask. This version supports one
 /// primitive: the post-quantum threshold PRF (Pilvi distributed weak PRF over R_q, ePrint
-/// 2025/1691 Fig. 7; DKG/DKR via `ace::pq_dkg` / `ace::pq_dkr`; docs/auditor/protocols.md §9).
+/// 2025/1691 Fig. 7; DKG/DKR via `ace::pq_dkg` / `ace::pq_dkr`; docs/auditor/protocols.md §6).
 /// The name carries the parameter set: lattice dimension 54 x 256 = 13824, log2 q ~ 318. A
 /// future parameter set gets a new primitive id.
 module ace::secret_usage {

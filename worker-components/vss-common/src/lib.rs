@@ -50,41 +50,57 @@ pub fn normalize_account_addr(s: &str) -> String {
     format!("0x{:0>64}", hex)
 }
 
-/// Returns true for one rotating committee slot per wall-clock second.
+/// Returns true for one rotating committee slot per `poll_interval_secs`, the caller's own
+/// polling period.
 ///
-/// Maintenance clients use this to avoid every worker submitting the same no-op
-/// touch transaction while an on-chain session is waiting on sub-sessions.
-pub fn should_submit_rotating_touch(my_idx: usize, n: usize) -> bool {
+/// Maintenance clients use this to avoid every worker submitting the same no-op touch
+/// transaction while an on-chain session is waiting on sub-sessions. The slot is derived from
+/// the number of `poll_interval_secs`-sized ticks since the Unix epoch, not from the raw
+/// wall-clock second: a caller samples roughly once per `poll_interval_secs`, and indexing by
+/// the raw second instead would advance the observed residue by `poll_interval_secs` each
+/// sample, visiting only `n / gcd(poll_interval_secs, n)` of the `n` slots. For `n` a multiple
+/// of the poll interval (e.g. `n` a multiple of 5 and a 5-second poll), that collapses to a
+/// single slot forever, so one offline node can halt the whole rotation.
+pub fn should_submit_rotating_touch(my_idx: usize, n: usize, poll_interval_secs: u64) -> bool {
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    rotating_touch_slot_for_second(my_idx, n, now_secs)
+    rotating_touch_slot_for_second(my_idx, n, now_secs, poll_interval_secs)
 }
 
-pub fn rotating_touch_slot_for_second(my_idx: usize, n: usize, unix_secs: u64) -> bool {
-    n == 0 || (my_idx < n && (n == 1 || unix_secs % (n as u64) == my_idx as u64))
+pub fn rotating_touch_slot_for_second(my_idx: usize, n: usize, unix_secs: u64, poll_interval_secs: u64) -> bool {
+    let tick = unix_secs / poll_interval_secs.max(1);
+    n == 0 || (my_idx < n && (n == 1 || tick % (n as u64) == my_idx as u64))
 }
 
 #[cfg(test)]
 mod tests {
     use super::rotating_touch_slot_for_second;
 
+    /// Sampling once per `poll_interval_secs`, every slot still gets its turn once per full
+    /// rotation, for every (committee size, poll interval) pair the node uses in practice.
     #[test]
-    fn rotating_touch_slot_selects_one_committee_member() {
-        let n = 5;
-        for second in 0..20 {
-            let selected = (0..n)
-                .filter(|idx| rotating_touch_slot_for_second(*idx, n, second))
-                .count();
-            assert_eq!(selected, 1);
+    fn rotating_touch_slot_covers_every_node_at_any_poll_interval() {
+        for n in 2..=20 {
+            for poll_interval_secs in [2, 5] {
+                let mut seen = vec![false; n];
+                for tick in 0..n {
+                    let unix_secs = tick as u64 * poll_interval_secs;
+                    let selected: Vec<usize> =
+                        (0..n).filter(|idx| rotating_touch_slot_for_second(*idx, n, unix_secs, poll_interval_secs)).collect();
+                    assert_eq!(selected.len(), 1, "n={n} poll_interval_secs={poll_interval_secs} tick={tick}");
+                    seen[selected[0]] = true;
+                }
+                assert!(seen.iter().all(|s| *s), "n={n} poll_interval_secs={poll_interval_secs} did not cover every slot: {seen:?}");
+            }
         }
     }
 
     #[test]
     fn rotating_touch_slot_handles_empty_or_singleton_committees() {
-        assert!(rotating_touch_slot_for_second(0, 0, 42));
-        assert!(rotating_touch_slot_for_second(0, 1, 42));
-        assert!(!rotating_touch_slot_for_second(1, 1, 42));
+        assert!(rotating_touch_slot_for_second(0, 0, 42, 5));
+        assert!(rotating_touch_slot_for_second(0, 1, 42, 5));
+        assert!(!rotating_touch_slot_for_second(1, 1, 42, 5));
     }
 }

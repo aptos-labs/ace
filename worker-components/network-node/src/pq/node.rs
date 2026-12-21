@@ -473,7 +473,9 @@ impl NodeContext {
     fn should_touch(&self, creating: bool, idx: Option<usize>, n: usize) -> bool {
         match self.cfg.touch {
             TouchPolicy::All => true,
-            TouchPolicy::Rotating => creating || idx.is_some_and(|i| should_submit_rotating_touch(i, n)),
+            TouchPolicy::Rotating => {
+                creating || idx.is_some_and(|i| should_submit_rotating_touch(i, n, client::POLL_INTERVAL.as_secs()))
+            }
         }
     }
 

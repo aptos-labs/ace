@@ -9,13 +9,13 @@
 //! 3. if X is not activated and this node is in the committee, submit `X::network::activate`
 //!    (once per iteration until a reading shows X active; every member does, so the switch does
 //!    not wait for any one of them, and the losers' `E_ALREADY_ACTIVE` aborts are ignored);
-//! 4. otherwise, in this node's rotating slot (one committee member per wall-clock second),
+//! 4. otherwise, in this node's rotating slot (one committee member per [`ITERATION_INTERVAL`]),
 //!    submit `X::network::touch` when it has something to do (an epoch change runs, the epoch is
 //!    over, or a proposal passed).
 //!
 //! Chain errors are logged and never stop the loop; the next iteration reads again.
 
-use super::NodeIdentity;
+use super::{NodeIdentity, ITERATION_INTERVAL};
 use crate::pq::chain::versions::is_already_active_abort;
 use crate::pq::types::{addr_hex, parse_addr, Addr};
 use crate::pq::PqMaintainer;
@@ -76,10 +76,13 @@ impl NetworkLoop {
         }
     }
 
-    /// Whether this second is this node's slot among the snapshot's committee.
+    /// Whether this iteration is this node's slot among the snapshot's committee.
     fn in_my_slot(&self, snapshot: &Snapshot) -> bool {
         let nodes = snapshot.cur_nodes();
-        nodes.iter().position(|n| *n == self.me).is_some_and(|idx| should_submit_rotating_touch(idx, nodes.len()))
+        nodes
+            .iter()
+            .position(|n| *n == self.me)
+            .is_some_and(|idx| should_submit_rotating_touch(idx, nodes.len(), ITERATION_INTERVAL.as_secs()))
     }
 
     /// Submit `<version>::<module_fn>()`. Losing an activation race is not an error.

@@ -24,8 +24,7 @@
     "@inquirer/core": "^11.1.9",
     "@inquirer/prompts": "^7.0.0",
     "commander": "^12.1.0",
-    "smol-toml": "^1.9.0",
-    "undici": "^6.29.1"
+    "smol-toml": "^1.9.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

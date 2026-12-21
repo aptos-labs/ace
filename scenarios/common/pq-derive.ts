@@ -128,3 +128,67 @@ export async function pqDeriveEventually(opts: DeriveArgs, timeoutMs = 90_000): 
         }
     }
 }
+
+/**
+ * One un-faulted derive, recording each committee slot's raw HTTP status (not just the quorum
+ * outcome): 200 once that node served a partial, whatever status (usually 404, "holds no share
+ * yet") otherwise.
+ *
+ * `session.derive` (`collectAndDecode`) resolves as soon as `t + f` responses are in, not waiting
+ * for the remaining (up to `f`) in-flight requests; this still waits for every one of them to
+ * settle before returning, so a slot that is merely slower to answer isn't reported as not ready.
+ */
+async function probeWorkerStatuses(opts: DeriveArgs): Promise<Map<number, number>> {
+    const statuses = new Map<number, number>();
+    const state = await readNetwork(opts.aceDeployment.contractAddr);
+    const slotOf = new Map<string, number>();
+    state.nodes.forEach((n, slot) => slotOf.set(n.endpoint, slot));
+    const settled: Promise<void>[] = [];
+    const recordingFetch: typeof globalThis.fetch = (input, init) => {
+        const slot = slotOf.get(String(input));
+        const resp = fetch(input, init);
+        settled.push(resp.then((r) => {
+            if (slot !== undefined) statuses.set(slot, r.status);
+        }, () => {
+            // A connection failure also leaves this slot unrecorded, i.e. not ready.
+        }));
+        return resp;
+    };
+    const session = await ACE.PQPRF_Aptos.DerivationSession.create({
+        aceDeployment: opts.aceDeployment,
+        keypairId: opts.keypairId,
+        contractId: opts.contractId,
+        label: opts.label,
+        fetch: recordingFetch,
+    });
+    try {
+        await session.derive(labelProof(opts.labelKey, opts.label, session.getResponseEncKey()));
+    } catch {
+        // A node not answering 200 yet is exactly what this probes for; only the per-slot
+        // statuses recorded below matter here, not whether the quorum was reached.
+    }
+    await Promise.all(settled);
+    return statuses;
+}
+
+/**
+ * Waits until every one of `committeeSize` nodes answers 200 to a PQ PRF request.
+ *
+ * A DKG/DKR session can finish on chain (`n - f` dealers succeeded) before every new holder has
+ * pulled and locally stored its own share; until then that node answers 404. A fault scenario
+ * that deliberately corrupts fewer than `f` partials needs every other node to already be ready,
+ * since (unlike `pqDeriveEventually`) it must get enough correct responses on the first try.
+ */
+export async function waitForAllSharesReady(opts: DeriveArgs, committeeSize: number, timeoutMs = 90_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+        const statuses = await probeWorkerStatuses(opts);
+        const notReady = Array.from({ length: committeeSize }, (_, slot) => slot).filter((slot) => statuses.get(slot) !== 200);
+        if (notReady.length === 0) return;
+        if (Date.now() + 2_000 > deadline) {
+            throw new Error(`not every node served its share within ${timeoutMs / 1000} s: slots ${notReady.join(', ')} not ready`);
+        }
+        log(`waiting for every node to serve its share: slots ${notReady.join(', ')} not ready yet`);
+        await sleep(2_000);
+    }
+}

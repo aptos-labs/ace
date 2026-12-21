@@ -17,7 +17,14 @@
 import { setupPqNetwork, type PqNetwork } from './common/ace-network';
 import { assert, cleanupScenario, hex, log, runScenario, sameBytes, sleep, step } from './common/helpers';
 import { runPqDkg } from './common/pq';
-import { expectPqDeriveFails, pqDerive, pqDeriveEventually, type DeriveArgs, type WorkerFault } from './common/pq-derive';
+import {
+    expectPqDeriveFails,
+    pqDerive,
+    pqDeriveEventually,
+    waitForAllSharesReady,
+    type DeriveArgs,
+    type WorkerFault,
+} from './common/pq-derive';
 import { setupPrfApp } from './common/prf-app';
 
 const COMMITTEE = [0, 1, 2, 3, 4, 5, 6];
@@ -36,6 +43,9 @@ async function main(): Promise<void> {
     step(1, 'All honest');
     const v = await pqDeriveEventually(args);
     console.log(`  out = ${hex(v)}`);
+
+    step('1b', 'wait until every committee node has pulled and stored its share');
+    await waitForAllSharesReady(args, COMMITTEE.length);
 
     step(2, 'f = 2 wrong partials (slots 1 and 5) -> same output');
     const v2 = await pqDerive({ ...args, faults: faulty([[1, 'wrong-partial'], [5, 'wrong-partial']]) });

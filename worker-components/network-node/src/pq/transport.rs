@@ -112,7 +112,7 @@ impl ServeError {
     }
 }
 
-/// Answers pull requests. Implemented by `PqNode`.
+/// Answers pull requests. Implemented by `NodeContext`.
 #[async_trait::async_trait]
 pub trait PqServe: Send + Sync {
     /// `request`: the BCS `SignedPullRequest`. Returns the BCS item.

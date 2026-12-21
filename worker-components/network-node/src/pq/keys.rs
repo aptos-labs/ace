@@ -46,7 +46,7 @@
 //! **Erasure.** A seed is deleted with everything else stored under its epoch change once the
 //! network snapshot no longer shows that epoch change as current, previous (during the buffer
 //! window) or running, and at once when it shows the attempt FAILED (`retention::needed`,
-//! `PqNode::erase_attempt`).
+//! `NodeContext::erase_attempt`).
 
 use super::chain::PqChain;
 use super::types::Addr;

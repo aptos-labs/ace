@@ -156,6 +156,8 @@ pub struct PqDkrSession {
     pub new_keys: Vec<Option<Addr>>,
     /// Start of the dealing phase (the move to VSS_IN_PROGRESS); 0 before.
     pub vss_start_micros: u64,
+    /// Exclusive ledger-time deadline, set on the transition to AWAIT_DIGESTS.
+    pub opening_deadline_micros: u64,
 }
 
 impl PqDkrSession {

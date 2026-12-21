@@ -47,6 +47,7 @@ fn successor_is_shown_once_handed_over() {
 fn pq_observation_reads_epoch_changes_and_secrets() {
     let s = Snapshot::decode(&state_view(1_000, false, true).values(), Some(5)).unwrap();
     let obs = s.pq_observation();
+    assert_eq!(obs.epoch, 7);
     assert_eq!(obs.ledger_version, Some(5));
     assert_eq!((obs.pq_current, obs.pq_previous), (Some([0xE1; 32]), Some([0xE0; 32])));
     assert_eq!(obs.pq_secret_sessions, vec![[0x52; 32]]);

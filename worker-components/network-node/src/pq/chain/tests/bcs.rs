@@ -127,6 +127,7 @@ fn pq_dkr_session_bcs_layout() {
         old_keys: Vec<Option<Addr>>,
         new_keys: Vec<Option<Addr>>,
         vss_start_micros: u64,
+        opening_deadline_micros: u64,
     }
     let d = Dkr {
         caller: [1; 32],
@@ -148,6 +149,7 @@ fn pq_dkr_session_bcs_layout() {
         old_keys: vec![Some([5; 32]), None, Some([5; 32]), Some([5; 32])],
         new_keys: vec![Some([5; 32]); 4],
         vss_start_micros: 77,
+        opening_deadline_micros: 300_000_100,
     };
     let back: PqDkrSession = bcs::from_bytes(&bcs::to_bytes(&d).unwrap()).unwrap();
     assert_eq!((back.previous_session, back.old_epoch_change), ([3; 32], [4; 32]));
@@ -155,6 +157,7 @@ fn pq_dkr_session_bcs_layout() {
     assert_eq!(back.old_keys, vec![Some([5; 32]), None, Some([5; 32]), Some([5; 32])]);
     assert_eq!(back.new_keys, vec![Some([5; 32]); 4]);
     assert_eq!(back.vss_start_micros, 77);
+    assert_eq!(back.opening_deadline_micros, 300_000_100);
     // AWAIT_DIGESTS: the dealing phase is over, whatever the time.
     assert!(!back.dealing_phase_expired(u64::MAX));
 }

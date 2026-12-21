@@ -44,22 +44,19 @@
 ///    prefixes). The normative definition is worker-components/pilvi/SPEC.md §10.5
 ///    (`pilvi::opening_digest`). The chain treats d_k as an opaque 32-byte value: it only
 ///    compares digests and never computes one.
-/// 5. Finalize. DONE once t' + f' distinct new holders posted the same digest, which is recorded
-///    as `agreed_digest`: at least t' honest new holders hold mutually consistent shares. With
-///    n' >= 3f' + 1 the honest new holders alone reach t' + f'.
+/// 5. The opening window starts when Q_rho freezes. Every honest new holder must finish
+///    step 4 in that window. Only unanimity closes it early. Otherwise touch decides at
+///    the deadline using n' - f' equal digests submitted strictly before the deadline.
+///    Old holders stop serving openings when the window closes.
 ///
-/// FAIL when the dealing phase fails (fewer than n - f dual sessions can still succeed, or fewer
-/// than n - f succeeded by the deadline: the network model was violated in this attempt, and the
-/// epoch change retries), or when no digest can reach t' + f' with the new holders that have not
-/// posted yet. Also FAIL when the creator cancels it (`ace::epoch_change` does so when the
-/// transition attempt goes to FAILED); its open dual sessions are cancelled too.
+/// FAIL if fewer than n - f dual sessions can succeed, if either phase misses its quorum
+/// at its deadline, or if the epoch change cancels an unfinished DKR.
 ///
 /// The chain never sees y_i, x or any share; it only orders the dealings and counts digests.
 module ace::pq_dkr {
     use std::bcs;
     use std::error;
     use std::option::Option;
-    use std::signer::address_of;
     use std::string::String;
     use std::vector::range;
     use aptos_framework::event;
@@ -75,6 +72,7 @@ module ace::pq_dkr {
     const E_ALREADY_POSTED: u64 = 5;
     const E_INVALID_DIGEST: u64 = 6;
     const E_ONLY_CALLER_CAN_DO_THIS: u64 = 8;
+    const E_OPENING_WINDOW_CLOSED: u64 = 9;
 
     /// Dual VSS sessions are being created, one per touch().
     const STATE__START_VSSS: u8 = 0;
@@ -82,11 +80,13 @@ module ace::pq_dkr {
     const STATE__VSS_IN_PROGRESS: u8 = 1;
     const STATE__DONE: u8 = 2;
     const STATE__FAIL: u8 = 3;
-    /// Q_rho is frozen; waiting for t' + f' matching new-holder digests. (Numbered after DONE and
+    /// Q_rho is frozen. The opening window is running. (Numbered after DONE and
     /// FAIL so those keep the codes they have in pq_dkg.)
     const STATE__AWAIT_DIGESTS: u8 = 4;
 
     const DIGEST_BYTES: u64 = 32;
+    /// Five minutes for discovery, pulls, decoding, durable storage and digest inclusion.
+    const OPENING_WINDOW_MICROS: u64 = 300_000_000;
 
     struct Session has key {
         caller: address,
@@ -114,7 +114,7 @@ module ace::pq_dkr {
         /// new_holder_digests[k]: the 32-byte digest posted by new_nodes[k], empty if none yet.
         /// Empty until Q_rho is frozen, then new_nodes.length() entries.
         new_holder_digests: vector<vector<u8>>,
-        /// The digest posted by t' + f' new holders. Empty until DONE.
+        /// The digest posted by at least n' - f' new holders. Empty until DONE.
         agreed_digest: vector<u8>,
         /// The epoch-change id of the attempt (the key set's `epoch_change`).
         epoch_change: address,
@@ -127,6 +127,8 @@ module ace::pq_dkr {
         /// created): the start of the dealing phase, whose deadline is
         /// `vss_start_micros + pq_vss::dealing_phase_micros()`. 0 before.
         vss_start_micros: u64,
+        /// Exclusive deadline for digest submissions. Zero until Q_rho freezes.
+        opening_deadline_micros: u64,
     }
 
     struct SignerStore has key {
@@ -167,7 +169,7 @@ module ace::pq_dkr {
         let old_keys = pq_vss::key_set_pins(&key_set, &current_nodes);
         let new_keys = pq_vss::key_set_pins(&key_set, &new_nodes);
 
-        let caller_addr = address_of(caller);
+        let caller_addr = caller.address_of();
         let object_ref = object::create_sticky_object(caller_addr);
         let object_signer = object_ref.generate_signer();
         let extend_ref = object_ref.generate_extend_ref();
@@ -192,16 +194,16 @@ module ace::pq_dkr {
             old_keys,
             new_keys,
             vss_start_micros: 0,
+            opening_deadline_micros: 0,
         });
         move_to(&object_signer, SignerStore { extend_ref });
         event::emit(SessionCreated { session_addr });
         session_addr
     }
 
-    /// Advances the session: creates the next dual session, or closes the dealing phase (module
-    /// docs, step 2): freezes Q_rho and cancels the sessions still open, or FAILs. Anyone may call
-    /// it; old holders call it again after the phase deadline.
-    public fun touch(session_addr: address) acquires Session, SignerStore {
+    /// Anyone can create the next dual session or close a phase at its deadline.
+    /// In particular, a silent new committee cannot block the timeout decision.
+    public fun touch(session_addr: address) {
         let session = &mut Session[session_addr];
         if (session.state_code == STATE__START_VSSS) {
             let idx = session.vss_sessions.length();
@@ -228,8 +230,23 @@ module ace::pq_dkr {
                 let q_rho = range(0, vss.length()).filter(|j| pq_vss::completed(vss[*j]));
                 session.q_rho = q_rho;
                 session.new_holder_digests = session.new_nodes.map_ref(|_| vector[]);
+                session.opening_deadline_micros = timestamp::now_microseconds() + OPENING_WINDOW_MICROS;
                 session.state_code = STATE__AWAIT_DIGESTS;
                 event::emit(MaskDealersFrozen { session_addr, q_rho });
+            } else {
+                session.state_code = STATE__FAIL;
+            }
+        } else if (session.state_code == STATE__AWAIT_DIGESTS
+            && timestamp::now_microseconds() >= session.opening_deadline_micros) {
+            let n = session.new_nodes.length();
+            let quorum = n - pq_vss::derived_fault_bound(n);
+            let digests = &session.new_holder_digests;
+            let (found, index) = digests.find(|d| {
+                !d.is_empty() && count_equal(digests, d) >= quorum
+            });
+            if (found) {
+                let agreed = digests[index];
+                finish(session_addr, session, agreed);
             } else {
                 session.state_code = STATE__FAIL;
             }
@@ -238,24 +255,27 @@ module ace::pq_dkr {
 
     /// New holder ACK: "I decoded x, persisted s'_k and erased x". `digest` is the opaque 32-byte
     /// opening digest of pilvi SPEC.md §10.5 (see module docs). One post per new holder.
-    /// Finalizes the session at t' + f' matching digests.
-    public entry fun on_new_holder_digest(new_holder: &signer, session_addr: address, digest: vector<u8>) acquires Session {
+    /// A late transaction cannot change the outcome even if touch has not run yet.
+    public entry fun on_new_holder_digest(new_holder: &signer, session_addr: address, digest: vector<u8>) {
         live::assert_live();
         let session = &mut Session[session_addr];
         assert!(session.state_code == STATE__AWAIT_DIGESTS, error::invalid_state(E_WRONG_STATE));
+        assert!(timestamp::now_microseconds() < session.opening_deadline_micros,
+            error::invalid_state(E_OPENING_WINDOW_CLOSED));
         assert!(digest.length() == DIGEST_BYTES, error::invalid_argument(E_INVALID_DIGEST));
-        let (found, k) = session.new_nodes.index_of(&address_of(new_holder));
+        let (found, k) = session.new_nodes.index_of(&new_holder.address_of());
         assert!(found, error::permission_denied(E_NOT_A_NEW_HOLDER));
         assert!(session.new_holder_digests[k].is_empty(), error::invalid_state(E_ALREADY_POSTED));
         session.new_holder_digests[k] = digest;
-        let quorum = 2 * session.new_threshold - 1; // t' + f'
-        if (count_equal(&session.new_holder_digests, &digest) >= quorum) {
-            session.agreed_digest = digest;
-            session.state_code = STATE__DONE;
-            event::emit(SessionCompleted { session_addr });
-        } else if (!quorum_reachable(&session.new_holder_digests, quorum)) {
-            session.state_code = STATE__FAIL;
-        };
+        if (session.new_holder_digests.all(|d| *d == digest)) {
+            finish(session_addr, session, digest);
+        }
+    }
+
+    fun finish(session_addr: address, session: &mut Session, digest: vector<u8>) {
+        session.agreed_digest = digest;
+        session.state_code = STATE__DONE;
+        event::emit(SessionCompleted { session_addr });
     }
 
     fun count_equal(digests: &vector<vector<u8>>, d: &vector<u8>): u64 {
@@ -264,34 +284,18 @@ module ace::pq_dkr {
         c
     }
 
-    /// Whether some digest can still reach `quorum` if every holder that has not posted yet
-    /// posts it.
-    fun quorum_reachable(digests: &vector<vector<u8>>, quorum: u64): bool {
-        let remaining = 0;
-        let best = 0;
-        digests.for_each_ref(|d| {
-            if (d.is_empty()) {
-                remaining += 1;
-            } else {
-                let c = count_equal(digests, d);
-                if (c > best) best = c;
-            }
-        });
-        best + remaining >= quorum
-    }
-
     /// Creator only. Abandons an unfinished DKR: FAIL, and every dual session still open is
     /// cancelled. No-op on a DONE or failed session.
-    public fun cancel(caller: &signer, session_addr: address) acquires Session, SignerStore {
+    public fun cancel(caller: &signer, session_addr: address) {
         let session = &mut Session[session_addr];
-        assert!(session.caller == address_of(caller), error::permission_denied(E_ONLY_CALLER_CAN_DO_THIS));
+        assert!(session.caller == caller.address_of(), error::permission_denied(E_ONLY_CALLER_CAN_DO_THIS));
         if (session.state_code == STATE__DONE || session.state_code == STATE__FAIL) return;
         session.state_code = STATE__FAIL;
         let signer = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
         session.vss_sessions.for_each_ref(|v| pq_vss::cancel(&signer, *v));
     }
 
-    entry fun touch_entry(session_addr: address) acquires Session, SignerStore {
+    entry fun touch_entry(session_addr: address) {
         live::assert_live();
         touch(session_addr);
     }
@@ -300,26 +304,26 @@ module ace::pq_dkr {
         exists<Session>(addr)
     }
 
-    public fun completed(session_addr: address): bool acquires Session {
+    public fun completed(session_addr: address): bool {
         if (!exists<Session>(session_addr)) return false;
         Session[session_addr].state_code == STATE__DONE
     }
 
-    public fun failed(session_addr: address): bool acquires Session {
+    public fun failed(session_addr: address): bool {
         if (!exists<Session>(session_addr)) return false;
         Session[session_addr].state_code == STATE__FAIL
     }
 
     /// The secret a completed session holds: keypair_id `original_session`, produced by this
     /// session.
-    public fun secret_of(session_addr: address): Secret acquires Session {
+    public fun secret_of(session_addr: address): Secret {
         let s = &Session[session_addr];
         assert!(s.state_code == STATE__DONE, error::invalid_state(E_SESSION_NOT_COMPLETED));
         secret_usage::new_secret(s.original_session, session_addr, s.expected_usage, s.note)
     }
 
     /// (vss_sessions, Q_rho (ascending dealer indices), agreed digest) of a completed session.
-    public fun result(session_addr: address): (vector<address>, vector<u64>, vector<u8>) acquires Session {
+    public fun result(session_addr: address): (vector<address>, vector<u64>, vector<u8>) {
         let s = &Session[session_addr];
         assert!(s.state_code == STATE__DONE, error::invalid_state(E_SESSION_NOT_COMPLETED));
         (s.vss_sessions, s.q_rho, s.agreed_digest)
@@ -328,22 +332,22 @@ module ace::pq_dkr {
     #[view]
     /// Q_rho (indices into the dual VSS sessions / old nodes, ascending). Empty until frozen.
     /// Old holders read it to compute rho_i before the session is DONE.
-    public fun q_rho(session_addr: address): vector<u64> acquires Session {
+    public fun q_rho(session_addr: address): vector<u64> {
         Session[session_addr].q_rho
     }
 
     #[view]
-    public fun get_session_bcs(session_addr: address): vector<u8> acquires Session {
+    public fun get_session_bcs(session_addr: address): vector<u8> {
         bcs::to_bytes(&Session[session_addr])
     }
 
     #[test_only]
-    public fun vss_sessions_for_testing(session_addr: address): vector<address> acquires Session {
+    public fun vss_sessions_for_testing(session_addr: address): vector<address> {
         Session[session_addr].vss_sessions
     }
 
     #[test_only]
-    public fun state_code_for_testing(session_addr: address): u8 acquires Session {
+    public fun state_code_for_testing(session_addr: address): u8 {
         Session[session_addr].state_code
     }
 
@@ -351,7 +355,12 @@ module ace::pq_dkr {
     public fun state_await_digests(): u8 { STATE__AWAIT_DIGESTS }
 
     #[test_only]
-    public fun vss_start_micros_for_testing(session_addr: address): u64 acquires Session {
+    public fun opening_deadline_for_testing(session_addr: address): u64 {
+        Session[session_addr].opening_deadline_micros
+    }
+
+    #[test_only]
+    public fun vss_start_micros_for_testing(session_addr: address): u64 {
         Session[session_addr].vss_start_micros
     }
 }

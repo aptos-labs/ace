@@ -4,7 +4,6 @@
 #[test_only]
 /// Dispatch to sub-sessions, results, FAILED and the overall deadline.
 module ace::epoch_change_tests {
-    use std::signer::address_of;
     use std::vector::range;
     use aptos_framework::account::create_signer_for_test;
     use aptos_framework::timestamp;
@@ -68,9 +67,12 @@ module ace::epoch_change_tests {
         range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
         pq_dkr::touch(dkr);
         touch(ec2);
-        assert!(!completed(ec2), 7); // waiting for t' + f' = 3 matching new-holder digests
+        assert!(!completed(ec2), 7);
         let digest = std::hash::sha3_256(b"x");
-        range(1, 4).for_each(|i| pq_dkr::on_new_holder_digest(&ws[i], dkr, digest));
+        range(1, 5).for_each(|i| pq_dkr::on_new_holder_digest(&ws[i], dkr, digest));
+        touch(ec2);
+        assert!(!completed(ec2), 13); // Four of five cannot end the window early.
+        pq_dkr::on_new_holder_digest(&ws[0], dkr, digest);
         touch(ec2);
         assert!(completed(ec2), 8);
         let (nodes, secrets2, duration) = results(ec2);
@@ -155,8 +157,8 @@ module ace::epoch_change_tests {
         let ws = vector[a, b, c, d];
         let nodes = addrs(&ws, 0, 4);
         let ec = new_attempt(&caller, nodes, nodes, 60_000_000, @0x0, vector[], vector[]);
-        assert!(!awaiting_keys(ec) && !requires_pq_keys(ec) && !pq_needs_key(ec, address_of(&ws[0])), 0);
-        assert!(is_session(ec) && !is_session(@0x0) && !is_session(address_of(&ws[0])), 1);
+        assert!(!awaiting_keys(ec) && !requires_pq_keys(ec) && !pq_needs_key(ec, ws[0].address_of()), 0);
+        assert!(is_session(ec) && !is_session(@0x0) && !is_session(ws[0].address_of()), 1);
         range(0, 3).for_each(|_| touch(ec)); // no DKRs, no DKGs, -> DONE
         assert!(completed(ec), 2);
         timestamp::fast_forward_seconds(7200);

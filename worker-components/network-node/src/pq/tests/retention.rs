@@ -113,6 +113,7 @@ async fn snapshot_without_a_ledger_version_erases_and_records_nothing() {
 /// A snapshot whose committee is `cur_node` alone.
 fn observation(cur_node: Addr, running: Option<RunningEpochChange>, current: Option<Addr>, pq_secrets: bool) -> NetworkObservation {
     NetworkObservation {
+        epoch: 10,
         ledger_version: Some(7),
         cur_nodes: vec![cur_node],
         epoch_change: running,

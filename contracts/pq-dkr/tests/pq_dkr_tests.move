@@ -6,7 +6,6 @@ module ace::pq_dkr_tests {
     use std::bcs;
     use std::hash::sha3_256;
     use std::option::{none, some};
-    use std::signer::address_of;
     use std::string::utf8;
     use std::vector::range;
     use aptos_framework::account;
@@ -33,7 +32,7 @@ module ace::pq_dkr_tests {
     }
 
     fun addrs(ws: &vector<signer>, from: u64, to: u64): vector<address> {
-        range(from, to).map(|i| address_of(&ws[i]))
+        range(from, to).map(|i| ws[i].address_of())
     }
 
     /// Key set of epoch change 0xec1 over every worker.
@@ -127,7 +126,7 @@ module ace::pq_dkr_tests {
     /// in 4 nodes. Dealers 2, 0 and 3 complete in that order; dealer 1 never deals. While dealer 1
     /// is open Q_rho waits (the old rule froze at the first t = 2); at the deadline it freezes
     /// with every successful session, by dealer index: [0, 2, 3]. Dealer 1's session is
-    /// cancelled. DONE at t' + f' = 5 matching digests.
+    /// cancelled. Five matching digests suffice at the opening deadline.
     fun test_dkr_4_to_7(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
@@ -161,6 +160,13 @@ module ace::pq_dkr_tests {
         pq_dkr::touch(dkr); // no-op while waiting for digests
         assert!(!pq_dkr::completed(dkr), 9);
         post_digests(dkr, &ws, vector[6], digest_a());
+        let end = pq_dkr::opening_deadline_for_testing(dkr);
+        assert!(end == timestamp::now_microseconds() + 300_000_000, 14);
+        set_time(end - 1);
+        pq_dkr::touch(dkr);
+        assert!(!pq_dkr::completed(dkr), 15);
+        set_time(end);
+        pq_dkr::touch(dkr);
         assert!(pq_dkr::completed(dkr), 10);
         let (sessions, q_rho, digest) = pq_dkr::result(dkr);
         assert!(sessions == vss && q_rho == vector[0, 2, 3] && digest == digest_a(), 11);
@@ -172,7 +178,7 @@ module ace::pq_dkr_tests {
     #[test(framework = @0x1)]
     /// Old n = 7 (t = 3, f = 2, n - f = 5) -> new n' = 4 (t' = 2, f' = 1), new committee ws[5..9)
     /// (2 nodes overlap). Five dealers complete, dealers 4 and 5 stay open: Q_rho freezes at the
-    /// deadline with the five, and 4 and 5 are cancelled. DONE at 3 matching digests. A second
+    /// deadline with the five, and 4 and 5 are cancelled. DONE on unanimity. A second
     /// DKR chained from this one is dealt by the 4 new holders.
     fun test_dkr_7_to_4_and_chain(framework: signer) {
         let ws = setup(&framework, 9);
@@ -197,7 +203,7 @@ module ace::pq_dkr_tests {
 
         post_digests(dkr, &ws, vector[5, 8], digest_a());
         assert!(!pq_dkr::completed(dkr), 5);
-        post_digests(dkr, &ws, vector[7], digest_a());
+        post_digests(dkr, &ws, vector[7, 6], digest_a());
         assert!(pq_dkr::completed(dkr), 6);
 
         // Chain: reshare from the 4 holders of `dkr` back to ws[0..4).
@@ -261,6 +267,37 @@ module ace::pq_dkr_tests {
         assert!(pq_vss::failed(vss[0]) && !pq_vss::cancelled(vss[0]), 4);
     }
 
+
+    #[test(framework = @0x1)]
+    /// At n' = 5 the old 2f' + 1 rule would accept three. Now four are needed.
+    fun test_five_holder_deadline(framework: signer) {
+        let ws = setup(&framework, 5);
+        let dkg = completed_dkg(&framework, &ws, 4);
+        range(0, 3).for_each(|i| {
+            let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 5);
+            freeze_all(dkr, &ws, &vss);
+            if (i > 0) post_digests(dkr, &ws, vector[1, 2, 3], digest_a());
+            if (i == 2) post_digests(dkr, &ws, vector[4], digest_a());
+            pq_dkr::touch(dkr);
+            assert!(!pq_dkr::completed(dkr) && !pq_dkr::failed(dkr), 0);
+            set_time(pq_dkr::opening_deadline_for_testing(dkr));
+            pq_dkr::touch(dkr);
+            assert!(pq_dkr::completed(dkr) == (i == 2), 1);
+            assert!(pq_dkr::failed(dkr) == (i != 2), 2);
+        });
+    }
+
+    #[test(framework = @0x1)]
+    #[expected_failure(abort_code = 0x30009, location = ace::pq_dkr)]
+    fun test_late_digest_before_touch(framework: signer) {
+        let ws = setup(&framework, 5);
+        let dkg = completed_dkg(&framework, &ws, 4);
+        let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 5);
+        freeze_all(dkr, &ws, &vss);
+        post_digests(dkr, &ws, vector[0, 1, 2], digest_a());
+        set_time(pq_dkr::opening_deadline_for_testing(dkr));
+        post_digests(dkr, &ws, vector[3], digest_a());
+    }
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x30005, location = ace::pq_vss)]
@@ -356,8 +393,7 @@ module ace::pq_dkr_tests {
 
 
     #[test(framework = @0x1)]
-    /// n' = 7: quorum t' + f' = 5. Four A and two B do not finalize (A can still reach 5);
-    /// the last holder's A does.
+    /// Five A and two B wait for the deadline even when every holder has posted.
     fun test_mismatched_digests_below_quorum_do_not_finalize(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
@@ -367,6 +403,9 @@ module ace::pq_dkr_tests {
         post_digests(dkr, &ws, vector[1, 3], digest_b());
         assert!(!pq_dkr::completed(dkr) && !pq_dkr::failed(dkr), 0);
         post_digests(dkr, &ws, vector[5], digest_a());
+        assert!(!pq_dkr::completed(dkr), 3);
+        set_time(pq_dkr::opening_deadline_for_testing(dkr));
+        pq_dkr::touch(dkr);
         assert!(pq_dkr::completed(dkr), 1);
         let (_, _, digest) = pq_dkr::result(dkr);
         assert!(digest == digest_a(), 2);
@@ -383,6 +422,9 @@ module ace::pq_dkr_tests {
         post_digests(dkr, &ws, vector[3, 4], digest_b());
         assert!(!pq_dkr::failed(dkr), 0); // A: 3 + 2 remaining = 5
         post_digests(dkr, &ws, vector[5], digest_b());
+        assert!(!pq_dkr::failed(dkr), 2);
+        set_time(pq_dkr::opening_deadline_for_testing(dkr));
+        pq_dkr::touch(dkr);
         assert!(pq_dkr::failed(dkr) && !pq_dkr::completed(dkr), 1);
     }
 

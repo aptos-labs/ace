@@ -591,7 +591,9 @@ d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x_body)
   319 bits each, LE bit-packed. That is 551,232 B with no header.
 - All fields have fixed lengths, so there are no length prefixes.
 - The session binding stops ACKs from being replayed across sessions. The chain only compares
-  digests, finalizing when `t' + f'` ACKs carry the same `d`. It never recomputes `d`.
+  digests. All `n'` matching ACKs finalize early. Otherwise, at the opening deadline,
+  `touch` requires at least `n' − f'` matching ACKs included before that deadline.
+  The chain never recomputes `d`.
 
 ### 10.6 Known-answer vectors
 

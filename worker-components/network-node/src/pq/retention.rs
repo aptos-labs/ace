@@ -20,7 +20,7 @@
 //! A response without a usable ledger version cannot be ordered: the node still uses the
 //! snapshot, but erases nothing on it and records no version from it ([`SnapshotGuard::admit`]).
 
-use super::node::PqNode;
+use super::node::NodeContext;
 use super::types::{addr_hex, Addr};
 use crate::wlog;
 use ace_state_store::PqState;
@@ -163,7 +163,7 @@ async fn snapshot_covers(store: &PqState, ec: &Addr, ledger_version: u64) -> boo
 /// the node learned of the epoch change. Nothing on a snapshot without a ledger version. Returns
 /// the epoch changes erased.
 pub async fn erase_unneeded(
-    node: &PqNode,
+    node: &NodeContext,
     store: &PqState,
     shown: &ShownEpochChanges,
     ledger_version: Option<u64>,

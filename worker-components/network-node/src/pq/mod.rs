@@ -26,25 +26,23 @@
 //! * [`transport`] — the pull client ([`PqTransport`], HTTP implementation),
 //!   pull backoff, the per-requester rate limiter and the one HTTP route
 //!   (`POST /pq/v1/fetch`). Nodes accept no unsolicited large uploads.
-//! * [`node`] — [`PqNode`]: the maintainer-side state machine. Each
-//!   [`PqNode::tick`] starts the work of every role this node has (DKG dealer /
-//!   recipient, DKR dual dealer, recipient in both committees, decoder, digest
-//!   poster) as tasks that run concurrently, one per session and role, each
-//!   reading the chain and the state store and pulling what it is missing;
-//!   [`PqNode::serve`] answers peers' pulls (dealings it dealt, its masked
-//!   opening). Nothing authoritative lives in memory, so a restart resumes
-//!   from the store.
+//! * `epoch_cli` — one async client per committee membership, including
+//!   both sides of an epoch change for a returning worker.
+//! * [`node`] — epoch change, DKG, DKR and VSS clients. A parent
+//!   launches each immediate child once. [`NodeContext`] shares the store,
+//!   chain and pull server, which serves peers while old shares are retained.
 //! * [`limits`] — [`ChainLimits`]: caps on one node's chain reads and
 //!   transactions in flight.
 //! * [`retention`] — which epoch changes' material a node keeps, decided
 //!   locally from one network snapshot, and the guard against stale
 //!   snapshots (ledger versions).
 //! * [`maintainer`] — [`PqMaintainer`]: wires the node into the maintainer
-//!   loop (view from the network snapshot, tick loop, erasure of the epoch
+//!   loop (epoch clients from the network snapshot, erasure of the epoch
 //!   changes no longer needed, epoch decryption keys for the `/secrets`
 //!   snapshot).
 
 pub mod chain;
+mod epoch_cli;
 pub mod keys;
 pub mod limits;
 pub mod maintainer;
@@ -63,7 +61,7 @@ mod tests;
 pub use chain::{AptosPqChain, PqChain};
 pub use limits::ChainLimits;
 pub use maintainer::{NetworkObservation, PqMaintainer, RunningEpochChange};
-pub use node::{PqConfig, PqNode, PqView, TouchPolicy};
+pub use node::{NodeContext, PqConfig, TouchPolicy};
 pub use transport::{pq_router, HttpTransport, PqServe, PqServeTarget, PqTransport};
 pub use types::{Addr, VssLayout};
 pub use vss::{PilviVss, VssBackend};

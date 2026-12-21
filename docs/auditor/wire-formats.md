@@ -508,7 +508,7 @@ d_k = SHA3-256( "ACE-PQPRF-v1/DKR-X"   (18 B, ASCII)
 - `x_body` is the pilvi **module-element body** of $x = \Delta(0)$ (SPEC.md §4): 54·256 canonical NTT-domain values, 319 bits each, little-endian bit-packed.
 - `x_body` has no 3-byte wire header, and the preimage has no length prefixes.
 - It is **not** the coefficient-form `pq_rq` encoding of §5.1.
-- `on_new_holder_digest(new_holder, dkr_session, d_k)` requires exactly 32 bytes.
+- `on_new_holder_digest(new_holder, dkr_session, d_k)` requires exactly 32 bytes and a ledger timestamp strictly below `opening_deadline_micros`. A late post during AWAIT_DIGESTS aborts with `0x30009`.
 - Known answers live in pilvi's `test-fixtures/pilvi-dkr-c-kat-v1.json` (`cases[*].expected.digest_hex`, with `session_hex` = `00 01 … 1f`). The Move tests use arbitrary opaque digests, because Move does not own this encoding.
 
 `pq_dkr::get_session_bcs(session)` returns BCS of:
@@ -534,6 +534,7 @@ struct PqDkrSession {
     old_keys:           Vec<Option<[u8; 32]>>, // [j] pin of current_nodes[j] from the attempt's key set
     new_keys:           Vec<Option<[u8; 32]>>, // [k] pin of new_nodes[k]
     vss_start_micros:   u64,           // start of the dealing phase (move to VSS_IN_PROGRESS); 0 before
+    opening_deadline_micros: u64,      // exclusive, 0 until Q_rho freezes, then freeze time + 300,000,000
 }
 ```
 
@@ -576,7 +577,7 @@ Recipients pull; nothing is pushed ([`protocols.md`](./protocols.md) §6.6). One
 | 403 | bad signature, unknown account, or the requester does not hold `requester_pos` in the session | retry with backoff |
 | 429 | per-requester rate limit | retry with backoff |
 | 503 | not ready (commit or `Q_ρ` not visible yet, dealing not loaded after a restart, a `Q_ρ` contribution missing) or busy | retry with backoff |
-| 410 | never: the session is over, the position has no key, the attempt FAILED, the opening is withheld, or the old share is erased | stop asking for this item |
+| 410 | never: the session is over, the position has no key, the attempt FAILED, the opening window closed, the opening is withheld, or the old share is erased | stop asking for this item |
 | 500 | local failure | retry with backoff |
 
 ```rust

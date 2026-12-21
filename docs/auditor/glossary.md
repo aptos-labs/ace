@@ -106,7 +106,7 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **Proof** — The opaque `proof` bytes of a PQ PRF request. ACE passes them, with the label and the response key, to the app's `on_ace_prf_request` view, which alone decides; the proof must bind the response key ([`wire-formats.md`](./wire-formats.md) §3.4).
 
-- **Opening digest** ($d_k$) — The 32-byte hash a new holder posts after a DKR; the DKR is DONE when $t' + f'$ new holders posted the same one.
+- **Opening digest** ($d_k$) — The 32-byte hash a new holder posts after persisting its share. DKR finishes early on unanimity or at the opening deadline with $n' - f'$ matching digests.
 
 ---
 

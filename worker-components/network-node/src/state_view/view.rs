@@ -83,7 +83,6 @@ pub(crate) struct StateView {
     pub version: Addr,
     /// The version this one handed over to; zero while this one runs the network.
     pub successor: Addr,
-    #[allow(dead_code)]
     pub epoch: u64,
     pub epoch_start_time_micros: u64,
     pub epoch_duration_micros: u64,
@@ -145,6 +144,7 @@ impl Snapshot {
     pub fn pq_observation(&self) -> NetworkObservation {
         let v = &self.view;
         NetworkObservation {
+            epoch: v.epoch,
             ledger_version: self.ledger_version,
             cur_nodes: self.cur_nodes(),
             epoch_change: v.epoch_change_info.as_ref().map(|i| RunningEpochChange {

@@ -3,7 +3,7 @@
 
 //! Caps on one node's concurrent chain traffic.
 //!
-//! The node works on all its sessions at once (`node/work.rs`), so a transition with several PQ
+//! The node works on all its sessions at once, so a transition with several PQ
 //! secrets would otherwise put hundreds of requests in flight against the node's RPC endpoint.
 //! [`LimitedChain`] wraps the node's [`PqChain`] and bounds, per node:
 //!
@@ -30,9 +30,8 @@ use vss_common::pke_xwing;
 /// Per-node caps on chain requests in flight.
 #[derive(Clone, Copy, Debug)]
 pub struct ChainLimits {
-    /// Reads in flight. A tick reads each DKG / DKR and each VSS session this node still works
-    /// on, about 21 reads per PQ secret at n = 20 (the DKR and its 20 dual sessions), so 16 at a
-    /// time take a few read round trips per secret.
+    /// Shared by both sides of all live epoch changes. An overlapping
+    /// worker polls both DKR roles and both segments of each dual VSS.
     pub reads: usize,
     /// Transactions in flight other than the reveal path. At n = 20 a node in both committees
     /// of a DKR owes 40 ACKs per PQ secret: 16 at a time send them in 3 rounds of commits, and

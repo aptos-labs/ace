@@ -59,6 +59,7 @@ struct State {
     dkrs: HashMap<Addr, PqDkrSession>,
     vss: HashMap<Addr, Vss>,
     txns: u64,
+    reads: HashMap<Addr, usize>,
 }
 
 pub struct FakeWorld {
@@ -230,6 +231,10 @@ impl FakeWorld {
         self.st.lock().unwrap().now += micros;
     }
 
+    pub fn session_reads(&self, id: &Addr) -> usize {
+        self.st.lock().unwrap().reads.get(id).copied().unwrap_or_default()
+    }
+
     pub fn txns(&self) -> u64 {
         self.st.lock().unwrap().txns
     }
@@ -338,6 +343,7 @@ impl FakeWorld {
                 old_keys,
                 new_keys,
                 vss_start_micros: 0,
+                opening_deadline_micros: 0,
             },
         );
         Ok(addr)
@@ -428,10 +434,21 @@ impl FakeWorld {
                         .map(|j| j as u64)
                         .collect();
                     d.new_holder_digests = vec![vec![]; d.new_nodes.len()];
+                    d.opening_deadline_micros = st.now + 300_000_000; // pq_dkr::OPENING_WINDOW_MICROS
                     d.state_code = DKR_STATE_AWAIT_DIGESTS;
                 } else {
                     d.state_code = DKR_STATE_FAIL;
                 }
+            }
+        } else if d.state_code == DKR_STATE_AWAIT_DIGESTS && st.now >= d.opening_deadline_micros {
+            let n = d.new_nodes.len();
+            let quorum = n - fault_bound(n);
+            let votes = &d.new_holder_digests;
+            if let Some(winner) = votes.iter().find(|x| !x.is_empty() && votes.iter().filter(|y| y == x).count() >= quorum) {
+                d.agreed_digest = winner.clone();
+                d.state_code = DKR_STATE_DONE;
+            } else {
+                d.state_code = DKR_STATE_FAIL;
             }
         }
         st.dkrs.insert(*a, d);
@@ -521,24 +538,34 @@ impl PqChain for FakeChain {
         })
     }
 
-    async fn epoch_change_subsessions(&self, _epoch_change: &Addr) -> Result<(Vec<Addr>, Vec<Addr>)> {
-        bail!("not simulated")
+    async fn epoch_change_subsessions(&self, ec: &Addr) -> Result<(Vec<Addr>, Vec<Addr>)> {
+        let mut st = self.world.st.lock().unwrap();
+        *st.reads.entry(*ec).or_default() += 1;
+        let dkrs = st.dkrs.iter().filter(|(_, d)| d.epoch_change == *ec).map(|(s, _)| *s).collect();
+        let dkgs = st.dkgs.iter().filter(|(_, g)| g.epoch_change == *ec).map(|(s, _)| *s).collect();
+        Ok((dkrs, dkgs))
     }
 
     async fn epoch_change_needs_key(&self, _epoch_change: &Addr) -> Result<bool> {
-        bail!("not simulated")
+        // Tests start the registration client only for a key holder.
+        Ok(true)
     }
 
     async fn pq_dkg(&self, addr: &Addr) -> Result<PqDkgSession> {
-        self.world.st.lock().unwrap().dkgs.get(addr).cloned().ok_or_else(|| anyhow!("no pq_dkg"))
+        let mut st = self.world.st.lock().unwrap();
+        *st.reads.entry(*addr).or_default() += 1;
+        st.dkgs.get(addr).cloned().ok_or_else(|| anyhow!("no pq_dkg"))
     }
 
     async fn pq_dkr(&self, addr: &Addr) -> Result<PqDkrSession> {
-        self.world.st.lock().unwrap().dkrs.get(addr).cloned().ok_or_else(|| anyhow!("no pq_dkr"))
+        let mut st = self.world.st.lock().unwrap();
+        *st.reads.entry(*addr).or_default() += 1;
+        st.dkrs.get(addr).cloned().ok_or_else(|| anyhow!("no pq_dkr"))
     }
 
     async fn pq_vss(&self, addr: &Addr) -> Result<PqVssSession> {
-        let st = self.world.st.lock().unwrap();
+        let mut st = self.world.st.lock().unwrap();
+        *st.reads.entry(*addr).or_default() += 1;
         let v = st.vss.get(addr).ok_or_else(|| anyhow!("no pq_vss"))?;
         Ok(PqVssSession { addr: *addr, layout: v.layout, s: v.s.clone() })
     }
@@ -706,20 +733,13 @@ impl PqChain for FakeChain {
         self.txn(TxnKind::Digest, *dkr, |st| {
             let d = st.dkrs.get_mut(dkr).ok_or_else(|| anyhow!("no pq_dkr"))?;
             ensure!(d.state_code == DKR_STATE_AWAIT_DIGESTS, "E_WRONG_STATE");
+            ensure!(st.now < d.opening_deadline_micros, "E_OPENING_WINDOW_CLOSED");
             let k = d.new_nodes.iter().position(|a| *a == self.me).ok_or_else(|| anyhow!("E_NOT_A_NEW_HOLDER"))?;
             ensure!(d.new_holder_digests[k].is_empty(), "E_ALREADY_POSTED");
             d.new_holder_digests[k] = digest.to_vec();
-            let quorum = 2 * d.new_threshold as usize - 1;
-            let count = |x: &Vec<u8>| d.new_holder_digests.iter().filter(|e| *e == x).count();
-            if count(&digest.to_vec()) >= quorum {
+            if d.new_holder_digests.iter().all(|v| v.as_slice() == digest) {
                 d.agreed_digest = digest.to_vec();
                 d.state_code = DKR_STATE_DONE;
-            } else {
-                let remaining = d.new_holder_digests.iter().filter(|e| e.is_empty()).count();
-                let best = d.new_holder_digests.iter().filter(|e| !e.is_empty()).map(count).max().unwrap_or(0);
-                if best + remaining < quorum {
-                    d.state_code = DKR_STATE_FAIL;
-                }
             }
             Ok(())
         })

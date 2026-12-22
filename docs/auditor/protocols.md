@@ -309,7 +309,7 @@ Nobody chooses a threshold. Every threshold is a function of a committee size $n
 | Digest quorum | All $n'$ digests equal before the deadline, or $n' - f'$ equal at the deadline | `pq_dkr` | DKR DONE (§6.4) |
 | Client decoding | $t + f$ consistent partials | client | request path (§7) |
 
-For example $n = 4$: $f = 1$, quorum 3, $t = 2$; $n = 7$: $f = 2$, quorum 5, $t = 3$; $n = 20$: $f = 6$, quorum 14, $t = 7$. A committee change changes every threshold with it: each DKR deals from the old committee's $(n, t)$ to the new one's $(n', t')$.
+For example $n = 4$: $f = 1$, quorum 3, $t = 2$; $n = 7$: $f = 2$, quorum 5, $t = 3$; $n = 20$: $f = 6$, quorum 14, $t = 7$. A committee change changes every threshold with it: each DKR deals from the old committee's $(n, t)$ to the new one's $(n', t')$. Why the secret threshold cannot be configured higher is in [`cryptography/pilvi-security.md`](./cryptography/pilvi-security.md) §2.
 
 ---
 
@@ -558,7 +558,7 @@ DONE (2) and FAIL (3) have the same codes as in `pq_dkg`. `result()` returns `(v
 
 **What the chain does not check.** The chain never sees $y_i$, $x$ or any share. Wrong or missing $y_i$ are absorbed by RS decoding: liveness needs at least $t + f$ old holders that serve a correct $y_i$. Under synchrony all $n - f \ge t + f$ honest old holders do (step 3), however the faulty dealers and holders behave; a faulty dealer can make the phase run to its deadline, but not stall the DKR.
 
-**Open proof obligations.** Mask-and-open rests on these arguments, which are not yet written up as proofs:
+**Open proof obligations.** Mask-and-open rests on these arguments, which are not yet written up as proofs (status table, a sketch for jointly generated keys, and concerns about the source paper: [`cryptography/pilvi-security.md`](./cryptography/pilvi-security.md) §3–§5):
 - **Π_LA over the dual code.** Π_LA is published for Shamir (and packed Shamir) sharings. Running it over the joint code of the two sharings is a routine generalization, but it must be written down. The proof must show that if the honest recipients' values do not come from one codeword, a random challenge lets $z$ pass with probability at most about $2^{-256}$ per NTT slot, with 256-bit (not full $\mathbb{Z}_q$) challenge scalars. It needs at least $t$ honest old and $t'$ honest new positions. DKR correctness rests on this step.
 - **Privacy of the public $\Delta = S + A$.** The adversary can learn the whole polynomial $\Delta$, not just $t - 1$ points of it. Its constant term $x = r + \rho$ is independent of $r$ because $\rho$ is uniform and unknown. A simulation proof must show that the whole of $\Delta$ reveals nothing about $r$, including under mobile corruption across the two epochs, given that $\rho_i$ is erased together with $s_i$.
 - **Reveal cap.** The rule that at most $f$ openings per committee become public is safe only because every non-ACKer counts toward the cap, faulty or not (§6.1). The proofs must state this assumption.

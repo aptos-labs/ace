@@ -12,6 +12,7 @@ Protocols: [`../protocols.md`](../protocols.md). Byte layouts: [`../wire-formats
 | SHA3-256 KDF and HMAC | [`symmetric.md`](./symmetric.md) | Epoch-key and dealing-seed derivation (KDF) |
 | Pilvi distributed PRF over $R_q$ | `worker-components/pilvi/SPEC.md` (normative) | Secrets, shares, partials, robust decoding, DKR opening and digest |
 | `pq_vss` dealing (hash commitments, Π_LA) | `worker-components/pilvi/SPEC.md` §11, [`../protocols.md`](../protocols.md) §6.1–§6.2, [`../wire-formats.md`](../wire-formats.md) §5 | DKG and DKR dealings |
+| Pilvi parameters, threshold policy, security status | [`pilvi-security.md`](./pilvi-security.md) | How the parameters were checked, why the threshold is not configurable, proven and open claims, concerns about the paper |
 | Ed25519 | RFC 8032; `worker-components/network-node/src/pq/wire.rs` | Nodes' signed pull requests and masked openings |
 
 ## Notation
@@ -32,7 +33,7 @@ Dealings are derandomized from per-attempt seeds so that a restarted dealer repr
 
 ## Out of scope
 
-- **Formal proofs** for Π_LA over the dual code, the privacy of the public $\Delta$ in a DKR, Pilvi with a distributed (not trusted) dealer, and adaptive corruption across epochs. These are open obligations, listed in [`../protocols.md`](../protocols.md) §6.4.
+- **Formal proofs** for Π_LA over the dual code, the privacy of the public $\Delta$ in a DKR, Pilvi with a distributed (not trusted) dealer, and adaptive corruption across epochs. These are open obligations, listed in [`../protocols.md`](../protocols.md) §6.4 and summarized with their status in [`pilvi-security.md`](./pilvi-security.md) §3.
 - **On-chain encryption or decryption.** Move only decodes PKE formats; the chain never holds a private key.
 
 ## References

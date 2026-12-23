@@ -97,6 +97,7 @@ impl Harness {
             serve_rate,
             max_concurrent_serves: 64,
             reveal_grace_micros: grace,
+            endpoint: format!("http://{}", hex::encode(&addr[..4])),
             faults,
             max_pulls_per_peer: 1,
             chain_limits: ChainLimits::default(),
@@ -215,7 +216,7 @@ async fn await_keys(h: &Harness, who: &[usize], ec: &Addr) {
     h.round(who, &Round { epoch_change: Some(*ec), sessions: vec![] }).await;
 }
 
-/// The epoch changes node `i` has a `pq_share_key` registered for, in registration order.
+/// The epoch changes node `i` has registered a key with, in registration order.
 async fn key_ids(h: &Harness, i: usize) -> Vec<Addr> {
     h.world.key_epoch_changes(&h.nodes[i].addr)
 }
@@ -329,11 +330,13 @@ async fn dkg_n4_with_restarts_and_rejected_dealing() {
     assert!(h.nodes[2].node.verify_dealing_for_testing(&v, 2, b"garbage").await.is_err());
 }
 
-/// One epoch key per transition attempt, for exactly the attempt's epoch change; re-checking is idempotent; a key registered for one epoch change is not reused
-/// for another, in whatever order they come; the chain registers a pair once, so a node that lost
-/// its seed cannot replace the key within the attempt but gets a fresh one for the next attempt.
+/// One registration (epoch key and endpoint) per transition attempt, with exactly the attempt's
+/// epoch change; re-checking is idempotent; a key registered with one epoch change is not reused
+/// for another, in whatever order they come; a holder registers once per attempt, so a node that
+/// lost its seed cannot replace the key within the attempt but gets a fresh one for the next.
 #[tokio::test]
 async fn epoch_keys_are_per_attempt() {
+    use super::chain::Registration;
     use super::keys::{ensure_attempt_key, KeyAction};
     async fn open_store(h: &Harness) -> PqState {
         let raw = ace_state_store::open(&format!("file://{}", h.nodes[0].dir.display())).await.unwrap();
@@ -341,16 +344,21 @@ async fn epoch_keys_are_per_attempt() {
     }
     let mut h = Harness::new(1).await;
     let chain = h.world.client(h.nodes[0].addr);
-    let [ec1, ec2, ec3, ec4, ec5] = [(); 5].map(|_| h.world.new_epoch_change());
+    let [ec1, ec2, ec3, ec4] = [(); 4].map(|_| h.world.new_epoch_change());
     let st = open_store(&h).await;
+    const EP: &str = "http://n0";
     let registered = |epoch_change| KeyAction::Registered { epoch_change, fresh_seed: true };
-    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec1).await.unwrap(), registered(ec1));
-    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec1).await.unwrap(), KeyAction::Existing { epoch_change: ec1 });
-    // The key set pins exactly the attempt's epoch change: the key for ec1 is not reused.
-    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec3).await.unwrap(), registered(ec3));
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec1, EP).await.unwrap(), registered(ec1));
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec1, EP).await.unwrap(), KeyAction::Existing { epoch_change: ec1 });
+    let regs = chain.registrations(&ec1).await.unwrap();
+    assert_eq!(regs.len(), 1);
+    assert_eq!(regs[0].1.as_ref().unwrap().endpoint, EP);
+    // Each attempt pins exactly its own registrations: the key for ec1 is not reused.
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec3, EP).await.unwrap(), registered(ec3));
     // Epoch changes have no order: ec2 still gets a key after ec3.
-    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec2).await.unwrap(), registered(ec2));
-    let again = chain.register_share_key(&ec2, &pke_xwing::keygen().0).await.unwrap_err();
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec2, EP).await.unwrap(), registered(ec2));
+    let reg = Registration { pk: pke_xwing::keygen().0, endpoint: "http://x".into() };
+    let again = chain.register(&ec2, &reg).await.unwrap_err();
     assert!(format!("{again:#}").contains("E_ALREADY_REGISTERED"), "{again:#}");
     drop(st);
 
@@ -366,17 +374,12 @@ async fn epoch_keys_are_per_attempt() {
     std::fs::remove_dir_all(&h.nodes[0].dir).unwrap();
     h.restart(0).await;
     let st = open_store(&h).await;
-    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec3).await.unwrap(), KeyAction::Unusable { epoch_change: ec3 });
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec3, EP).await.unwrap(), KeyAction::Unusable { epoch_change: ec3 });
     drop(st);
     h.round(&[0], &Round { epoch_change: Some(ec4), sessions: vec![] }).await;
     assert_eq!(key_ids(&h, 0).await, vec![ec1, ec3, ec2, ec4]);
     let st = open_store(&h).await;
-    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec4).await.unwrap(), KeyAction::Existing { epoch_change: ec4 });
-    drop(st);
-
-    // The chain keeps 4 keys per node: registering a fifth prunes the oldest one (ec1).
-    h.round(&[0], &Round { epoch_change: Some(ec5), sessions: vec![] }).await;
-    assert_eq!(key_ids(&h, 0).await, vec![ec3, ec2, ec4, ec5]);
+    assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec4, EP).await.unwrap(), KeyAction::Existing { epoch_change: ec4 });
 }
 
 /// BFT n = 4 (f = 1): one worker does not register in AWAIT_KEYS (offline), so it has no key in
@@ -607,7 +610,8 @@ async fn forged_openings_are_rejected(h: &Harness, d: &Addr) {
     let k = 4u64;
     let v0 = h.world.client(target.addr).pq_vss(&s.vss_sessions[s.q_rho[0] as usize]).await.unwrap();
     let pinned = v0.s.recipient_keys[4 + k as usize].expect("new holder 4 has a pinned key");
-    let ek = h.world.client(target.addr).share_key(&target.addr, &pinned).await.unwrap();
+    let regs = h.world.client(target.addr).registrations(&pinned).await.unwrap();
+    let ek = regs.iter().find(|(a, _)| *a == target.addr).unwrap().1.clone().unwrap().pk;
     let fake_y = pilvi::serialize_masked_opening(&pilvi::DualPolynomial::from_seed(&[9; 32], 2, 1).unwrap().eval_old(0).unwrap());
     let ct = |i: u64| {
         bcs::to_bytes(&pke::Ciphertext::XWing(pke_xwing::encrypt(&ek, &fake_y, &wire::opening_ad(d, i, k)).unwrap())).unwrap()

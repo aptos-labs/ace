@@ -56,7 +56,7 @@ function maybeHint(msg: string, raw: unknown): string {
             `<your station> → "Allowed functions". Nodes call these entry functions of the running\n` +
             `version <v>:\n` +
             `  • <v>::network::touch, <v>::network::new_proposal, <v>::voting::vote\n` +
-            `  • <v>::worker_config::register_endpoint, <v>::pq_share_key::register\n` +
+            `  • <v>::epoch_change::register\n` +
             `  • <v>::pq_vss::on_share_holder_ack, <v>::pq_vss::on_share_holder_ack_at\n` +
             `  • <v>::pq_dkr::on_new_holder_digest\n` +
             `(<v> is the running version, \`ace network-status\` shows it; it changes when the\n` +

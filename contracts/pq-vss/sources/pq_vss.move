@@ -45,16 +45,13 @@
 ///
 /// ## Recipient keys
 ///
-/// A session pins one `pq_share_key` key per position at creation (`recipient_keys`): `some(ec)`
-/// names the key `(share_holders[k], ec)`, `none` means the holder has no key. `new_session` and
-/// `new_dual_session` pin each holder's latest key (direct use and tests).
-/// `new_session_with_pins` (used by `pq_dkg`) and `new_dual_session_with_pins` (used by `pq_dkr`)
-/// take the pins from the epoch-change attempt's key set (`KeySet`, recorded by
-/// `ace::epoch_change` when AWAIT_KEYS ends): a holder's pin is the attempt's epoch-change id if
-/// it registered a key for exactly that epoch change before AWAIT_KEYS ended, and `none`
-/// otherwise; later registrations are ignored. A `none` position gets no ciphertext (its ct digest
-/// is ignored) and cannot ACK, so its opening goes through the reveal path and counts toward the
-/// reveal cap f (per segment).
+/// A session pins one key per position at creation (`recipient_keys`): `some(ec)` names the
+/// X-Wing key `share_holders[k]` registered with the epoch-change attempt `ec`
+/// (`ace::epoch_change::register`; the dealer reads it from `epoch_change::registrations_bcs`),
+/// `none` means the holder has no key. `pq_dkg` and `pq_dkr` pass the pins the attempt derived
+/// from its registrations when AWAIT_KEYS ended; the chain never stores a key here. A `none`
+/// position gets no ciphertext (its ct digest is ignored) and cannot ACK, so its opening goes
+/// through the reveal path and counts toward the reveal cap f (per segment).
 ///
 /// ## Threshold
 ///
@@ -115,7 +112,7 @@ module ace::pq_vss {
     use std::bcs;
     use std::error;
     use std::hash::sha3_256;
-    use std::option::{Self, Option};
+    use std::option::Option;
     use std::signer::address_of;
     use std::vector::range;
     use aptos_framework::event;
@@ -125,13 +122,11 @@ module ace::pq_vss {
     use aptos_std::table::{Self, Table};
     use ace::live;
     use ace::pq_rq;
-    use ace::pq_share_key;
 
     // ── Error codes ──────────────────────────────────────────────────────────
 
     const E_INVALID_COMMITTEE_SIZE: u64 = 1;
     const E_DUPLICATE_SHARE_HOLDER: u64 = 2;
-    const E_RECIPIENT_HAS_NO_SHARE_KEY: u64 = 3;
     const E_ONLY_DEALER_CAN_DO_THIS: u64 = 4;
     const E_WRONG_STATE: u64 = 5;
     const E_INVALID_CONTRIBUTION: u64 = 6;
@@ -150,7 +145,7 @@ module ace::pq_vss {
     const E_INVALID_Z_CHUNK: u64 = 17;
     /// The position has no key pinned (`none`): it received no ciphertext.
     const E_NO_KEY_PINNED: u64 = 18;
-    /// The pin vector does not match the holders (or a key set names epoch change `@0x0`).
+    /// The pin vector does not match the holders.
     const E_INVALID_PINS: u64 = 19;
 
     // ── Protocol constants ───────────────────────────────────────────────────
@@ -217,10 +212,10 @@ module ace::pq_vss {
         share_holders: vector<address>,
         /// Derived: floor((n-1)/3) + 1.
         threshold: u64,
-        /// Epoch change of share_holders[k]'s `pq_share_key` key pinned at session creation; the
-        /// dealer encrypts ct_k to `pq_share_key::get_key(share_holders[k], ec)` where
-        /// `recipient_keys[k] = some(ec)`. `none`: no key in the key set, no ciphertext, no ACK
-        /// (see "Recipient keys").
+        /// The epoch-change attempt whose registration of share_holders[k] holds the key pinned
+        /// at session creation; the dealer encrypts ct_k to the key share_holders[k] registered
+        /// with attempt `ec` where `recipient_keys[k] = some(ec)`. `none`: not registered, no
+        /// ciphertext, no ACK (see "Recipient keys").
         recipient_keys: vector<Option<address>>,
         state_code: u8,
         /// When the dealer committed (ACK window start).
@@ -278,16 +273,6 @@ module ace::pq_vss {
         session_addr: address,
     }
 
-    /// An epoch-change attempt's key set (docs/auditor/protocols.md §6.5, "Key set"), recorded
-    /// by `ace::epoch_change` when AWAIT_KEYS ends: `has_key[i]` is true iff `nodes[i]` had a key
-    /// registered for exactly `epoch_change` (the attempt's epoch-change id) at that moment.
-    /// Every PQ sub-session of the attempt pins from it.
-    struct KeySet has copy, drop, store {
-        epoch_change: address,
-        nodes: vector<address>,
-        has_key: vector<bool>,
-    }
-
     // ── Threshold policy ─────────────────────────────────────────────────────
 
     #[view]
@@ -316,17 +301,10 @@ module ace::pq_vss {
 
     // ── Session creation ─────────────────────────────────────────────────────
 
-    /// Create a session where `dealer` shares toward `share_holders`. The threshold is derived
-    /// from `share_holders.length()`. Every share holder needs a registered `pq_share_key`; its
-    /// latest key is pinned.
-    public fun new_session(caller: &signer, dealer: address, share_holders: vector<address>): address {
-        let pins = latest_keys(&share_holders);
-        new_session_with_pins(caller, dealer, share_holders, pins)
-    }
-
-    /// `new_session` with explicit pins (one per holder, from the attempt's `KeySet`):
-    /// `none` means no ciphertext, no ACK, reveal path. Used by `pq_dkg`.
-    public fun new_session_with_pins(
+    /// Create a session where `dealer` shares toward `share_holders`, with one pin per holder
+    /// (see "Recipient keys"): `none` means no ciphertext, no ACK, reveal path. The threshold
+    /// is derived from `share_holders.length()`. Used by `pq_dkg`.
+    public fun new_session(
         caller: &signer,
         dealer: address,
         share_holders: vector<address>,
@@ -341,23 +319,9 @@ module ace::pq_vss {
 
     /// Create a dual session (see module docs): `dealer` deals rho to `old_holders` (threshold
     /// t derived from n) and to `new_holders` (threshold t' derived from n') with a shared
-    /// constant term. Both committee sizes must be in [4, 20]. An address may be in both lists.
-    /// Pins every holder's latest key (each needs one).
+    /// constant term, with one pin per position (old segment first). Both committee sizes must
+    /// be in [4, 20]. An address may be in both lists. Used by `pq_dkr`.
     public fun new_dual_session(
-        caller: &signer,
-        dealer: address,
-        old_holders: vector<address>,
-        new_holders: vector<address>,
-    ): address {
-        let all = old_holders;
-        all.append(new_holders);
-        let pins = latest_keys(&all);
-        create_dual(caller, dealer, old_holders, new_holders, pins)
-    }
-
-    /// `new_dual_session` with explicit pins (old segment first, from the attempt's `KeySet`).
-    /// Used by `pq_dkr`.
-    public fun new_dual_session_with_pins(
         caller: &signer,
         dealer: address,
         old_holders: vector<address>,
@@ -366,53 +330,6 @@ module ace::pq_vss {
     ): address {
         assert!(pins.length() == old_holders.length() + new_holders.length(), error::invalid_argument(E_INVALID_PINS));
         create_dual(caller, dealer, old_holders, new_holders, pins)
-    }
-
-    // ── Key sets ─────────────────────────────────────────────────────────────
-
-    /// Snapshot `key_set_snapshot(epoch_change, nodes)`: for each node, whether it holds a
-    /// `pq_share_key` registered for exactly `epoch_change`. `@0x0` (no attempt) is rejected.
-    public fun key_set_snapshot(epoch_change: address, nodes: vector<address>): KeySet {
-        assert!(epoch_change != @0x0, error::invalid_argument(E_INVALID_PINS));
-        let has_key = nodes.map_ref(|n| pq_share_key::has_key_for(*n, epoch_change));
-        KeySet { epoch_change, nodes, has_key }
-    }
-
-    /// An empty key set for `epoch_change` (every lookup gives `none`).
-    public fun empty_key_set(epoch_change: address): KeySet {
-        assert!(epoch_change != @0x0, error::invalid_argument(E_INVALID_PINS));
-        KeySet { epoch_change, nodes: vector[], has_key: vector[] }
-    }
-
-    /// The epoch-change id of a key set.
-    public fun key_set_epoch_change(set: &KeySet): address {
-        set.epoch_change
-    }
-
-    /// The pin of each of `holders` in `set`: `some(epoch_change)` if it has a key in the set,
-    /// `none` if absent or without a key.
-    public fun key_set_pins(set: &KeySet, holders: &vector<address>): vector<Option<address>> {
-        holders.map_ref(|h| {
-            let (found, i) = set.nodes.index_of(h);
-            if (found && set.has_key[i]) option::some(set.epoch_change) else option::none()
-        })
-    }
-
-    /// Number of `nodes` that have a key in `set`.
-    public fun key_set_count(set: &KeySet, nodes: &vector<address>): u64 {
-        key_set_pins(set, nodes).filter(|p| p.is_some()).length()
-    }
-
-    /// (epoch_change, nodes, has_key) of a key set.
-    public fun key_set_fields(set: &KeySet): (address, vector<address>, vector<bool>) {
-        (set.epoch_change, set.nodes, set.has_key)
-    }
-
-    fun latest_keys(holders: &vector<address>): vector<Option<address>> {
-        holders.map_ref(|holder| {
-            assert!(pq_share_key::has_key(*holder), error::invalid_argument(E_RECIPIENT_HAS_NO_SHARE_KEY));
-            option::some(pq_share_key::latest_epoch_change(*holder))
-        })
     }
 
     fun create_dual(
@@ -868,8 +785,8 @@ module ace::pq_vss {
     }
 
     #[view]
-    /// The key pinned per position: `some(epoch_change)` names `(share_holders[k], epoch_change)`;
-    /// `none` where the holder had no key in the key set.
+    /// The key pinned per position: `some(epoch_change)` names the key `share_holders[k]`
+    /// registered with that attempt; `none` where the holder did not register.
     public fun recipient_keys(session_addr: address): vector<Option<address>> acquires Session {
         Session[session_addr].recipient_keys
     }

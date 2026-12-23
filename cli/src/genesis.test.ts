@@ -41,7 +41,7 @@ describe('genesis handoff', () => {
     it('is Handoff::V1 of epoch 0 with the committee and no keys or secrets', () => {
         const members = parseCommittee([1, 2, 3, 4].map(k => line(k, `http://n${k}`)).join('\n'));
         const bytes = genesisHandoff(members, 30, 5n);
-        const endpoint = (k: number) => '09' + Buffer.from(`http://n${k}`).toString('hex');
+        const endpoint = (k: number) => '0109' + Buffer.from(`http://n${k}`).toString('hex'); // some("http://n<k>")
         const expected = [
             '00', '0000000000000000', '0500000000000000', '80c3c90100000000', // variant, epoch, start, duration (30 s)
             '04', ...[1, 2, 3, 4].map(hexAddr),

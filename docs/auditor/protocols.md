@@ -21,7 +21,7 @@ This document describes the network: the core and its versions, the committee an
 |------|-----|--------------|
 | **App developer** | A team using ACE | Deploys an Aptos module with the `on_ace_prf_request` view (the access policy), which must bind the request's response key (§7); integrates the SDK. No protocol participation. |
 | **Requester** | An end user (or their app) | Obtains a proof the app's view accepts, over the session's response key; runs the request path (§7). No on-chain action. |
-| **Node operator** | Runs one node of the committee | Holds an Ed25519 account key, a state store and an endpoint. Deals and receives shares in epoch changes, registers one X-Wing key per epoch change, serves requests, proposes and votes. |
+| **Node operator** | Runs one node of the committee | Holds an Ed25519 account key, a state store and an endpoint. Registers its endpoint and one X-Wing key with every epoch change it takes part in, deals and receives shares in epoch changes, serves requests, proposes and votes. |
 | **Deployment operator** | Whoever starts a deployment | Publishes the core at their account, deploys the first version and runs genesis (§2.9). Has no power over the network after genesis. |
 | **Version deployer** | Anyone (usually a node operator) | Deploys a version at a resource account of their own (§2.6). Has no power over it after the deployment. |
 | **Aptos chain** | Validators | Orders every transition, provides the clock, executes views truthfully. The chain is the trust anchor; see [`trust-model.md`](./trust-model.md). |
@@ -45,12 +45,12 @@ The core is one package. A version is nine packages, published in this order (ea
 |-------------------------|---------|---------|
 | `core` (`AceCore`, address `ace_core`) | `core` | Which version runs the network, and the handoff it was given (§2.1). Not part of a version. |
 | `pke` | `pke`, `pke_xwing`, `pke_hpke_x25519_chacha20poly1305`, `pke_elgamal_otp_ristretto255` | Decoders for `EncryptionKey` / `Ciphertext`; no on-chain encryption. |
-| `worker_config` | `live`, `worker_config`, `pq_share_key` | The live rule (§2.4); node endpoints; per-epoch-change X-Wing keys (§6.5). |
+| `live` | `live` | The live rule (§2.4). |
 | `secret-usage` | `secret_usage` | `Secret`, `SecretRequest`, usage masks. |
 | `pq-vss` | `pq_rq`, `pq_vss` | $R_q$ arithmetic; PQ VSS sessions, single and dual (§6.1, §6.2). |
 | `pq-dkg` | `pq_dkg` | Creates a secret (§6.3). |
 | `pq-dkr` | `pq_dkr` | Reshares a secret by mask-and-open (§6.4). |
-| `epoch-change` | `epoch_change` | One epoch-change attempt (§4). |
+| `epoch-change` | `epoch_change` | One epoch-change attempt (§4), holding the endpoint and X-Wing key each of its nodes registers with it (§6.5). |
 | `voting` | `voting` | Threshold vote (§5). |
 | `network` | `epoch_spec`, `handoff`, `network_view`, `network` | Committee, epoch, secrets, proposals, activation and handover (§2, §3). Published last. |
 
@@ -82,7 +82,7 @@ Each change emits `VersionChanged { previous, current }` (`previous = @0x0` at `
 
 **A version $X$** is a resource account holding the nine packages of §1.4, built with the named addresses `ace = X`, `ace_core = C`, `deployer = D` (the account that created $X$). `network` is published last; its `init_module` takes $X$'s signer capability (`resource_account::retrieve_resource_account_cap`), which sets $X$'s authentication key to zero. From then on only the version's own code can sign for $X$ (`network::version_signer`).
 
-A version owns its resources at $X$ (`network::State`, `worker_config` endpoints, the `pq_share_key` registry) and every session object it creates. Sessions stay with the version that created them; nothing is migrated except through the handoff.
+A version owns its resources at $X$ (`network::State`) and every session object it creates, including the registrations kept in its `epoch_change` sessions. Sessions stay with the version that created them; nothing is migrated except through the handoff.
 
 **Life of a version.**
 
@@ -121,19 +121,19 @@ A `handoff::Handoff` is what a version hands its successor: the state the succes
 | Field (`V1`) | Content |
 |---|---|
 | `epoch`, `epoch_start_time_micros`, `epoch_duration_micros` | The epoch the successor continues |
-| `nodes`, `endpoints` | The committee and each node's endpoint |
+| `nodes`, `endpoints` | The committee and the endpoint each node registered with `epoch_change` (none if it did not; at genesis, the operator's list) |
 | `epoch_change` | The epoch change that set up the epoch (`@0x0`: none) |
-| `epoch_keys` | `epoch_keys[i]`: `nodes[i]`'s key registered for `epoch_change`, or none |
+| `epoch_keys` | `epoch_keys[i]`: `nodes[i]`'s key registered with `epoch_change`, or none |
 | `previous_epoch_change` | `epoch_change` of the epoch before (buffer window) |
 | `secrets` | The secrets the committee holds (`Secret { keypair_id, session, expected_usage, note }`) |
 
 **Handover.** When an epoch change whose spec names `next_version ≠ @ace` reaches DONE, `network::touch` first starts the new epoch in this version (§3.2), then:
 
 1. sets `State.successor = next`;
-2. builds the handoff of the new epoch: endpoints from this version's `worker_config`, keys from this version's `pq_share_key` for `State.epoch_change` (all none if it is `@0x0`);
+2. builds the handoff of the new epoch from `State`: the committee with the endpoints and keys it registered with `State.epoch_change`;
 3. calls `core::update(version_signer, next, bcs(handoff))`.
 
-From then on this version is retired (§2.1). Not handed over: proposals and voting sessions (an epoch change drops them anyway), endpoints of nodes outside the new committee, keys of other epoch changes, and sessions (they stay readable at the old version). A secret needs nothing more than its `Secret` record and the epoch change its holders stored their shares under, so a handed-over secret reshares like any other.
+From then on this version is retired (§2.1). Not handed over: proposals and voting sessions (an epoch change drops them anyway), registrations with other epoch changes, and sessions (they stay readable at the old version). A secret needs nothing more than its `Secret` record and the epoch change its holders stored their shares under, so a handed-over secret reshares like any other.
 
 ### 2.4 Activation and the live rule
 
@@ -146,15 +146,13 @@ From then on this version is retired (§2.1). Not handed over: proposals and vot
 | `is_live()` | both |
 
 - Every entry function of a version calls `live::assert_live()` (abort `0x30001`), except `network::activate`.
-- Functions that take the version's signer as authority (`worker_config::seed_endpoint`, `pq_share_key::seed`, `pq_share_key::set_protected_epoch_changes`) call `assert_version_signer`: signer is `@ace` (else `0x50002`) and the version is live.
 - Public non-entry functions that create or advance sessions (`pq_vss::new_session*`, `pq_dkg::touch`, `pq_dkr::touch`, `voting::new_session` / `touch` / `cancel`) do not check liveness. They act only on the session passed to them, under that session's own rules. `epoch_change::touch` checks it through `check_failed`.
 
 **Activation.** `network::activate()` (entry, anyone):
 
 1. `live::activate`: the core points at this version (else `0x30003`) and it is not active yet (else `0x80004`).
 2. Parse `core::handoff()` (aborts if malformed or followed by trailing bytes) and validate it: committee of 4 to 20 distinct nodes (`0x10008`, `0x10009`); `endpoints` and `epoch_keys` as long as `nodes`, and no secrets without an epoch change (`0x1000e`); duration ≥ 30 s (`0x1000b`); no duplicate keypair ids (`0x1000d`).
-3. Seed each node's endpoint into `worker_config` and, where present, its epoch key into `pq_share_key` under `epoch_change` (X-Wing only).
-4. Create `State` from the handoff: `epoch_start_time_micros = min(handoff start, now)`, empty proposal slots, `successor = @0x0`; protect the current and previous epoch changes' keys from pruning (§6.5).
+3. Create `State` from the handoff: the committee with its `endpoints` and `epoch_keys` as registered with `epoch_change`, `epoch_start_time_micros = min(handoff start, now)`, empty proposal slots, `successor = @0x0`. Nothing is written anywhere else.
 
 Until `activate` runs, nothing can be registered with the version, so nothing exists at $X$ that the handoff does not describe.
 
@@ -280,12 +278,11 @@ else:
 | Spec parses (§2.2) | `0x10001` (`epoch_spec`) |
 | `version ≠ @0x0` | `0x10007` |
 | `nodes`: 4 to 20, distinct | `0x10008`, `0x10009` |
-| Every node has an endpoint in this version's `worker_config` | `0x1000a` |
 | 30 ≤ `epoch_duration_secs` ≤ ⌊u64::MAX / 10⁶⌋ | `0x1000b`, `0x1000f` |
 | `secrets_to_retain`: distinct, each a current secret's keypair id | `0x1000d`, `0x1000c` |
 | Each new secret: usage a non-empty subset of the supported mask (16), note ≤ 256 bytes | `0x10001`, `0x10003` (`secret_usage`) |
 
-A node that is new to the committee registers its endpoint with the current version (`worker_config::register_endpoint`) before it can be proposed. Keys are not checked here: the epoch change waits for them (§6.5).
+Nothing about the proposed nodes is checked beyond the committee rules: a node new to the committee needs nothing on chain beforehand. Its endpoint and key are registered with the epoch change itself, which waits for them (§6.5).
 
 ### 3.4 Views
 
@@ -295,7 +292,7 @@ A node that is new to the committee registers its endpoint with the current vers
 | `is_active()` | Whether the version was activated (it may have handed over since) |
 | `deployer()` | The account that created the version's resource account |
 
-Nodes, the SDK and the CLI read only `state_view_bcs` (through the reading rule, §2.5). A node makes every network-level decision of one iteration (activation, `touch`, key registration, erasure) from one such read.
+Nodes, the SDK and the CLI read only `state_view_bcs` (through the reading rule, §2.5). A node makes every network-level decision of one iteration (activation, `touch`, registration, erasure) from one such read.
 
 ### 3.5 Committee size and thresholds
 
@@ -332,7 +329,8 @@ struct Session has key {
     dkgs: vector<address>,
     dkrs: vector<address>,
     start_micros: u64,                    // creation: start of AWAIT_KEYS and of the overall deadline
-    key_set: pq_vss::KeySet,              // recorded when AWAIT_KEYS ends (§6.5)
+    holders: vector<address>,             // nxt_nodes, then the nodes only in cur_nodes if a secret is reshared
+    regs: vector<Option<RegData>>,        // regs[i]: holders[i]'s registration (§6.5); final once AWAIT_KEYS ends
     failure: u8,                          // 0 none, 1 keys, 2 sub-session failed, 3 deadline
 }
 ```
@@ -342,16 +340,15 @@ struct Session has key {
 ### 4.2 State machine
 
 ```
-   STATE__AWAIT_KEYS (4)    → only if a secret is reshared or created. touch() waits until every
-                              required node (nxt_nodes, plus cur_nodes if a secret is reshared) has a
-                              pq_share_key for exactly this epoch-change id, or until KEY_WAIT_DEADLINE
-                              (600 s) if then ≥ n'−f' of nxt_nodes (and, if a secret is reshared,
-                              ≥ n−f of cur_nodes) have one; below that → FAILED.
-                              When it ends, the keys registered at that moment become the key set.
+   STATE__AWAIT_KEYS (4)    → initial. touch() waits until every holder (nxt_nodes, plus cur_nodes
+                              if a secret is reshared) has registered its key and endpoint with this
+                              attempt (register()), or until KEY_WAIT_DEADLINE (600 s) if then
+                              ≥ n'−f' of nxt_nodes (and, if a secret is reshared, ≥ n−f of cur_nodes)
+                              have; below that → FAILED. Once it ends, register() aborts.
    STATE__START_DKRS (0)    → touch() creates one pq_dkr::new_session per secret to reshare
-                              (old_epoch_change, cur_nodes → nxt_nodes, key_set), one per call
+                              (old_epoch_change, cur_nodes → nxt_nodes, pins), one per call
    STATE__START_DKGS (1)    → touch() creates one pq_dkg::new_session per new secret request
-                              (nxt_nodes, key_set), one per call
+                              (nxt_nodes, pins), one per call
    STATE__AWAIT_SUBSESSION_COMPLETION (2)
                             → touch(): any sub-session failed → FAILED; all completed → DONE
    STATE__DONE (3)          → results() = (nxt_nodes, reshared secrets in order then new ones, duration)
@@ -362,11 +359,11 @@ struct Session has key {
                               pq_dkg / pq_dkr is cancelled; event EpochChangeFailed { session_addr, reason }.
 ```
 
-An attempt with no secret to reshare or create starts in START_DKRS and reaches DONE in three touches.
+An attempt with no secret to reshare or create still collects the new committee's registrations in AWAIT_KEYS, then reaches DONE in three touches.
 
-Views: `is_session`, `failed`, `failure_reason`, `deadlines_micros` (AWAIT_KEYS deadline, overall deadline), `requires_pq_keys` (a secret is reshared or created), `pq_needs_key(session, node)`, `key_set_of`, `awaiting_keys`.
+Views: `is_session`, `failed`, `failure_reason`, `deadlines_micros` (AWAIT_KEYS deadline, overall deadline), `must_register(session, node)`, `registered(session, node)`, `holders`, `registrations_bcs`, `awaiting_keys`.
 
-**Deadlines.** `KEY_WAIT_DEADLINE_MICROS` = 10 min: a node registers its key with one transaction as soon as it sees the attempt, and the wait ends early once every key is present. `TRANSITION_DEADLINE_MICROS` = 1 h from creation, AWAIT_KEYS included. The slowest expected transition ($n = n' = 20$, a few secrets) takes about 35 minutes: the 10-minute key wait, a dealing phase of at most 20 minutes (§6.3), and a few minutes for masked openings and digests. The deadline also covers sub-sessions that stall without failing (too few dealers ever complete).
+**Deadlines.** `KEY_WAIT_DEADLINE_MICROS` = 10 min: a node registers with one transaction as soon as it sees the attempt, and the wait ends early once every holder has. `TRANSITION_DEADLINE_MICROS` = 1 h from creation, AWAIT_KEYS included. The slowest expected transition ($n = n' = 20$, a few secrets) takes about 35 minutes: the 10-minute key wait, a dealing phase of at most 20 minutes (§6.3), and a few minutes for masked openings and digests. The deadline also covers sub-sessions that stall without failing (too few dealers ever complete).
 
 ---
 
@@ -399,7 +396,7 @@ Every secret has usage `USAGE__PILVI_DPRF_13824_Q318 = 16` (primitive 4). The se
 
 ### 6.1 `pq_vss` single-dealer session
 
-`contracts/pq-vss/sources/pq_vss.move`. One dealer shares a vector of 54 $R_q$ polynomials of degree $\le t-1$ (plus the Π_LA mask polynomial $r$) to $n$ recipients. Recipient $k$ gets its opening (55 $R_q$ elements and a 32-byte salt) point-to-point, encrypted with X-Wing to its pinned `pq_share_key`, together with the public Π_LA polynomial $z$: it **pulls** the ciphertext from the dealer once the commitment is on chain (§6.6).
+`contracts/pq-vss/sources/pq_vss.move`. One dealer shares a vector of 54 $R_q$ polynomials of degree $\le t-1$ (plus the Π_LA mask polynomial $r$) to $n$ recipients. Recipient $k$ gets its opening (55 $R_q$ elements and a 32-byte salt) point-to-point, encrypted with X-Wing to its pinned epoch key, together with the public Π_LA polynomial $z$: it **pulls** the ciphertext from the dealer once the commitment is on chain (§6.6).
 
 **$z$ by hash.** The chain stores only `z_hash` = H($z$), never $z$ itself, in the normal path. Each recipient checks the $z$ it received against `z_hash`, and the opening against $c_k$ and $z(\beta_k)$, before it ACKs. A recipient that did not get a matching $z$ does not ACK. $z$ goes on chain only on the reveal path, uploaded once per session. This is enough because Π_LA needs every recipient to check against the same $z$, not $z$ on chain: all honest recipients compare with the same `z_hash`, so they use the same $z$. The Fiat–Shamir challenge is computed from the commitments alone. In the normal path this keeps $z$ ($t$ elements of $R_q$, or $t + t' - 1$ in a dual session, about 10 KB each) off chain.
 
@@ -430,11 +427,11 @@ State code 1 is unused. Every entry function checks the live rule (§2.4).
 - **Reveal cap.** The reveal phase (the first `on_dealer_upload_z`) may start only if at most $f$ recipients did not ACK. Every non-ACKer must then be revealed, so at most $f$ openings ever become public. Non-ACKers count toward the cap whether or not they are faulty.
 - **Relation check.** On the last chunk of opening $p$, the chain recomputes $c_p$ from the revealed elements and salt, and checks $e_{54} + \sum_{m<54} d_m e_m = z(\beta_p)$ in $R_q$, using the uploaded $z$ that already matched `z_hash`. Here $\beta_p = X^{16p}$, so evaluation is signed rotations plus scalar multiply-accumulate; there is no ring multiplication.
 - **Cancellation.** `cancel(caller, session)` succeeds only for the object owner, i.e. the `caller` passed at creation. On a non-terminal session it sets `STATE__CANCELLED`, after which every dealer and recipient entry point aborts with `E_WRONG_STATE`. On a terminal session it is a no-op. `pq_dkg` and `pq_dkr` cancel the sessions still open when their dealing phase closes (§6.3, §6.4). `pq_dkg::cancel` / `pq_dkr::cancel` (called by `epoch_change` on FAILED) cancel every open session of theirs.
-- **Recipient keys.** A session pins one `pq_share_key` per position at creation (`recipient_keys: vector<Option<address>>`): `some(ec)` is the key the holder registered for epoch change `ec`, `none` means the position has no key. `pq_dkg` and `pq_dkr` create their sessions with `new_session_with_pins` / `new_dual_session_with_pins`, taking the pins from the attempt's key set (`pq_vss::KeySet`, recorded by `epoch_change` when AWAIT_KEYS ends): a holder's pin is `some(<the attempt's epoch-change id>)` if it had a key registered for exactly that epoch change at that moment, `none` otherwise. Every session of the attempt pins the same keys, and later registrations are ignored. A position with no key gets no ciphertext (its `ct_digest` is ignored), cannot ACK (`E_NO_KEY_PINNED`), and is served by the reveal path, so it counts toward the reveal cap $f$ (per segment). (`new_session` / `new_dual_session` pin each holder's latest key; for direct use and tests.)
+- **Recipient keys.** A session pins one epoch key per position at creation (`recipient_keys: vector<Option<address>>`): `some(ec)` is the key the holder registered with epoch change `ec`, `none` means the position has no key. `pq_vss` knows nothing about registrations: `new_session` / `new_dual_session` take the pins from their caller. `pq_dkg` and `pq_dkr` take them from `epoch_change`, which derives them from its own registrations once AWAIT_KEYS is over (§6.5): a holder's pin is `some(<the attempt's epoch-change id>)` if it registered with the attempt, `none` otherwise. Every session of the attempt pins the same keys, and nothing can be registered after AWAIT_KEYS. A position with no key gets no ciphertext (its `ct_digest` is ignored), cannot ACK (`E_NO_KEY_PINNED`), and is served by the reveal path, so it counts toward the reveal cap $f$ (per segment).
 
 ### 6.2 `pq_vss` dual (two-segment) session
 
-`pq_vss::new_dual_session_with_pins(caller, dealer, old_holders, new_holders, pins)`, used only by `pq_dkr`. The dealer shares one fresh mask $\rho$ to two committees at once:
+`pq_vss::new_dual_session(caller, dealer, old_holders, new_holders, pins)`, used only by `pq_dkr`. The dealer shares one fresh mask $\rho$ to two committees at once:
 
 - toward the $n$ old holders with polynomials $a^{(m)}$ of degree $\le t-1$, and
 - toward the $n'$ new holders with polynomials $b^{(m)}$ of degree $\le t'-1$,
@@ -458,7 +455,7 @@ The state codes, the $z$-by-hash commit and the reveal path are the same as in �
 
 ### 6.3 `pq_dkg`
 
-`contracts/pq-dkg/sources/pq_dkg.move`. Every worker deals one single-mode `pq_vss` session toward all workers; worker $k$'s share is $s_k = \sum_{j \in Q} f_j(\beta_k)$, computed off chain. No public key is produced. `new_session(caller, workers, expected_usage, note, key_set)` records the attempt's epoch-change id (`Session.epoch_change`) and the pins of its key set (`Session.worker_keys`); every VSS session pins exactly those (§6.1). The worker stores $s_k$ under the attempt's epoch change and derives its dealing seed from that epoch change's epoch seed (§6.5). The secret's keypair id is the `pq_dkg` session address.
+`contracts/pq-dkg/sources/pq_dkg.move`. Every worker deals one single-mode `pq_vss` session toward all workers; worker $k$'s share is $s_k = \sum_{j \in Q} f_j(\beta_k)$, computed off chain. No public key is produced. `new_session(caller, workers, expected_usage, note, epoch_change, worker_keys)` records the attempt's epoch-change id (`Session.epoch_change`) and the pins the caller derived from its registrations (`Session.worker_keys`, one per worker, else `E_INVALID_PINS`); every VSS session pins exactly those (§6.1). The worker stores $s_k$ under the attempt's epoch change and derives its dealing seed from that epoch change's epoch seed (§6.5). The secret's keypair id is the `pq_dkg` session address.
 
 States: START_VSSS (0) → VSS_IN_PROGRESS (1) → DONE (2) or FAIL (3). `touch` (public) and `touch_entry` (entry, live) advance it.
 
@@ -505,14 +502,14 @@ struct Session {
 }
 ```
 
-`new_session(caller, secret, old_epoch_change, current_nodes, new_nodes, key_set)` takes `original_session` and `previous_session` from the `Secret` (its `keypair_id` and `session`). At DONE, `secret_of` returns `Secret { keypair_id: original_session, session: <this session>, expected_usage, note }`.
+`new_session(caller, secret, old_epoch_change, current_nodes, new_nodes, epoch_change, old_keys, new_keys)` takes the pins of both committees from the caller (one per node, else `E_INVALID_PINS`) and `original_session` and `previous_session` from the `Secret` (its `keypair_id` and `session`). At DONE, `secret_of` returns `Secret { keypair_id: original_session, session: <this session>, expected_usage, note }`.
 
 ```
    ┌──────────────────────────┐
    │ STATE__START_VSSS (0)    │ ← new_session(...)
    └──────┬───────────────────┘
           │ touch(), one call per old node j:
-          │   pq_vss::new_dual_session_with_pins(dealer = current_nodes[j],
+          │   pq_vss::new_dual_session(dealer = current_nodes[j],
           │       old = current_nodes, new = new_nodes, old_keys ++ new_keys)
           │   last touch: vss_start_micros := now
           ▼
@@ -571,17 +568,16 @@ Two further questions apply to PQ secrets in general and are also open. Pilvi's 
 - *Open: the DKR window.* While a resharing runs, two committees hold shares of the same $r$. Naive guessing over both corrupted sets would cost $\binom{n}{f}\binom{n'}{f'}$, about 30 bits at $n = n' = 20$, which the parameters do not absorb.
 - *Open: across epochs.* Adaptive (mobile) corruption across epochs needs its own argument, together with the privacy of $\Delta$ above.
 
-### 6.5 Per-epoch worker keys, AWAIT_KEYS, epoch-change ids and FAILED
+### 6.5 Per-epoch registrations, AWAIT_KEYS, epoch-change ids and FAILED
 
-**Each node has exactly one X-Wing key per epoch change** (`pq_share_key`). It receives the transition's dealings and masked openings, and, if the attempt reaches DONE, it is the node's request-envelope key for the whole epoch.
+**Each node registers exactly once with each epoch-change attempt it takes part in** (`epoch_change::register`): one X-Wing key and one endpoint, kept in the attempt's session (`Session.regs`, aligned with its `holders`). The key receives the transition's dealings and masked openings and, if the attempt reaches DONE, it is the node's request-envelope key for the whole epoch; the endpoint is where clients and peers reach the node during that epoch. There is no per-worker registry: nothing a node registers outlives the epoch its attempt set up, and a node new to the committee needs nothing on chain before it is proposed.
 
-- **Epoch-change id.** Every epoch-change attempt is an `epoch_change` session object, and the address of that object is the attempt's epoch-change id. Keys, key sets, shares, seeds and requests name the attempt by this address. A retry after a FAILED attempt is a new session, so it has a new id and registers new keys; the id is not the epoch number. `@0x0` means "none" (no object has that address).
-- **AWAIT_KEYS** (first state of a transition with a secret, §4.2). The nodes that must register are `epoch_change::pq_needs_key`: `nxt_nodes`, plus `cur_nodes` only if a secret is reshared (a DKG-only transition needs no old-committee keys). When such a node sees the attempt (the state view's `epoch_change_info`, with `requires_pq_keys` set and `failed` not), its maintainer samples a fresh 32-byte `epoch_seed`, persists it in its state store, and registers `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))` for exactly the attempt's epoch-change id (store before chain, so a crash in between re-registers the same seed). `pq_share_key::register` accepts each (worker, epoch change) pair once (`0x10002`) and X-Wing keys only (`0x10001`). The epoch change proceeds once every required node has a key for the attempt, or at the 600 s deadline once at least $n' - f'$ of the new committee (and, if a secret is reshared, $n - f$ of the old) have one. Below that at the deadline the attempt FAILS. Transitions without secrets skip AWAIT_KEYS.
-- **Key set.** When AWAIT_KEYS ends, the chain records the keys registered at that moment as the attempt's key set (`Session.key_set` = `pq_vss::key_set_snapshot(<session address>, holders)`, view `key_set_of`): for each holder, whether it has a key for this epoch change. Every sub-session of the attempt pins exactly those keys (§6.1); keys registered later are ignored; a node without a key in the set has no key in every sub-session (no ciphertext, its share is revealed, counting toward $f$). Success still needs every position ACKed or revealed.
-- **After DONE.** `network` records the attempt as `State.epoch_change` (`@0x0` if it involved no secret) and the old one as `previous_epoch_change` (§3.2). The state view lists each node's key for `epoch_change` (`NodeView.epoch_key`); clients use that key, not the node's latest one, which may already belong to the next transition. The maintainer passes this key's decryption key (and the previous epoch change's, during the buffer window) to its handlers in the `/secrets` snapshot ([`wire-formats.md`](./wire-formats.md) §5.9). The transition out of the epoch does not use this key: every node registers its next key first.
-- **Across a version switch.** The handoff carries `epoch_change`, `previous_epoch_change` and every committee node's key for `epoch_change`; `activate` seeds those keys into the new version's `pq_share_key` (§2.4). Shares stay under the same epoch-change ids, so nothing changes for the node.
-- **Key retention.** `pq_share_key` keeps each node's keys in registration order, at most 4: when a registration goes over, it prunes the oldest key whose epoch change is not protected. The newest key is never pruned, and if every older key is protected all are kept, so a node may briefly hold more than 4. The protected set (view `protected_epoch_changes()`; `@0x0` is never in it) is written by `network` with the version's signer: (current, previous, the attempt) when an attempt that needs keys starts, (current, previous) at DONE, at FAILED and at activation. So the active key, the previous one and the running attempt's key are never pruned; keys of failed attempts may be.
-- **FAILED** (§4.2). `network` stays in the old epoch (old committee, old shares, old secrets; new secrets of the attempt are not created), records nothing (the attempt is no longer protected), drops the triggering proposal, and allows a new attempt (a new session, so a new epoch-change id). Until `network::touch` rolls back, the state view still shows the attempt as the running epoch change, with `failed` set; afterwards it does not show it at all.
+- **Epoch-change id.** Every epoch-change attempt is an `epoch_change` session object, and the address of that object is the attempt's epoch-change id. Registrations, shares, seeds and requests name the attempt by this address. A retry after a FAILED attempt is a new session, so it has a new id and collects new registrations; the id is not the epoch number. `@0x0` means "none" (no object has that address).
+- **AWAIT_KEYS** (first state of every transition, §4.2). The holders are `epoch_change::holders` (view `must_register(session, node)`): `nxt_nodes`, plus `cur_nodes` if a secret is reshared (a DKG-only transition needs no old-committee registrations). When a holder sees the attempt (the state view's `epoch_change_info`, with `failed` not set), its maintainer samples a fresh 32-byte `epoch_seed`, persists it in its state store, and calls `register(session, bcs(RegData { pk: keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk")), endpoint }))` (store before chain, so a crash in between re-registers the same seed). `register` accepts a holder (`0x50003`) once (`0x10005`), only while the attempt is in AWAIT_KEYS (`0x30002`), X-Wing keys only (`0x10007`) and endpoints of 1 to 256 bytes (`0x10008`). The epoch change proceeds once every holder has registered, or at the 600 s deadline once at least $n' - f'$ of the new committee (and, if a secret is reshared, $n - f$ of the old) have. Below that at the deadline the attempt FAILS.
+- **Pins.** Once AWAIT_KEYS is over the registrations are final (`register` aborts). Every sub-session of the attempt pins them (§6.1): a holder's pin is the attempt's epoch-change id if it registered, `none` otherwise (no ciphertext, its share is revealed, counting toward $f$). Success still needs every position ACKed or revealed. Dealers and clients read the keys and endpoints from `registrations_bcs(session)` ([`wire-formats.md`](./wire-formats.md) §5.7).
+- **After DONE.** `network` records the attempt as `State.epoch_change`, the old one as `previous_epoch_change` (§3.2), and copies the new committee's registrations into the epoch (`State.endpoints`, `State.epoch_keys`). The state view lists each node's endpoint and key for `epoch_change` (`NodeView`); clients use those, not anything newer, which may already belong to the next transition. The maintainer passes this key's decryption key (and the previous epoch change's, during the buffer window) to its handlers in the `/secrets` snapshot ([`wire-formats.md`](./wire-formats.md) §5.9). The transition out of the epoch does not use this key: every node registers its next key first.
+- **Across a version switch.** The handoff carries `epoch_change`, `previous_epoch_change` and every committee node's endpoint and key for `epoch_change`; `activate` takes them as the new version's `State` (§2.4). Shares stay under the same epoch-change ids, so nothing changes for the node.
+- **FAILED** (§4.2). `network` stays in the old epoch (old committee, old shares, old secrets; new secrets of the attempt are not created), records nothing, drops the triggering proposal, and allows a new attempt (a new session, so a new epoch-change id). Until `network::touch` rolls back, the state view still shows the attempt as the running epoch change, with `failed` set; afterwards it does not show it at all.
 - **Seeds and erasure.** A DKG dealing derives from `KDF(epoch_seed, vss_session)`, a DKR dual dealing from `KDF(dkr_seed, vss_session)` (§6.4). The maintainer stores every share and scratch value under an epoch-change id: a DKG/DKR output share, received $f_j(\beta_k)$ / $b_j(\beta'_k)$, openings and the epoch seed under the attempt's id; a DKR old share under the old epoch change, and with it, named after the attempt, the received old-segment values $a_j(\beta_i)$ and the `dkr_seed`. For each epoch change it holds material of, the maintainer decides locally from one state view (`retention::needed`, `worker-components/network-node/src/pq/retention.rs`):
   - `epoch_change` (current): kept.
   - the running epoch change: kept unless `failed`.
@@ -596,16 +592,16 @@ Two further questions apply to PQ secrets in general and are also open. Pilvi's 
   Material stored without a ledger version is decided by any snapshot the second check lets through; the version is stored on the first snapshot that shows its epoch change as running or current for this node.
 
   So a stale read cannot erase what is still needed. A snapshot at least as new as the stored version shows the attempt the node takes part in as running (kept), FAILED (final), current (kept) or previous (buffer window), or no longer shows it because it was rolled back or is older than previous. So $A(\beta_i)$ and the dealer's seed die with $s_i$, and old shares are never erased before DONE. New holders erase $x$ and $b_j(\beta'_k)$ as soon as $s'_k$ is persisted. **A FAILED attempt's material is erased as soon as the node sees it FAILED**: its epoch seed, `dkr_seed`, received $a_j(\beta_i)$ / $b_j(\beta'_k)$ / $f_j(\beta_k)$, received openings and any share assembled in it; $\rho_i$, $\Delta(0)$ and $x$ never leave memory. Old shares are untouched.
-- **Lost seed.** A node whose registered key for the running attempt has no seed in its store cannot replace it within the attempt (`pq_share_key` registers a (worker, epoch change) pair once); it does not ACK, its positions are revealed, and it sits out until the next attempt, where it registers a key from a new seed. A node that lost its old share sits out the DKR as an old holder (it does not deal and sends no masked opening) and gets a new share as a new holder.
+- **Lost seed.** A node whose registered key for the running attempt has no seed in its store cannot replace it within the attempt (a holder registers once per attempt); it does not ACK, its positions are revealed, and it sits out until the next attempt, where it registers a key from a new seed. A node that lost its old share sits out the DKR as an old holder (it does not deal and sends no masked opening) and gets a new share as a new holder.
 
 ### 6.6 Off-chain delivery: recipients pull
 
-Nothing is pushed: the party that is missing something asks for it and drives the retries, and nodes accept no unsolicited large uploads. Every node serves one route at its registered `worker_config` endpoint, `POST /pq/v1/fetch` ([`wire-formats.md`](./wire-formats.md) §5.8). In handler/maintainer deployments the handlers forward it to the maintainer, which holds the seeds and shares.
+Nothing is pushed: the party that is missing something asks for it and drives the retries, and nodes accept no unsolicited large uploads. Every node serves one route at the endpoint it registered with the attempt (§6.5), `POST /pq/v1/fetch` ([`wire-formats.md`](./wire-formats.md) §5.8). In handler/maintainer deployments the handlers forward it to the maintainer, which holds the seeds and shares.
 
 | What | Who asks, when | Who answers, until | Served only to |
 |---|---|---|---|
 | `ct_{j,p}` (opening and $z$ inside, §6.1) | The holder of position $p$, once the session is in RECIPIENT_ACK (the commitment is on chain), with backoff until it stored it or the session left RECIPIENT_ACK | Dealer $j$, while the session is in RECIPIENT_ACK or DEALER_REVEAL. It stores nothing extra: after a restart it regenerates byte-identical ciphertexts from its dealing seed (derandomized X-Wing), so they still match the on-chain `ct_digests` | The holder of position $p$ |
-| Masked opening $y_i$ (§6.4 step 3) | Every new holder $k$, from every old holder, during the opening window until $s'_k$ is assembled | Old holder $i$, only in AWAIT_DIGESTS before the deadline and while holding $s_i$. A withheld $y_i$ (position $i$ ACKed fewer than $f + 1$ of the $Q_\rho$ sessions) is answered "never" | New holder $k$, encrypted to its key in the key set |
+| Masked opening $y_i$ (§6.4 step 3) | Every new holder $k$, from every old holder, during the opening window until $s'_k$ is assembled | Old holder $i$, only in AWAIT_DIGESTS before the deadline and while holding $s_i$. A withheld $y_i$ (position $i$ ACKed fewer than $f + 1$ of the $Q_\rho$ sessions) is answered "never" | New holder $k$, encrypted to the key it registered with the attempt |
 
 - **Requests** are signed by the requester's account key over (session, requester position, H(request)) and name the responder. The responder checks the signature against the requester's on-chain authentication key, then that the requester holds that position in the session: `share_holders[p]` for a dealing, `new_nodes[k]` for an opening. A request for another responder is refused. Responses are useless to anyone else (encrypted to the requester, and checked against on-chain digests or signed by the old holder), so the signature only limits who can make a node spend bandwidth.
 - **Limits.** The responder rate-limits per requester (token bucket, default 120 at once, 4 per second) and bounds concurrent serving (default 8, then "busy"); request bodies are capped at 1 KiB and the requester reads at most 4 MiB of response. The requester pulls from all its dealers (or old holders) at once but keeps at most one pull outstanding per peer (`PqConfig::max_pulls_per_peer`), so a responder sees at most $n - 1$ concurrent pulls, and a peer that does not answer holds up only the pulls from itself.

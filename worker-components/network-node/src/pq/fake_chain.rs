@@ -1,17 +1,17 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! In-process simulator of `pq_share_key`, `pq_vss`, `pq_dkg` and `pq_dkr` for the node tests,
-//! plus an in-process transport.
+//! In-process simulator of the `epoch_change` registrations, `pq_vss`, `pq_dkg` and `pq_dkr`
+//! for the node tests, plus an in-process transport.
 //!
 //! The state machines mirror the Move modules (states, aborts, ACK window, reveal cap, the
 //! dealing phase of `pq_dkg` / `pq_dkr` with its deadline, Q / Q_ρ = every successful session
-//! and cancellation of the rest, digest quorum, the attempt's key set, cancel on FAILED,
-//! protected epoch changes). Reveal verification is delegated to the VSS backend's
-//! `share_from_reveal` (the real backend runs the same commitment and relation checks as
-//! `pq_vss::on_dealer_reveal`). The epoch change itself is not simulated: tests play its part
-//! (key set snapshot, creating sub-sessions, FAILED → cancel) and build the network snapshots
-//! the maintainer would act on.
+//! and cancellation of the rest, digest quorum, the attempt's pins, cancel on FAILED). Reveal
+//! verification is delegated to the VSS backend's `share_from_reveal` (the real backend runs the
+//! same commitment and relation checks as `pq_vss::on_dealer_reveal`). The rest of the epoch
+//! change is not simulated: any account may register with any attempt, and tests play the
+//! attempt's part (pins from the registrations, creating sub-sessions, FAILED → cancel) and
+//! build the network snapshots the maintainer would act on.
 
 use super::chain::*;
 use super::transport::{FetchError, PqServe, PqTransport, ServeError};
@@ -22,7 +22,6 @@ use anyhow::{anyhow, bail, ensure, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use vss_common::pke_xwing;
 
 struct Vss {
     s: PqVssSessionBcs,
@@ -32,8 +31,8 @@ struct Vss {
     reveals: HashMap<u64, ([u8; 32], Vec<Vec<u64>>)>,
 }
 
-/// `pq_vss::KeySet`: an attempt's epoch change and the nodes that had a key registered for
-/// exactly that epoch change when the snapshot was taken (AWAIT_KEYS ended).
+/// An attempt's epoch change and the nodes that had registered with it when the snapshot was
+/// taken (AWAIT_KEYS ended): what `epoch_change` derives its sub-sessions' pins from.
 #[derive(Clone, Debug)]
 pub struct KeySet {
     pub epoch_change: Addr,
@@ -41,7 +40,7 @@ pub struct KeySet {
 }
 
 impl KeySet {
-    /// `pq_vss::key_set_pins`: `Some(epoch_change)` for a node with a key, `None` otherwise.
+    /// `Some(epoch_change)` for a registered node, `None` otherwise.
     fn pins(&self, nodes: &[Addr]) -> Vec<Option<Addr>> {
         nodes.iter().map(|n| self.has_key.contains(n).then_some(self.epoch_change)).collect()
     }
@@ -52,9 +51,10 @@ struct State {
     now: u64,
     next_addr: u64,
     auth: HashMap<Addr, [u8; 32]>,
-    keys: HashMap<Addr, Vec<(Addr, pke_xwing::EncryptionKey)>>,
-    /// `pq_share_key::protected_epoch_changes` (set by `network`; empty in these tests).
-    protected: Vec<Addr>,
+    /// Epoch change → its registrations, in registration order.
+    regs: HashMap<Addr, Vec<(Addr, Registration)>>,
+    /// Every registration (worker, epoch change), in order.
+    reg_order: Vec<(Addr, Addr)>,
     dkgs: HashMap<Addr, PqDkgSession>,
     dkrs: HashMap<Addr, PqDkrSession>,
     vss: HashMap<Addr, Vss>,
@@ -239,13 +239,14 @@ impl FakeWorld {
         self.st.lock().unwrap().txns
     }
 
-    /// `pq_vss::key_set_snapshot(epoch_change, nodes)`: taken by the epoch change when
-    /// AWAIT_KEYS ends.
+    /// The nodes of `nodes` registered with `epoch_change` now: what the epoch change pins its
+    /// sub-sessions from when AWAIT_KEYS ends.
     pub fn key_set_snapshot(&self, epoch_change: &Addr, nodes: &[Addr]) -> KeySet {
         let st = self.st.lock().unwrap();
+        let regs = st.regs.get(epoch_change);
         let has_key = nodes
             .iter()
-            .filter(|n| st.keys.get(*n).is_some_and(|ks| ks.iter().any(|(e, _)| e == epoch_change)))
+            .filter(|n| regs.is_some_and(|rs| rs.iter().any(|(h, _)| h == *n)))
             .copied()
             .collect();
         KeySet { epoch_change: *epoch_change, has_key }
@@ -349,10 +350,10 @@ impl FakeWorld {
         Ok(addr)
     }
 
-    /// The epoch changes `worker` has a `pq_share_key` key registered for, in registration order.
+    /// The epoch changes `worker` registered with, in registration order.
     pub fn key_epoch_changes(&self, worker: &Addr) -> Vec<Addr> {
         let st = self.st.lock().unwrap();
-        st.keys.get(worker).map(|ks| ks.iter().map(|(e, _)| *e).collect()).unwrap_or_default()
+        st.reg_order.iter().filter(|(w, _)| w == worker).map(|(_, e)| *e).collect()
     }
 
     pub fn dkg(&self, a: &Addr) -> PqDkgSession {
@@ -494,34 +495,25 @@ impl PqChain for FakeChain {
         self.world.st.lock().unwrap().auth.get(account).copied().ok_or_else(|| anyhow!("no account"))
     }
 
-    async fn endpoint(&self, _worker: &Addr) -> Result<Option<String>> {
-        Ok(None)
-    }
-
-    async fn find_share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<Option<pke_xwing::EncryptionKey>> {
+    async fn registrations(&self, epoch_change: &Addr) -> Result<Vec<(Addr, Option<Registration>)>> {
         let st = self.world.st.lock().unwrap();
-        Ok(st.keys.get(worker).and_then(|ks| ks.iter().find(|(e, _)| e == epoch_change)).map(|(_, k)| k.clone()))
+        Ok(st
+            .regs
+            .get(epoch_change)
+            .map(|rs| rs.iter().map(|(h, r)| (*h, Some(r.clone()))).collect())
+            .unwrap_or_default())
     }
 
-    async fn share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<pke_xwing::EncryptionKey> {
-        self.find_share_key(worker, epoch_change).await?.ok_or_else(|| anyhow!("E_KEY_NOT_FOUND"))
+    async fn must_register(&self, _epoch_change: &Addr) -> Result<bool> {
+        Ok(true)
     }
 
-    async fn register_share_key(&self, epoch_change: &Addr, ek: &pke_xwing::EncryptionKey) -> Result<()> {
+    async fn register(&self, epoch_change: &Addr, reg: &Registration) -> Result<()> {
         self.txn(TxnKind::RegisterKey, self.me, |st| {
-            let protected = st.protected.clone();
-            let ks = st.keys.entry(self.me).or_default();
-            ensure!(!ks.iter().any(|(e, _)| e == epoch_change), "E_ALREADY_REGISTERED");
-            ks.push((*epoch_change, ek.clone()));
-            // MAX_RETAINED_KEYS = 4: prune the oldest unprotected key, never the one just registered.
-            while ks.len() > 4 {
-                match ks.iter().position(|(e, _)| !protected.contains(e)) {
-                    Some(i) if i != ks.len() - 1 => {
-                        ks.remove(i);
-                    }
-                    _ => break,
-                }
-            }
+            let rs = st.regs.entry(*epoch_change).or_default();
+            ensure!(!rs.iter().any(|(h, _)| *h == self.me), "E_ALREADY_REGISTERED");
+            rs.push((self.me, reg.clone()));
+            st.reg_order.push((self.me, *epoch_change));
             Ok(())
         })
         .await
@@ -546,10 +538,6 @@ impl PqChain for FakeChain {
         Ok((dkrs, dkgs))
     }
 
-    async fn epoch_change_needs_key(&self, _epoch_change: &Addr) -> Result<bool> {
-        // Tests start the registration client only for a key holder.
-        Ok(true)
-    }
 
     async fn pq_dkg(&self, addr: &Addr) -> Result<PqDkgSession> {
         let mut st = self.world.st.lock().unwrap();
@@ -784,7 +772,7 @@ impl FakeNet {
 
 #[async_trait::async_trait]
 impl PqTransport for FakeNet {
-    async fn fetch(&self, from: &Addr, request: Vec<u8>) -> std::result::Result<Vec<u8>, FetchError> {
+    async fn fetch(&self, from: &Addr, _epoch_change: &Addr, request: Vec<u8>) -> std::result::Result<Vec<u8>, FetchError> {
         self.requests.lock().unwrap().push((*from, request.clone()));
         if self.offline.lock().unwrap().contains(from) {
             return Err(FetchError::Retry("connection refused".into()));

@@ -14,8 +14,9 @@ use vss_common::pke::EncryptionKey;
 #[derive(Debug, Deserialize)]
 pub(crate) struct NodeView {
     pub addr: Addr,
-    pub endpoint: String,
-    /// The node's key registered for the epoch's epoch change (its request-envelope key).
+    /// The endpoint the node registered with the epoch's epoch change, if it did.
+    pub endpoint: Option<String>,
+    /// The key the node registered with the epoch's epoch change (its request-envelope key).
     pub epoch_key: Option<EncryptionKey>,
 }
 
@@ -72,7 +73,6 @@ pub(crate) struct EpochChangeView {
     pub nxt_nodes: Vec<Addr>,
     /// The version that runs the network after this epoch change.
     pub next_version: Addr,
-    pub requires_pq_keys: bool,
     pub failed: bool,
 }
 
@@ -150,7 +150,6 @@ impl Snapshot {
             epoch_change: v.epoch_change_info.as_ref().map(|i| RunningEpochChange {
                 session: i.session_addr,
                 nxt_nodes: i.nxt_nodes.clone(),
-                requires_pq_keys: i.requires_pq_keys,
                 failed: i.failed,
             }),
             pq_current: non_zero(v.epoch_change),

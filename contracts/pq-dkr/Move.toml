@@ -15,8 +15,8 @@ ace_core = "0xc0"
 [dependencies.SecretUsage]
 local = "../secret-usage"
 
-[dependencies.WorkerConfig]
-local = "../worker_config"
+[dependencies.Live]
+local = "../live"
 
 [dependencies.PqVSS]
 local = "../pq-vss"

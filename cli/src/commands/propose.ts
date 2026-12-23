@@ -32,13 +32,6 @@ function cannotPropose(node: TrackedNode, view: networkView.StateView): string |
     return undefined;
 }
 
-/** Nodes new to the committee must have registered an endpoint with the running version. */
-async function missingEndpoints(client: NetworkClient, view: networkView.StateView, spec: networkView.EpochSpec): Promise<string[]> {
-    const newcomers = spec.nodes.filter(n => view.nodeIndex(n) < 0).map(n => n.toStringLong());
-    const endpoints = await Promise.all(newcomers.map(a => client.getWorkerEndpoint(view.version.toStringLong(), a)));
-    return newcomers.filter((_, i) => endpoints[i] === null);
-}
-
 async function draftFor(opts: ProposeOptions, view: networkView.StateView): Promise<ProposalDraft | null> {
     if (!opts.file) {
         const next = opts.nextVersion ? AccountAddress.fromString(opts.nextVersion).toStringLong() : undefined;
@@ -77,11 +70,6 @@ export async function proposeCommand(opts: ProposeOptions): Promise<void> {
 
     const draft = await draftFor(opts, view);
     if (!draft) return console.log('Cancelled.');
-    const missing = await missingEndpoints(client, view, draft.spec);
-    if (missing.length > 0) {
-        throw new Error(`These nodes have no endpoint registered with version ${view.version.toStringLong()} ` +
-            `(each must run \`${CLI} node new\` or register first):\n  ${missing.join('\n  ')}`);
-    }
     const gate = await versionSwitchGate({
         client, view, target: draft.spec.version, skipVetting: opts.skipVersionVetting, log: l => console.log(l),
     });

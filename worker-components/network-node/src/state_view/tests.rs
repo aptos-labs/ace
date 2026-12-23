@@ -72,14 +72,14 @@ fn proposal(b: &mut Bcs, passed: bool) {
 fn state_view(epoch_start: u64, passed: bool, running: bool) -> Bcs {
     let mut b = Bcs::new();
     b.addr(0xA1).addr(0).u64(7).u64(epoch_start).u64(5_000);
-    b.uleb(2).addr(0x01).string("http://n1").xwing_key(&[9, 9, 9]);
-    b.addr(0x02).string("http://n2").byte(0);
+    b.uleb(2).addr(0x01).byte(1).string("http://n1").xwing_key(&[9, 9, 9]);
+    b.addr(0x02).byte(1).string("http://n2").byte(0);
     b.uleb(1).secret(0x51, 0x52, 16, "note");
     b.addr(0xE1).addr(0xE0);
     b.uleb(2).byte(0);
     proposal(&mut b, passed);
     if running {
-        b.byte(1).byte(1).u64(1).addr(0xE2).uleb(1).addr(0x03).addr(0xA2).byte(1).byte(0);
+        b.byte(1).byte(1).u64(1).addr(0xE2).uleb(1).addr(0x03).addr(0xA2).byte(0);
     } else {
         b.byte(0);
     }
@@ -91,7 +91,7 @@ fn handoff() -> Bcs {
     let mut b = Bcs::new();
     b.uleb(0).u64(3).u64(1_000).u64(5_000);
     b.uleb(2).addr(0x01).addr(0x02);
-    b.uleb(2).string("http://n1").string("http://n2");
+    b.uleb(2).byte(1).string("http://n1").byte(1).string("http://n2");
     b.addr(0xE1);
     b.uleb(2).xwing_key(&[7, 7]).byte(0);
     b.addr(0xE0);

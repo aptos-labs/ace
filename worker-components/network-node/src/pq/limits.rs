@@ -18,14 +18,13 @@
 //! another (e.g. `vss_revealed_opening`) holds one read slot. Slots are handed out in request
 //! order, so nothing waits behind more than the work queued before it.
 
-use super::chain::{PqChain, PqDkgSession, PqDkrSession, PqVssSession, SessionKind};
+use super::chain::{PqChain, PqDkgSession, PqDkrSession, PqVssSession, Registration, SessionKind};
 use super::types::Addr;
 use super::vss::Reveal;
 use anyhow::{anyhow, Result};
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
-use vss_common::pke_xwing;
 
 /// Per-node caps on chain requests in flight.
 #[derive(Clone, Copy, Debug)]
@@ -94,20 +93,16 @@ impl PqChain for LimitedChain {
         limited(&self.reads, self.inner.auth_key(account)).await
     }
 
-    async fn endpoint(&self, worker: &Addr) -> Result<Option<String>> {
-        limited(&self.reads, self.inner.endpoint(worker)).await
+    async fn registrations(&self, epoch_change: &Addr) -> Result<Vec<(Addr, Option<Registration>)>> {
+        limited(&self.reads, self.inner.registrations(epoch_change)).await
     }
 
-    async fn find_share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<Option<pke_xwing::EncryptionKey>> {
-        limited(&self.reads, self.inner.find_share_key(worker, epoch_change)).await
+    async fn must_register(&self, epoch_change: &Addr) -> Result<bool> {
+        limited(&self.reads, self.inner.must_register(epoch_change)).await
     }
 
-    async fn share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<pke_xwing::EncryptionKey> {
-        limited(&self.reads, self.inner.share_key(worker, epoch_change)).await
-    }
-
-    async fn register_share_key(&self, epoch_change: &Addr, ek: &pke_xwing::EncryptionKey) -> Result<()> {
-        limited(&self.writes, self.inner.register_share_key(epoch_change, ek)).await
+    async fn register(&self, epoch_change: &Addr, reg: &Registration) -> Result<()> {
+        limited(&self.writes, self.inner.register(epoch_change, reg)).await
     }
 
     async fn session_kind(&self, addr: &Addr) -> Result<SessionKind> {
@@ -116,10 +111,6 @@ impl PqChain for LimitedChain {
 
     async fn epoch_change_subsessions(&self, epoch_change: &Addr) -> Result<(Vec<Addr>, Vec<Addr>)> {
         limited(&self.reads, self.inner.epoch_change_subsessions(epoch_change)).await
-    }
-
-    async fn epoch_change_needs_key(&self, epoch_change: &Addr) -> Result<bool> {
-        limited(&self.reads, self.inner.epoch_change_needs_key(epoch_change)).await
     }
 
     async fn pq_dkg(&self, addr: &Addr) -> Result<PqDkgSession> {

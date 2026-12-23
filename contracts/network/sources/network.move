@@ -39,11 +39,9 @@ module ace::network {
     use ace::live;
     use ace::network_view;
     use ace::pke::EncryptionKey;
-    use ace::pq_share_key;
     use ace::pq_vss;
     use ace::secret_usage::{Self, Secret, SecretRequest};
     use ace::voting;
-    use ace::worker_config;
     use ace_core::core;
 
     const MIN_EPOCH_DURATION_SECS: u64 = 30;
@@ -65,7 +63,6 @@ module ace::network {
     /// A committee is outside [4, 20].
     const E_COMMITTEE_SIZE_UNSUPPORTED: u64 = 8;
     const E_DUPLICATE_NODE: u64 = 9;
-    const E_NODE_WITHOUT_ENDPOINT: u64 = 10;
     /// The epoch duration is below `MIN_EPOCH_DURATION_SECS`.
     const E_EPOCH_TOO_SHORT: u64 = 11;
     /// A secret to retain is not a current secret's keypair id.
@@ -102,9 +99,15 @@ module ace::network {
         epoch_start_time_micros: u64,
         epoch_duration_micros: u64,
         cur_nodes: vector<address>,
+        /// endpoints[i]: where cur_nodes[i] serves this epoch, as it registered with
+        /// `epoch_change` (at genesis: the operator's list); none if it did not register.
+        endpoints: vector<Option<String>>,
+        /// epoch_keys[i]: cur_nodes[i]'s request-envelope key for this epoch, as it registered
+        /// with `epoch_change`; none if it did not register (or at genesis).
+        epoch_keys: vector<Option<EncryptionKey>>,
         secrets: vector<Secret>,
-        /// The epoch change that set up the epoch (`@0x0`: none): `cur_nodes` hold `secrets`
-        /// under it, and each node's key registered for it is its request-envelope key.
+        /// The epoch change that set up the epoch (`@0x0`: genesis only): `cur_nodes` hold
+        /// `secrets` under it and registered `endpoints` / `epoch_keys` with it.
         epoch_change: address,
         /// `epoch_change` of the previous epoch (buffer window; `@0x0`: none).
         previous_epoch_change: address,
@@ -141,10 +144,6 @@ module ace::network {
         let (epoch, start, duration, nodes, endpoints, ec, keys, previous, secrets) =
             handoff::unpack(handoff::from_bcs(core::handoff()));
         validate_handoff(&nodes, &endpoints, ec, &keys, duration, &secrets);
-        range(0, nodes.length()).for_each(|i| {
-            worker_config::seed_endpoint(&version, nodes[i], endpoints[i]);
-            if (keys[i].is_some()) pq_share_key::seed(&version, nodes[i], ec, *keys[i].borrow());
-        });
         let now = timestamp::now_microseconds();
         move_to(&version, State {
             epoch,
@@ -152,17 +151,18 @@ module ace::network {
             epoch_duration_micros: duration,
             proposals: empty_slots(nodes.length()),
             cur_nodes: nodes,
+            endpoints,
+            epoch_keys: keys,
             secrets,
             epoch_change: ec,
             previous_epoch_change: previous,
             epoch_change_info: option::none(),
             successor: @0x0,
         });
-        protect(@0x0);
     }
 
     fun validate_handoff(
-        nodes: &vector<address>, endpoints: &vector<String>, epoch_change: address,
+        nodes: &vector<address>, endpoints: &vector<Option<String>>, epoch_change: address,
         keys: &vector<Option<EncryptionKey>>, duration_micros: u64, secrets: &vector<Secret>,
     ) {
         validate_committee(nodes);
@@ -189,14 +189,6 @@ module ace::network {
 
     fun empty_slots(n: u64): vector<Option<ProposalState>> {
         range(0, n).map(|_| option::none())
-    }
-
-    /// Keep the keys of the current and previous epoch changes, and of the running attempt
-    /// `pending` (`@0x0`: none), from being pruned (`pq_share_key` retention).
-    fun protect(pending: address) {
-        let state = &State[@ace];
-        let ecs = vector[state.epoch_change, state.previous_epoch_change, pending];
-        pq_share_key::set_protected_epoch_changes(&version_signer(), ecs);
     }
 
     /// Anyone (nodes call it): advance the running epoch change and apply its end (module
@@ -261,24 +253,25 @@ module ace::network {
         );
         let info = EpochChangeInfo { triggering_proposal_idx, session_addr, next_version };
         State[@ace].epoch_change_info = option::some(info);
-        protect(if (epoch_change::requires_pq_keys(session_addr)) session_addr else @0x0);
     }
 
     /// DONE: start the new epoch, then hand over if the spec named another version.
     fun finish_epoch_change(info: EpochChangeInfo) {
         let session = info.session_addr;
         let (nodes, secrets, duration) = epoch_change::results(session);
+        let (endpoints, epoch_keys) = epoch_change::registrations_of(session, &nodes);
         let state = &mut State[@ace];
         state.epoch += 1;
         state.epoch_start_time_micros = timestamp::now_microseconds();
         state.epoch_duration_micros = duration;
         state.proposals = empty_slots(nodes.length());
         state.cur_nodes = nodes;
+        state.endpoints = endpoints;
+        state.epoch_keys = epoch_keys;
         state.secrets = secrets;
         state.previous_epoch_change = state.epoch_change;
-        state.epoch_change = if (epoch_change::requires_pq_keys(session)) session else @0x0;
+        state.epoch_change = session;
         state.epoch_change_info = option::none();
-        protect(@0x0);
         if (info.next_version != @ace) hand_over(info.next_version);
     }
 
@@ -287,14 +280,9 @@ module ace::network {
     fun hand_over(next: address) {
         let state = &mut State[@ace];
         state.successor = next;
-        let ec = state.epoch_change;
-        let keys = state.cur_nodes.map_ref(|n| {
-            if (ec == @0x0) option::none() else pq_share_key::find_key(*n, ec)
-        });
         let handoff = handoff::new_v1(
             state.epoch, state.epoch_start_time_micros, state.epoch_duration_micros, state.cur_nodes,
-            state.cur_nodes.map_ref(|n| worker_config::get_endpoint(*n)), ec, keys,
-            state.previous_epoch_change, state.secrets,
+            state.endpoints, state.epoch_change, state.epoch_keys, state.previous_epoch_change, state.secrets,
         );
         core::update(&version_signer(), next, handoff::to_bcs(&handoff));
     }
@@ -308,7 +296,6 @@ module ace::network {
         };
         state.epoch_change_info = option::none();
         event::emit(EpochChangeAbandoned { epoch: state.epoch, session_addr, triggering_proposal_idx });
-        protect(@0x0);
     }
 
     /// A current node proposes `spec_bcs` (an `epoch_spec::EpochSpec`) for epoch
@@ -335,9 +322,6 @@ module ace::network {
         assert!(es.version() != @0x0, error::invalid_argument(E_INVALID_VERSION));
         let nodes = es.nodes();
         validate_committee(&nodes);
-        nodes.for_each_ref(|n| {
-            assert!(worker_config::has_endpoint(*n), error::invalid_argument(E_NODE_WITHOUT_ENDPOINT));
-        });
         let secs = es.epoch_duration_secs();
         assert!(secs >= MIN_EPOCH_DURATION_SECS, error::invalid_argument(E_EPOCH_TOO_SHORT));
         assert!(secs <= MAX_U64 / 1_000_000, error::invalid_argument(E_EPOCH_TOO_LONG));
@@ -361,7 +345,9 @@ module ace::network {
     public fun state_view_bcs(): vector<u8> {
         assert!(exists<State>(@ace), error::invalid_state(E_NOT_ACTIVE));
         let s = &State[@ace];
-        let nodes = s.cur_nodes.map_ref(|n| network_view::node_view(*n, s.epoch_change));
+        let nodes = range(0, s.cur_nodes.length()).map(|i| {
+            network_view::node_view(s.cur_nodes[i], s.endpoints[i], s.epoch_keys[i])
+        });
         let proposals = s.proposals.map_ref(|p: &Option<ProposalState>| {
             if (p.is_none()) option::none() else {
                 let p = p.borrow();
@@ -391,11 +377,10 @@ module ace::network {
     }
 
     #[test_only]
-    /// Stand-in for publishing: the core (pointing at this version, not yet active), the
-    /// worker_config / pq_share_key tables and the version's signer capability.
+    /// Stand-in for publishing: the core (pointing at this version, not yet active) and the
+    /// version's signer capability.
     public fun init_for_testing() {
         live::init_core_for_testing();
-        pq_share_key::init_tables_for_testing();
         let version = account::create_signer_for_test(@ace);
         move_to(&version, Version { signer_cap: account::create_test_signer_cap(@ace), deployer: @deployer });
     }
@@ -406,6 +391,13 @@ module ace::network {
         let s = &State[@ace];
         let running = if (s.epoch_change_info.is_some()) s.epoch_change_info.borrow().session_addr else @0x0;
         (s.epoch, s.cur_nodes, s.secrets, s.epoch_change, s.previous_epoch_change, running)
+    }
+
+    #[test_only]
+    /// What cur_nodes[i] registered for this epoch: (endpoint, key).
+    public fun registration_for_testing(i: u64): (Option<String>, Option<EncryptionKey>) {
+        let s = &State[@ace];
+        (s.endpoints[i], s.epoch_keys[i])
     }
 
     #[test_only]

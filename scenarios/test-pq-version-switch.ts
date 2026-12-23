@@ -6,12 +6,12 @@
  * address, the PQ secret keeps its value, the old version becomes read-only.
  *
  * 1. Localnet, core + version V (seed "ace-version-1"), genesis committee of 4 nodes; a fifth
- *    node runs without an endpoint on chain.
+ *    node runs outside the committee.
  * 2. PQ DKG in V; derive x → out.
  * 3. Another deployer deploys version X (same code, seed "ace-version-2"): X is not active and
  *    the core still points at V.
- * 4. Worker 4 registers its endpoint in V; a node proposes {version X, worker 0 swapped for
- *    worker 4, the secret retained}; the others approve. The DKR runs in V.
+ * 4. A node proposes {version X, worker 0 swapped for worker 4, the secret retained}; the
+ *    others approve. Worker 4 registers with the attempt; the DKR runs in V.
  * 5. At DONE V hands over: `core::current() == X`, V's view names X as successor.
  * 6. The nodes activate X on their own (every committee member submits `X::network::activate()`
  *    while X is pending); a second activation aborts. X's view shows the epoch V ended in: same
@@ -24,10 +24,10 @@ import { AccountAddress } from '@aptos-labs/ts-sdk';
 
 import { accountFromSeed, fundAccount, submitExpectAbort, toAddr, view } from './common/chain';
 import { activateVersion, deployVersion } from './common/ace/deploy';
-import { proposeAndApprove, registerEndpoint, specFrom, waitForHandover } from './common/ace/governance';
+import { proposeAndApprove, specFrom, waitForHandover } from './common/ace/governance';
 import { currentVersion, isActive, longHex, nodeAddrs, readNetwork, readStateView } from './common/ace/read';
 import type { StateView } from './common/ace/state-view';
-import { setupPqNetwork, workerEndpoint, type PqNetwork } from './common/ace-network';
+import { setupPqNetwork, type PqNetwork } from './common/ace-network';
 import { assert, cleanupScenario, hex, log, runScenario, sameBytes, step, waitFor } from './common/helpers';
 import { assertEpochKeys, runEpochChange, runPqDkg } from './common/pq';
 import { pqDeriveEventually, type DeriveArgs } from './common/pq-derive';
@@ -75,7 +75,6 @@ async function deploySecondVersion(network: PqNetwork): Promise<AccountAddress> 
 
 /** Propose {version X, worker 0 swapped for worker 4, secrets retained} in V; wait for the handover. */
 async function switchTo(network: PqNetwork, x: AccountAddress, keypairId: AccountAddress): Promise<StateView> {
-    await registerEndpoint(network.core, network.workers[4]!, workerEndpoint(4));
     const before = await readNetwork(network.core);
     const nodes = [1, 2, 3, 4].map((i) => network.workers[i]!.accountAddress);
     const spec = specFrom(before, { version: x, nodes });
@@ -105,8 +104,6 @@ async function waitForActivation(network: PqNetwork, x: AccountAddress, v: State
 async function assertReadOnly(network: PqNetwork, v: StateView): Promise<void> {
     const at = v.version.toStringLong();
     await submitExpectAbort(network.actors.alice, `${at}::network::touch`, [], NOT_LIVE, 'V::network::touch');
-    const register = `${at}::worker_config::register_endpoint` as const;
-    await submitExpectAbort(network.workers[0]!, register, [workerEndpoint(0)], NOT_LIVE, 'V::register_endpoint');
     const after = await readStateView(v.version);
     assert(after.successor.equals(v.successor) && after.epoch === v.epoch, 'V\'s view is unchanged');
 }

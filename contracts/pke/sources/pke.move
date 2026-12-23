@@ -263,6 +263,16 @@ module ace::pke {
         out
     }
 
+    #[test_only]
+    /// A valid X-Wing `EncryptionKey` encoding for other packages' tests; `tweak` alters the
+    /// last byte, so different tweaks give different keys.
+    public fun test_xwing_ek_bytes(tweak: u8): vector<u8> {
+        let out = with_scheme(2, pke_xwing::golden_enc_key_inner());
+        let last = out.length() - 1;
+        out[last] = out[last] ^ tweak;
+        out
+    }
+
     #[test]
     fun test_xwing_enc_key_outer_round_trip() {
         let bytes = with_scheme(2, pke_xwing::golden_enc_key_inner());

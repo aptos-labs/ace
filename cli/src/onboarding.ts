@@ -7,7 +7,6 @@ import { writeFileSync, mkdirSync } from 'fs';
 import { homedir } from 'os';
 import * as path from 'path';
 import { generateProfile } from './new-profile.js';
-import { registerOnChain } from './register.js';
 import { fetchTagsRaw } from './docker-hub.js';
 import {
     loadConfig, makeNodeKey,
@@ -290,7 +289,7 @@ function secretEnv(bindings: SecretBinding[]): Record<string, string> {
 
 export function gcpDeployCmd(
     serviceName: string, image: string, project: string, region: string,
-    node: { accountAddr: string; accountSk: string },
+    node: { accountAddr: string; accountSk: string; endpoint?: string },
     rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
 ): GcpDeployScript {
@@ -354,7 +353,7 @@ export function gcpDeployCmdMicroservices(
         handlerMaxInstances: number;
     },
     image: string,
-    node: { accountAddr: string; accountSk: string },
+    node: { accountAddr: string; accountSk: string; endpoint?: string },
     rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
 ): GcpDeployScript {
@@ -387,6 +386,7 @@ export function gcpDeployCmdMicroservices(
         `--ace-deployment-api=${rpcUrl}`,
         `--ace-deployment-addr=${aceAddr}`,
         `--account-addr=${node.accountAddr}`,
+        ...(node.endpoint ? [`--endpoint=${node.endpoint}`] : []),
         `--port=8080`,
     ];
     // Handler args use a shell variable for --maintainer-url; the deploy line
@@ -446,13 +446,20 @@ export function gcpDeployCmdMicroservices(
         `#    Direct VPC egress (all-traffic) is required so the Handler's outbound`,
         `#    to the Maintainer is recognized as same-project internal traffic.`,
         handlerDeploy,
+        ``,
+        `# 4. Give the Maintainer the node's public endpoint (the Handler URL). It registers it,`,
+        `#    with its epoch key, at every epoch change the node takes part in.`,
+        `HANDLER_URL=$(gcloud run services describe ${cfg.handlerServiceName} \\`,
+        `  --project=${cfg.project} --region=${cfg.region} --format='value(status.url)')`,
+        `gcloud run services update ${cfg.maintainerServiceName} \\`,
+        `  --project=${cfg.project} --region=${cfg.region} --update-env-vars ACE_ENDPOINT=$HANDLER_URL`,
     ].join('\n');
     return { display: script, run: script, env: secretEnv(secretBindings) };
 }
 
 export function dockerRunCmd(
     containerName: string, image: string, port: string,
-    node: { accountAddr: string; accountSk: string },
+    node: { accountAddr: string; accountSk: string; endpoint?: string },
     rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
 ): string {
@@ -467,6 +474,7 @@ export function dockerRunCmd(
         ...(rpcApiKey     ? [`  --ace-deployment-apikey=${rpcApiKey}`]     : []),
         ...(gasStationKey ? [`  --ace-deployment-gaskey=${gasStationKey}`] : []),
         `  --account-addr=${node.accountAddr}`,
+        ...(node.endpoint ? [`  --endpoint=${node.endpoint}`] : []),
         `  --account-sk=${node.accountSk}`,
         `  --port=${port}`,
         ...chainRpcArgs(chainRpc),
@@ -479,7 +487,7 @@ export function localBuildCmd(repoPath: string): string {
 
 export function localRunCmd(
     repoPath: string, port: string,
-    node: { accountAddr: string; accountSk: string },
+    node: { accountAddr: string; accountSk: string; endpoint?: string },
     rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
 ): string {
@@ -490,6 +498,7 @@ export function localRunCmd(
         ...(rpcApiKey     ? [`  --ace-deployment-apikey=${rpcApiKey}`]     : []),
         ...(gasStationKey ? [`  --ace-deployment-gaskey=${gasStationKey}`] : []),
         `  --account-addr=${node.accountAddr}`,
+        ...(node.endpoint ? [`  --endpoint=${node.endpoint}`] : []),
         `  --account-sk=${node.accountSk}`,
         `  --port=${port}`,
         ...chainRpcArgs(chainRpc).map(a => `  ${a}`),
@@ -498,7 +507,7 @@ export function localRunCmd(
 
 export function localRunArgs(
     port: string,
-    node: { accountAddr: string; accountSk: string },
+    node: { accountAddr: string; accountSk: string; endpoint?: string },
     rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
 ): string[] {
@@ -509,6 +518,7 @@ export function localRunArgs(
         ...(rpcApiKey     ? [`--ace-deployment-apikey=${rpcApiKey}`]     : []),
         ...(gasStationKey ? [`--ace-deployment-gaskey=${gasStationKey}`] : []),
         `--account-addr=${node.accountAddr}`,
+        ...(node.endpoint ? [`--endpoint=${node.endpoint}`] : []),
         `--account-sk=${node.accountSk}`,
         `--port=${port}`,
         ...chainRpcArgs(chainRpc),
@@ -524,7 +534,7 @@ function defaultRepoPath(): string | undefined {
 }
 
 function nodeRunArgs(
-    node: { accountAddr: string; accountSk: string },
+    node: { accountAddr: string; accountSk: string; endpoint?: string },
     rpcUrl: string, aceAddr: string, rpcApiKey?: string, gasStationKey?: string,
     chainRpc?: ChainRpcOverrides,
     opts: { includeSecrets?: boolean } = {},
@@ -537,6 +547,7 @@ function nodeRunArgs(
         ...(includeSecrets && rpcApiKey     ? [`--ace-deployment-apikey=${rpcApiKey}`]     : []),
         ...(includeSecrets && gasStationKey ? [`--ace-deployment-gaskey=${gasStationKey}`] : []),
         `--account-addr=${node.accountAddr}`,
+        ...(node.endpoint ? [`--endpoint=${node.endpoint}`] : []),
         ...(includeSecrets ? [`--account-sk=${node.accountSk}`] : []),
         '--port=8080',
         ...chainRpcArgs(chainRpc, { includeSecrets }),
@@ -975,26 +986,27 @@ export async function runOnboarding(options: NodeNewOptions = {}): Promise<{ nod
             : await promptEndpoint('Handler service URL', defaultEndpoint);
     } else if (scheme === 'docker-monolith') {
         dockerCfg = { containerName: parsed.containerName!, port: parsed.port! };
+        const defaultEndpoint = isLocalnet ? `http://localhost:${parsed.port}` : undefined;
+        endpoint = await promptEndpoint("Your node's public URL", defaultEndpoint);
         const cmd = dockerRunCmd(parsed.containerName!, image!, parsed.port!,
-            profile, nodeRpcUrl!, net.aceAddr, rpcApiKey, gasStationKey, chainRpc);
+            { ...profile, endpoint }, nodeRpcUrl!, net.aceAddr, rpcApiKey, gasStationKey, chainRpc);
         console.log('\nStart command:\n');
         console.log(cmd);
         console.log();
         await maybeAutoRun(cmd, dockerReady(), 'Run this now?', undefined, { yes: options.yes });
-        const defaultEndpoint = isLocalnet ? `http://localhost:${parsed.port}` : undefined;
-        endpoint = await promptEndpoint("Your node's public URL", defaultEndpoint);
     } else {
         // local-build-monolith
         const repoPath = parsed.repoPath!;
         const port     = parsed.port!;
         const logMaxMb = parsed.logMaxMb!;
+        endpoint = await promptEndpoint("Your node's public URL", `http://localhost:${port}`);
         console.log('\nBuilding node binary (this may take a minute)...\n');
         execSync(localBuildCmd(repoPath), { stdio: 'inherit' });
 
         const nodeKey = makeNodeKey(net.rpcUrl, net.aceAddr, profile.accountAddr);
         const logFile = logFilePath(nodeKey);
         const binaryPath = path.join(repoPath, 'target', 'release', 'network-node');
-        const runArgs = localRunArgs(port, profile, net.rpcUrl, net.aceAddr, rpcApiKey, gasStationKey, chainRpc);
+        const runArgs = localRunArgs(port, { ...profile, endpoint }, net.rpcUrl, net.aceAddr, rpcApiKey, gasStationKey, chainRpc);
         const pid = spawnLocalNode(binaryPath, runArgs, logFile);
         console.log(`\nNode started in background  pid=${pid}  log=${logFile}\n`);
 
@@ -1002,16 +1014,11 @@ export async function runOnboarding(options: NodeNewOptions = {}): Promise<{ nod
         runLogrotate(logrotateConf);
 
         localCfg = { repoPath, port, pid, logFile, logMaxMb };
-        endpoint = await promptEndpoint("Your node's public URL", `http://localhost:${port}`);
     }
 
     await ensureAccountFunded(net.rpcUrl, profile.accountAddr, rpcApiKey, gasStationKey);
 
-    console.log('\nRegistering the endpoint on-chain...\n');
-    await registerOnChain(
-        { ...profile, rpcUrl: net.rpcUrl, aceAddr: net.aceAddr, rpcApiKey, gasStationKey },
-        endpoint,
-    );
+    console.log('\nNothing to register on chain: the node registers this endpoint, with its epoch key, at every epoch change it takes part in.\n');
 
     const node: TrackedNode = {
         rpcUrl:      net.rpcUrl,

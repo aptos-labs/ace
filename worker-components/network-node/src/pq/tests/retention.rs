@@ -129,14 +129,11 @@ fn observation(cur_node: Addr, running: Option<RunningEpochChange>, current: Opt
 fn handed_epoch_changes_are_those_the_node_may_store_material_for() {
     let (me, other, a, c) = ([1u8; 32], [2u8; 32], [0xa1; 32], [0xc1; 32]);
     let none: Vec<Addr> = vec![];
-    let running = |requires_pq_keys, failed, nxt: Addr| {
-        Some(RunningEpochChange { session: a, nxt_nodes: vec![nxt], requires_pq_keys, failed })
-    };
-    assert_eq!(observation(me, running(true, false, me), Some(c), true).handed_epoch_changes(&me), vec![a, c]);
-    assert_eq!(observation(me, running(true, true, me), Some(c), false).handed_epoch_changes(&me), none);
-    assert_eq!(observation(me, running(false, false, me), None, false).handed_epoch_changes(&me), none);
+    let running = |failed, nxt: Addr| Some(RunningEpochChange { session: a, nxt_nodes: vec![nxt], failed });
+    assert_eq!(observation(me, running(false, me), Some(c), true).handed_epoch_changes(&me), vec![a, c]);
+    assert_eq!(observation(me, running(true, me), Some(c), false).handed_epoch_changes(&me), none);
     // Only in the new committee, or only in the old one.
-    assert_eq!(observation(other, running(true, false, me), None, false).handed_epoch_changes(&me), vec![a]);
-    assert_eq!(observation(me, running(true, false, other), None, false).handed_epoch_changes(&me), vec![a]);
-    assert_eq!(observation(other, running(true, false, other), Some(c), true).handed_epoch_changes(&me), none);
+    assert_eq!(observation(other, running(false, me), None, false).handed_epoch_changes(&me), vec![a]);
+    assert_eq!(observation(me, running(false, other), None, false).handed_epoch_changes(&me), vec![a]);
+    assert_eq!(observation(other, running(false, other), Some(c), true).handed_epoch_changes(&me), none);
 }

@@ -80,7 +80,12 @@ async fn start_pq(
     sk: &ed25519_dalek::SigningKey,
 ) -> Result<Option<Arc<pq::PqMaintainer>>> {
     match open_state_store(config.state_store.as_deref(), sk).await? {
-        Some(store) => Ok(Some(pq::PqMaintainer::start(node.rpc.clone(), &node.account_addr, sk.clone(), store)?)),
+        Some(store) => {
+            let endpoint = config.endpoint.clone().filter(|e| !e.is_empty()).ok_or_else(|| {
+                anyhow::anyhow!("--endpoint (ACE_ENDPOINT / ACE_CONFIG_JSON.endpoint) is required with a state store")
+            })?;
+            Ok(Some(pq::PqMaintainer::start(node.rpc.clone(), &node.account_addr, sk.clone(), store, endpoint)?))
+        }
         None => {
             wlog!("network-node: no state store: maintaining the network only (no PQ secrets)");
             Ok(None)

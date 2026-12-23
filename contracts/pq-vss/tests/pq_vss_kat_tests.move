@@ -31,7 +31,7 @@ module ace::pq_vss_kat_tests {
     use aptos_std::from_bcs;
     use aptos_framework::timestamp;
     use ace::pq_rq;
-    use ace::pq_share_key;
+    use ace::live;
     use ace::pq_vss;
 
     const E_SESSION_ADDRESS: u64 = 1;
@@ -137,8 +137,9 @@ module ace::pq_vss_kat_tests {
 
     // ── Replay ───────────────────────────────────────────────────────────────
 
-    fun register_keys(holders: &vector<signer>) {
-        holders.for_each_ref(|h| pq_share_key::register(h, @0xec1, pq_share_key::test_xwing_ek_bytes(1)));
+    /// `n` positions registered with attempt 0xec1.
+    fun all_pinned(n: u64): vector<std::option::Option<address>> {
+        range(0, n).map(|_| std::option::some(@0xec1))
     }
 
     fun check_session_address(session: address) {
@@ -221,11 +222,10 @@ module ace::pq_vss_kat_tests {
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// Fixture case "single-4-2": holders [a, b, c, d] are positions 0..3; all but position 3 ACK.
     fun test_kat_single_4_2(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        pq_share_key::setup_for_testing();
+        live::init_for_testing();
         timestamp::set_time_has_started_for_testing(&framework);
         let hs = vector[a, b, c, d];
-        register_keys(&hs);
-        let session = pq_vss::new_session(&framework, address_of(&dealer), hs.map_ref(|h| address_of(h)));
+        let session = pq_vss::new_session(&framework, address_of(&dealer), hs.map_ref(|h| address_of(h)), all_pinned(4));
         check_session_address(session);
         let n = hs.length();
         assert!(n == 4 && pq_vss::threshold(session) == 2 && !pq_vss::is_dual(session), E_LAYOUT);
@@ -253,13 +253,12 @@ module ace::pq_vss_kat_tests {
     fun test_kat_dual_4_2_to_7_3(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        pq_share_key::setup_for_testing();
+        live::init_for_testing();
         timestamp::set_time_has_started_for_testing(&framework);
         let ws = vector[a, b, c, d, e, f, g, h, i];
-        register_keys(&ws);
         let all = ws.map_ref(|w| address_of(w));
         let session = pq_vss::new_dual_session(
-            &framework, address_of(&dealer), range(0, 4).map(|j| all[j]), range(2, 9).map(|j| all[j]),
+            &framework, address_of(&dealer), range(0, 4).map(|j| all[j]), range(2, 9).map(|j| all[j]), all_pinned(11),
         );
         check_session_address(session);
         let (n_old, t_old, n_new, t_new) = pq_vss::dual_layout(session);

@@ -71,6 +71,12 @@ struct RunArgs {
     /// Falls back to `ACE_STATE_STORE` / `ACE_CONFIG_JSON.stateStore`.
     #[arg(long)]
     state_store: Option<String>,
+    /// This node's public endpoint, e.g. `https://node1.example.com` (maintainer / monolith).
+    /// The node registers it, with its epoch key, for every epoch change it takes part in;
+    /// clients and peers reach the node there during that epoch. Required with a state store.
+    /// Falls back to `ACE_ENDPOINT` / `ACE_CONFIG_JSON.endpoint`.
+    #[arg(long)]
+    endpoint: Option<String>,
 
     /// TCP port (all modes). In monolith and handler modes serves `POST /` (user requests);
     /// in maintainer mode serves `GET /secrets` for peer handlers to pull from.
@@ -113,6 +119,7 @@ struct RunArgs {
 struct EnvConfig {
     account_sk: Option<String>,
     state_store: Option<String>,
+    endpoint: Option<String>,
     deployment_api_key: Option<String>,
     deployment_gas_key: Option<String>,
     aptos_mainnet_api_key: Option<String>,
@@ -172,6 +179,7 @@ impl RunArgs {
             "ACE_STATE_STORE",
             cfg.state_store.clone(),
         );
+        self.endpoint = option_or_env_or_config(self.endpoint, "ACE_ENDPOINT", cfg.endpoint.clone());
         self.aptos_mainnet_apikey = option_or_env_or_config(
             self.aptos_mainnet_apikey,
             "ACE_APTOS_MAINNET_APIKEY",
@@ -252,6 +260,7 @@ fn build_maintainer_config(args: &RunArgs) -> network_node::MaintainerConfig {
         account_addr: require_str("account-addr", &args.account_addr),
         account_sk_hex: require_str("account-sk", &args.account_sk),
         state_store: args.state_store.clone(),
+        endpoint: args.endpoint.clone(),
     }
 }
 

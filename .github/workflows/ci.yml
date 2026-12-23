@@ -132,7 +132,7 @@ jobs:
         run: sudo scripts/install-tools.sh
       - name: Test
         run: |
-          for pkg in core pke worker_config secret-usage pq-vss pq-dkg pq-dkr epoch-change voting network; do
+          for pkg in core pke live secret-usage pq-vss pq-dkg pq-dkr epoch-change voting network; do
             aptos move test --package-dir "contracts/$pkg"
           done
 

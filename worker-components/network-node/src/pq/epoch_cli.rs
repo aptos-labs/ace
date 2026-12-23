@@ -58,7 +58,7 @@ impl Clients {
         let current = obs.cur_nodes.contains(&me).then_some(Epoch { number: obs.epoch, created_by: obs.pq_current });
         let next = running
             .filter(|e| e.nxt_nodes.contains(&me))
-            .map(|e| Epoch { number: obs.epoch + 1, created_by: e.requires_pq_keys.then_some(e.session) });
+            .map(|e| Epoch { number: obs.epoch + 1, created_by: Some(e.session) });
 
         self.live.retain(|id, tx| (Some(*id) == current || Some(*id) == next) && !tx.is_closed());
         if let Some(id) = current {
@@ -67,9 +67,7 @@ impl Clients {
                 id,
                 Phase::Active {
                     recovery_sessions: obs.pq_secret_sessions.clone(),
-                    outgoing: running
-                        .filter(|e| e.requires_pq_keys)
-                        .map(|e| Outgoing { session: e.session, register_key: next.is_none() }),
+                    outgoing: running.map(|e| Outgoing { session: e.session, register_key: next.is_none() }),
                 },
             );
         }

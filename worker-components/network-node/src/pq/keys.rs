@@ -3,18 +3,17 @@
 
 //! Per-epoch secrets (docs/auditor/protocols.md §6.5).
 //!
-//! **One X-Wing key per worker per epoch change.** When an epoch-change attempt that involves a
-//! PQ secret starts (`epoch_change` state AWAIT_KEYS), the maintainer of every node that must
-//! take part (`epoch_change::pq_needs_key`: the new committee, plus the old committee if a PQ
-//! secret is reshared) samples a fresh 32-byte `epoch_seed`, persists it in the state store, and
-//! registers the X-Wing key derived from it with `ace::pq_share_key::register` (a transaction
-//! signed by the account key) for the attempt's epoch-change id: the address of the attempt's
-//! `epoch_change` session. If the key is in the attempt's key set (recorded on chain when
-//! AWAIT_KEYS ends), it receives every share dealt in the epoch change and the DKR masked
-//! openings; if the attempt reaches DONE it is the worker's request-envelope key for the whole
-//! epoch (the `epoch_change` field of `network::state_view_bcs` names the attempt, and the
-//! handlers get its decryption key through the `/secrets` snapshot). Everything else is derived
-//! on demand and never stored:
+//! **One X-Wing key per worker per epoch change.** When an epoch-change attempt starts
+//! (`epoch_change` state AWAIT_KEYS), the maintainer of every holder of the attempt
+//! (`epoch_change::must_register`: the new committee, plus the old committee if a secret is
+//! reshared) samples a fresh 32-byte `epoch_seed`, persists it in the state store, and registers
+//! the X-Wing key derived from it, together with its endpoint, with
+//! `ace::epoch_change::register` (a transaction signed by the account key) on the attempt's
+//! session: the attempt's epoch-change id. If it registered before AWAIT_KEYS ended, the key
+//! receives every share dealt in the epoch change and the DKR masked openings; if the attempt
+//! reaches DONE it is the worker's request-envelope key for the whole epoch (the `epoch_change`
+//! field of `network::state_view_bcs` names the attempt, and the handlers get its decryption key
+//! through the `/secrets` snapshot). Everything else is derived on demand and never stored:
 //!
 //! | Derived | KDF |
 //! |---|---|
@@ -34,21 +33,20 @@
 //! is derived from the dealing seed by the VSS backend (pilvi SPEC.md §11.3). There is no
 //! separate request key.
 //!
-//! **Epoch changes.** A seed is stored under the epoch change its key is registered for. Every
+//! **Epoch changes.** A seed is stored under the epoch change its key is registered with. Every
 //! attempt is a session of its own, so a retry after a FAILED attempt has a new epoch-change id
-//! and gets new keys. The key set pins exactly that id. `pq_share_key` registers a (worker,
-//! epoch change) pair once, so a node that loses its seed after registering cannot re-register
-//! within the attempt: its key is unusable for this epoch change (it does not ACK and its
-//! positions are revealed, which `n ≥ t + 2f` tolerates; see the state-loss table in
-//! `docs/operators/state-store.md`). It sits out until the next attempt, where it registers a
-//! key from a new seed.
+//! and collects new registrations. A holder registers once per attempt, so a node that loses
+//! its seed after registering cannot re-register within the attempt: its key is unusable for
+//! this epoch change (it does not ACK and its positions are revealed, which `n ≥ t + 2f`
+//! tolerates; see the state-loss table in `docs/operators/state-store.md`). It sits out until
+//! the next attempt, where it registers a key from a new seed.
 //!
 //! **Erasure.** A seed is deleted with everything else stored under its epoch change once the
 //! network snapshot no longer shows that epoch change as current, previous (during the buffer
 //! window) or running, and at once when it shows the attempt FAILED (`retention::needed`,
 //! `NodeContext::erase_attempt`).
 
-use super::chain::PqChain;
+use super::chain::{PqChain, Registration};
 use super::types::Addr;
 use anyhow::{Context, Result};
 use ace_state_store::PqState;
@@ -131,48 +129,50 @@ pub async fn share_dk(store: &PqState, ec: &Addr) -> Result<Option<pke_xwing::De
 /// Outcome of [`ensure_attempt_key`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
-    /// The key registered for exactly the target epoch change is backed by a seed we hold.
+    /// The key registered with the target epoch change is backed by a seed we hold.
     Existing { epoch_change: Addr },
-    /// A key was registered on chain for `epoch_change` (`fresh_seed = false`: a seed persisted
+    /// A registration was submitted for `epoch_change` (`fresh_seed = false`: a seed persisted
     /// before a crash was registered).
     Registered { epoch_change: Addr, fresh_seed: bool },
-    /// The key registered for the target `epoch_change` is not backed by a seed we hold (lost
-    /// store), and a pair is registered only once. The node sits the epoch change out as a
+    /// The key registered with the target `epoch_change` is not backed by a seed we hold (lost
+    /// store), and a holder registers only once. The node sits the epoch change out as a
     /// recipient.
     Unusable { epoch_change: Addr },
 }
 
-/// Make sure this node has a key registered for exactly `ec` (the running attempt; the key set
-/// pins nothing else) that is backed by a persisted seed.
+/// Make sure this node is registered with exactly `ec` (the running attempt; the sub-sessions
+/// pin nothing else), with a key backed by a persisted seed and with `endpoint`.
 ///
 /// Order is "store before chain": the seed is persisted before the registration transaction, so
 /// a crash in between registers the same seed on restart instead of losing it.
-pub async fn ensure_attempt_key(chain: &dyn PqChain, store: &PqState, ec: &Addr) -> Result<KeyAction> {
+pub async fn ensure_attempt_key(chain: &dyn PqChain, store: &PqState, ec: &Addr, endpoint: &str) -> Result<KeyAction> {
     let me = chain.me();
-    let Some(ek) = chain.find_share_key(&me, ec).await.context("read pq_share_key")? else {
-        return register_key(chain, store, ec).await;
+    let mine = chain.registrations(ec).await.context("read registrations")?.into_iter().find(|(h, _)| *h == me);
+    let Some((_, Some(reg))) = mine else {
+        return register(chain, store, ec, endpoint).await;
     };
     if let Some(seed) = store.get_epoch_seed(ec).await? {
-        if share_keypair(&seed).0 == ek {
+        if share_keypair(&seed).0 == reg.pk {
             return Ok(KeyAction::Existing { epoch_change: *ec });
         }
     }
     Ok(KeyAction::Unusable { epoch_change: *ec })
 }
 
-async fn register_key(chain: &dyn PqChain, store: &PqState, ec: &Addr) -> Result<KeyAction> {
+async fn register(chain: &dyn PqChain, store: &PqState, ec: &Addr, endpoint: &str) -> Result<KeyAction> {
     // A seed may already be persisted if we crashed between storing it and registering it.
-    if let Some(seed) = store.get_epoch_seed(ec).await? {
-        let (ek, _) = share_keypair(&seed);
-        chain.register_share_key(ec, &ek).await?;
-        return Ok(KeyAction::Registered { epoch_change: *ec, fresh_seed: false });
-    }
-    let mut seed = Zeroizing::new([0u8; 32]);
-    rand::rngs::OsRng.fill_bytes(seed.as_mut());
-    store.put_epoch_seed(ec, &seed).await.context("persist epoch seed")?;
-    let (ek, _) = share_keypair(&seed);
-    chain.register_share_key(ec, &ek).await?;
-    Ok(KeyAction::Registered { epoch_change: *ec, fresh_seed: true })
+    let (seed, fresh_seed) = match store.get_epoch_seed(ec).await? {
+        Some(seed) => (seed, false),
+        None => {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            rand::rngs::OsRng.fill_bytes(seed.as_mut());
+            store.put_epoch_seed(ec, &seed).await.context("persist epoch seed")?;
+            (seed, true)
+        }
+    };
+    let (pk, _) = share_keypair(&seed);
+    chain.register(ec, &Registration { pk, endpoint: endpoint.to_string() }).await?;
+    Ok(KeyAction::Registered { epoch_change: *ec, fresh_seed })
 }
 
 #[cfg(test)]

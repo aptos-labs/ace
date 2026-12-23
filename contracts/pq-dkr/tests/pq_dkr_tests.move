@@ -13,18 +13,16 @@ module ace::pq_dkr_tests {
     use aptos_std::from_bcs;
     use ace::pq_dkg;
     use ace::pq_dkr;
+    use ace::live;
     use ace::pq_rq;
-    use ace::pq_share_key;
-    use ace::pq_vss::{Self, KeySet};
+    use ace::pq_vss;
     use ace::secret_usage::{Self, Secret};
 
-    /// Workers w_0..w_{num-1} at 0xa00 + i, each with a registered PQ share key.
+    /// Workers w_0..w_{num-1} at 0xa00 + i.
     fun setup(framework: &signer, num: u64): vector<signer> {
-        pq_share_key::setup_for_testing();
+        live::init_for_testing();
         timestamp::set_time_has_started_for_testing(framework);
-        let ws = range(0, num).map(|i| account::create_signer_for_test(worker_addr(i)));
-        ws.for_each_ref(|w| pq_share_key::register(w, @0xec1, pq_share_key::test_xwing_ek_bytes(1)));
-        ws
+        range(0, num).map(|i| account::create_signer_for_test(worker_addr(i)))
     }
 
     fun worker_addr(i: u64): address {
@@ -35,14 +33,14 @@ module ace::pq_dkr_tests {
         range(from, to).map(|i| ws[i].address_of())
     }
 
-    /// Key set of epoch change 0xec1 over every worker.
-    fun all_keys(ws: &vector<signer>): pq_vss::KeySet {
-        pq_vss::key_set_snapshot(@0xec1, addrs(ws, 0, ws.length()))
+    /// `n` positions registered with attempt 0xec1.
+    fun pinned(n: u64): vector<std::option::Option<address>> {
+        range(0, n).map(|_| some(@0xec1))
     }
 
     /// A completed pq_dkg among ws[0..n), every dealer qualified.
     fun completed_dkg(framework: &signer, ws: &vector<signer>, n: u64): address {
-        let dkg = pq_dkg::new_session(framework, addrs(ws, 0, n), secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), all_keys(ws));
+        let dkg = pq_dkg::new_session(framework, addrs(ws, 0, n), secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), @0xec1, pinned(n));
         range(0, n + 1).for_each(|_| pq_dkg::touch(dkg));
         let vss = pq_dkg::vss_sessions_for_testing(dkg);
         range(0, n).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], ws));
@@ -51,15 +49,17 @@ module ace::pq_dkr_tests {
         dkg
     }
 
-    /// pq_dkr resharing `secret` from `current` (shares stored under 0xec1) to `new_nodes`.
-    fun new_dkr(framework: &signer, secret: Secret, current: vector<address>, new_nodes: vector<address>, set: KeySet): address {
-        pq_dkr::new_session(framework, secret, @0xec1, current, new_nodes, set)
+    /// pq_dkr resharing `secret` from `current` (shares stored under 0xec1) to `new_nodes`, every
+    /// node of both committees registered with attempt 0xec1.
+    fun new_dkr(framework: &signer, secret: Secret, current: vector<address>, new_nodes: vector<address>): address {
+        let (old_keys, new_keys) = (pinned(current.length()), pinned(new_nodes.length()));
+        pq_dkr::new_session(framework, secret, @0xec1, current, new_nodes, @0xec1, old_keys, new_keys)
     }
 
     /// pq_dkr from pq_dkg `dkg` (whose holders are ws[0..n_old)) to ws[new_from..new_to), with
     /// every dual session created (state VSS_IN_PROGRESS). Returns (dkr, vss_sessions).
     fun started_dkr(framework: &signer, dkg: address, ws: &vector<signer>, n_old: u64, new_from: u64, new_to: u64): (address, vector<address>) {
-        let dkr = new_dkr(framework, pq_dkg::secret_of(dkg), addrs(ws, 0, n_old), addrs(ws, new_from, new_to), all_keys(ws));
+        let dkr = new_dkr(framework, pq_dkg::secret_of(dkg), addrs(ws, 0, n_old), addrs(ws, new_from, new_to));
         range(0, n_old + 1).for_each(|_| pq_dkr::touch(dkr));
         let vss = pq_dkr::vss_sessions_for_testing(dkr);
         assert!(vss.length() == n_old, 1001);
@@ -207,7 +207,7 @@ module ace::pq_dkr_tests {
         assert!(pq_dkr::completed(dkr), 6);
 
         // Chain: reshare from the 4 holders of `dkr` back to ws[0..4).
-        let dkr2 = new_dkr(&framework, pq_dkr::secret_of(dkr), addrs(&ws, 5, 9), addrs(&ws, 0, 4), all_keys(&ws));
+        let dkr2 = new_dkr(&framework, pq_dkr::secret_of(dkr), addrs(&ws, 5, 9), addrs(&ws, 0, 4));
         range(0, 5).for_each(|_| pq_dkr::touch(dkr2));
         let vss2 = pq_dkr::vss_sessions_for_testing(dkr2);
         assert!(vss2.length() == 4, 8);
@@ -490,25 +490,36 @@ module ace::pq_dkr_tests {
         let ws = setup(&framework, 4);
         let dkg = completed_dkg(&framework, &ws, 4);
         let nodes = range(0, 21).map(|i| from_bcs::to_address(bcs::to_bytes(&((i as u256) + 0x1000))));
-        new_dkr(&framework, pq_dkg::secret_of(dkg), addrs(&ws, 0, 4), nodes, all_keys(&ws));
+        new_dkr(&framework, pq_dkg::secret_of(dkg), addrs(&ws, 0, 4), nodes);
     }
 
     #[test(framework = @0x1)]
-    /// The dual sessions pin both committees from the key set: a holder outside it (or with no
-    /// key for its epoch change) is none in every segment it belongs to.
-    fun test_dkr_pins_from_key_set(framework: signer) {
+    /// The dual sessions pin both segments exactly as given: old segment first, then new.
+    fun test_dkr_pins_as_given(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
-        // Attempt 2: everyone but ws[1] (old and new committee) and ws[6] (new only) registers.
-        range(0, 7).for_each(|i| {
-            if (i != 1 && i != 6) pq_share_key::register(&ws[i], @0xec2, pq_share_key::test_xwing_ek_bytes(2));
-        });
-        let set = pq_vss::key_set_snapshot(@0xec2, addrs(&ws, 0, 7));
-        let dkr = new_dkr(&framework, pq_dkg::secret_of(dkg), addrs(&ws, 0, 4), addrs(&ws, 0, 7), set);
-        range(0, 5).for_each(|_| pq_dkr::touch(dkr));
+        // Attempt 2: everyone but ws[1] (old and new committee) and ws[6] (new only) registered.
         let k = some(@0xec2);
-        let want = vector[k, none(), k, k, k, none(), k, k, k, k, none()];
+        let old_keys = vector[k, none(), k, k];
+        let new_keys = vector[k, none(), k, k, k, k, none()];
+        let dkr = pq_dkr::new_session(
+            &framework, pq_dkg::secret_of(dkg), @0xec1, addrs(&ws, 0, 4), addrs(&ws, 0, 7), @0xec2, old_keys, new_keys,
+        );
+        range(0, 5).for_each(|_| pq_dkr::touch(dkr));
+        let want = old_keys;
+        want.append(new_keys);
         pq_dkr::vss_sessions_for_testing(dkr).for_each(|v| assert!(pq_vss::recipient_keys(v) == want, 0));
+    }
+
+    #[test(framework = @0x1)]
+    #[expected_failure(abort_code = 0x1000a, location = ace::pq_dkr)]
+    /// One pin per node in each segment.
+    fun test_dkr_pins_length_checked(framework: signer) {
+        let ws = setup(&framework, 4);
+        let dkg = completed_dkg(&framework, &ws, 4);
+        pq_dkr::new_session(
+            &framework, pq_dkg::secret_of(dkg), @0xec1, addrs(&ws, 0, 4), addrs(&ws, 0, 4), @0xec2, pinned(4), pinned(3),
+        );
     }
 
     #[test(framework = @0x1)]

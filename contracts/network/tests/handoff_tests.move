@@ -7,15 +7,14 @@ module ace::handoff_tests {
     use std::string::utf8;
     use ace::handoff;
     use ace::pke;
-    use ace::pq_share_key;
     use ace::secret_usage;
 
     fun sample(): handoff::Handoff {
-        let key = pke::enc_key_from_bytes(pq_share_key::test_xwing_ek_bytes(3));
+        let key = pke::enc_key_from_bytes(pke::test_xwing_ek_bytes(3));
         handoff::new_v1(
             7, 1_000, 60_000_000,
             vector[@0xa1, @0xa2, @0xa3, @0xa4],
-            vector[utf8(b"http://a"), utf8(b"http://b"), utf8(b"http://c"), utf8(b"http://d")],
+            vector[some(utf8(b"http://a")), some(utf8(b"http://b")), none(), some(utf8(b"http://d"))],
             @0xec7,
             vector[some(key), none(), some(key), some(key)],
             @0xec6,
@@ -33,8 +32,8 @@ module ace::handoff_tests {
         assert!(decoded == h, 1);
         let (epoch, start, duration, nodes, endpoints, ec, keys, previous, secrets) = handoff::unpack(decoded);
         assert!(epoch == 7 && start == 1_000 && duration == 60_000_000 && nodes.length() == 4, 2);
-        assert!(endpoints[1] == utf8(b"http://b") && ec == @0xec7 && previous == @0xec6, 3);
-        assert!(keys[1].is_none() && keys[0] == some(pke::enc_key_from_bytes(pq_share_key::test_xwing_ek_bytes(3))), 4);
+        assert!(endpoints[1] == some(utf8(b"http://b")) && endpoints[2].is_none() && ec == @0xec7 && previous == @0xec6, 3);
+        assert!(keys[1].is_none() && keys[0] == some(pke::enc_key_from_bytes(pke::test_xwing_ek_bytes(3))), 4);
         assert!(secret_usage::secret_session(&secrets[0]) == @0x5f, 5);
     }
 

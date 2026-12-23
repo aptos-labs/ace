@@ -1,24 +1,30 @@
+// Copyright (c) Aptos Labs
+// SPDX-License-Identifier: Apache-2.0
+
 /// An epoch change: reshares `secrets_to_reshare` and creates `new_secret_requests` for
 /// `nxt_nodes`. See docs/auditor/protocols.md §4 and §6.5.
 ///
 /// Each attempt is one session object; its address is the attempt's epoch-change id, which names
-/// the attempt's keys, key set, shares and seeds. A retry after FAILED is a new session, so it
-/// needs new keys. Both committees have 4 to 20 nodes (`pq_vss::committee_size_supported`).
+/// the attempt's registrations, shares and seeds. A retry after FAILED is a new session, so it
+/// needs new registrations. Both committees have 4 to 20 nodes
+/// (`pq_vss::committee_size_supported`).
+///
+/// Registration is per attempt: the session holds, for every node that takes part (`holders`:
+/// the new committee, plus the old committee if a secret is reshared), the X-Wing key and the
+/// endpoint that node registered for exactly this attempt (`regs`). Nothing about a node
+/// outlives the epoch its registration set up. There is no per-worker registry.
 ///
 /// State machine (`Session.state_code`):
-/// - AWAIT_KEYS (4, only if a secret is involved): every node that must take part registers a
-///   fresh X-Wing epoch key (`pq_share_key`) for this attempt's epoch-change id (the session
-///   address): the new committee, plus the old committee if a secret is reshared (a DKG-only
-///   transition needs no old-committee keys). AWAIT_KEYS ends as soon as every required node has
-///   a key for exactly this epoch change, or at `KEY_WAIT_DEADLINE_MICROS` if at least n' - f' of
-///   `nxt_nodes` (and, if a secret is reshared, n - f of `cur_nodes`) have one
-///   (f = floor((n-1)/3), `pq_vss::derived_fault_bound`). Below that at the deadline: FAILED.
-///   When it ends, the keys registered at that moment are recorded as the attempt's key set
-///   (`key_set`). Every sub-session pins exactly those keys; later registrations are ignored. A
-///   node without a key in the set is a no-key position in every sub-session: no ciphertext, its
-///   share goes through the public reveal path and counts toward the reveal cap f. If the
-///   attempt reaches DONE, the same key is the worker's request-envelope key for the new epoch
-///   (`network` records the epoch change as current).
+/// - AWAIT_KEYS (4): every holder registers (`register`) a fresh X-Wing epoch key and its
+///   endpoint for this attempt. AWAIT_KEYS ends as soon as every holder has registered, or at
+///   `KEY_WAIT_DEADLINE_MICROS` if at least n' - f' of `nxt_nodes` (and, if a secret is reshared,
+///   n - f of `cur_nodes`) have (f = floor((n-1)/3), `pq_vss::derived_fault_bound`). Below that at
+///   the deadline: FAILED. `register` aborts once AWAIT_KEYS is over, so the registrations are
+///   final from then on: every sub-session pins exactly them. A holder without a registration
+///   is a no-key position in every sub-session: no ciphertext, its share goes through the public
+///   reveal path and counts toward the reveal cap f. If the attempt reaches DONE, `network`
+///   copies the new committee's registrations into the epoch: the key is the worker's
+///   request-envelope key and the endpoint is where clients and peers reach it.
 /// - START_DKRS (0) / START_DKGS (1): one sub-session per `touch`: a `pq_dkr` per secret to
 ///   reshare (from `cur_nodes`, which hold it under `old_epoch_change`), a `pq_dkg` per new
 ///   secret. Thresholds are derived from the committee sizes.
@@ -30,43 +36,62 @@
 ///   is cancelled. `results` aborts; `network` stays in the old epoch and may start a new
 ///   attempt (a new session).
 module ace::epoch_change {
+    use std::bcs;
     use std::error;
+    use std::option::{Self, Option};
     use std::signer::address_of;
+    use std::string::{Self, String};
     use aptos_framework::event;
     use aptos_framework::object::{Self, ExtendRef};
     use aptos_framework::timestamp;
+    use aptos_std::bcs_stream;
     use ace::live;
+    use ace::pke::{Self, EncryptionKey};
     use ace::pq_dkg;
     use ace::pq_dkr;
-    use ace::pq_vss::{Self, KeySet};
+    use ace::pq_vss;
     use ace::secret_usage::{Self, Secret, SecretRequest};
 
     const E_SESSION_NOT_COMPLETED: u64 = 1;
+    /// `register` outside AWAIT_KEYS.
+    const E_NOT_AWAITING_KEYS: u64 = 2;
+    /// The caller is not a holder of this attempt.
+    const E_NOT_A_HOLDER: u64 = 3;
     /// A committee is outside [4, 20].
     const E_COMMITTEE_SIZE_UNSUPPORTED: u64 = 4;
+    /// The caller already registered for this attempt.
+    const E_ALREADY_REGISTERED: u64 = 5;
+    /// `reg_data` is not a BCS `RegData`, or has trailing bytes.
+    const E_MALFORMED_REG_DATA: u64 = 6;
+    /// The key is not an X-Wing (PKE scheme 2) key.
+    const E_REQUIRES_XWING: u64 = 7;
+    /// An endpoint longer than `MAX_ENDPOINT_BYTES`, or empty.
+    const E_BAD_ENDPOINT: u64 = 8;
 
     const STATE__START_DKRS: u8 = 0;
     const STATE__START_DKGS: u8 = 1;
     const STATE__AWAIT_SUBSESSION_COMPLETION: u8 = 2;
     const STATE__DONE: u8 = 3;
-    /// Waiting for fresh epoch keys (see module docs).
+    /// Waiting for the holders' registrations (see module docs).
     const STATE__AWAIT_KEYS: u8 = 4;
     /// The attempt was abandoned (see module docs). Terminal.
     const STATE__FAILED: u8 = 5;
 
     /// `Session.failure` values.
     const FAILURE__NONE: u8 = 0;
-    /// AWAIT_KEYS reached its deadline below n' - f' new (or n - f old) keys.
+    /// AWAIT_KEYS reached its deadline below n' - f' new (or n - f old) registrations.
     const FAILURE__KEYS: u8 = 1;
     /// A sub-session failed.
     const FAILURE__SUBSESSION: u8 = 2;
     /// Not DONE within `TRANSITION_DEADLINE_MICROS`.
     const FAILURE__DEADLINE: u8 = 3;
 
-    /// How long AWAIT_KEYS waits for every required key before it settles for n - f of each
-    /// required committee (or fails). A node registers its key with one transaction as soon as
-    /// it sees the transition; 10 minutes covers a node restart or an RPC outage with a wide
-    /// margin, and the wait ends early once every key is present.
+    const MAX_ENDPOINT_BYTES: u64 = 256;
+
+    /// How long AWAIT_KEYS waits for every holder's registration before it settles for n - f of
+    /// each required committee (or fails). A node registers with one transaction as soon as it
+    /// sees the attempt; 10 minutes covers a node restart or an RPC outage with a wide margin,
+    /// and the wait ends early once everyone has registered.
     const KEY_WAIT_DEADLINE_MICROS: u64 = 600_000_000;
 
     /// Overall deadline of an attempt, from its creation (AWAIT_KEYS included). The slowest
@@ -77,6 +102,20 @@ module ace::epoch_change {
     /// digests. One hour leaves a margin for restarts and RPC outages while bounding how long a
     /// stalled sub-session can hold the network in the old epoch before a retry.
     const TRANSITION_DEADLINE_MICROS: u64 = 3_600_000_000;
+
+    /// What a holder registers for one attempt (docs/auditor/wire-formats.md §5.7).
+    struct RegData has copy, drop, store {
+        /// The node's X-Wing key for the epoch this attempt sets up.
+        pk: EncryptionKey,
+        /// Where the node serves requests and peer pulls during that epoch.
+        endpoint: String,
+    }
+
+    /// `registrations_bcs`: the holders and their registrations, aligned.
+    struct Registrations has drop {
+        holders: vector<address>,
+        regs: vector<Option<RegData>>,
+    }
 
     struct Session has key {
         caller: address,
@@ -92,9 +131,12 @@ module ace::epoch_change {
         dkrs: vector<address>,
         /// Creation time: start of AWAIT_KEYS and of the overall deadline.
         start_micros: u64,
-        /// The attempt's key set, recorded when AWAIT_KEYS ends (empty before, and for
-        /// transitions without a secret).
-        key_set: KeySet,
+        /// The nodes that must register: `nxt_nodes`, then the nodes only in `cur_nodes` if a
+        /// secret is reshared.
+        holders: vector<address>,
+        /// regs[i]: holders[i]'s registration, none until it registers. Final once AWAIT_KEYS
+        /// is over.
+        regs: vector<Option<RegData>>,
         /// `FAILURE__*`; `FAILURE__NONE` unless FAILED.
         failure: u8,
     }
@@ -112,7 +154,7 @@ module ace::epoch_change {
 
     /// Create an epoch-change attempt from `cur_nodes` (holding `secrets_to_reshare` under
     /// `old_epoch_change`) to `nxt_nodes`; the returned session address is its epoch-change id.
-    /// It starts in AWAIT_KEYS if a secret is involved, else in START_DKRS (see module docs).
+    /// It starts in AWAIT_KEYS (see module docs).
     public fun new_attempt(
         caller: &signer,
         cur_nodes: vector<address>,
@@ -125,7 +167,12 @@ module ace::epoch_change {
         assert_committee_size(cur_nodes.length());
         assert_committee_size(nxt_nodes.length());
         new_secret_requests.for_each_ref(|request| secret_usage::validate_request(request));
-        let needs_keys = !secrets_to_reshare.is_empty() || !new_secret_requests.is_empty();
+        let holders = nxt_nodes;
+        if (!secrets_to_reshare.is_empty()) {
+            cur_nodes.for_each_ref(|n| {
+                if (!holders.contains(n)) holders.push_back(*n);
+            });
+        };
         let caller_addr = address_of(caller);
         let object_ref = object::create_sticky_object(caller_addr);
         let object_signer = object_ref.generate_signer();
@@ -138,11 +185,12 @@ module ace::epoch_change {
             old_epoch_change,
             secrets_to_reshare,
             new_secret_requests,
-            state_code: if (needs_keys) STATE__AWAIT_KEYS else STATE__START_DKRS,
+            state_code: STATE__AWAIT_KEYS,
             dkgs: vector[],
             dkrs: vector[],
             start_micros: timestamp::now_microseconds(),
-            key_set: pq_vss::empty_key_set(session_addr),
+            regs: holders.map_ref(|_| option::none()),
+            holders,
             failure: FAILURE__NONE,
         });
         move_to(&object_signer, SignerStore { extend_ref: object_ref.generate_extend_ref() });
@@ -153,28 +201,56 @@ module ace::epoch_change {
         assert!(pq_vss::committee_size_supported(n), error::invalid_argument(E_COMMITTEE_SIZE_UNSUPPORTED));
     }
 
-    /// Nodes that must register a key in AWAIT_KEYS: `nxt_nodes`, plus `cur_nodes` (deduplicated)
-    /// if a secret is reshared.
-    fun key_holders(session: &Session): vector<address> {
-        let nodes = session.nxt_nodes;
-        if (!session.secrets_to_reshare.is_empty()) {
-            session.cur_nodes.for_each_ref(|n| {
-                if (!nodes.contains(n)) nodes.push_back(*n);
-            });
-        };
-        nodes
+    /// A holder registers its X-Wing key and endpoint for the attempt `session_addr`, while it
+    /// is in AWAIT_KEYS. `reg_data` = BCS `RegData { pk: pke::EncryptionKey, endpoint: String }`
+    /// (X-Wing only). Once per holder per attempt. Aborts unless this version is live.
+    public entry fun register(worker: &signer, session_addr: address, reg_data: vector<u8>) {
+        live::assert_live();
+        let session = &mut Session[session_addr];
+        assert!(session.state_code == STATE__AWAIT_KEYS, error::invalid_state(E_NOT_AWAITING_KEYS));
+        let (found, idx) = session.holders.index_of(&address_of(worker));
+        assert!(found, error::permission_denied(E_NOT_A_HOLDER));
+        assert!(session.regs[idx].is_none(), error::invalid_argument(E_ALREADY_REGISTERED));
+        session.regs[idx] = option::some(parse_reg_data(reg_data));
     }
 
-    /// AWAIT_KEYS: returns (proceed, fail). proceed: every required key is present, or the
-    /// deadline passed with enough keys. fail: the deadline passed without enough. Counts keys
-    /// registered for `session_addr` (the attempt's epoch-change id).
-    fun keys_decision(session_addr: address, session: &Session, now: u64): (bool, bool) {
-        let set = pq_vss::key_set_snapshot(session_addr, key_holders(session));
+    fun parse_reg_data(bytes: vector<u8>): RegData {
+        let s = bcs_stream::new(bytes);
+        let pk = pke::deserialize_enc_key(&mut s);
+        let endpoint = bcs_stream::deserialize_string(&mut s);
+        assert!(!bcs_stream::has_remaining(&mut s), error::invalid_argument(E_MALFORMED_REG_DATA));
+        assert!(pke::get_enc_key_scheme(&pk) == pke::scheme_xwing(), error::invalid_argument(E_REQUIRES_XWING));
+        let len = string::length(&endpoint);
+        assert!(len > 0 && len <= MAX_ENDPOINT_BYTES, error::invalid_argument(E_BAD_ENDPOINT));
+        RegData { pk, endpoint }
+    }
+
+    /// How many of `nodes` have registered.
+    fun reg_count(session: &Session, nodes: &vector<address>): u64 {
+        let count = 0;
+        nodes.for_each_ref(|n| if (is_registered(session, n)) count += 1);
+        count
+    }
+
+    fun is_registered(session: &Session, node: &address): bool {
+        let (found, i) = session.holders.index_of(node);
+        found && session.regs[i].is_some()
+    }
+
+    /// The pin of each of `nodes` for the attempt's sub-sessions: `some(session_addr)` for a
+    /// registered node, `none` otherwise.
+    fun pins(session: &Session, session_addr: address, nodes: &vector<address>): vector<Option<address>> {
+        nodes.map_ref(|n| if (is_registered(session, n)) option::some(session_addr) else option::none())
+    }
+
+    /// AWAIT_KEYS: returns (proceed, fail). proceed: every holder registered, or the deadline
+    /// passed with enough registrations. fail: the deadline passed without enough.
+    fun keys_decision(session: &Session, now: u64): (bool, bool) {
         let n_nxt = session.nxt_nodes.length();
-        let nxt_fresh = pq_vss::key_set_count(&set, &session.nxt_nodes);
+        let nxt_fresh = reg_count(session, &session.nxt_nodes);
         let (cur_all, cur_enough) = if (!session.secrets_to_reshare.is_empty()) {
             let n = session.cur_nodes.length();
-            let cur_fresh = pq_vss::key_set_count(&set, &session.cur_nodes);
+            let cur_fresh = reg_count(session, &session.cur_nodes);
             (cur_fresh == n, cur_fresh + pq_vss::derived_fault_bound(n) >= n)
         } else {
             (true, true)
@@ -203,11 +279,9 @@ module ace::epoch_change {
 
     fun touch_await_keys(session_addr: address) {
         let now = timestamp::now_microseconds();
-        let (proceed, fail_now) = keys_decision(session_addr, &Session[session_addr], now);
+        let (proceed, fail_now) = keys_decision(&Session[session_addr], now);
         if (proceed) {
-            let session = &mut Session[session_addr];
-            session.key_set = pq_vss::key_set_snapshot(session_addr, key_holders(session));
-            session.state_code = STATE__START_DKRS;
+            Session[session_addr].state_code = STATE__START_DKRS;
         } else if (fail_now) {
             fail(session_addr, FAILURE__KEYS);
         }
@@ -223,7 +297,8 @@ module ace::epoch_change {
         let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
         let dkr = pq_dkr::new_session(
             &caller, session.secrets_to_reshare[idx], session.old_epoch_change,
-            session.cur_nodes, session.nxt_nodes, session.key_set,
+            session.cur_nodes, session.nxt_nodes, session_addr,
+            pins(session, session_addr, &session.cur_nodes), pins(session, session_addr, &session.nxt_nodes),
         );
         session.dkrs.push_back(dkr);
     }
@@ -239,7 +314,7 @@ module ace::epoch_change {
         let request = &session.new_secret_requests[idx];
         let dkg = pq_dkg::new_session(
             &caller, session.nxt_nodes, secret_usage::request_expected_usage(request),
-            secret_usage::request_note(request), session.key_set,
+            secret_usage::request_note(request), session_addr, pins(session, session_addr, &session.nxt_nodes),
         );
         session.dkgs.push_back(dkg);
     }
@@ -309,31 +384,50 @@ module ace::epoch_change {
     }
 
     #[view]
-    /// Whether this attempt needs epoch keys, registered in `pq_share_key` for `session_addr`
-    /// (its epoch-change id): true iff a secret is reshared or created.
-    public fun requires_pq_keys(session_addr: address): bool {
+    /// Whether `node` must register for `session_addr`: it is in `nxt_nodes`, or in `cur_nodes`
+    /// and a secret is reshared.
+    public fun must_register(session_addr: address, node: address): bool {
+        Session[session_addr].holders.contains(&node)
+    }
+
+    #[view]
+    /// Whether `node` has registered for `session_addr`.
+    public fun registered(session_addr: address, node: address): bool {
+        is_registered(&Session[session_addr], &node)
+    }
+
+    #[view]
+    /// The attempt's holders.
+    public fun holders(session_addr: address): vector<address> {
+        Session[session_addr].holders
+    }
+
+    #[view]
+    /// BCS `Registrations { holders, regs }`: every holder and its registration, if any
+    /// (docs/auditor/wire-formats.md §5.7). Final once AWAIT_KEYS is over.
+    public fun registrations_bcs(session_addr: address): vector<u8> {
         let session = &Session[session_addr];
-        !session.secrets_to_reshare.is_empty() || !session.new_secret_requests.is_empty()
+        bcs::to_bytes(&Registrations { holders: session.holders, regs: session.regs })
+    }
+
+    /// (endpoint, key) registered by each of `nodes`, none where a node did not register.
+    public fun registrations_of(session_addr: address, nodes: &vector<address>): (vector<Option<String>>, vector<Option<EncryptionKey>>) {
+        let session = &Session[session_addr];
+        let regs: vector<Option<RegData>> = nodes.map_ref(|n| {
+            let (found, i) = session.holders.index_of(n);
+            if (found) session.regs[i] else option::none()
+        });
+        let endpoints = regs.map_ref(|r: &Option<RegData>| {
+            if (r.is_some()) option::some(r.borrow().endpoint) else option::none()
+        });
+        let keys = regs.map_ref(|r: &Option<RegData>| {
+            if (r.is_some()) option::some(r.borrow().pk) else option::none()
+        });
+        (endpoints, keys)
     }
 
     #[view]
-    /// Whether `node` must register an epoch key for `session_addr`: the attempt needs keys and
-    /// `node` is in `nxt_nodes`, or in `cur_nodes` and a secret is reshared.
-    public fun pq_needs_key(session_addr: address, node: address): bool {
-        if (!requires_pq_keys(session_addr)) return false;
-        key_holders(&Session[session_addr]).contains(&node)
-    }
-
-    #[view]
-    /// The attempt's key set: (nodes, has_key); has_key[i] is true iff nodes[i] had a key
-    /// registered for `session_addr` when AWAIT_KEYS ended. Empty until then.
-    public fun key_set_of(session_addr: address): (vector<address>, vector<bool>) {
-        let (_, nodes, has_key) = pq_vss::key_set_fields(&Session[session_addr].key_set);
-        (nodes, has_key)
-    }
-
-    #[view]
-    /// True while the session waits for fresh epoch keys (AWAIT_KEYS).
+    /// True while the session waits for registrations (AWAIT_KEYS).
     public fun awaiting_keys(session_addr: address): bool {
         Session[session_addr].state_code == STATE__AWAIT_KEYS
     }
@@ -352,6 +446,13 @@ module ace::epoch_change {
         let secrets = session.dkrs.map_ref(|r| pq_dkr::secret_of(*r));
         secrets.append(session.dkgs.map_ref(|g| pq_dkg::secret_of(*g)));
         (session.nxt_nodes, secrets, session.nxt_epoch_duration_micros)
+    }
+
+    #[test_only]
+    /// BCS `RegData` for tests: a dummy X-Wing key tweaked by `tweak`, endpoint `endpoint`.
+    public fun test_reg_data(tweak: u8, endpoint: vector<u8>): vector<u8> {
+        let pk = pke::enc_key_from_bytes(pke::test_xwing_ek_bytes(tweak));
+        bcs::to_bytes(&RegData { pk, endpoint: string::utf8(endpoint) })
     }
 
     #[test_only]

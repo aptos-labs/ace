@@ -15,7 +15,7 @@ fn state_view_decodes_in_move_field_order() {
     assert_eq!(s.successor(), None);
     assert_eq!(s.ledger_version, Some(42));
     assert_eq!(s.cur_nodes(), vec![[0x01; 32], [0x02; 32]]);
-    assert_eq!(s.view.nodes[1].endpoint, "http://n2");
+    assert_eq!(s.view.nodes[1].endpoint.as_deref(), Some("http://n2"));
     assert!(matches!(&s.view.nodes[0].epoch_key, Some(EncryptionKey::XWing(k)) if k.pk == vec![9, 9, 9]));
     assert!(s.view.nodes[1].epoch_key.is_none());
     let secret = &s.view.secrets[0];
@@ -26,7 +26,7 @@ fn state_view_decodes_in_move_field_order() {
     assert_eq!((p.target_epoch, p.votes.clone(), p.voting_passed), (8, vec![true, false], true));
     let info = s.view.epoch_change_info.as_ref().unwrap();
     assert_eq!((info.triggering_proposal_idx, info.next_version), (Some(1), [0xA2; 32]));
-    assert!(info.requires_pq_keys && !info.failed);
+    assert!(!info.failed);
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn pq_observation_reads_epoch_changes_and_secrets() {
     assert_eq!(obs.pq_secrets, vec![([0x51; 32], 16)]);
     let ec = obs.epoch_change.unwrap();
     assert_eq!((ec.session, ec.nxt_nodes), ([0xE2; 32], vec![[0x03; 32]]));
-    assert!(ec.requires_pq_keys && !ec.failed);
+    assert!(!ec.failed);
 }
 
 #[test]

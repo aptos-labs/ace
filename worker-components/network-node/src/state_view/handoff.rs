@@ -18,10 +18,10 @@ enum Handoff {
         epoch_start_time_micros: u64,
         epoch_duration_micros: u64,
         nodes: Vec<Addr>,
-        /// endpoints[i]: nodes[i]'s endpoint.
-        endpoints: Vec<String>,
+        /// endpoints[i]: the endpoint nodes[i] registered with `epoch_change`, if it did.
+        endpoints: Vec<Option<String>>,
         epoch_change: Addr,
-        /// epoch_keys[i]: nodes[i]'s key registered for `epoch_change`.
+        /// epoch_keys[i]: nodes[i]'s key registered with `epoch_change`, if it did.
         epoch_keys: Vec<Option<EncryptionKey>>,
         previous_epoch_change: Addr,
         secrets: Vec<SecretView>,

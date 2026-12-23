@@ -4,8 +4,8 @@
 //! HTTP server that handles `POST /` requests for post-quantum threshold-PRF partial evaluations
 //! (`WorkerRequest::PqPrf`, wire-formats §3).
 //!
-//! Request body: hex-encoded X-Wing ciphertext to this node's per-epoch `pq_share_key`, with
-//! associated data binding the epoch change the key is registered for. The plaintext is a BCS
+//! Request body: hex-encoded X-Wing ciphertext to the key this node registered with the epoch's
+//! epoch change, with associated data binding that epoch change. The plaintext is a BCS
 //! [`crate::verify::WorkerRequest`]. Response body: the pilvi partial (`01 02 i ‖ 3040 B`),
 //! X-Wing-encrypted to the client's key. A node without an epoch key or a share answers 503 / 404
 //! with a text body.

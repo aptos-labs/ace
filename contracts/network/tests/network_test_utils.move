@@ -13,10 +13,9 @@ module ace::network_test_utils {
     use ace::epoch_spec;
     use ace::handoff;
     use ace::network;
-    use ace::pke::EncryptionKey;
+    use ace::pke::{Self, EncryptionKey};
     use ace::pq_dkg;
     use ace::pq_dkr;
-    use ace::pq_share_key;
     use ace::pq_vss;
     use ace::secret_usage::{Self, Secret, SecretRequest};
     use ace::voting;
@@ -26,13 +25,16 @@ module ace::network_test_utils {
         ws.map_ref(|w| address_of(w))
     }
 
-    /// "http://n0", "http://n1", ...
-    public fun endpoints(n: u64): vector<String> {
-        range(0, n).map(|i| {
-            let e = utf8(b"http://n");
-            e.append(std::string_utils::to_string(&i));
-            e
-        })
+    /// "http://n0", "http://n1", ... (what node i registers in `complete_attempt`).
+    public fun endpoint(i: u64): String {
+        let e = utf8(b"http://n");
+        e.append(std::string_utils::to_string(&i));
+        e
+    }
+
+    /// `some(endpoint(0))`, ..., `some(endpoint(n - 1))`.
+    public fun endpoints(n: u64): vector<Option<String>> {
+        range(0, n).map(|i| option::some(endpoint(i)))
     }
 
     /// The genesis handoff for `nodes`: epoch 0, starting now, no epoch change, no secrets.
@@ -93,14 +95,18 @@ module ace::network_test_utils {
         &ws[i]
     }
 
-    /// Drives the running attempt to DONE and applies it with `network::touch`: every node that
-    /// needs a key registers one, every dealer deals and is ACKed, every new holder posts the
-    /// same digest. `ws` holds the signers of both committees.
+    /// Drives the running attempt to DONE and applies it with `network::touch`: every holder
+    /// ws[i] registers (key tweak i, `endpoint(i)`), every dealer deals and is ACKed, every new
+    /// holder posts the same digest. `ws` holds the signers of both committees.
     public fun complete_attempt(ws: &vector<signer>) {
         let ec = running_attempt();
-        ws.for_each_ref(|w| {
-            if (epoch_change::pq_needs_key(ec, address_of(w))) {
-                pq_share_key::register(w, ec, pq_share_key::test_xwing_ek_bytes(1));
+        range(0, ws.length()).for_each(|i| {
+            let w = &ws[i];
+            if (epoch_change::must_register(ec, address_of(w))) {
+                let bytes = std::bcs::to_bytes(&endpoint(i));
+                let reg = pke::test_xwing_ek_bytes((i as u8));
+                reg.append(bytes);
+                epoch_change::register(w, ec, reg);
             }
         });
         let i = 0;

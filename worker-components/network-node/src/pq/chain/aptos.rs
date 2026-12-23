@@ -5,11 +5,12 @@
 //! ([`super::versions`]).
 
 use super::versions::{classify, is_not_live_abort, SessionModule, Versions};
-use super::{PqChain, PqDkgSession, PqDkrSession, PqVssSession, PqVssSessionBcs, SessionKind};
+use super::{PqChain, PqDkgSession, PqDkrSession, PqVssSession, PqVssSessionBcs, Registration, SessionKind};
 use crate::pq::types::{addr_hex, parse_addr, Addr};
 use crate::pq::vss::{Reveal, OPENING_ELEMENTS};
 use crate::wlog;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use vss_common::{pke, pke_xwing, AptosRpc, TxnArg};
 
@@ -53,9 +54,6 @@ impl AptosPqChain {
     }
 
     /// The version other reads go to.
-    fn read_version(&self) -> Result<Addr> {
-        self.versions.read().ok_or_else(|| anyhow!("no ACE version read yet"))
-    }
 
     /// Submit `<version>::<module_fn>`. A write `version` cannot accept (it is not the current
     /// version, or the transaction aborts with `E_NOT_LIVE`) is skipped and reported as done.
@@ -162,8 +160,22 @@ pub(super) fn xwing_from_pke(ek: pke::EncryptionKey) -> Result<pke_xwing::Encryp
             k.validate()?;
             Ok(k)
         }
-        _ => Err(anyhow!("pq_share_key holds a non-X-Wing key")),
+        _ => Err(anyhow!("the registered key is not an X-Wing key")),
     }
+}
+
+/// `epoch_change::RegData`.
+#[derive(Deserialize, Serialize)]
+struct RegDataWire {
+    pk: pke::EncryptionKey,
+    endpoint: String,
+}
+
+/// `epoch_change::Registrations` (the bytes of `registrations_bcs`).
+#[derive(Deserialize)]
+struct RegistrationsWire {
+    holders: Vec<Addr>,
+    regs: Vec<Option<RegDataWire>>,
 }
 
 fn json_addrs(v: &Value, field: &str) -> Result<Vec<Addr>> {
@@ -191,33 +203,33 @@ impl PqChain for AptosPqChain {
         raw.as_slice().try_into().map_err(|_| anyhow!("authentication key is not 32 bytes"))
     }
 
-    async fn endpoint(&self, worker: &Addr) -> Result<Option<String>> {
-        let version = self.read_version()?;
-        match self.view(&version, "worker_config::get_endpoint", &[a(worker)]).await {
-            Ok(r) => Ok(r.first().and_then(|v| v.as_str()).map(|s| s.to_string())),
-            Err(_) => Ok(None),
-        }
+    async fn registrations(&self, epoch_change: &Addr) -> Result<Vec<(Addr, Option<Registration>)>> {
+        let b = self.session_bytes(epoch_change, "epoch_change::registrations_bcs").await?;
+        let w: RegistrationsWire = bcs::from_bytes(&b).map_err(|e| anyhow!("epoch_change::Registrations BCS: {e}"))?;
+        ensure!(w.holders.len() == w.regs.len(), "registrations: {} holders, {} entries", w.holders.len(), w.regs.len());
+        w.holders
+            .into_iter()
+            .zip(w.regs)
+            .map(|(holder, reg)| {
+                let reg = match reg {
+                    None => None,
+                    Some(r) => Some(Registration { pk: xwing_from_pke(r.pk)?, endpoint: r.endpoint }),
+                };
+                Ok((holder, reg))
+            })
+            .collect()
     }
 
-    async fn find_share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<Option<pke_xwing::EncryptionKey>> {
-        let version = self.version_of(epoch_change).await?;
-        let r = self.view(&version, "pq_share_key::has_key_for", &[a(worker), a(epoch_change)]).await?;
-        if !value_bool(r.first(), "has_key_for")? {
-            return Ok(None);
-        }
-        self.share_key(worker, epoch_change).await.map(Some)
+    async fn must_register(&self, epoch_change: &Addr) -> Result<bool> {
+        let r = self.session_view(epoch_change, "epoch_change::must_register", &[a(epoch_change), a(&self.me)]).await?;
+        value_bool(r.first(), "must_register")
     }
 
-    async fn share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<pke_xwing::EncryptionKey> {
-        let version = self.version_of(epoch_change).await?;
-        let b = self.view_bytes(&version, "pq_share_key::get_key_bcs", &[a(worker), a(epoch_change)]).await?;
-        xwing_from_pke(bcs::from_bytes(&b).map_err(|e| anyhow!("EncryptionKey BCS: {e}"))?)
-    }
-
-    async fn register_share_key(&self, epoch_change: &Addr, ek: &pke_xwing::EncryptionKey) -> Result<()> {
-        let bytes = bcs::to_bytes(&pke::EncryptionKey::XWing(ek.clone()))?;
+    async fn register(&self, epoch_change: &Addr, reg: &Registration) -> Result<()> {
+        let wire = RegDataWire { pk: pke::EncryptionKey::XWing(reg.pk.clone()), endpoint: reg.endpoint.clone() };
+        let bytes = bcs::to_bytes(&wire)?;
         let ec = addr_hex(epoch_change);
-        self.submit_for(epoch_change, "pq_share_key::register", &[TxnArg::Address(&ec), TxnArg::Bytes(&bytes)])
+        self.submit_for(epoch_change, "epoch_change::register", &[TxnArg::Address(&ec), TxnArg::Bytes(&bytes)])
             .await
     }
 
@@ -230,11 +242,6 @@ impl PqChain for AptosPqChain {
         let ty = format!("{}::epoch_change::Session", addr_hex(&version));
         let data = self.rpc.get_resource_data(&addr_hex(epoch_change), &ty).await?;
         Ok((json_addrs(&data, "dkrs")?, json_addrs(&data, "dkgs")?))
-    }
-
-    async fn epoch_change_needs_key(&self, epoch_change: &Addr) -> Result<bool> {
-        let r = self.session_view(epoch_change, "epoch_change::pq_needs_key", &[a(epoch_change), a(&self.me)]).await?;
-        value_bool(r.first(), "pq_needs_key")
     }
 
     async fn pq_dkg(&self, addr: &Addr) -> Result<PqDkgSession> {

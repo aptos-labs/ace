@@ -123,7 +123,9 @@ export class DerivationSession {
     }): Promise<pilvi.Partial> {
         const { node, slot, epochChange, payload, requestBytes } = args;
         const nodeAddr = node.addr.toStringLong();
-        if (node.epochKey === undefined) throw new Error("no key registered for the current epoch change");
+        if (node.epochKey === undefined || node.endpoint === undefined) {
+            throw new Error("not registered with the current epoch change");
+        }
         const body = await encryptRequest({ workerPqKey: node.epochKey, epochChange, requestBytes });
         const resp = await this.post(node.endpoint, body);
         if (!resp.ok) {

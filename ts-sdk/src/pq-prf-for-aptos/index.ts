@@ -16,7 +16,7 @@
  *   `C::core::current()` → X, then `X::network::state_view_bcs()` (`fetchStateView`): the
  *   committee, each node's endpoint and epoch key, the secrets and the current epoch change all
  *   come from that one snapshot;
- * - each request is X-Wing-encrypted to the worker's epoch key (its `pq_share_key` for the
+ * - each request is X-Wing-encrypted to the worker's epoch key (the key it registered with the
  *   view's `epoch_change`, the address of the attempt's `epoch_change` session), with associated
  *   data binding that epoch-change id;
  * - each worker answers with a Pilvi partial (pilvi SPEC.md §4), X-Wing-encrypted to the
@@ -39,6 +39,6 @@ export {
     requestAd,
 } from "./payload";
 export { encryptRequest, openResponse } from "./envelope";
-export { fetchStateView, fetchWorkerPqKey } from "./chain";
+export { fetchStateView } from "./chain";
 export { DerivationSession, derive } from "./session";
 export type { DerivationSessionArgs } from "./session";

@@ -33,7 +33,7 @@
 //! ## State-store layout
 //!
 //! Everything is stored under an epoch change: the address of an attempt's `epoch_change`
-//! session (`pq_share_key` keys are registered for it). A session's *attempt* is its
+//! session (nodes register their epoch keys with it). A session's *attempt* is its
 //! `epoch_change` field (the attempt that created it; every VSS session of it pins exactly that
 //! epoch change, or no key); its output share is stored under it. A DKR's *old epoch change* is
 //! its `old_epoch_change` field, under which the old share `s_i` is stored. A DKR old holder
@@ -206,6 +206,9 @@ pub struct PqConfig {
     /// recipients that did not ACK (each revealed opening becomes public, so give slow
     /// recipients a chance first).
     pub reveal_grace_micros: u64,
+    /// This node's public endpoint, registered with every epoch-change attempt it takes part in
+    /// (`--endpoint`).
+    pub endpoint: String,
     #[cfg(test)]
     pub faults: Faults,
 }
@@ -220,6 +223,7 @@ impl Default for PqConfig {
             max_pulls_per_peer: 1,
             chain_limits: ChainLimits::default(),
             reveal_grace_micros: 20_000_000,
+            endpoint: String::new(),
             #[cfg(test)]
             faults: Faults::default(),
         }
@@ -295,6 +299,9 @@ pub struct NodeContext {
     /// DKR with a cached `y_i` → (old epoch change, keypair id): the old share the cache depends on.
     masked_src: Mutex<HashMap<Addr, (Addr, String)>>,
     opening_msgs: Mutex<HashMap<(Addr, u64), Arc<Vec<u8>>>>,
+    /// Attempt → its registrations, read once they are final (the attempt left AWAIT_KEYS
+    /// before any of its sub-sessions existed) and dropped with the attempt.
+    registrations: Mutex<HashMap<Addr, Arc<Vec<(Addr, Option<super::chain::Registration>)>>>>,
     backoff: Backoff,
     warned: Mutex<HashSet<String>>,
 }
@@ -350,13 +357,37 @@ impl NodeContext {
             masked: Mutex::new(HashMap::new()),
             masked_src: Mutex::new(HashMap::new()),
             opening_msgs: Mutex::new(HashMap::new()),
+            registrations: Mutex::new(HashMap::new()),
             backoff: Backoff::default(),
             warned: Mutex::new(HashSet::new()),
         }
     }
 
+    /// The X-Wing key `holder` registered with attempt `ec`.
+    async fn registered_key(&self, holder: &Addr, ec: &Addr) -> Result<pke_xwing::EncryptionKey> {
+        let cached = self.registrations.lock().unwrap().get(ec).cloned();
+        let regs = match cached {
+            Some(r) => r,
+            None => {
+                let r = Arc::new(self.chain.registrations(ec).await.context("read registrations")?);
+                self.registrations.lock().unwrap().insert(*ec, r.clone());
+                r
+            }
+        };
+        regs.iter()
+            .find(|(h, _)| h == holder)
+            .and_then(|(_, r)| r.as_ref())
+            .map(|r| r.pk.clone())
+            .ok_or_else(|| anyhow!("{} did not register with epoch change {}", addr_hex(holder), addr_hex(ec)))
+    }
+
     pub fn me(&self) -> Addr {
         self.chain.me()
+    }
+
+    /// The endpoint this node registers with every attempt it takes part in.
+    pub fn endpoint(&self) -> &str {
+        &self.cfg.endpoint
     }
 
     #[cfg(test)]
@@ -404,6 +435,7 @@ impl NodeContext {
 
     /// Drop the in-memory caches of every session of attempt `ec`.
     fn forget_attempt(&self, ec: &Addr) {
+        self.registrations.lock().unwrap().remove(ec);
         let sessions: Vec<Addr> = {
             let mut m = self.session_attempts.lock().unwrap();
             let s = m.iter().filter(|(_, a)| *a == ec).map(|(s, _)| *s).collect();
@@ -509,8 +541,9 @@ impl NodeContext {
     }
 
     /// One pull of `kind` for `session` / `requester_pos` from `from` (answered in-process when
-    /// it is this node), once one of `from`'s pull slots is free.
-    async fn fetch_item(&self, from: &Addr, kind: MsgKind, session: &Addr, requester_pos: u64) -> Result<Vec<u8>, FetchError> {
+    /// it is this node), once one of `from`'s pull slots is free. `from` is reached at the
+    /// endpoint it registered with attempt `ec`.
+    async fn fetch_item(&self, from: &Addr, ec: &Addr, kind: MsgKind, session: &Addr, requester_pos: u64) -> Result<Vec<u8>, FetchError> {
         let req = SignedPullRequest::signed(&self.sk, kind, *session, self.me(), requester_pos, *from);
         if *from == self.me() {
             return self.serve_verified(kind, &req.request).await.map_err(ServeError::into_fetch_error);
@@ -519,12 +552,13 @@ impl NodeContext {
             Arc::new(Semaphore::new(self.cfg.max_pulls_per_peer.max(1)))
         }).clone();
         let _slot = slots.acquire().await.map_err(|e| FetchError::Retry(e.to_string()))?;
-        self.transport.fetch(from, wire::encode(&req)).await
+        self.transport.fetch(from, ec, wire::encode(&req)).await
     }
 
-    /// Pull item `(kind, session, slot)` from `from` unless it is backing off, check and store it
-    /// with `accept`. `true` = stored now. A "never" answer stops further pulls of the item.
-    async fn pull<F, Fut>(&self, from: &Addr, kind: MsgKind, session: &Addr, slot: u64, requester_pos: u64, accept: F) -> bool
+    /// Pull item `(kind, session, slot)` from `from` (reached at the endpoint it registered with
+    /// attempt `ec`) unless it is backing off, check and store it with `accept`. `true` = stored
+    /// now. A "never" answer stops further pulls of the item.
+    async fn pull<F, Fut>(&self, from: &Addr, ec: &Addr, kind: MsgKind, session: &Addr, slot: u64, requester_pos: u64, accept: F) -> bool
     where
         F: FnOnce(Vec<u8>) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
@@ -532,7 +566,7 @@ impl NodeContext {
         if !self.backoff.due(kind, session, slot) {
             return false;
         }
-        let r = match self.fetch_item(from, kind, session, requester_pos).await {
+        let r = match self.fetch_item(from, ec, kind, session, requester_pos).await {
             Ok(body) => accept(body).await.map_err(|e| FetchError::Retry(format!("{e:#}"))),
             Err(e) => Err(e),
         };
@@ -671,11 +705,7 @@ impl NodeContext {
                 cts.push(Vec::new());
                 continue;
             };
-            let ek = self
-                .chain
-                .share_key(holder, &pin)
-                .await
-                .with_context(|| format!("share key of {} for epoch change {}", addr_hex(holder), addr_hex(&pin)))?;
+            let ek = self.registered_key(holder, &pin).await?;
             let ct = pke_xwing::encrypt_derand(
                 &ek,
                 &dealing.plaintexts[p],
@@ -792,7 +822,7 @@ impl NodeContext {
         }
         let to = d.new_nodes[k];
         let pin = Self::opening_key(d, k)?.ok_or_else(|| anyhow!("new holder {k} has no pinned key"))?;
-        let ek = self.chain.share_key(&to, &pin).await?;
+        let ek = self.registered_key(&to, &pin).await?;
         let ct = pke_xwing::encrypt(&ek, y, &wire::opening_ad(d_addr, i as u64, k as u64))?;
         let ct_bytes = bcs::to_bytes(&pke::Ciphertext::XWing(ct))?;
         let msg = OpeningMsg::signed(&self.sk, *d_addr, self.me(), i as u64, to, k as u64, pin, ct_bytes);

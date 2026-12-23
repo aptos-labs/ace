@@ -103,15 +103,15 @@ async fn recover(node: Arc<NodeContext>, s: Addr) {
 async fn register_if_needed(node: Arc<NodeContext>, id: Addr) {
     // Only committee members reach here. On a view error prefer an extra
     // registration to missing the key window.
-    match node.chain.epoch_change_needs_key(&id).await {
+    match node.chain.must_register(&id).await {
         Ok(false) => return,
-        Err(e) => wlog!("pq: [epoch change {}] pq_needs_key: {e:#}", short(&id)),
+        Err(e) => wlog!("pq: [epoch change {}] must_register: {e:#}", short(&id)),
         Ok(true) => {}
     }
     while !node.is_erased(&id) {
         match register(&node, id).await {
             Ok(()) => return,
-            Err(e) => wlog!("pq: [epoch change {}] register key: {e:#}", short(&id)),
+            Err(e) => wlog!("pq: [epoch change {}] register: {e:#}", short(&id)),
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
@@ -121,9 +121,9 @@ pub(super) async fn register(node: &NodeContext, id: Addr) -> Result<()> {
     if node.is_erased(&id) {
         return Ok(());
     }
-    match keys::ensure_attempt_key(node.chain.as_ref(), &node.store, &id).await? {
+    match keys::ensure_attempt_key(node.chain.as_ref(), &node.store, &id, node.endpoint()).await? {
         keys::KeyAction::Registered { fresh_seed, .. } => {
-            wlog!("pq: registered X-Wing epoch key for epoch change {} (fresh_seed={})", addr_hex(&id), fresh_seed)
+            wlog!("pq: registered X-Wing epoch key and endpoint for epoch change {} (fresh_seed={})", addr_hex(&id), fresh_seed)
         }
         keys::KeyAction::Unusable { .. } => {
             wlog!("pq: WARNING: no epoch seed for registered key {}, cannot receive shares", addr_hex(&id))

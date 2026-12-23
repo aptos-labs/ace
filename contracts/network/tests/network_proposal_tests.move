@@ -86,19 +86,6 @@ module ace::network_proposal_tests {
     }
 
     #[test(framework = @0x1)]
-    #[expected_failure(abort_code = 0x1000a, location = ace::network)]
-    /// A new node must register its endpoint first.
-    fun test_node_without_endpoint_rejected(framework: signer) {
-        let ws = signers(5);
-        let four = vector[];
-        range(0, 4).for_each(|_| four.push_back(ws.remove(0)));
-        start(&framework, &four, 60);
-        let nodes = addrs(&four);
-        nodes.push_back(address_of(&ws[0]));
-        network::new_proposal(&four[0], spec_bcs(@ace, nodes, 60, vector[], vector[]), utf8(b""), 0);
-    }
-
-    #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x1000b, location = ace::network)]
     fun test_short_epoch_rejected(framework: signer) {
         let ws = signers(4);

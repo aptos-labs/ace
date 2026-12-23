@@ -30,13 +30,6 @@ export function accountOf(pool: Account[], addr: AccountAddress): Account {
     return acc;
 }
 
-/** `worker_config::register_endpoint` on the current version (a node must have an endpoint
- *  there before it can be proposed). */
-export async function registerEndpoint(core: AccountAddress, worker: Account, endpoint: string): Promise<void> {
-    const version = (await currentVersion(core)).toStringLong();
-    await submitOk(worker, `${version}::worker_config::register_endpoint`, [endpoint], `register_endpoint ${endpoint}`);
-}
-
 /**
  * Current node `proposer` (default: the first node of the committee) submits `spec` for the
  * current epoch (`network::new_proposal`; its proposal is its vote), then other current nodes

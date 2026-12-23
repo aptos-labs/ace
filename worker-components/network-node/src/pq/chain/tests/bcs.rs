@@ -166,7 +166,7 @@ fn pq_dkr_session_bcs_layout() {
 fn share_key_bcs_decodes_pke_enum() {
     let (ek, _) = crate::pq::keys::share_keypair(&[1u8; 32]);
     let b = bcs::to_bytes(&pke::EncryptionKey::XWing(ek.clone())).unwrap();
-    // 1219-byte encoding as pinned by pq_share_key::register's doc comment.
+    // 1219-byte encoding as pinned by wire-formats.md §2.4 (the `pk` of `RegData`).
     assert_eq!(b.len(), 1219);
     let back: pke::EncryptionKey = bcs::from_bytes(&b).unwrap();
     assert_eq!(xwing_from_pke(back).unwrap(), ek);

@@ -137,13 +137,6 @@ export class NetworkClient {
         return BigInt(octas);
     }
 
-    /** `worker_config::get_endpoint` at `version`; null if the worker has none. */
-    async getWorkerEndpoint(version: string, addr: string): Promise<string | null> {
-        const [has] = await this.view(`${version}::worker_config::has_endpoint`, [addr]);
-        if (has !== true) return null;
-        const [endpoint] = await this.view(`${version}::worker_config::get_endpoint`, [addr]);
-        return String(endpoint);
-    }
 
     async submitNewProposal(
         version: string, spec: networkView.EpochSpec, description: string, targetEpoch: number,
@@ -156,9 +149,6 @@ export class NetworkClient {
         return this.submit(`${version}::voting::vote`, [votingSession.toStringLong()]);
     }
 
-    async registerEndpoint(version: string, endpoint: string): Promise<string> {
-        return this.submit(`${version}::worker_config::register_endpoint`, [endpoint]);
-    }
 
     /** Sign with the node's key (gas-station sponsored if configured) and wait for success. */
     private async submit(fn: string, args: unknown[]): Promise<string> {

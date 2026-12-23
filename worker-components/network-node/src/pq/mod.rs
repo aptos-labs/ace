@@ -8,15 +8,16 @@
 //!
 //! * [`keys`] — one X-Wing key per worker per epoch (protocols.md §6.5): a fresh seed
 //!   sampled when an epoch-change attempt enters AWAIT_KEYS, persisted in the
-//!   state store, key `KDF(seed, "xwing-epoch-dk")` registered with
-//!   `ace::pq_share_key` for the attempt's epoch change (the address of its
-//!   `epoch_change` session). It receives the attempt's shares and masked
-//!   openings and, once the attempt reaches DONE, is the epoch's
-//!   request-envelope key. Per-session dealing seeds `KDF(seed, session_addr)`.
+//!   state store, key `KDF(seed, "xwing-epoch-dk")` registered, with the node's
+//!   endpoint, on the attempt's `epoch_change` session (`epoch_change::register`).
+//!   It receives the attempt's shares and masked openings and, once the attempt
+//!   reaches DONE, is the epoch's request-envelope key. Per-session dealing seeds
+//!   `KDF(seed, session_addr)`.
 //! * [`chain`] — the [`PqChain`] trait: views and entry functions of
-//!   `pq_share_key`, `pq_vss`, `pq_dkg`, `pq_dkr`, plus [`AptosPqChain`], the
-//!   implementation over the Aptos REST API, which routes each call to the
-//!   version of the ACE packages that created the session it is about.
+//!   `epoch_change` (registrations), `pq_vss`, `pq_dkg`, `pq_dkr`, plus
+//!   [`AptosPqChain`], the implementation over the Aptos REST API, which routes
+//!   each call to the version of the ACE packages that created the session it
+//!   is about.
 //! * [`vss`] — the [`VssBackend`] trait (Π_LA dealing / verification / reveal
 //!   encoding) and [`PilviVss`], its implementation over `pilvi::vss`.
 //! * [`wire`] — point-to-point messages, **pulled by the recipient**: signed

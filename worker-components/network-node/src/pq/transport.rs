@@ -4,8 +4,9 @@
 //! Point-to-point transport for PQ messages: **recipients pull** (protocols.md §6.6).
 //!
 //! **Client.** [`PqTransport::fetch`] makes one attempt: it POSTs a signed pull request
-//! ([`super::wire::SignedPullRequest`]) to the responder's registered `worker_config` endpoint
-//! and returns the response body (at most [`MAX_RESPONSE_BYTES`]). The node verifies the item
+//! ([`super::wire::SignedPullRequest`]) to the endpoint the responder registered with the
+//! epoch-change attempt the item belongs to (`epoch_change::registrations_bcs`) and returns the
+//! response body (at most [`MAX_RESPONSE_BYTES`]). The node verifies the item
 //! and stores it; retries with exponential backoff are scheduled by the node ([`Backoff`]), the
 //! party that knows what it is missing, so a slow peer never blocks the maintainer loop.
 //!
@@ -56,9 +57,9 @@ impl std::fmt::Display for FetchError {
 
 #[async_trait::async_trait]
 pub trait PqTransport: Send + Sync {
-    /// One pull attempt: send the BCS `SignedPullRequest` to `from` and return the response
-    /// body.
-    async fn fetch(&self, from: &Addr, request: Vec<u8>) -> Result<Vec<u8>, FetchError>;
+    /// One pull attempt: send the BCS `SignedPullRequest` to `from`, at the endpoint it
+    /// registered with attempt `epoch_change`, and return the response body.
+    async fn fetch(&self, from: &Addr, epoch_change: &Addr, request: Vec<u8>) -> Result<Vec<u8>, FetchError>;
 }
 
 /// Why a pull was not served (server side).
@@ -138,11 +139,13 @@ async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>,
     Ok(out)
 }
 
-/// Pulls from the responder's registered `worker_config` endpoint.
+/// Pulls from the endpoint the responder registered with the attempt.
 pub struct HttpTransport {
     chain: Arc<dyn PqChain>,
     client: reqwest::Client,
-    endpoints: Mutex<HashMap<Addr, (String, Instant)>>,
+    /// (epoch change, node) → its registered endpoint, read at most once per
+    /// [`ENDPOINT_CACHE_TTL`] per epoch change.
+    endpoints: Mutex<HashMap<(Addr, Addr), (String, Instant)>>,
 }
 
 impl HttpTransport {
@@ -157,27 +160,37 @@ impl HttpTransport {
         }
     }
 
-    async fn endpoint(&self, of: &Addr) -> Result<String, FetchError> {
-        if let Some((e, at)) = self.endpoints.lock().unwrap().get(of) {
+    /// The endpoint `of` registered with attempt `ec`. One read fills the cache for every
+    /// registered holder of the attempt.
+    async fn endpoint(&self, of: &Addr, ec: &Addr) -> Result<String, FetchError> {
+        if let Some((e, at)) = self.endpoints.lock().unwrap().get(&(*ec, *of)) {
             if at.elapsed() < ENDPOINT_CACHE_TTL {
                 return Ok(e.clone());
             }
         }
-        let e = self
+        let regs = self
             .chain
-            .endpoint(of)
+            .registrations(ec)
             .await
-            .map_err(|e| FetchError::Retry(format!("endpoint lookup: {e:#}")))?
-            .ok_or_else(|| FetchError::Retry("responder has no registered endpoint".into()))?;
-        self.endpoints.lock().unwrap().insert(*of, (e.clone(), Instant::now()));
-        Ok(e)
+            .map_err(|e| FetchError::Retry(format!("registrations lookup: {e:#}")))?;
+        let now = Instant::now();
+        let mut cache = self.endpoints.lock().unwrap();
+        for (holder, reg) in &regs {
+            if let Some(reg) = reg {
+                cache.insert((*ec, *holder), (reg.endpoint.clone(), now));
+            }
+        }
+        cache
+            .get(&(*ec, *of))
+            .map(|(e, _)| e.clone())
+            .ok_or_else(|| FetchError::Retry("responder did not register with this epoch change".into()))
     }
 }
 
 #[async_trait::async_trait]
 impl PqTransport for HttpTransport {
-    async fn fetch(&self, from: &Addr, request: Vec<u8>) -> Result<Vec<u8>, FetchError> {
-        let url = format!("{}{}", self.endpoint(from).await?.trim_end_matches('/'), PULL_PATH);
+    async fn fetch(&self, from: &Addr, epoch_change: &Addr, request: Vec<u8>) -> Result<Vec<u8>, FetchError> {
+        let url = format!("{}{}", self.endpoint(from, epoch_change).await?.trim_end_matches('/'), PULL_PATH);
         let resp = self
             .client
             .post(&url)

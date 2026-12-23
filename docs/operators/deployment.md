@@ -11,7 +11,7 @@ In the commands below, `ace` stands for `pnpm dev` run from `cli/` (see the root
 | Deployment operator | Publishes the core at its account $C$, deploys the first version, runs genesis | Nothing over the network: the core accepts changes only from the current version |
 | Version deployer | Anyone: deploys a version $X$ | Nothing: $X$'s key is zeroed when its last package is published |
 | Committee | Proposes and votes on epoch specs, including which version runs next | The network: every change, including a version switch, needs $n - f$ votes |
-| Node operator | Runs `network-node` for a committee member, registers its endpoint | Its node's account key and state store |
+| Node operator | Runs `network-node` for a committee member; the node registers its endpoint and epoch key with every epoch change it takes part in | Its node's account key and state store |
 
 ## Before you start
 
@@ -79,7 +79,7 @@ It prints the version address $X$ = SHA3-256(deployer ‖ seed ‖ `0xFF`). Runn
 **Raw steps** (what the command runs):
 
 1. `0x1::resource_account::create_resource_account_and_fund(seed, [], amount)`, signed by the deployer $D$. $X$ starts with $D$'s authentication key.
-2. For each package in order, `pke`, `worker_config`, `secret-usage`, `pq-vss`, `pq-dkg`, `pq-dkr`, `epoch-change`, `voting`, `network`:
+2. For each package in order, `pke`, `live`, `secret-usage`, `pq-vss`, `pq-dkg`, `pq-dkr`, `epoch-change`, `voting`, `network`:
    ```sh
    aptos move publish --package-dir contracts/<pkg> \
      --named-addresses ace=<X>,ace_core=<C>,deployer=<D> \
@@ -141,7 +141,7 @@ Nothing to do: no restart, no configuration change. The node reads through the c
 
 Requests are served throughout: envelopes and shares are named by epoch change, not by version, and the handoff carries the current and previous epoch change and the epoch keys.
 
-**Endpoints.** The handoff carries the endpoints of the new committee only. A node outside the new committee that wants to be proposed later must register its endpoint with the new version: `aptos move run --function-id <X>::worker_config::register_endpoint --args string:<endpoint>`, signed by the node's account. `ace node new` registers with whichever version is live when it runs.
+**Endpoints.** The handoff carries the endpoints the new committee registered with the current epoch change. Nothing is registered per version or per node beforehand: every node registers its endpoint (the node's `--endpoint` / `ACE_ENDPOINT`) together with its epoch key with each epoch-change attempt it takes part in, so a node outside the committee needs nothing on chain before it is proposed.
 
 ## 6. Node flags
 

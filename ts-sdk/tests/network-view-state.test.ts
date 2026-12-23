@@ -38,8 +38,8 @@ function stateViewBytes(opts: { specVariant?: number; infoOptionLen?: number } =
     s.serializeU64(1_000);
     s.serializeU64(60_000_000);
     s.serializeU8(2); // nodes
-    NODE_A.serialize(s); s.serializeStr("http://a"); s.serializeU8(1); s.serializeFixedBytes(hexToBytes(fx.epoch_ek_bcs_hex));
-    NODE_B.serialize(s); s.serializeStr("http://b"); s.serializeU8(0);
+    NODE_A.serialize(s); s.serializeU8(1); s.serializeStr("http://a"); s.serializeU8(1); s.serializeFixedBytes(hexToBytes(fx.epoch_ek_bcs_hex));
+    NODE_B.serialize(s); s.serializeU8(0); s.serializeU8(0); // no endpoint, no key
     s.serializeU8(1); // secrets
     KID.serialize(s); SESSION.serialize(s); s.serializeU64(16); s.serializeStr("pq");
     EC.serialize(s);
@@ -53,7 +53,7 @@ function stateViewBytes(opts: { specVariant?: number; infoOptionLen?: number } =
     ATTEMPT.serialize(s);
     s.serializeU8(1); NODE_A.serialize(s); // nxt_nodes
     NEXT.serialize(s); // next_version
-    s.serializeBool(true); s.serializeBool(false); // requires_pq_keys, failed
+    s.serializeBool(false); // failed
     return s.toUint8Array();
 }
 
@@ -63,7 +63,7 @@ describe("networkView.StateView", () => {
         expect([v.version.equals(VERSION), v.successor, v.epoch]).toEqual([true, undefined, 7]);
         expect([v.epochStartTimeMicros, v.epochDurationMicros]).toEqual([1_000n, 60_000_000n]);
         expect(v.nodes.map((n) => [n.addr.toStringLong(), n.endpoint])).toEqual([
-            [NODE_A.toStringLong(), "http://a"], [NODE_B.toStringLong(), "http://b"],
+            [NODE_A.toStringLong(), "http://a"], [NODE_B.toStringLong(), undefined],
         ]);
         expect(bytesToHex(v.nodes[0]!.epochKey!.toBytes())).toBe(fx.epoch_ek_bcs_hex);
         expect(v.nodes[1]!.epochKey).toBeUndefined();
@@ -86,7 +86,7 @@ describe("networkView.StateView", () => {
         expect(spec.secretsToRetain[0]!.equals(KID)).toBe(true);
         expect([spec.newSecrets[0]!.expectedUsage, spec.newSecrets[0]!.note]).toEqual([16n, "new"]);
         const ec = v.epochChangeInfo!;
-        expect([v.isEpochChanging(), ec.triggeringProposalIdx, ec.requiresPqKeys, ec.failed]).toEqual([true, 0, true, false]);
+        expect([v.isEpochChanging(), ec.triggeringProposalIdx, ec.failed]).toEqual([true, 0, false]);
         expect([ec.sessionAddr.equals(ATTEMPT), ec.nextVersion.equals(NEXT), ec.nxtNodes.length]).toEqual([true, true, 1]);
     });
 

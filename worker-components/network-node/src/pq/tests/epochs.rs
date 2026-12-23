@@ -12,7 +12,7 @@ fn transition(cur_nodes: Vec<Addr>, nxt_nodes: Vec<Addr>, current: Option<Addr>,
         epoch: 10,
         ledger_version: Some(100),
         cur_nodes,
-        epoch_change: Some(RunningEpochChange { session, nxt_nodes, requires_pq_keys: true, failed: false }),
+        epoch_change: Some(RunningEpochChange { session, nxt_nodes, failed: false }),
         pq_current: current,
         pq_previous: None,
         pq_secret_sessions: vec![],
@@ -86,31 +86,6 @@ async fn overlap_retry_promotion_and_departure() {
     reconcile(&mut clients, &obs);
     assert!(next.has_changed().is_err());
     assert!(clients.observe(12).is_none());
-}
-
-/// An epoch can change membership without requiring any PQ keys. The
-/// epoch number still advances, but network::State.epoch_change is zero.
-#[tokio::test(start_paused = true)]
-async fn keyless_transition_promotes_without_starting_protocols() {
-    let h = Harness::new(1).await;
-    let node = &h.nodes[0].node;
-    let mut clients = Clients::default();
-    let ec = h.world.new_epoch_change();
-    let mut obs = transition(vec![], vec![node.me()], None, ec);
-    obs.epoch_change.as_mut().unwrap().requires_pq_keys = false;
-    clients.reconcile(node, &obs);
-    let candidate = clients.observe(11).unwrap();
-    tokio::time::sleep(Duration::from_secs(6)).await;
-
-    obs.epoch = 11;
-    obs.cur_nodes.push(node.me());
-    obs.epoch_change = None;
-    clients.reconcile(node, &obs);
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    assert!(candidate.same_channel(&clients.observe(11).unwrap()));
-    assert_eq!(h.world.session_reads(&ec), 0);
-    assert!(h.world.txn_log().is_empty());
-    assert!(key_ids(&h, 0).await.is_empty());
 }
 
 /// Old-only, returning and new-only workers must each send one registration.

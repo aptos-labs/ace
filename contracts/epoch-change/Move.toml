@@ -12,11 +12,14 @@ ace_core = "_"
 ace = "0xcafe"
 ace_core = "0xc0"
 
+[dependencies.PKE]
+local = "../pke"
+
 [dependencies.SecretUsage]
 local = "../secret-usage"
 
-[dependencies.WorkerConfig]
-local = "../worker_config"
+[dependencies.Live]
+local = "../live"
 
 [dependencies.PqVSS]
 local = "../pq-vss"

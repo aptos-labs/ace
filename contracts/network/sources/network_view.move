@@ -5,21 +5,21 @@
 /// nodes, SDKs and the CLI read in one call (docs/auditor/wire-formats.md §4.5).
 module ace::network_view {
     use std::bcs;
-    use std::option::{Self, Option};
+    use std::option::Option;
     use std::string::String;
     use ace::epoch_change;
     use ace::epoch_spec::EpochSpec;
     use ace::pke::EncryptionKey;
-    use ace::pq_share_key;
     use ace::secret_usage::Secret;
     use ace::voting;
-    use ace::worker_config;
 
     struct NodeView has drop {
         addr: address,
-        endpoint: String,
-        /// The node's key registered for the epoch change that set up the epoch: its
-        /// request-envelope key. None if it has none (or the epoch has no epoch change).
+        /// The endpoint the node registered with the epoch change that set up the epoch. None if
+        /// it did not register (or the epoch has no epoch change).
+        endpoint: Option<String>,
+        /// The key the node registered with that epoch change: its request-envelope key. None
+        /// likewise.
         epoch_key: Option<EncryptionKey>,
     }
 
@@ -40,8 +40,6 @@ module ace::network_view {
         nxt_nodes: vector<address>,
         /// The version that runs the network after this epoch change.
         next_version: address,
-        /// `epoch_change::requires_pq_keys`: the attempt needs epoch keys.
-        requires_pq_keys: bool,
         /// The attempt FAILED (final; the next `touch` rolls back).
         failed: bool,
     }
@@ -66,9 +64,8 @@ module ace::network_view {
         epoch_change_info: Option<EpochChangeView>,
     }
 
-    public(package) fun node_view(addr: address, epoch_change: address): NodeView {
-        let epoch_key = if (epoch_change == @0x0) option::none() else pq_share_key::find_key(addr, epoch_change);
-        NodeView { addr, endpoint: worker_config::get_endpoint(addr), epoch_key }
+    public(package) fun node_view(addr: address, endpoint: Option<String>, epoch_key: Option<EncryptionKey>): NodeView {
+        NodeView { addr, endpoint, epoch_key }
     }
 
     public(package) fun proposal_view(
@@ -87,7 +84,6 @@ module ace::network_view {
             session_addr,
             nxt_nodes: epoch_change::nxt_nodes(session_addr),
             next_version,
-            requires_pq_keys: epoch_change::requires_pq_keys(session_addr),
             failed: epoch_change::failed(session_addr),
         }
     }

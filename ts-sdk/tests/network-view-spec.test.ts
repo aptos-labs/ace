@@ -47,7 +47,7 @@ describe("networkView.Handoff", () => {
         const h = Handoff.genesis({ nodes, endpoints, epochDurationSecs: 30, startTimeMicros: 5n });
         const golden = "00" + u64(0) + u64(5) + u64(30_000_000) +
             "04" + [1, 2, 3, 4].map(addrHex).join("") +
-            "04" + endpoints.map((e) => "08" + bytesToHex(new TextEncoder().encode(e))).join("") +
+            "04" + endpoints.map((e) => "0108" + bytesToHex(new TextEncoder().encode(e))).join("") +
             "00".repeat(32) + "04" + "00".repeat(4) + "00".repeat(32) + "00";
         expect(bytesToHex(h.toBytes())).toBe(golden);
         expect(() => Handoff.genesis({ nodes, endpoints: endpoints.slice(1), epochDurationSecs: 30, startTimeMicros: 0n }))
@@ -56,11 +56,12 @@ describe("networkView.Handoff", () => {
 
     it("round-trips epoch keys, the epoch changes and secrets", () => {
         const key = pke.EncryptionKey.fromBytes(hexToBytes(fx.epoch_ek_bcs_hex)).unwrapOrThrow("ek");
-        const h = new Handoff(9, 1n, 60_000_000n, nodes, endpoints, a(0xe1), [key, undefined, key, undefined], a(0xe0),
-            [new Secret(a(0xd1), a(0xd2), 16n, "pq")]);
+        const h = new Handoff(9, 1n, 60_000_000n, nodes, [endpoints[0], undefined, endpoints[2], endpoints[3]], a(0xe1),
+            [key, undefined, key, undefined], a(0xe0), [new Secret(a(0xd1), a(0xd2), 16n, "pq")]);
         const back = Handoff.fromBytes(h.toBytes());
         expect(bytesToHex(back.toBytes())).toBe(bytesToHex(h.toBytes()));
         expect([back.epoch, back.epochChange?.equals(a(0xe1)), back.previousEpochChange?.equals(a(0xe0))]).toEqual([9, true, true]);
+        expect(back.endpoints).toEqual(["http://a", undefined, "http://c", "http://d"]);
         expect(back.epochKeys.map((k) => k?.scheme)).toEqual([pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305, undefined, 2, undefined]);
         expect(back.secrets[0]!.keypairId.equals(a(0xd1))).toBe(true);
     });

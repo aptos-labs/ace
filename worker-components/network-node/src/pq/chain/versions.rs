@@ -7,7 +7,7 @@
 //! `core::current()` runs the network, earlier ones are read-only (their entry functions abort
 //! with `ace::live::E_NOT_LIVE`, their views stay readable). Every session (`epoch_change`,
 //! `pq_dkg`, `pq_dkr`, `pq_vss`) lives at an address of its own and belongs to the version that
-//! created it, and so do the epoch keys its attempt pins (that version's `pq_share_key`). So:
+//! created it, and so do the registrations its attempt pins (kept in that `epoch_change`). So:
 //!
 //! - reads and writes about a session go to the version that created it, found once from the
 //!   type of the session resource at its address (`0x<version>::pq_dkg::Session`) and cached;

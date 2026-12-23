@@ -26,8 +26,9 @@ function deserializeEncKey(d: Deserializer): pke.EncryptionKey {
  * (`ace_core::core::handoff()`), and the genesis state an operator writes at
  * `core::initialize`. BCS enum: ULEB128 variant index (0), then the fields.
  *
- * `endpoints[i]` and `epochKeys[i]` belong to `nodes[i]`. An undefined `epochChange` or
- * `previousEpochChange` stands for `@0x0` (none).
+ * `endpoints[i]` and `epochKeys[i]` are what `nodes[i]` registered with `epochChange` (at
+ * genesis: the operator's endpoints, no keys); undefined where it did not register. An undefined
+ * `epochChange` or `previousEpochChange` stands for `@0x0` (none).
  */
 export class Handoff {
     constructor(
@@ -35,7 +36,7 @@ export class Handoff {
         readonly epochStartTimeMicros: bigint,
         readonly epochDurationMicros: bigint,
         readonly nodes: AccountAddress[],
-        readonly endpoints: string[],
+        readonly endpoints: (string | undefined)[],
         readonly epochChange: AccountAddress | undefined,
         readonly epochKeys: (pke.EncryptionKey | undefined)[],
         readonly previousEpochChange: AccountAddress | undefined,
@@ -66,7 +67,7 @@ export class Handoff {
         const start = d.deserializeU64();
         const duration = d.deserializeU64();
         const nodes = deserializeVector(d, (d) => AccountAddress.deserialize(d));
-        const endpoints = deserializeVector(d, (d) => d.deserializeStr());
+        const endpoints = deserializeVector(d, (d) => deserializeOption(d, (d) => d.deserializeStr(), "Handoff.endpoints"));
         const epochChange = deserializeAddressOrNone(d);
         const keys = deserializeVector(d, (d) => deserializeOption(d, deserializeEncKey, "Handoff.epoch_keys"));
         const previous = deserializeAddressOrNone(d);
@@ -84,7 +85,7 @@ export class Handoff {
         s.serializeU64(this.epochStartTimeMicros);
         s.serializeU64(this.epochDurationMicros);
         serializeVector(s, this.nodes, (s, a) => a.serialize(s));
-        serializeVector(s, this.endpoints, (s, e) => s.serializeStr(e));
+        serializeVector(s, this.endpoints, (s, e) => serializeOption(s, e, (s, e) => s.serializeStr(e)));
         serializeAddressOrNone(s, this.epochChange);
         serializeVector(s, this.epochKeys, (s, k) => serializeOption(s, k, (s, k) => k.serialize(s)));
         serializeAddressOrNone(s, this.previousEpochChange);

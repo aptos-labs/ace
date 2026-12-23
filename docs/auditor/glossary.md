@@ -66,7 +66,7 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **Partial** ($c_i$) — `ParEval(s_i, H(x))`, what node $i$ returns for a permitted request (3043 bytes with its header).
 
-- **Epoch key** — A node's X-Wing key registered in `pq_share_key` for one epoch-change id. It receives that transition's dealings and masked openings; after DONE it is the node's request-envelope key for the epoch.
+- **Epoch key** — The X-Wing key a node registered with one epoch-change attempt (`epoch_change::register`, together with its endpoint). It receives that transition's dealings and masked openings; after DONE it is the node's request-envelope key for the epoch.
 
 - **Key set** — The epoch keys registered when an attempt's AWAIT_KEYS ends; every sub-session of the attempt pins exactly those.
 

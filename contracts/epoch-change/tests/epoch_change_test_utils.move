@@ -9,19 +9,19 @@ module ace::epoch_change_test_utils {
     use std::vector::range;
     use aptos_framework::timestamp;
     use ace::epoch_change;
+    use ace::live;
     use ace::pq_dkg;
-    use ace::pq_share_key;
     use ace::pq_vss;
     use ace::secret_usage::{Self, Secret, SecretRequest};
 
     public fun setup(framework: &signer) {
-        pq_share_key::setup_for_testing();
+        live::init_for_testing();
         timestamp::set_time_has_started_for_testing(framework);
     }
 
-    /// ws[i] registers a key for epoch change `ec`, for each i in `idx`.
+    /// ws[i] registers (key tweak i, endpoint "http://n") with attempt `ec`, for each i in `idx`.
     public fun register(ws: &vector<signer>, idx: vector<u64>, ec: address) {
-        idx.for_each(|i| pq_share_key::register(&ws[i], ec, pq_share_key::test_xwing_ek_bytes((i as u8))));
+        idx.for_each(|i| epoch_change::register(&ws[i], ec, epoch_change::test_reg_data((i as u8), b"http://n")));
     }
 
     public fun addrs(ws: &vector<signer>, from: u64, to: u64): vector<address> {
@@ -37,13 +37,12 @@ module ace::epoch_change_test_utils {
         range(0, n).map(|_| some(ec))
     }
 
-    /// A completed pq_dkg among `nodes` (= ws[0..n)) pinning their keys registered for `ec`:
-    /// every dealer completes and every holder ACKs, so it finishes at once.
+    /// A completed pq_dkg among `nodes` (= ws[0..n)) pinning attempt `ec` for every node: every
+    /// dealer completes and every holder ACKs, so it finishes at once.
     public fun completed_secret(framework: &signer, ws: &vector<signer>, nodes: vector<address>, ec: address): Secret {
         let n = nodes.length();
         let dkg = pq_dkg::new_session(
-            framework, nodes, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"),
-            pq_vss::key_set_snapshot(ec, nodes),
+            framework, nodes, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), ec, pinned(ec, n),
         );
         range(0, n + 1).for_each(|_| pq_dkg::touch(dkg));
         let vss = pq_dkg::vss_sessions_for_testing(dkg);

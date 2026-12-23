@@ -12,15 +12,17 @@ import { Secret } from "./secret";
 export class NodeView {
     constructor(
         readonly addr: AccountAddress,
-        readonly endpoint: string,
-        /** Its key registered for the epoch's epoch change: its request-envelope key for the
-         *  epoch. Undefined if it has none (or the epoch has no epoch change). */
+        /** The endpoint it registered with the epoch's epoch change. Undefined if it did not
+         *  register (or the epoch has no epoch change). */
+        readonly endpoint: string | undefined,
+        /** The key it registered with the epoch's epoch change: its request-envelope key for
+         *  the epoch. Undefined likewise. */
         readonly epochKey: pke.EncryptionKey | undefined,
     ) {}
 
     static deserialize(d: Deserializer): NodeView {
         const addr = AccountAddress.deserialize(d);
-        const endpoint = d.deserializeStr();
+        const endpoint = deserializeOption(d, (d) => d.deserializeStr(), "NodeView.endpoint");
         const epochKey = deserializeOption(
             d, (d) => pke.EncryptionKey.deserialize(d).unwrapOrThrow("NodeView.epoch_key"), "NodeView.epoch_key",
         );
@@ -65,7 +67,6 @@ export class EpochChangeView {
         readonly nxtNodes: AccountAddress[],
         /** The version that runs the network after this epoch change. */
         readonly nextVersion: AccountAddress,
-        readonly requiresPqKeys: boolean,
         /** The attempt FAILED (final; the next `touch` rolls back). */
         readonly failed: boolean,
     ) {}
@@ -75,9 +76,8 @@ export class EpochChangeView {
         const sessionAddr = AccountAddress.deserialize(d);
         const nxtNodes = deserializeVector(d, (d) => AccountAddress.deserialize(d));
         const nextVersion = AccountAddress.deserialize(d);
-        const requiresPqKeys = d.deserializeBool();
         const failed = d.deserializeBool();
-        return new EpochChangeView(idx, sessionAddr, nxtNodes, nextVersion, requiresPqKeys, failed);
+        return new EpochChangeView(idx, sessionAddr, nxtNodes, nextVersion, failed);
     }
 }
 

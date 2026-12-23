@@ -73,6 +73,7 @@ function stateViewHex(): string {
     s.serializeU32AsUleb128(fake.workers.length);
     fake.workers.forEach((w, slot) => {
         AccountAddress.fromString(w).serialize(s);
+        s.serializeU8(1);
         s.serializeStr(`http://worker/${slot}`);
         if (fake.behaviour.get(slot) === "no-key") {
             s.serializeU8(0);

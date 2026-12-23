@@ -6,17 +6,17 @@
  *
  * 1. 5 workers run nodes; the genesis committee is workers 0..3 (n = 4).
  * 2. PQ DKG of one Pilvi dPRF secret; derive x → V.
- * 3. Worker 4 registers its endpoint; epoch change 4 → 5 (workers 0..4) retaining the secret:
- *    `pq_dkr` reshares it. The epoch's epoch change is the new attempt and the previous one is
- *    kept as the buffer; derive x again → V (now t = 2, f = 1 over 5 holders).
+ * 3. Epoch change 4 → 5 (workers 0..4) retaining the secret: worker 4 registers its endpoint
+ *    and key with the attempt (nothing on chain beforehand) and `pq_dkr` reshares it. The
+ *    epoch's epoch change is the new attempt and the previous one is kept as the buffer; derive
+ *    x again → V (now t = 2, f = 1 over 5 holders).
  * 4. Epoch change with a member swap: drop worker 0 (committee 1..4, n = 4). Derive x → V.
  */
 
 import { AccountAddress } from '@aptos-labs/ts-sdk';
 
-import { registerEndpoint } from './common/ace/governance';
 import { longHex } from './common/ace/read';
-import { setupPqNetwork, workerEndpoint, type PqNetwork } from './common/ace-network';
+import { setupPqNetwork, type PqNetwork } from './common/ace-network';
 import { assert, cleanupScenario, hex, log, runScenario, sameBytes, step } from './common/helpers';
 import { assertEpochKeys, runEpochChange, runPqDkg } from './common/pq';
 import { pqDeriveEventually, type DeriveArgs } from './common/pq-derive';
@@ -55,8 +55,7 @@ async function main(): Promise<void> {
     const v0 = await pqDeriveEventually(args);
     console.log(`  out = ${hex(v0)}`);
 
-    step(3, 'Worker 4 registers its endpoint; epoch change 4 -> 5 (pq_dkr), derive x again');
-    await registerEndpoint(net.core, net.workers[4]!, workerEndpoint(4));
+    step(3, 'Epoch change 4 -> 5 (worker 4 registers with the attempt; pq_dkr), derive x again');
     await reshareTo(net, [0, 1, 2, 3, 4], keypairId);
     const v1 = await pqDeriveEventually(args);
     assert(sameBytes(v1, v0), `output changed across 4 -> 5: ${hex(v1)} vs ${hex(v0)}`);

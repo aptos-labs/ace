@@ -45,6 +45,9 @@ export interface NodeSpawnInput {
     core: AccountAddress;
     /** Public port: user requests and peer pulls. */
     port: number;
+    /** The public URL of `port`: what the node registers with every epoch change it takes
+     *  part in (`--endpoint`). */
+    endpoint: string;
     /** State store URL (`file://…`) for the node's PQ shares and epoch keys. */
     stateStore: string;
     /** Split the node into a maintainer (on `maintainerPort`) and a handler (on `port`). */
@@ -58,6 +61,7 @@ function chainArgs(opts: NodeSpawnInput): string[] {
         '--account-addr', opts.runAs.accountAddress.toStringLong(),
         '--account-sk', `0x${ed25519PrivateKeyHex(opts.runAs)}`,
         '--state-store', opts.stateStore,
+        '--endpoint', opts.endpoint,
     ];
 }
 

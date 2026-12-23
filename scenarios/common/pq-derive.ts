@@ -64,7 +64,7 @@ async function faultySession(opts: DeriveArgs): Promise<ACE.PQPRF_Aptos.Derivati
     const slotOf = new Map<string, number>();
     if (faults.size > 0) {
         const state = await readNetwork(opts.aceDeployment.contractAddr);
-        state.nodes.forEach((n, slot) => slotOf.set(n.endpoint, slot));
+        state.nodes.forEach((n, slot) => { if (n.endpoint !== undefined) slotOf.set(n.endpoint, slot); });
     }
     let session: ACE.PQPRF_Aptos.DerivationSession | undefined;
     session = await ACE.PQPRF_Aptos.DerivationSession.create({
@@ -142,7 +142,7 @@ async function probeWorkerStatuses(opts: DeriveArgs): Promise<Map<number, number
     const statuses = new Map<number, number>();
     const state = await readNetwork(opts.aceDeployment.contractAddr);
     const slotOf = new Map<string, number>();
-    state.nodes.forEach((n, slot) => slotOf.set(n.endpoint, slot));
+    state.nodes.forEach((n, slot) => { if (n.endpoint !== undefined) slotOf.set(n.endpoint, slot); });
     const settled: Promise<void>[] = [];
     const recordingFetch: typeof globalThis.fetch = (input, init) => {
         const slot = slotOf.get(String(input));

@@ -1,5 +1,5 @@
 [package]
-name = "WorkerConfig"
+name = "Live"
 version = "1.0.0"
 authors = []
 upgrade_policy = "immutable"

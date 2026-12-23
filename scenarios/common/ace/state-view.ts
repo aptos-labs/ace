@@ -15,8 +15,9 @@ export interface EncryptionKeyView {
 
 export interface NodeView {
     addr: AccountAddress;
-    endpoint: string;
-    /** The node's key for the epoch change that set up the epoch (its request-envelope key). */
+    /** The endpoint the node registered with the epoch change that set up the epoch. */
+    endpoint: string | undefined;
+    /** The key the node registered with that epoch change (its request-envelope key). */
     epochKey: EncryptionKeyView | undefined;
 }
 
@@ -41,7 +42,6 @@ export interface EpochChangeView {
     sessionAddr: AccountAddress;
     nxtNodes: AccountAddress[];
     nextVersion: AccountAddress;
-    requiresPqKeys: boolean;
     failed: boolean;
 }
 
@@ -90,7 +90,7 @@ const encryptionKey: Read<EncryptionKeyView> = (d) => {
     return { scheme, fields };
 };
 
-const nodeView: Read<NodeView> = (d) => ({ addr: addr(d), endpoint: str(d), epochKey: opt(encryptionKey)(d) });
+const nodeView: Read<NodeView> = (d) => ({ addr: addr(d), endpoint: opt(str)(d), epochKey: opt(encryptionKey)(d) });
 
 const secretView: Read<SecretView> = (d) => ({
     keypairId: addr(d), session: addr(d), expectedUsage: u64(d), note: str(d),
@@ -124,7 +124,6 @@ const epochChangeView: Read<EpochChangeView> = (d) => ({
     sessionAddr: addr(d),
     nxtNodes: vec(addr)(d),
     nextVersion: addr(d),
-    requiresPqKeys: bool(d),
     failed: bool(d),
 });
 

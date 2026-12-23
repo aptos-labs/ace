@@ -78,6 +78,7 @@ function spawnNodes(core: AccountAddress, workers: Account[]): ChildProcess[][] 
         runAs,
         core,
         port: WORKER_BASE_PORT + i,
+        endpoint: workerEndpoint(i),
         stateStore: `file://${path.join(stateRoot, `worker-${i}`)}`,
         maintainerPort: i < Math.ceil(workers.length / 2) ? WORKER_BASE_PORT + 100 + i : undefined,
     }));
@@ -100,7 +101,8 @@ async function genesis(actors: Actors, workers: Account[], committee: number[], 
 
 /**
  * Bring up the network. `genesisCommittee`: indices of the workers in the epoch-0 committee
- * (4 to 20); the other workers run nodes too but have no endpoint on chain yet. The caller runs
+ * (4 to 20); the other workers run nodes too and register with the first epoch change that
+ * includes them. The caller runs
  * `cleanupScenario(net.processes, net.localnetProc)` when done; on a failure here it runs here.
  */
 export async function setupPqNetwork(opts: {

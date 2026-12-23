@@ -533,7 +533,7 @@ export class WorkerRequest {
     static readonly SCHEME_THRESHOLD_VRF = 2;
     static readonly SCHEME_RECONSTRUCTION = 3;
     /** Post-quantum threshold PRF (wire-formats §3.3). Only valid inside the PQ envelope (an
-     *  X-Wing ciphertext to the worker's per-epoch `pq_share_key`). */
+     *  X-Wing ciphertext to the key the worker registered with the epoch change). */
     static readonly SCHEME_PQ_PRF = 4;
 
     scheme: number;

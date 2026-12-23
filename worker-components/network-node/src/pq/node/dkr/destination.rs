@@ -251,7 +251,7 @@ impl NodeContext {
             Ok(None) => {}
             Err(e) => return wlog!("pq: [dkr {}] read stored opening {}: {:#}", short(d_addr), i, e),
         }
-        self.pull(old, MsgKind::Opening, d_addr, i as u64, k as u64, |body| async move {
+        self.pull(old, &d.epoch_change, MsgKind::Opening, d_addr, i as u64, k as u64, |body| async move {
             let y = self.verify_opening(d_addr, d, i, k, open, &body).await?;
             self.store.put_scratch(open, &name, &y).await
         })

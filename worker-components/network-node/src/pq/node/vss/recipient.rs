@@ -38,9 +38,11 @@ impl NodeContext {
         // A real read, not the manifest: an ACK must mean "stored". A position with no pinned key
         // gets no ciphertext and never ACKs.
         let Some((bucket, name)) = self.vss_scratch_slot(v, p)? else { return Ok(true) };
+        // The dealer registered with the same attempt the position's pin names.
+        let ec = v.s.recipient_keys[p].ok_or_else(|| anyhow::anyhow!("position {p} has no pinned key"))?;
         let stored = self.store.get_scratch(&bucket, &name).await?.is_some()
             || self
-                .pull(&v.s.dealer, MsgKind::Dealing, &v.addr, p as u64, p as u64, |body| async move {
+                .pull(&v.s.dealer, &ec, MsgKind::Dealing, &v.addr, p as u64, p as u64, |body| async move {
                     let share = self.verify_dealing(v, p, &body).await?;
                     self.store.put_scratch(&bucket, &name, &pilvi::serialize_share(&share)).await
                 })

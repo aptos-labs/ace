@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { AccountAddress } from "@aptos-labs/ts-sdk";
-import { hexToBytes } from "@noble/hashes/utils";
 
-import * as pke from "../pke";
 import * as pilvi from "../pilvi";
 import { AceDeployment, createAptos } from "../_internal/common";
 import { USAGE_PILVI_DPRF_13824_Q318 } from "../network";
@@ -13,30 +11,11 @@ import * as networkView from "../network-view";
 /**
  * The network's state through the core: `aceDeployment.contractAddr` is the core address C;
  * `C::core::current()` names the version X, and `X::network::state_view_bcs()` is the snapshot
- * the committee, the epoch keys and the current epoch change are taken from.
+ * the committee, each node's endpoint and epoch key, and the current epoch change are taken
+ * from.
  */
 export async function fetchStateView(aceDeployment: AceDeployment): Promise<networkView.StateView> {
     return networkView.fetchStateView(createAptos(aceDeployment), aceDeployment.contractAddr);
-}
-
-/**
- * `X::pq_share_key::get_key_bcs(worker, epoch_change)` of the current version X: the worker's
- * X-Wing key for that epoch change.
- */
-export async function fetchWorkerPqKey(
-    aceDeployment: AceDeployment, worker: string, epochChange: AccountAddress,
-): Promise<pke.EncryptionKey> {
-    const aptos = createAptos(aceDeployment);
-    const version = await networkView.fetchCurrentVersion(aptos, aceDeployment.contractAddr);
-    const [hex] = await aptos.view({
-        payload: {
-            function: `${version.toStringLong()}::pq_share_key::get_key_bcs`,
-            typeArguments: [],
-            functionArguments: [worker, epochChange.toStringLong()],
-        },
-    });
-    return pke.EncryptionKey.fromBytes(hexToBytes((hex as string).replace(/^0x/, "")))
-        .unwrapOrThrow(`ACE.PQPRF_Aptos: parse pq_share_key of ${worker} for epoch change ${epochChange.toStringLong()}`);
 }
 
 /**

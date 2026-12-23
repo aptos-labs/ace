@@ -9,7 +9,7 @@ module ace::epoch_change_tests {
     use aptos_framework::timestamp;
     use ace::epoch_change::{
         awaiting_keys, check_failed, completed, deadlines_micros, failed, failure_reason, is_session,
-        key_set_of, new_attempt, pq_needs_key, requires_pq_keys, results, touch,
+        must_register, new_attempt, registered, results, touch,
     };
     use ace::epoch_change_test_utils::{
         addrs, create_subsessions, dkg_at, dkr_at, fail_dealer, pinned, register, request, setup,
@@ -23,13 +23,10 @@ module ace::epoch_change_tests {
     /// Epoch change 1 of `test_dispatches_dkg_then_dkr`: a new secret on `four`.
     fun create_secret(caller: &signer, ws: &vector<signer>, four: vector<address>): address {
         let ec1 = new_attempt(caller, four, four, 60_000_000, @0x0, vector[], vector[request()]);
-        assert!(awaiting_keys(ec1) && requires_pq_keys(ec1) && is_session(ec1), 20);
-        let (set_nodes, _) = key_set_of(ec1);
-        assert!(set_nodes.is_empty(), 24); // no key set before AWAIT_KEYS ends
+        assert!(awaiting_keys(ec1) && is_session(ec1) && !registered(ec1, four[0]), 20);
         register(ws, vector[0, 1, 2, 3], ec1);
-        touch(ec1); // every key present: AWAIT_KEYS -> START_DKRS
-        let (set_nodes, has_key) = key_set_of(ec1);
-        assert!(!awaiting_keys(ec1) && set_nodes == four && has_key == vector[true, true, true, true], 25);
+        touch(ec1); // everyone registered: AWAIT_KEYS -> START_DKRS
+        assert!(!awaiting_keys(ec1) && four.all(|n| registered(ec1, *n)), 25);
         create_subsessions(ec1);
         let dkg = dkg_at(ec1, 0);
         range(0, 5).for_each(|_| pq_dkg::touch(dkg));
@@ -46,8 +43,8 @@ module ace::epoch_change_tests {
 
     #[test(framework = @0x1, caller = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5)]
     /// A secret request goes to pq_dkg; resharing it goes to pq_dkr from the old committee's
-    /// epoch change; the epoch change waits for both. Every attempt's keys are registered for
-    /// its own session address and every sub-session pins the attempt's key set.
+    /// epoch change; the epoch change waits for both. Every attempt collects its own
+    /// registrations and every sub-session pins them.
     fun test_dispatches_dkg_then_dkr(
         framework: signer, caller: signer, a: signer, b: signer, c: signer, d: signer, e: signer,
     ) {
@@ -150,16 +147,18 @@ module ace::epoch_change_tests {
     }
 
     #[test(framework = @0x1, caller = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    /// A transition without secrets skips AWAIT_KEYS and needs no keys. It still has the
-    /// overall deadline, which does not affect DONE.
-    fun test_no_secret_transition_skips_await_keys(framework: signer, caller: signer, a: signer, b: signer, c: signer, d: signer) {
+    /// A transition without secrets still collects the new committee's registrations (the
+    /// endpoints and keys of the next epoch), then has no sub-session and is DONE. It still has
+    /// the overall deadline, which does not affect DONE.
+    fun test_no_secret_transition_registers_then_completes(framework: signer, caller: signer, a: signer, b: signer, c: signer, d: signer) {
         setup(&framework);
         let ws = vector[a, b, c, d];
         let nodes = addrs(&ws, 0, 4);
         let ec = new_attempt(&caller, nodes, nodes, 60_000_000, @0x0, vector[], vector[]);
-        assert!(!awaiting_keys(ec) && !requires_pq_keys(ec) && !pq_needs_key(ec, ws[0].address_of()), 0);
+        assert!(awaiting_keys(ec) && must_register(ec, ws[0].address_of()), 0);
         assert!(is_session(ec) && !is_session(@0x0) && !is_session(ws[0].address_of()), 1);
-        range(0, 3).for_each(|_| touch(ec)); // no DKRs, no DKGs, -> DONE
+        register(&ws, vector[0, 1, 2, 3], ec);
+        range(0, 4).for_each(|_| touch(ec)); // AWAIT_KEYS, then no DKRs, no DKGs, -> DONE
         assert!(completed(ec), 2);
         timestamp::fast_forward_seconds(7200);
         assert!(!check_failed(ec) && completed(ec), 3);

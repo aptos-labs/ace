@@ -56,8 +56,6 @@ struct Watermark {
 pub struct RunningEpochChange {
     pub session: Addr,
     pub nxt_nodes: Vec<Addr>,
-    /// `epoch_change::requires_pq_keys`.
-    pub requires_pq_keys: bool,
     /// The attempt has FAILED (final).
     pub failed: bool,
 }
@@ -91,15 +89,15 @@ impl NetworkObservation {
 
     /// A node can contribute before joining, or after voting to leave.
     fn participating_in(&self, me: &Addr) -> Option<&RunningEpochChange> {
-        self.epoch_change.as_ref().filter(|e| {
-            e.requires_pq_keys && !e.failed && (self.cur_nodes.contains(me) || e.nxt_nodes.contains(me))
-        })
+        self.epoch_change
+            .as_ref()
+            .filter(|e| !e.failed && (self.cur_nodes.contains(me) || e.nxt_nodes.contains(me)))
     }
 
     /// The epoch changes the view built from this snapshot lets node `me` store material for:
-    /// the running epoch change if it needs PQ keys, has not FAILED and `me` is in its old or new
-    /// committee; the current one if there are PQ secrets and `me` is in the committee (their
-    /// sessions are in the view, so a late node may still store its share under it).
+    /// the running epoch change if it has not FAILED and `me` is in its old or new committee;
+    /// the current one if there are PQ secrets and `me` is in the committee (their sessions are
+    /// in the view, so a late node may still store its share under it).
     pub fn handed_epoch_changes(&self, me: &Addr) -> Vec<Addr> {
         let mut out = Vec::new();
         if let Some(e) = self.participating_in(me) {
@@ -124,12 +122,14 @@ pub struct PqMaintainer {
 }
 
 impl PqMaintainer {
-    /// Build shared services. The first network snapshot starts the epoch clients.
+    /// Build shared services. The first network snapshot starts the epoch clients. `endpoint`
+    /// is what the node registers with every attempt it takes part in.
     pub fn start(
         rpc: AptosRpc,
         account_addr: &str,
         sk: ed25519_dalek::SigningKey,
         store: Arc<PqState>,
+        endpoint: String,
     ) -> Result<Arc<Self>> {
         let chain = Arc::new(AptosPqChain::new(rpc, account_addr, sk.clone())?);
         let transport = Arc::new(HttpTransport::new(chain.clone()));
@@ -139,7 +139,7 @@ impl PqMaintainer {
             Arc::new(PilviVss),
             transport,
             sk,
-            PqConfig::default(),
+            PqConfig { endpoint, ..PqConfig::default() },
         ));
         wlog!("network-node: [pq] node started (backend {})", "pilvi::vss");
         Ok(Arc::new(PqMaintainer {

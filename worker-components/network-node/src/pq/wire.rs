@@ -137,7 +137,7 @@ pub struct OpeningMsg {
     pub recipient: Addr,
     /// New committee index k (= `new_nodes` index).
     pub recipient_pos: u64,
-    /// Epoch change of the recipient's `pq_share_key` key that `ct` is encrypted to (its pin,
+    /// The epoch change the recipient registered the key `ct` is encrypted to with (its pin,
     /// `pq_dkr::Session.new_keys[recipient_pos]`).
     pub recipient_epoch_change: Addr,
     /// BCS(`pke::Ciphertext`) of the pilvi masked opening (kind 0x03).

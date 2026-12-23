@@ -8,44 +8,48 @@ module ace::network_activation_tests {
     use std::string::utf8;
     use std::vector::range;
     use aptos_framework::timestamp;
+    use ace::epoch_change;
     use ace::handoff;
     use ace::network;
     use ace::network_test_utils::{addrs, endpoints, genesis_handoff, publish, start};
     use ace::pke;
-    use ace::pq_share_key;
     use ace::secret_usage;
-    use ace::worker_config;
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    /// Genesis: epoch 0 with the handoff's committee and endpoints, no epoch change, no secret.
+    /// Genesis: epoch 0 with the handoff's committee and endpoints, no keys, no epoch change,
+    /// no secret.
     fun test_genesis(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
         start(&framework, &ws, 60);
         let (epoch, nodes, secrets, ec, previous, running) = network::state_for_testing();
         assert!(epoch == 0 && nodes == addrs(&ws) && secrets.is_empty(), 0);
         assert!(ec == @0x0 && previous == @0x0 && running == @0x0, 1);
-        assert!(worker_config::get_endpoint(@0xa3) == endpoints(4)[2], 2);
+        let (endpoint, key) = network::registration_for_testing(2);
+        assert!(endpoint == endpoints(4)[2] && key.is_none(), 2);
         assert!(network::is_active() && network::deployer() == @deployer, 3);
         network::state_view_bcs();
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    /// A handoff from a predecessor: the epoch keys are seeded under its epoch change and
-    /// protected with the previous one; an epoch start in the future is clamped to now.
+    /// A handoff from a predecessor: the epoch's endpoints and keys are taken as given (a node
+    /// may have neither); an epoch start in the future is clamped to now.
     fun test_handoff_with_secrets(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         timestamp::set_time_has_started_for_testing(&framework);
         let nodes = addrs(&vector[a, b, c, d]);
-        let key = pke::enc_key_from_bytes(pq_share_key::test_xwing_ek_bytes(5));
+        let key = pke::enc_key_from_bytes(pke::test_xwing_ek_bytes(5));
         let secret = secret_usage::new_secret(@0x5e, @0x5f, 16, utf8(b""));
+        let endpoints = endpoints(4);
+        endpoints[1] = none();
         publish(handoff::to_bcs(&handoff::new_v1(
-            3, timestamp::now_microseconds() + 1, 60_000_000, nodes, endpoints(4), @0xec3,
+            3, timestamp::now_microseconds() + 1, 60_000_000, nodes, endpoints, @0xec3,
             vector[some(key), none(), some(key), some(key)], @0xec2, vector[secret],
         )));
         network::activate();
         let (epoch, _, secrets, ec, previous, _) = network::state_for_testing();
         assert!(epoch == 3 && secrets == vector[secret] && ec == @0xec3 && previous == @0xec2, 0);
-        assert!(pq_share_key::find_key(@0xa1, @0xec3) == some(key) && !pq_share_key::has_key(@0xa2), 1);
-        assert!(pq_share_key::protected_epoch_changes() == vector[@0xec3, @0xec2], 2);
+        let (e0, k0) = network::registration_for_testing(0);
+        let (e1, k1) = network::registration_for_testing(1);
+        assert!(e0 == some(utf8(b"http://n0")) && k0 == some(key) && e1.is_none() && k1.is_none(), 1);
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
@@ -58,12 +62,12 @@ module ace::network_activation_tests {
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x30001, location = ace::live)]
-    /// Before activation the version accepts no other state change (here an endpoint).
+    /// Before activation the version accepts no other state change (here a registration).
     fun test_register_before_activation_aborts(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         timestamp::set_time_has_started_for_testing(&framework);
         let ws = vector[a, b, c, d];
         publish(genesis_handoff(addrs(&ws), 60));
-        worker_config::register_endpoint(&ws[1], utf8(b"http://x"));
+        epoch_change::register(&ws[1], @0xec1, epoch_change::test_reg_data(1, b"http://x"));
     }
 
     #[test(framework = @0x1)]
@@ -86,7 +90,7 @@ module ace::network_activation_tests {
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x1000e, location = ace::network)]
-    /// Every node needs an endpoint (and a key slot) in the handoff.
+    /// Every node needs an endpoint slot (and a key slot) in the handoff.
     fun test_handoff_lengths_must_match(framework: signer) {
         timestamp::set_time_has_started_for_testing(&framework);
         let nodes = vector[@0xa1, @0xa2, @0xa3, @0xa4];

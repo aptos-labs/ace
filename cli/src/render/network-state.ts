@@ -36,7 +36,7 @@ function committee(view: networkView.StateView, label: AddrLabeler): string[] {
     for (const node of view.nodes) {
         const key = node.epochKey ? `${G}epoch key ✓${R}` : `${D}no epoch key${R}`;
         lines.push(`  ${label(node.addr.toStringLong())}`);
-        lines.push(`    ${D}${node.endpoint}${R}  ${key}`);
+        lines.push(`    ${D}${node.endpoint ?? '(no endpoint registered for this epoch)'}${R}  ${key}`);
     }
     return [...lines, ''];
 }
@@ -65,7 +65,7 @@ function epochChange(view: networkView.StateView, label: AddrLabeler): string[] 
         `  Next nodes   : ${info.nxtNodes.length}`,
         `  Next version : ${info.nextVersion.toStringLong()}${switching ? `  ${Y}(version switch)${R}` : ''}`,
     ];
-    if (info.requiresPqKeys) lines.push(`  ${D}Next nodes must register their keys for this epoch change.${R}`);
+    lines.push(`  ${D}Its nodes register their endpoint and epoch key with this epoch change.${R}`);
     return [...lines, ''];
 }
 

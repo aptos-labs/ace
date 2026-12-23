@@ -65,6 +65,9 @@ pub struct MaintainerConfig {
     /// `--state-store <url>` (file://, sqlite://, redis://, postgres://, s3://). `None`: no
     /// state store, and no PQ work (the maintainer still activates versions and touches).
     pub state_store: Option<String>,
+    /// `--endpoint <url>`: where clients and peers reach this node. Registered with every
+    /// epoch-change attempt the node takes part in, next to its epoch key. Required for PQ work.
+    pub endpoint: Option<String>,
 }
 
 /// The user-request server of a monolith.

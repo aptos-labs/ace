@@ -5,15 +5,14 @@
 /// Handing over to another version at DONE, and what the old version still allows.
 module ace::network_handover_tests {
     use std::option::some;
-    use std::signer::address_of;
     use std::string::utf8;
+    use ace::epoch_change;
     use ace::handoff;
     use ace::network;
     use ace::network_test_utils::{addrs, complete_attempt, endpoints, propose, request, running_attempt, spec_bcs, start};
-    use ace::pq_share_key;
+    use ace::pke;
     use ace::secret_usage;
     use ace::voting;
-    use ace::worker_config;
     use ace_core::core;
 
     /// Genesis, epoch 1 with a secret, then a code-only switch to @0xb (same committee, the
@@ -36,8 +35,9 @@ module ace::network_handover_tests {
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// At DONE the version starts the new epoch, writes its handoff and points the core at the
-    /// spec's version. The handoff carries the committee with endpoints and epoch keys, the
-    /// secrets, both epoch changes and the epoch timing; the old version's views stay readable.
+    /// spec's version. The handoff carries the committee with the endpoints and epoch keys it
+    /// registered with the attempt, the secrets, both epoch changes and the epoch timing; the
+    /// old version's views stay readable.
     fun test_hand_over_at_done(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
         let (ec1, ec2) = switch_to_b(&framework, &ws);
@@ -48,7 +48,7 @@ module ace::network_handover_tests {
             handoff::unpack(handoff::from_bcs(core::handoff()));
         assert!(h_epoch == 2 && h_duration == 90_000_000 && h_nodes == nodes && h_endpoints == endpoints(4), 2);
         assert!(h_ec == ec2 && h_previous == ec1 && h_secrets == secrets, 3);
-        assert!(h_keys[2] == some(pq_share_key::get_key(address_of(&ws[2]), ec2)), 4);
+        assert!(h_keys[2] == some(pke::enc_key_from_bytes(pke::test_xwing_ek_bytes(2))), 4);
         network::state_view_bcs();
     }
 
@@ -69,18 +69,10 @@ module ace::network_handover_tests {
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x30001, location = ace::live)]
-    fun test_endpoint_aborts_after_hand_over(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+    fun test_register_aborts_after_hand_over(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
-        switch_to_b(&framework, &ws);
-        worker_config::register_endpoint(&ws[0], utf8(b"http://x"));
-    }
-
-    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    #[expected_failure(abort_code = 0x30001, location = ace::live)]
-    fun test_key_registration_aborts_after_hand_over(framework: signer, a: signer, b: signer, c: signer, d: signer) {
-        let ws = vector[a, b, c, d];
-        switch_to_b(&framework, &ws);
-        pq_share_key::register(&ws[0], @0xec9, pq_share_key::test_xwing_ek_bytes(9));
+        let (_, ec2) = switch_to_b(&framework, &ws);
+        epoch_change::register(&ws[0], ec2, epoch_change::test_reg_data(9, b"http://x"));
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]

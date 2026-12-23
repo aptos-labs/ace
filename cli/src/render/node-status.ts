@@ -57,7 +57,9 @@ function membership(node: TrackedNode, view: networkView.StateView): string {
     const idx = view.nodeIndex(AccountAddress.fromString(node.accountAddr));
     if (idx < 0) return `${D}not in committee${R}`;
     const n = view.nodes[idx]!;
-    const endpoint = node.endpoint && n.endpoint !== node.endpoint ? `  ${Y}on-chain endpoint ${n.endpoint} differs from the profile${R}` : '';
+    const endpoint = n.endpoint === undefined
+        ? (view.epochChange ? `  ${Y}no endpoint registered for this epoch${R}` : '')
+        : (node.endpoint && n.endpoint !== node.endpoint ? `  ${Y}on-chain endpoint ${n.endpoint} differs from the profile${R}` : '');
     const key = view.epochChange && !n.epochKey ? `  ${Y}no key registered for this epoch${R}` : '';
     return `${G}committee member${R}${endpoint}${key}`;
 }

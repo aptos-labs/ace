@@ -1,8 +1,8 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Chain bindings for the PQ flows: `pq_share_key`, `pq_vss`, `pq_dkg`, `pq_dkr` and the
-//! `epoch_change` attempt views (formats in wire-formats §5). The network-level state
+//! Chain bindings for the PQ flows: `epoch_change` registrations and attempt views, `pq_vss`,
+//! `pq_dkg` and `pq_dkr` (formats in wire-formats §5). The network-level state
 //! (`network::state_view_bcs`) is read by the maintainer loop, once per iteration, not through
 //! this trait.
 //!
@@ -59,6 +59,14 @@ pub enum SessionKind {
     Other,
 }
 
+/// What a holder registers with an epoch-change attempt (`epoch_change::RegData`,
+/// wire-formats §5.7): its X-Wing key and its endpoint for the epoch the attempt sets up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registration {
+    pub pk: pke_xwing::EncryptionKey,
+    pub endpoint: String,
+}
+
 /// Views and transactions the PQ flows need. Transactions are signed by [`PqChain::me`].
 #[async_trait::async_trait]
 pub trait PqChain: Send + Sync {
@@ -69,23 +77,20 @@ pub trait PqChain: Send + Sync {
     async fn now_micros(&self) -> Result<u64>;
     /// The account's authentication key (to authenticate signed P2P messages).
     async fn auth_key(&self, account: &Addr) -> Result<[u8; 32]>;
-    /// `worker_config::get_endpoint`, if registered.
-    async fn endpoint(&self, worker: &Addr) -> Result<Option<String>>;
 
-    /// The key `worker` registered for `epoch_change` (`pq_share_key::get_key_bcs`), if any.
-    async fn find_share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<Option<pke_xwing::EncryptionKey>>;
-    /// `pq_share_key::get_key_bcs(worker, epoch_change)`; an error if there is none.
-    async fn share_key(&self, worker: &Addr, epoch_change: &Addr) -> Result<pke_xwing::EncryptionKey>;
-    /// `pq_share_key::register(epoch_change, ek)`.
-    async fn register_share_key(&self, epoch_change: &Addr, ek: &pke_xwing::EncryptionKey) -> Result<()>;
+    /// `epoch_change::registrations_bcs(epoch_change)`: every holder of the attempt, with what it
+    /// registered if it did. Final once the attempt left AWAIT_KEYS.
+    async fn registrations(&self, epoch_change: &Addr) -> Result<Vec<(Addr, Option<Registration>)>>;
+    /// `epoch_change::must_register(epoch_change, me)`: this node is a holder of the attempt (it
+    /// is in `nxt_nodes`, or in `cur_nodes` and a secret is reshared).
+    async fn must_register(&self, epoch_change: &Addr) -> Result<bool>;
+    /// `epoch_change::register(epoch_change, bcs(RegData))`.
+    async fn register(&self, epoch_change: &Addr, reg: &Registration) -> Result<()>;
 
     /// Whether `addr` is a `pq_dkg` / `pq_dkr` session.
     async fn session_kind(&self, addr: &Addr) -> Result<SessionKind>;
     /// `epoch_change::Session` → `(dkrs, dkgs)`.
     async fn epoch_change_subsessions(&self, epoch_change: &Addr) -> Result<(Vec<Addr>, Vec<Addr>)>;
-    /// `epoch_change::pq_needs_key(epoch_change, me)`: this node must register a key for the
-    /// attempt (it is in `nxt_nodes`, or in `cur_nodes` and a PQ secret is reshared).
-    async fn epoch_change_needs_key(&self, epoch_change: &Addr) -> Result<bool>;
     async fn pq_dkg(&self, addr: &Addr) -> Result<PqDkgSession>;
     async fn pq_dkr(&self, addr: &Addr) -> Result<PqDkrSession>;
     async fn pq_vss(&self, addr: &Addr) -> Result<PqVssSession>;

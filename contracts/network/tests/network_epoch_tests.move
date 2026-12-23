@@ -4,20 +4,22 @@
 #[test_only]
 /// Epoch changes inside one version: DONE, FAILED and the scheduled resharing.
 module ace::network_epoch_tests {
+    use std::option::some;
     use std::signer::address_of;
     use std::string::utf8;
     use aptos_framework::timestamp;
     use ace::epoch_change;
     use ace::network;
     use ace::network_test_utils::{addrs, complete_attempt, keypair_ids, propose, request, running_attempt, spec_bcs, start};
-    use ace::pq_share_key;
+    use ace::pke;
     use ace::secret_usage;
-    use ace::worker_config;
     use ace_core::core;
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5)]
-    /// Epoch 1 creates a secret; epoch 2 reshares it to a committee that adds e. Each DONE
-    /// makes the attempt the current epoch change and the old one previous.
+    /// Epoch 1 creates a secret; epoch 2 reshares it to a committee that adds e, which needs
+    /// nothing on chain beforehand (it registers with the attempt). Each DONE makes the attempt
+    /// the current epoch change and the old one previous, and the epoch takes the committee's
+    /// endpoints and keys from the attempt's registrations.
     fun test_create_then_reshare(framework: signer, a: signer, b: signer, c: signer, d: signer, e: signer) {
         let ws = vector[a, b, c, d];
         start(&framework, &ws, 60);
@@ -27,18 +29,19 @@ module ace::network_epoch_tests {
         complete_attempt(&ws);
         let (epoch, _, secrets, ec, previous, running) = network::state_for_testing();
         assert!(epoch == 1 && secrets.length() == 1 && ec == ec1 && previous == @0x0 && running == @0x0, 0);
-        assert!(pq_share_key::protected_epoch_changes() == vector[ec1], 1);
+        let (endpoint, key) = network::registration_for_testing(1);
+        assert!(endpoint == some(utf8(b"http://n1")) && key == some(pke::enc_key_from_bytes(pke::test_xwing_ek_bytes(1))), 1);
 
-        worker_config::register_endpoint(&e, utf8(b"http://e"));
         ws.push_back(e);
         let kid = secret_usage::secret_keypair_id(&secrets[0]);
         propose(&ws, 1, spec_bcs(@ace, addrs(&ws), 60, vector[kid], vector[]), 3);
         network::touch();
         let ec2 = running_attempt();
-        assert!(pq_share_key::protected_epoch_changes() == vector[ec1, ec2], 2);
         complete_attempt(&ws);
         let (epoch, nodes, secrets2, ec, previous, _) = network::state_for_testing();
         assert!(epoch == 2 && nodes == addrs(&ws) && ec == ec2 && previous == ec1, 3);
+        let (endpoint, _) = network::registration_for_testing(4);
+        assert!(endpoint == some(utf8(b"http://n4")), 2);
         assert!(keypair_ids(&secrets2) == vector[kid] && secret_usage::secret_session(&secrets2[0]) != kid, 4);
         assert!(core::current() == @ace, 5);
     }
@@ -60,7 +63,6 @@ module ace::network_epoch_tests {
         assert!(epoch == 0 && secrets.is_empty() && current_ec == @0x0 && running == @0x0, 2);
         let (_, present) = network::proposal_for_testing(1);
         assert!(!present && core::current() == @ace && network::successor_for_testing() == @0x0, 3);
-        assert!(pq_share_key::protected_epoch_changes().is_empty(), 4);
         // Its proposer may propose again.
         network::new_proposal(&ws[1], spec_bcs(@ace, addrs(&ws), 60, vector[], vector[]), utf8(b""), 0);
     }
@@ -80,7 +82,7 @@ module ace::network_epoch_tests {
         timestamp::fast_forward_seconds(120);
         network::touch();
         let ec = running_attempt();
-        assert!(ec != @0x0 && epoch_change::pq_needs_key(ec, address_of(&ws[3])), 1);
+        assert!(ec != @0x0 && epoch_change::must_register(ec, address_of(&ws[3])), 1);
         complete_attempt(&ws);
         let (epoch, nodes, secrets2, current_ec, _, _) = network::state_for_testing();
         assert!(epoch == 2 && nodes == addrs(&ws) && current_ec == ec, 2);

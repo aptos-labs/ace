@@ -29,13 +29,14 @@ module ace::handoff {
             epoch_duration_micros: u64,
             /// The committee.
             nodes: vector<address>,
-            /// endpoints[i]: nodes[i]'s endpoint.
-            endpoints: vector<String>,
+            /// endpoints[i]: the endpoint nodes[i] registered with `epoch_change` (at genesis:
+            /// the operator's list), none if it did not register.
+            endpoints: vector<Option<String>>,
             /// The epoch change that set up the epoch (`@0x0`: none, e.g. at genesis): the
-            /// committee holds the secrets under it, and each node's key registered for it is
+            /// committee holds the secrets under it, and each node's key registered with it is
             /// the node's request-envelope key for the epoch.
             epoch_change: address,
-            /// epoch_keys[i]: nodes[i]'s key registered for `epoch_change` (`pke` encoding,
+            /// epoch_keys[i]: nodes[i]'s key registered with `epoch_change` (`pke` encoding,
             /// scheme-tagged), none if it has none.
             epoch_keys: vector<Option<EncryptionKey>>,
             /// `epoch_change` of the previous epoch (buffer window; `@0x0`: none).
@@ -50,7 +51,7 @@ module ace::handoff {
         epoch_start_time_micros: u64,
         epoch_duration_micros: u64,
         nodes: vector<address>,
-        endpoints: vector<String>,
+        endpoints: vector<Option<String>>,
         epoch_change: address,
         epoch_keys: vector<Option<EncryptionKey>>,
         previous_epoch_change: address,
@@ -76,7 +77,9 @@ module ace::handoff {
             epoch_start_time_micros: bcs_stream::deserialize_u64(&mut s),
             epoch_duration_micros: bcs_stream::deserialize_u64(&mut s),
             nodes: bcs_stream::deserialize_vector(&mut s, |s| bcs_stream::deserialize_address(s)),
-            endpoints: bcs_stream::deserialize_vector(&mut s, |s| bcs_stream::deserialize_string(s)),
+            endpoints: bcs_stream::deserialize_vector(&mut s, |s| {
+                bcs_stream::deserialize_option(s, |s| bcs_stream::deserialize_string(s))
+            }),
             epoch_change: bcs_stream::deserialize_address(&mut s),
             epoch_keys: bcs_stream::deserialize_vector(&mut s, |s| {
                 bcs_stream::deserialize_option(s, |s| pke::deserialize_enc_key(s))
@@ -98,7 +101,7 @@ module ace::handoff {
     /// (epoch, epoch_start_time_micros, epoch_duration_micros, nodes, endpoints, epoch_change,
     /// epoch_keys, previous_epoch_change, secrets).
     public fun unpack(handoff: Handoff): (
-        u64, u64, u64, vector<address>, vector<String>, address, vector<Option<EncryptionKey>>, address, vector<Secret>,
+        u64, u64, u64, vector<address>, vector<Option<String>>, address, vector<Option<EncryptionKey>>, address, vector<Secret>,
     ) {
         let Handoff::V1 {
             epoch, epoch_start_time_micros, epoch_duration_micros, nodes, endpoints, epoch_change,

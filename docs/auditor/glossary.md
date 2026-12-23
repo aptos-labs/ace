@@ -8,7 +8,7 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **Core** — The package `ace_core::core`, published once and immutable at the deployment operator's account $C$. It records which version runs the network (`current()`) and the handoff that version was given (`handoff()`). Readers hold only $C$. See [`protocols.md`](./protocols.md) §2.1.
 
-- **Version** — The nine immutable packages of the network (`pke` through `network`), published at one resource account $X$ whose authentication key is zero. A version is **live** while the core points at it and it has been activated; only then do its entry functions accept transactions ([`protocols.md`](./protocols.md) §2.4).
+- **Version** — The eight immutable packages of the network (`pke` through `network`), published at one resource account $X$ whose authentication key is zero. A version is **live** while the core points at it and it has been activated; only then does it run the network: `network::touch` and `new_proposal` abort otherwise, while sessions and views stay usable ([`protocols.md`](./protocols.md) §2.4).
 
 - **Handoff** — The BCS value a version writes into the core when it hands the network to its successor, and that the successor imports at activation: epoch, committee, endpoints, epoch keys, epoch-change ids, secrets. The genesis state is a handoff too ([`wire-formats.md`](./wire-formats.md) §4.4).
 
@@ -16,7 +16,7 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **Handover** — The end of an epoch change whose spec names another version: the old version writes the handoff and calls `core::update`, after which it is read-only.
 
-- **Vetting** — The check a node runs before backing a switch: the target address has a zero authentication key, exactly the nine immutable packages, and modules byte-identical to a local rebuild ([`protocols.md`](./protocols.md) §2.7).
+- **Vetting** — The check a node runs before backing a switch: the target address has a zero authentication key, exactly the eight immutable packages, and modules byte-identical to a local rebuild ([`protocols.md`](./protocols.md) §2.7).
 
 - **Genesis** — `core::initialize(first_version, genesis handoff)` by the deployment operator, then `activate`.
 

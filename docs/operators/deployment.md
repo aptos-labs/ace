@@ -98,7 +98,7 @@ ace version vet <X> [--core <C>] [-p <profile>] [-a <account>]
 | Check | Passes when |
 |---|---|
 | Key | $X$'s authentication key is all zeros |
-| Packages | `0x1::code::PackageRegistry` at $X$ lists exactly the nine version packages, each immutable |
+| Packages | `0x1::code::PackageRegistry` at $X$ lists exactly the eight version packages, each immutable |
 | Code | Every module at $X$ equals, byte for byte, the module rebuilt from your local `contracts/` with `aptos move build-publish-payload` and `ace=X`, `ace_core=C`, `deployer=X::network::deployer()`; none missing, none extra |
 
 It exits 1 if any check fails. `ace proposal new`, `ace proposal review` and `ace proposal vote` run the same vetting for a spec whose `version` is not the current one and refuse to back it if it fails. `--skip-version-vetting` overrides this with a warning; use it only on test networks.

@@ -39,7 +39,7 @@ The cost is gas per protocol step and a dependency on the chain for liveness and
 
 ### 1.4 Map of packages
 
-The core is one package. A version is nine packages, published in this order (each after its dependencies). Every package is immutable (`upgrade_policy = "immutable"`).
+The core is one package. A version is eight packages, published in this order (each after its dependencies). Every package is immutable (`upgrade_policy = "immutable"`).
 
 | Package (`contracts/…`) | Modules | Purpose |
 |-------------------------|---------|---------|
@@ -79,7 +79,7 @@ struct Core has key {
 
 Each change emits `VersionChanged { previous, current }` (`previous = @0x0` at `initialize`). The core checks nothing about `first_version`, `next` or the handoff bytes: versions parse handoffs, and the committee decides which version to name (§2.7).
 
-**A version $X$** is a resource account holding the nine packages of §1.4, built with the named addresses `ace = X`, `ace_core = C`, `deployer = D` (the account that created $X$). `network` is published last; its `init_module` takes $X$'s signer capability (`resource_account::retrieve_resource_account_cap`), which sets $X$'s authentication key to zero. From then on only the version's own code can sign for $X$ (`network::version_signer`).
+**A version $X$** is a resource account holding the eight packages of §1.4, built with the named addresses `ace = X`, `ace_core = C`, `deployer = D` (the account that created $X$). `network` is published last; its `init_module` takes $X$'s signer capability (`resource_account::retrieve_resource_account_cap`), which sets $X$'s authentication key to zero. From then on only the version's own code can sign for $X$ (`network::version_signer`).
 
 A version owns its resources at $X$ (`network::State`) and every session object it creates, including the registrations kept in its `epoch_change` sessions. Sessions stay with the version that created them; nothing is migrated except through the handoff.
 
@@ -173,7 +173,7 @@ The node routes chain calls about a session to the version that created it (the 
 Anyone can deploy a version; deploying gives no power over the network.
 
 1. Deployer $D$ calls `0x1::resource_account::create_resource_account_and_fund(seed, [], amount)`. The version address is $X$ = SHA3-256($D$ ‖ seed ‖ `0xFF`); `amount` pays $X$'s publish gas.
-2. $D$ publishes the nine packages in the order of §1.4 with `aptos move publish --sender-account X --named-addresses ace=X,ace_core=C,deployer=D`.
+2. $D$ publishes the eight packages in the order of §1.4 with `aptos move publish --sender-account X --named-addresses ace=X,ace_core=C,deployer=D`.
 3. Publishing `network` runs its `init_module`, which takes $X$'s signer capability and zeroes $X$'s authentication key. $D$ can no longer sign for $X$.
 
 `X::network::deployer()` returns $D$. The CLI does all of it with `ace version deploy` ([`../operators/deployment.md`](../operators/deployment.md)).
@@ -185,7 +185,7 @@ Before backing a switch, each node checks the target address $X$ (`ace version v
 | Check | Why |
 |---|---|
 | $X$'s authentication key is all zeros | No key can sign for $X$ (publish more code, move its resources) |
-| `0x1::code::PackageRegistry` at $X$ lists exactly the nine packages, each immutable, with the expected modules | Nothing extra, nothing upgradable |
+| `0x1::code::PackageRegistry` at $X$ lists exactly the eight packages, each immutable, with the expected modules | Nothing extra, nothing upgradable |
 | Every module at $X$ equals, byte for byte, the module rebuilt from local sources with `ace=X`, `ace_core=C`, `deployer=X::network::deployer()` | The code at $X$ is the reviewed source |
 
 Vetting proves that $X$ runs specific sources; it does not review those sources. The rebuild matches only from the same sources (the release tag $X$ was built from) and the same Move compiler (aptos CLI version). Vetting cannot show that the new version's epoch change works: a version whose epoch change is broken can never hand over to a fixed one, so every version must complete a full epoch change on a test network before a committee votes it in.

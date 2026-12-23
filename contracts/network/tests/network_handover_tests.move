@@ -53,35 +53,19 @@ module ace::network_handover_tests {
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    #[expected_failure(abort_code = 0x30001, location = ace::live)]
+    #[expected_failure(abort_code = 0x3000a, location = ace::network)]
     fun test_touch_aborts_after_hand_over(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         switch_to_b(&framework, &vector[a, b, c, d]);
         network::touch();
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    #[expected_failure(abort_code = 0x30001, location = ace::live)]
+    #[expected_failure(abort_code = 0x3000a, location = ace::network)]
     fun test_propose_aborts_after_hand_over(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
         switch_to_b(&framework, &ws);
         network::new_proposal(&ws[0], spec_bcs(@ace, addrs(&ws), 60, vector[], vector[]), utf8(b""), 2);
     }
 
-    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    #[expected_failure(abort_code = 0x30001, location = ace::live)]
-    fun test_register_aborts_after_hand_over(framework: signer, a: signer, b: signer, c: signer, d: signer) {
-        let ws = vector[a, b, c, d];
-        let (_, ec2) = switch_to_b(&framework, &ws);
-        epoch_change::register(&ws[0], ec2, epoch_change::test_reg_data(9, b"http://x"));
-    }
 
-    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    #[expected_failure(abort_code = 0x30001, location = ace::live)]
-    /// A proposal still pending in the old version cannot collect votes.
-    fun test_vote_aborts_after_hand_over(framework: signer, a: signer, b: signer, c: signer, d: signer) {
-        let ws = vector[a, b, c, d];
-        switch_to_b(&framework, &ws);
-        let session = voting::new_session(&ws[0], addrs(&ws), 3);
-        voting::vote(&ws[1], session);
-    }
 }

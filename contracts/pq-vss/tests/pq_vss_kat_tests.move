@@ -31,7 +31,6 @@ module ace::pq_vss_kat_tests {
     use aptos_std::from_bcs;
     use aptos_framework::timestamp;
     use ace::pq_rq;
-    use ace::live;
     use ace::pq_vss;
 
     const E_SESSION_ADDRESS: u64 = 1;
@@ -222,7 +221,6 @@ module ace::pq_vss_kat_tests {
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// Fixture case "single-4-2": holders [a, b, c, d] are positions 0..3; all but position 3 ACK.
     fun test_kat_single_4_2(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         timestamp::set_time_has_started_for_testing(&framework);
         let hs = vector[a, b, c, d];
         let session = pq_vss::new_session(&framework, address_of(&dealer), hs.map_ref(|h| address_of(h)), all_pinned(4));
@@ -253,7 +251,6 @@ module ace::pq_vss_kat_tests {
     fun test_kat_dual_4_2_to_7_3(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         timestamp::set_time_has_started_for_testing(&framework);
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let all = ws.map_ref(|w| address_of(w));

@@ -79,7 +79,7 @@ It prints the version address $X$ = SHA3-256(deployer ‖ seed ‖ `0xFF`). Runn
 **Raw steps** (what the command runs):
 
 1. `0x1::resource_account::create_resource_account_and_fund(seed, [], amount)`, signed by the deployer $D$. $X$ starts with $D$'s authentication key.
-2. For each package in order, `pke`, `live`, `secret-usage`, `pq-vss`, `pq-dkg`, `pq-dkr`, `epoch-change`, `voting`, `network`:
+2. For each package in order, `pke`, `secret-usage`, `pq-vss`, `pq-dkg`, `pq-dkr`, `epoch-change`, `voting`, `network`:
    ```sh
    aptos move publish --package-dir contracts/<pkg> \
      --named-addresses ace=<X>,ace_core=<C>,deployer=<D> \

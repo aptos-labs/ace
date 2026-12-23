@@ -70,7 +70,7 @@ A deployment is one **core** (at the deployment operator's account) and a chain 
 
 | Package | Description |
 |---------|-------------|
-| [`contracts`](./contracts) | Move packages: `core`, and the version packages (`network`, `epoch-change`, `voting`, `pq-vss`, `pq-dkg`, `pq-dkr`, `live`, `secret-usage`, `pke`) |
+| [`contracts`](./contracts) | Move packages: `core`, and the version packages (`network`, `epoch-change`, `voting`, `pq-vss`, `pq-dkg`, `pq-dkr`, `secret-usage`, `pke`) |
 | [`worker-components`](./worker-components) | Rust: `network-node` (the node), `pilvi` (post-quantum VSS and PRF), `vss-common`, `state-store` |
 | [`cli`](./cli) | Operator CLI (`ace`): deployments, versions, nodes, proposals |
 | [`ts-sdk`](./ts-sdk) | TypeScript SDK (`@aptos-labs/ace-sdk`) |

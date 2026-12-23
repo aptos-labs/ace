@@ -36,7 +36,6 @@ module ace::network {
     use ace::epoch_change;
     use ace::epoch_spec::{Self, EpochSpec};
     use ace::handoff;
-    use ace::live;
     use ace::network_view;
     use ace::pke::EncryptionKey;
     use ace::pq_vss;
@@ -64,6 +63,8 @@ module ace::network {
     const E_COMMITTEE_SIZE_UNSUPPORTED: u64 = 8;
     const E_DUPLICATE_NODE: u64 = 9;
     /// The epoch duration is below `MIN_EPOCH_DURATION_SECS`.
+    /// The core does not point at this version: not yet, or it handed over.
+    const E_NOT_CURRENT: u64 = 10;
     const E_EPOCH_TOO_SHORT: u64 = 11;
     /// A secret to retain is not a current secret's keypair id.
     const E_UNKNOWN_SECRET: u64 = 12;
@@ -72,6 +73,8 @@ module ace::network {
     const E_INCONSISTENT_HANDOFF: u64 = 14;
     /// The epoch duration in microseconds does not fit a u64.
     const E_EPOCH_TOO_LONG: u64 = 15;
+    /// `activate`: already activated.
+    const E_ALREADY_ACTIVE: u64 = 16;
 
     /// At the version's address, from `init_module`.
     struct Version has key {
@@ -137,10 +140,25 @@ module ace::network {
         account::create_signer_with_capability(&Version[@ace].signer_cap)
     }
 
-    /// Anyone: start this version from the core's handoff, once the core points at it.
+    /// True iff the core is initialized and points at this version.
+    fun is_current(): bool {
+        core::initialized() && core::current() == @ace
+    }
+
+    /// The version runs the network: the core points at it (`E_NOT_CURRENT`) and it is activated
+    /// (`E_NOT_ACTIVE`). Only `touch` and `new_proposal` require it: they are what starts epoch
+    /// changes and hands over. Sessions are inert objects and check nothing about the version.
+    fun assert_live() {
+        assert!(is_current(), error::invalid_state(E_NOT_CURRENT));
+        assert!(exists<State>(@ace), error::invalid_state(E_NOT_ACTIVE));
+    }
+
+    /// Anyone: start this version from the core's handoff, once the core points at it. Runs
+    /// once: `State` exists from then on.
     public entry fun activate() {
+        assert!(is_current(), error::invalid_state(E_NOT_CURRENT));
+        assert!(!exists<State>(@ace), error::already_exists(E_ALREADY_ACTIVE));
         let version = version_signer();
-        live::activate(&version);
         let (epoch, start, duration, nodes, endpoints, ec, keys, previous, secrets) =
             handoff::unpack(handoff::from_bcs(core::handoff()));
         validate_handoff(&nodes, &endpoints, ec, &keys, duration, &secrets);
@@ -195,7 +213,7 @@ module ace::network {
     /// docs); otherwise start the epoch change of a passed proposal, or the scheduled resharing
     /// of an overdue epoch.
     public entry fun touch() {
-        live::assert_live();
+        assert_live();
         let info = State[@ace].epoch_change_info;
         if (info.is_some()) {
             let info = info.destroy_some();
@@ -302,7 +320,7 @@ module ace::network {
     /// `target_epoch` (must be the current one); the proposal counts as its vote. It passes with
     /// n - f votes of the current committee of n.
     public entry fun new_proposal(proposer: &signer, spec_bcs: vector<u8>, description: String, target_epoch: u64) {
-        live::assert_live();
+        assert_live();
         let state = &mut State[@ace];
         let (is_node, idx) = state.cur_nodes.index_of(&address_of(proposer));
         assert!(is_node, error::permission_denied(E_NOT_A_CURRENT_NODE));
@@ -380,7 +398,9 @@ module ace::network {
     /// Stand-in for publishing: the core (pointing at this version, not yet active) and the
     /// version's signer capability.
     public fun init_for_testing() {
-        live::init_core_for_testing();
+        if (!core::initialized()) {
+            core::initialize(&account::create_signer_for_test(@ace_core), @ace, vector[]);
+        };
         let version = account::create_signer_for_test(@ace);
         move_to(&version, Version { signer_cap: account::create_test_signer_cap(@ace), deployer: @deployer });
     }

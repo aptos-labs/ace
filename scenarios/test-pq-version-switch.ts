@@ -17,7 +17,7 @@
  *    while X is pending); a second activation aborts. X's view shows the epoch V ended in: same
  *    committee, endpoints, epoch keys, secrets and epoch change. Derive x → out.
  * 7. An epoch change inside X (version X, same committee, secret retained); derive x → out.
- * 8. V's entry functions abort (`ace::live` E_NOT_LIVE, 0x30001); its views stay readable.
+ * 8. V runs nothing (`network::touch` aborts with E_NOT_CURRENT, 0x3000a); its views stay readable.
  */
 
 import { AccountAddress } from '@aptos-labs/ts-sdk';
@@ -36,7 +36,7 @@ import { setupPrfApp } from './common/prf-app';
 /** Long enough that no scheduled resharing starts during the run: every epoch change here is
  *  proposed, and deploying X takes a few minutes. */
 const EPOCH_SECS = 1800n;
-const NOT_LIVE = /E_NOT_LIVE|0x30001/;
+const NOT_CURRENT = /E_NOT_CURRENT|0x3000a/;
 
 let net: PqNetwork | undefined;
 
@@ -100,10 +100,10 @@ async function waitForActivation(network: PqNetwork, x: AccountAddress, v: State
     return state;
 }
 
-/** Every entry function of V aborts with E_NOT_LIVE; V's view still reads the epoch it ended in. */
+/** V's `touch` aborts with E_NOT_CURRENT; V's view still reads the epoch it ended in. */
 async function assertReadOnly(network: PqNetwork, v: StateView): Promise<void> {
     const at = v.version.toStringLong();
-    await submitExpectAbort(network.actors.alice, `${at}::network::touch`, [], NOT_LIVE, 'V::network::touch');
+    await submitExpectAbort(network.actors.alice, `${at}::network::touch`, [], NOT_CURRENT, 'V::network::touch');
     const after = await readStateView(v.version);
     assert(after.successor.equals(v.successor) && after.epoch === v.epoch, 'V\'s view is unchanged');
 }

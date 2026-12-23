@@ -9,13 +9,11 @@ module ace::epoch_change_test_utils {
     use std::vector::range;
     use aptos_framework::timestamp;
     use ace::epoch_change;
-    use ace::live;
     use ace::pq_dkg;
     use ace::pq_vss;
     use ace::secret_usage::{Self, Secret, SecretRequest};
 
     public fun setup(framework: &signer) {
-        live::init_for_testing();
         timestamp::set_time_has_started_for_testing(framework);
     }
 

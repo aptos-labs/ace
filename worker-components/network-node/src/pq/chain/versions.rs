@@ -4,8 +4,8 @@
 //! Which version of the ACE packages a chain call goes to (protocols.md §2.5).
 //!
 //! A deployment is a chain of versions behind one core (`ace_core::core`): the version
-//! `core::current()` runs the network, earlier ones are read-only (their entry functions abort
-//! with `ace::live::E_NOT_LIVE`, their views stay readable). Every session (`epoch_change`,
+//! `core::current()` runs the network; earlier ones keep their sessions and views readable but
+//! run nothing (`network::touch` / `new_proposal` abort there). Every session (`epoch_change`,
 //! `pq_dkg`, `pq_dkr`, `pq_vss`) lives at an address of its own and belongs to the version that
 //! created it, and so do the registrations its attempt pins (kept in that `epoch_change`). So:
 //!
@@ -15,9 +15,9 @@
 //!   `epoch_change` session;
 //! - other reads (endpoints) go to the current version once it is activated, and before that
 //!   to the last activated version the maintainer read ([`Versions::read`]);
-//! - a write to a version that is not the current one, or that aborts with `E_NOT_LIVE`, is
-//!   skipped and reported as done: that version will never accept it, and its sessions leave
-//!   the node's view once the new version's state is read.
+//! - a write to a version that is not the current one is skipped and reported as done: nothing
+//!   reads that version's sessions any more, and they leave the node's view once the new
+//!   version's state is read.
 
 use super::SessionKind;
 use crate::pq::types::{parse_addr, Addr};
@@ -66,16 +66,10 @@ pub fn classify(types: &[String]) -> Option<(Addr, SessionModule)> {
     })
 }
 
-/// Whether a failed transaction aborted in `ace::live` with `E_NOT_LIVE` (`0x30001`): its
-/// version is not live (it handed over, or is not activated yet).
-pub fn is_not_live_abort(err: &str) -> bool {
-    err.contains("E_NOT_LIVE") || (err.contains("::live") && err.contains("0x30001"))
-}
-
-/// Whether a failed `network::activate` aborted with `ace::live::E_ALREADY_ACTIVE`
-/// (`0x80004`): another node activated the version first.
+/// Whether a failed `network::activate` aborted with `ace::network::E_ALREADY_ACTIVE`
+/// (`0x80010`): another node activated the version first.
 pub fn is_already_active_abort(err: &str) -> bool {
-    err.contains("E_ALREADY_ACTIVE") || (err.contains("::live") && err.contains("0x80004"))
+    err.contains("E_ALREADY_ACTIVE") || (err.contains("::network") && err.contains("0x80010"))
 }
 
 #[derive(Default)]

@@ -13,14 +13,12 @@ module ace::pq_dkr_tests {
     use aptos_std::from_bcs;
     use ace::pq_dkg;
     use ace::pq_dkr;
-    use ace::live;
     use ace::pq_rq;
     use ace::pq_vss;
     use ace::secret_usage::{Self, Secret};
 
     /// Workers w_0..w_{num-1} at 0xa00 + i.
     fun setup(framework: &signer, num: u64): vector<signer> {
-        live::init_for_testing();
         timestamp::set_time_has_started_for_testing(framework);
         range(0, num).map(|i| account::create_signer_for_test(worker_addr(i)))
     }

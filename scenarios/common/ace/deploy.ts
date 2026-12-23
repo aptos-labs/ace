@@ -18,7 +18,7 @@ import { log, runCommand } from '../helpers';
 /** A version's packages in publish order; `network` must be last (its `init_module` takes the
  *  resource account's signer capability and zeroes the account's key). */
 export const VERSION_PACKAGES = [
-    'pke', 'live', 'secret-usage', 'pq-vss', 'pq-dkg', 'pq-dkr', 'epoch-change', 'voting', 'network',
+    'pke', 'secret-usage', 'pq-vss', 'pq-dkg', 'pq-dkr', 'epoch-change', 'voting', 'network',
 ] as const;
 
 /** `aptos move publish` of `contracts/<pkg>`, built into a temporary directory. */
@@ -90,8 +90,8 @@ export async function initializeCore(operator: Account, firstVersion: AccountAdd
     await submitOk(operator, `${core}::core::initialize`, [firstVersion.toStringLong(), Array.from(genesisHandoff)]);
 }
 
-/** `ace::live::E_ALREADY_ACTIVE`. */
-const ALREADY_ACTIVE = /E_ALREADY_ACTIVE|0x80004/;
+/** `ace::network::E_ALREADY_ACTIVE`. */
+const ALREADY_ACTIVE = /E_ALREADY_ACTIVE|0x80010/;
 
 /**
  * `X::network::activate()` by any account. Returns false if X was already active (a node may

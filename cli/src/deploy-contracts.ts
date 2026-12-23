@@ -34,7 +34,6 @@ export const CORE_PACKAGE = 'core';
 /** The packages of a version, in publish order (each after its dependencies; `network` last). */
 export const VERSION_PACKAGES: readonly string[] = [
     'pke',
-    'live',
     'secret-usage',
     'pq-vss',
     'pq-dkg',

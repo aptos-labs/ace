@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Version routing: where a session belongs, which writes are skipped, which aborts mean "not
-//! live" or "already active".
+//! already active".
 
-use super::super::versions::{classify, is_already_active_abort, is_not_live_abort, SessionModule, Versions};
+use super::super::versions::{classify, is_already_active_abort, SessionModule, Versions};
 use super::super::SessionKind;
 
 fn long(b: u8) -> String {
@@ -75,18 +75,11 @@ fn session_versions_are_remembered() {
 }
 
 #[test]
-fn live_aborts_are_recognized() {
+fn already_active_abort_is_recognized() {
     let addr = long(0xab);
-    let not_live = format!(
-        "transaction failed: Move abort in {addr}::live: E_NOT_LIVE(0x30001): The core does not point at this version"
-    );
-    assert!(is_not_live_abort(&not_live));
-    assert!(is_not_live_abort(&format!("on_dealer_commit: transaction failed: Move abort in {addr}::live: 0x30001")));
-    assert!(!is_not_live_abort(&format!("transaction failed: Move abort in {addr}::pq_vss: E_WRONG_STATE(0x30003)")));
-    assert!(!is_not_live_abort(&format!("Move abort in {addr}::pq_vss: 0x30001")), "another module's code 1");
-    assert!(!is_not_live_abort("timeout waiting for transaction 0x30001ab"));
-
-    let already = format!("transaction failed: Move abort in {addr}::live: E_ALREADY_ACTIVE(0x80004): already");
+    let already = format!("transaction failed: Move abort in {addr}::network: E_ALREADY_ACTIVE(0x80010): already");
     assert!(is_already_active_abort(&already));
-    assert!(!is_already_active_abort(&not_live));
+    assert!(is_already_active_abort(&format!("activate: Move abort in {addr}::network: 0x80010")));
+    assert!(!is_already_active_abort(&format!("Move abort in {addr}::network: E_NOT_CURRENT(0x3000a)")));
+    assert!(!is_already_active_abort(&format!("Move abort in {addr}::pq_vss: 0x80010")), "another module's code 16");
 }

@@ -9,7 +9,6 @@ module ace::pq_vss_tests {
     use std::signer::address_of;
     use std::vector::range;
     use aptos_framework::timestamp;
-    use ace::live;
     use ace::pq_rq;
     use ace::pq_vss;
 
@@ -146,7 +145,6 @@ module ace::pq_vss_tests {
 
     #[test]
     fun test_derived_threshold() {
-        live::init_for_testing();
         assert!(pq_vss::derived_threshold(4) == 2, 0);
         assert!(pq_vss::derived_threshold(5) == 2, 1);
         assert!(pq_vss::derived_threshold(7) == 3, 2);
@@ -165,28 +163,24 @@ module ace::pq_vss_tests {
     #[test]
     #[expected_failure(abort_code = 0x10001, location = ace::pq_vss)]
     fun test_committee_above_20_rejected() {
-        live::init_for_testing();
         pq_vss::derived_threshold(21);
     }
 
     #[test]
     #[expected_failure(abort_code = 0x10001, location = ace::pq_vss)]
     fun test_committee_below_4_rejected() {
-        live::init_for_testing();
         pq_vss::derived_threshold(3);
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3)]
     #[expected_failure(abort_code = 0x10001, location = ace::pq_vss)]
     fun test_new_session_rejects_small_committee(framework: signer, a: signer, b: signer, c: signer) {
-        live::init_for_testing();
         setup(&framework, &vector[a, b, c]);
     }
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x10002, location = ace::pq_vss)]
     fun test_new_session_rejects_duplicates(framework: signer) {
-        live::init_for_testing();
         pq_vss::new_session(&framework, @0xd0, vector[@0xa1, @0xa2, @0xa3, @0xa1], all_pinned(4));
     }
 
@@ -194,7 +188,6 @@ module ace::pq_vss_tests {
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     fun test_all_ack(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         assert!(pq_vss::threshold(session) == 2, 0);
@@ -216,7 +209,6 @@ module ace::pq_vss_tests {
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     fun test_non_ack_reveal_succeeds(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         let dealing = make_dealing_revealing(2, 4, 2, vector[2]);
@@ -238,7 +230,6 @@ module ace::pq_vss_tests {
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     fun test_tampered_reveal_fails_dealer(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         let dealing = make_dealing_revealing(3, 4, 2, vector[1]);
@@ -260,7 +251,6 @@ module ace::pq_vss_tests {
     /// The commitment for recipient 3 opens correctly, but to values that are not z(beta_3):
     /// only the R_q relation check catches this.
     fun test_reveal_violating_z_relation_fails(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         let dealing = make_dealing_revealing(4, 4, 2, vector[0]);
@@ -280,7 +270,6 @@ module ace::pq_vss_tests {
     #[expected_failure(abort_code = 0x30009, location = ace::pq_vss)]
     /// Exactly at the end of the ACK window it is still too early: the window must have passed.
     fun test_reveal_too_early(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         let dealing = make_dealing(5, 4, 2);
@@ -296,7 +285,6 @@ module ace::pq_vss_tests {
     #[expected_failure(abort_code = 0x3000a, location = ace::pq_vss)]
     /// n = 4, f = 1: revealing two openings would be more than f.
     fun test_reveal_needs_n_minus_f_acks(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         let dealing = make_dealing(6, 4, 2);
@@ -310,7 +298,6 @@ module ace::pq_vss_tests {
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x1000b, location = ace::pq_vss)]
     fun test_cannot_reveal_acked_recipient(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         let dealing = make_dealing(7, 4, 2);
@@ -326,7 +313,6 @@ module ace::pq_vss_tests {
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x1000c, location = ace::pq_vss)]
     fun test_reveal_chunks_must_be_in_order(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         let dealing = make_dealing(8, 4, 2);
@@ -343,7 +329,6 @@ module ace::pq_vss_tests {
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x50007, location = ace::pq_vss)]
     fun test_ack_from_non_holder(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         let dealing = make_dealing(9, 4, 2);
@@ -354,7 +339,6 @@ module ace::pq_vss_tests {
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x10001, location = ace::pq_rq)]
     fun test_non_canonical_z_rejected(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -373,7 +357,6 @@ module ace::pq_vss_tests {
     /// The uploaded z does not match z_hash (one element changed, still canonical): the dealer
     /// committed to a z it does not produce, so the session FAILS without any opening revealed.
     fun test_wrong_z_fails_dealer(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         let dealing = make_dealing(10, 4, 2);
@@ -393,7 +376,6 @@ module ace::pq_vss_tests {
     #[expected_failure(abort_code = 0x30005, location = ace::pq_vss)]
     /// After a mismatching z the session is FAILED and accepts no reveal.
     fun test_reveal_after_wrong_z_rejected(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -412,7 +394,6 @@ module ace::pq_vss_tests {
     #[expected_failure(abort_code = 0x30010, location = ace::pq_vss)]
     /// A reveal needs all of z uploaded first.
     fun test_reveal_requires_full_z(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -427,7 +408,6 @@ module ace::pq_vss_tests {
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x10011, location = ace::pq_vss)]
     fun test_z_chunks_must_be_in_order(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -442,7 +422,6 @@ module ace::pq_vss_tests {
     #[expected_failure(abort_code = 0x10011, location = ace::pq_vss)]
     /// z is uploaded once per session, not once per revealed recipient.
     fun test_z_uploaded_once(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -458,7 +437,6 @@ module ace::pq_vss_tests {
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3)]
     #[expected_failure(abort_code = 0x10006, location = ace::pq_vss)]
     fun test_commit_requires_32_byte_z_hash(framework: signer, dealer: signer, a: signer, b: signer, c: signer) {
-        live::init_for_testing();
         let _hs = vector[a, b, c];
         timestamp::set_time_has_started_for_testing(&framework);
         let session = pq_vss::new_session(&framework, @0xd0, vector[@0xa1, @0xa2, @0xa3, @0xa4], all_pinned(4));
@@ -470,7 +448,6 @@ module ace::pq_vss_tests {
     /// Known answer for z_hash with session = @0xdead, z = [test_element(1), test_element(2)]
     /// (computed independently in Python; preimage 20536 bytes).
     fun test_z_hash_known_answer() {
-        live::init_for_testing();
         let z = vector[pq_rq::test_element(1), pq_rq::test_element(2)];
         let expected = x"06ca272cc523e604df279a9cd7d284c9c33acf654ce37ecde04246c29517eb08";
         assert!(pq_vss::z_hash_for_testing(@0xdead, &z) == expected, 0);
@@ -490,7 +467,6 @@ module ace::pq_vss_tests {
     /// non-ACKers: three of them exceed the cap f = 1, so the session cannot take the reveal
     /// path.
     fun test_pins_are_kept_and_unpinned_count_as_non_ackers(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup_mostly_unpinned(&framework, &hs);
         assert!(pq_vss::recipient_keys(session) == vector[some(@0xec2), none(), none(), none()], 1);
@@ -506,7 +482,6 @@ module ace::pq_vss_tests {
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// One unpinned holder (within the cap) is revealed publicly and the session completes.
     fun test_single_unpinned_holder_revealed(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         timestamp::set_time_has_started_for_testing(&framework);
         let pins = vector[some(@0xec2), some(@0xec2), none(), some(@0xec2)];
@@ -526,7 +501,6 @@ module ace::pq_vss_tests {
     #[expected_failure(abort_code = 0x30012, location = ace::pq_vss)]
     /// A holder whose position pins no key cannot ACK.
     fun test_unpinned_holder_cannot_ack(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup_mostly_unpinned(&framework, &hs);
         let dealing = make_dealing(9, 4, 2);
@@ -538,7 +512,6 @@ module ace::pq_vss_tests {
     #[expected_failure(abort_code = 0x10013, location = ace::pq_vss)]
     /// The pin vector must have one entry per holder.
     fun test_pins_length_checked(framework: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         timestamp::set_time_has_started_for_testing(&framework);
         pq_vss::new_session(&framework, @0xd0, addrs(&hs), all_pinned(3));
@@ -551,7 +524,6 @@ module ace::pq_vss_tests {
     fun test_dual_pins_and_unpinned_ack(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         timestamp::set_time_has_started_for_testing(&framework);
         let all = addrs(&ws);
@@ -647,7 +619,6 @@ module ace::pq_vss_tests {
     fun test_dual_layout_and_all_ack(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let session = setup_dual(&framework, &ws);
         assert!(pq_vss::is_dual(session), 0);
@@ -667,7 +638,6 @@ module ace::pq_vss_tests {
     /// n = 7 (t = 3) and n' = 10 (t' = 4): z has 6 elements. Off chain in the normal path; on
     /// the reveal path it is uploaded in two chunks and checked against z_hash after the last.
     fun test_dual_z_length_and_chunked_upload(framework: signer, dealer: signer) {
-        live::init_for_testing();
         timestamp::set_time_has_started_for_testing(&framework);
         let ws = range(0, 12).map(|j| aptos_framework::account::create_signer_for_test(aptos_std::from_bcs::to_address(bcs::to_bytes(&((j as u256) + 0xb00)))));
         let all = addrs(&ws);
@@ -697,7 +667,6 @@ module ace::pq_vss_tests {
     fun test_dual_reveal_old_segment_succeeds(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let session = setup_dual(&framework, &ws);
         let dealing = make_dual_dealing(12, 4, 2, 7, 3, vector[1]);
@@ -716,7 +685,6 @@ module ace::pq_vss_tests {
     fun test_dual_reveal_new_segment_succeeds(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let session = setup_dual(&framework, &ws);
         let dealing = make_dual_dealing(14, 4, 2, 7, 3, vector[9]);
@@ -736,7 +704,6 @@ module ace::pq_vss_tests {
     fun test_dual_inconsistent_constant_fails(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let session = setup_dual(&framework, &ws);
         let dealing = make_dual_dealing(13, 4, 2, 7, 3, vector[]);
@@ -760,7 +727,6 @@ module ace::pq_vss_tests {
     fun test_dual_reveal_caps_are_per_segment(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let session = setup_dual(&framework, &ws);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -778,7 +744,6 @@ module ace::pq_vss_tests {
     fun test_dual_old_segment_reveal_cap(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let session = setup_dual(&framework, &ws);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -793,7 +758,6 @@ module ace::pq_vss_tests {
     fun test_dual_new_segment_reveal_cap(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let session = setup_dual(&framework, &ws);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -808,7 +772,6 @@ module ace::pq_vss_tests {
     fun test_dual_challenge_seed_format(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let session = setup_dual(&framework, &ws);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -836,7 +799,6 @@ module ace::pq_vss_tests {
     fun test_dual_requires_positional_ack(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let session = setup_dual(&framework, &ws);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -848,7 +810,6 @@ module ace::pq_vss_tests {
     fun test_dual_double_ack_rejected(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let session = setup_dual(&framework, &ws);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -862,7 +823,6 @@ module ace::pq_vss_tests {
     fun test_dual_ack_for_foreign_position_rejected(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let session = setup_dual(&framework, &ws);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -873,7 +833,6 @@ module ace::pq_vss_tests {
     #[expected_failure(abort_code = 0x10002, location = ace::pq_vss)]
     /// Overlap across segments is fine; a duplicate inside one segment is not.
     fun test_dual_rejects_duplicate_within_segment(framework: signer, a: signer, b: signer, c: signer, d: signer, e: signer) {
-        live::init_for_testing();
         let _ws = vector[a, b, c, d, e];
         pq_vss::new_dual_session(&framework, @0xd0, vector[@0xa1, @0xa2, @0xa3, @0xa4], vector[@0xa2, @0xa3, @0xa4, @0xa5, @0xa2], all_pinned(9));
     }
@@ -886,7 +845,6 @@ module ace::pq_vss_tests {
     fun test_cancelled_session_rejects_z_upload(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
-        live::init_for_testing();
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let session = setup_dual(&framework, &ws);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -902,7 +860,6 @@ module ace::pq_vss_tests {
     #[expected_failure(abort_code = 0x30005, location = ace::pq_vss)]
     /// Cancelled before the dealer committed: the commit is rejected.
     fun test_cancelled_session_rejects_commit(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         pq_vss::cancel(&framework, session);
@@ -913,7 +870,6 @@ module ace::pq_vss_tests {
     #[expected_failure(abort_code = 0x30005, location = ace::pq_vss)]
     /// Cancelling in the ACK phase blocks ACKs; cancel is idempotent.
     fun test_cancelled_session_rejects_acks(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -926,7 +882,6 @@ module ace::pq_vss_tests {
     #[expected_failure(abort_code = 0x30005, location = ace::pq_vss)]
     /// Cancelling mid-reveal blocks the remaining reveal chunks.
     fun test_cancelled_session_rejects_reveal(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         pq_vss::deal_dummy_for_testing(&dealer, session);
@@ -943,7 +898,6 @@ module ace::pq_vss_tests {
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// Cancel leaves a finished session alone.
     fun test_cancel_is_noop_after_success(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         pq_vss::deal_and_ack_for_testing(&dealer, session, &hs);
@@ -954,7 +908,6 @@ module ace::pq_vss_tests {
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x5000f, location = ace::pq_vss)]
     fun test_cancel_requires_creator(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
-        live::init_for_testing();
         let hs = vector[a, b, c, d];
         let session = setup(&framework, &hs);
         pq_vss::cancel(&dealer, session);

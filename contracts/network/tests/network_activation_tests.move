@@ -7,13 +7,14 @@ module ace::network_activation_tests {
     use std::option::{Self, none, some};
     use std::string::utf8;
     use std::vector::range;
+    use aptos_framework::account::create_signer_for_test;
     use aptos_framework::timestamp;
-    use ace::epoch_change;
     use ace::handoff;
     use ace::network;
     use ace::network_test_utils::{addrs, endpoints, genesis_handoff, publish, start};
     use ace::pke;
     use ace::secret_usage;
+    use ace_core::core;
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// Genesis: epoch 0 with the handoff's committee and endpoints, no keys, no epoch change,
@@ -53,21 +54,30 @@ module ace::network_activation_tests {
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    #[expected_failure(abort_code = 0x80004, location = ace::live)]
+    #[expected_failure(abort_code = 0x80010, location = ace::network)]
     /// The handoff is read once.
     fun test_activate_once(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         start(&framework, &vector[a, b, c, d], 60);
         network::activate();
     }
 
-    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    #[expected_failure(abort_code = 0x30001, location = ace::live)]
-    /// Before activation the version accepts no other state change (here a registration).
-    fun test_register_before_activation_aborts(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+    #[test(framework = @0x1)]
+    #[expected_failure(abort_code = 0x30001, location = ace::network)]
+    /// Before activation the version runs nothing (here `touch`).
+    fun test_touch_before_activation_aborts(framework: signer) {
         timestamp::set_time_has_started_for_testing(&framework);
-        let ws = vector[a, b, c, d];
-        publish(genesis_handoff(addrs(&ws), 60));
-        epoch_change::register(&ws[1], @0xec1, epoch_change::test_reg_data(1, b"http://x"));
+        publish(genesis_handoff(vector[@0xa1, @0xa2, @0xa3, @0xa4], 60));
+        network::touch();
+    }
+
+    #[test(framework = @0x1)]
+    #[expected_failure(abort_code = 0x3000a, location = ace::network)]
+    /// A version the core does not point at cannot be activated.
+    fun test_activate_requires_current(framework: signer) {
+        timestamp::set_time_has_started_for_testing(&framework);
+        core::initialize(&create_signer_for_test(@ace_core), @0xb, genesis_handoff(vector[@0xa1, @0xa2, @0xa3, @0xa4], 60));
+        network::init_for_testing();
+        network::activate();
     }
 
     #[test(framework = @0x1)]

@@ -120,7 +120,6 @@ module ace::pq_vss {
     use aptos_framework::timestamp;
     use aptos_std::from_bcs;
     use aptos_std::table::{Self, Table};
-    use ace::live;
     use ace::pq_rq;
 
     // ── Error codes ──────────────────────────────────────────────────────────
@@ -420,7 +419,6 @@ module ace::pq_vss {
         ct_digests: vector<vector<u8>>,
         z_hash: vector<u8>,
     ) acquires Session {
-        live::assert_live();
         let session = &mut Session[session_addr];
         assert!(address_of(dealer) == session.dealer, error::permission_denied(E_ONLY_DEALER_CAN_DO_THIS));
         assert!(session.state_code == STATE__DEALER_COMMIT, error::invalid_state(E_WRONG_STATE));
@@ -449,7 +447,6 @@ module ace::pq_vss {
     /// after persisting.
     /// Single sessions only (a dual-session address may hold two positions).
     public entry fun on_share_holder_ack(recipient: &signer, session_addr: address) acquires Session {
-        live::assert_live();
         let session = &mut Session[session_addr];
         assert!(session.old_size == 0, error::invalid_argument(E_POSITION_REQUIRED));
         assert!(session.state_code == STATE__RECIPIENT_ACK, error::invalid_state(E_WRONG_STATE));
@@ -467,7 +464,6 @@ module ace::pq_vss {
     /// required in dual sessions, where old holder i is position i and new holder k is
     /// position n + k.
     public entry fun on_share_holder_ack_at(recipient: &signer, session_addr: address, position: u64) acquires Session {
-        live::assert_live();
         let session = &mut Session[session_addr];
         assert!(session.state_code == STATE__RECIPIENT_ACK, error::invalid_state(E_WRONG_STATE));
         assert!(
@@ -504,7 +500,6 @@ module ace::pq_vss {
         element_start: u64,
         elements: vector<vector<u64>>,
     ) acquires Session, PublicPolynomial, SignerStore {
-        live::assert_live();
         let z_len = z_length(session_addr);
         let session = &mut Session[session_addr];
         assert!(address_of(dealer) == session.dealer, error::permission_denied(E_ONLY_DEALER_CAN_DO_THIS));
@@ -574,7 +569,6 @@ module ace::pq_vss {
         salt: vector<u8>,
         elements: vector<vector<u64>>,
     ) acquires Session, PublicPolynomial, RevealStore {
-        live::assert_live();
         let z_len = z_length(session_addr);
         let session = &mut Session[session_addr];
         assert!(address_of(dealer) == session.dealer, error::permission_denied(E_ONLY_DEALER_CAN_DO_THIS));

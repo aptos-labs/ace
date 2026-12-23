@@ -43,7 +43,6 @@ module ace::pq_dkg {
     use aptos_framework::event;
     use aptos_framework::object::{Self, ExtendRef};
     use aptos_framework::timestamp;
-    use ace::live;
     use ace::pq_vss;
     use ace::secret_usage::{Self, Secret};
 
@@ -164,7 +163,6 @@ module ace::pq_dkg {
     }
 
     entry fun touch_entry(session_addr: address) acquires Session, SignerStore {
-        live::assert_live();
         touch(session_addr);
     }
 

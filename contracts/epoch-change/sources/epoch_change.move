@@ -45,7 +45,6 @@ module ace::epoch_change {
     use aptos_framework::object::{Self, ExtendRef};
     use aptos_framework::timestamp;
     use aptos_std::bcs_stream;
-    use ace::live;
     use ace::pke::{Self, EncryptionKey};
     use ace::pq_dkg;
     use ace::pq_dkr;
@@ -205,7 +204,6 @@ module ace::epoch_change {
     /// is in AWAIT_KEYS. `reg_data` = BCS `RegData { pk: pke::EncryptionKey, endpoint: String }`
     /// (X-Wing only). Once per holder per attempt. Aborts unless this version is live.
     public entry fun register(worker: &signer, session_addr: address, reg_data: vector<u8>) {
-        live::assert_live();
         let session = &mut Session[session_addr];
         assert!(session.state_code == STATE__AWAIT_KEYS, error::invalid_state(E_NOT_AWAITING_KEYS));
         let (found, idx) = session.holders.index_of(&address_of(worker));
@@ -344,7 +342,6 @@ module ace::epoch_change {
     /// here (`network::touch` calls this, so the network rolls back even if the attempt makes no
     /// progress). Aborts unless this version is live.
     public fun check_failed(session_addr: address): bool {
-        live::assert_live();
         let session = &Session[session_addr];
         if (session.state_code == STATE__FAILED) return true;
         if (session.state_code == STATE__DONE) return false;

@@ -62,7 +62,6 @@ module ace::pq_dkr {
     use aptos_framework::event;
     use aptos_framework::object::{Self, ExtendRef};
     use aptos_framework::timestamp;
-    use ace::live;
     use ace::pq_vss;
     use ace::secret_usage::{Self, Secret};
 
@@ -261,7 +260,6 @@ module ace::pq_dkr {
     /// opening digest of pilvi SPEC.md §10.5 (see module docs). One post per new holder.
     /// A late transaction cannot change the outcome even if touch has not run yet.
     public entry fun on_new_holder_digest(new_holder: &signer, session_addr: address, digest: vector<u8>) {
-        live::assert_live();
         let session = &mut Session[session_addr];
         assert!(session.state_code == STATE__AWAIT_DIGESTS, error::invalid_state(E_WRONG_STATE));
         assert!(timestamp::now_microseconds() < session.opening_deadline_micros,
@@ -300,7 +298,6 @@ module ace::pq_dkr {
     }
 
     entry fun touch_entry(session_addr: address) {
-        live::assert_live();
         touch(session_addr);
     }
 

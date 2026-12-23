@@ -5,7 +5,6 @@
 /// Dispatch to sub-sessions, results, FAILED and the overall deadline.
 module ace::epoch_change_tests {
     use std::vector::range;
-    use aptos_framework::account::create_signer_for_test;
     use aptos_framework::timestamp;
     use ace::epoch_change::{
         awaiting_keys, check_failed, completed, deadlines_micros, failed, failure_reason, is_session,
@@ -18,7 +17,6 @@ module ace::epoch_change_tests {
     use ace::pq_dkr;
     use ace::pq_vss;
     use ace::secret_usage;
-    use ace_core::core;
 
     /// Epoch change 1 of `test_dispatches_dkg_then_dkr`: a new secret on `four`.
     fun create_secret(caller: &signer, ws: &vector<signer>, four: vector<address>): address {
@@ -171,16 +169,5 @@ module ace::epoch_change_tests {
         setup(&framework);
         let three = addrs(&vector[a, b, c], 0, 3);
         new_attempt(&caller, three, three, 60_000_000, @0x0, vector[], vector[]);
-    }
-
-    #[test(framework = @0x1, caller = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    #[expected_failure(abort_code = 0x30001, location = ace::live)]
-    /// Once the core points at another version, `touch` aborts.
-    fun test_touch_aborts_after_handover(framework: signer, caller: signer, a: signer, b: signer, c: signer, d: signer) {
-        setup(&framework);
-        let nodes = addrs(&vector[a, b, c, d], 0, 4);
-        let ec = new_attempt(&caller, nodes, nodes, 60_000_000, @0x0, vector[], vector[]);
-        core::update(&create_signer_for_test(@ace), @0xb, vector[]);
-        touch(ec);
     }
 }

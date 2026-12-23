@@ -45,7 +45,6 @@ The core is one package. A version is nine packages, published in this order (ea
 |-------------------------|---------|---------|
 | `core` (`AceCore`, address `ace_core`) | `core` | Which version runs the network, and the handoff it was given (§2.1). Not part of a version. |
 | `pke` | `pke`, `pke_xwing`, `pke_hpke_x25519_chacha20poly1305`, `pke_elgamal_otp_ristretto255` | Decoders for `EncryptionKey` / `Ciphertext`; no on-chain encryption. |
-| `live` | `live` | The live rule (§2.4). |
 | `secret-usage` | `secret_usage` | `Secret`, `SecretRequest`, usage masks. |
 | `pq-vss` | `pq_rq`, `pq_vss` | $R_q$ arithmetic; PQ VSS sessions, single and dual (§6.1, §6.2). |
 | `pq-dkg` | `pq_dkg` | Creates a secret (§6.3). |
@@ -86,12 +85,14 @@ A version owns its resources at $X$ (`network::State`) and every session object 
 
 **Life of a version.**
 
-| Stage | `core::current()` | `Active` at $X$ | Entry functions | Views |
+| Stage | `core::current()` | `State` at $X$ | `network::touch` / `new_proposal` | Views |
 |---|---|---|---|---|
-| Deployed | another address | no | abort `0x30001` (`activate`: `0x30003`) | readable; `state_view_bcs` aborts (no state) |
-| Current, not activated | $X$ | no | only `network::activate` succeeds | `state_view_bcs` aborts (no state) |
+| Deployed | another address | no | abort `0x3000a` (so does `activate`) | readable; `state_view_bcs` aborts (no state) |
+| Current, not activated | $X$ | no | abort `0x30001`; only `network::activate` succeeds | `state_view_bcs` aborts (no state) |
 | Live | $X$ | yes | as usual | readable |
-| Retired (handed over) | another address | yes | abort `0x30001` | readable; `successor` names the next version |
+| Retired (handed over) | another address | yes | abort `0x3000a` | readable; `successor` names the next version |
+
+Sessions check nothing about their version's stage: a dealing, an ACK, a vote or a registration is accepted by a retired version's session under that session's own rules. Nothing reads such a session any more (the live version has its own), so the freeze would buy nothing; what must stop at a retired or not-yet-activated version is only what `network` does, and that is gated (§2.4).
 
 ### 2.2 Epoch specs and proposals
 
@@ -137,24 +138,24 @@ From then on this version is retired (§2.1). Not handed over: proposals and vot
 
 ### 2.4 Activation and the live rule
 
-`ace::live` decides whether a version accepts transactions:
+`network` decides whether a version runs the network:
 
 | Predicate | Definition |
 |---|---|
 | `is_current()` | `core::initialized() && core::current() == @ace` |
-| `is_active()` | `Active` exists at `@ace` (set once by `activate`) |
-| `is_live()` | both |
+| `is_active()` | `State` exists at `@ace` (created once by `activate`) |
+| live | both |
 
-- Every entry function of a version calls `live::assert_live()` (abort `0x30001`), except `network::activate`.
-- Public non-entry functions that create or advance sessions (`pq_vss::new_session*`, `pq_dkg::touch`, `pq_dkr::touch`, `voting::new_session` / `touch` / `cancel`) do not check liveness. They act only on the session passed to them, under that session's own rules. `epoch_change::touch` checks it through `check_failed`.
+- `network::touch` and `network::new_proposal` require the version to be live (`0x3000a` if the core does not point at it, `0x30001` if it is not activated). They are what starts epoch changes and hands over, so a retired version can do neither.
+- Nothing else checks liveness. Session functions (`pq_vss`, `pq_dkg`, `pq_dkr`, `epoch_change`, `voting`) act only on the session passed to them, under that session's own rules (§2.1).
 
 **Activation.** `network::activate()` (entry, anyone):
 
-1. `live::activate`: the core points at this version (else `0x30003`) and it is not active yet (else `0x80004`).
+1. The core points at this version (else `0x3000a`) and it is not active yet (else `0x80010`).
 2. Parse `core::handoff()` (aborts if malformed or followed by trailing bytes) and validate it: committee of 4 to 20 distinct nodes (`0x10008`, `0x10009`); `endpoints` and `epoch_keys` as long as `nodes`, and no secrets without an epoch change (`0x1000e`); duration ≥ 30 s (`0x1000b`); no duplicate keypair ids (`0x1000d`).
 3. Create `State` from the handoff: the committee with its `endpoints` and `epoch_keys` as registered with `epoch_change`, `epoch_start_time_micros = min(handoff start, now)`, empty proposal slots, `successor = @0x0`. Nothing is written anywhere else.
 
-Until `activate` runs, nothing can be registered with the version, so nothing exists at $X$ that the handoff does not describe.
+Until `activate` runs, `touch` cannot create a session at the version, so nothing exists at $X$ that the handoff does not describe.
 
 ### 2.5 Reading rule
 
@@ -163,9 +164,9 @@ Every reader reads in two steps and never caches the version across reads:
 1. $X$ = `C::core::current()`.
 2. `X::network::state_view_bcs()` ([`wire-formats.md`](./wire-formats.md) §4.5). If it aborts because $X$ is not activated yet (`X::network::is_active()` is false), read `C::core::handoff()` instead: it holds the epoch, committee, endpoints, epoch keys and secrets that $X$ will import unchanged.
 
-A view that names a `successor` means the core moved between the two reads; the reader reads again. Writes go to $X$; a write to any other version aborts `0x30001`.
+A view that names a `successor` means the core moved between the two reads; the reader reads again. Writes go to $X$; `touch` and `new_proposal` of any other version abort `0x3000a`.
 
-The node routes chain calls about a session to the version that created it (the resource type at the session's address, e.g. `0x<v>::pq_dkg::Session`), and key lookups for an epoch change to the version of that `epoch_change` session (`worker-components/network-node/src/pq/chain/versions.rs`). A write to a non-current version is skipped and treated as done: that version will never accept it.
+The node routes chain calls about a session to the version that created it (the resource type at the session's address, e.g. `0x<v>::pq_dkg::Session`), and key lookups for an epoch change to the version of that `epoch_change` session (`worker-components/network-node/src/pq/chain/versions.rs`). A write to a non-current version is skipped and treated as done: nothing reads that version's sessions any more.
 
 ### 2.6 Deploying a version
 
@@ -196,7 +197,7 @@ A node reads once per maintainer iteration (every 5 s, §2.5) and acts on what i
 | What it reads | What it does |
 |---|---|
 | $X$ live, no successor | Normal operation. In its rotating slot (one committee member per wall-clock second), submits `X::network::touch` when an epoch change runs, the epoch is over, or a proposal passed. |
-| $X$ current, not activated | Uses the handoff as the state: keeps serving requests and retaining keys and shares exactly as at the end of the predecessor. If it is in the committee, submits `X::network::activate` every iteration until a read shows $X$ active (every member does, so no single node delays the switch; losing the race, `0x80004`, is ignored). |
+| $X$ current, not activated | Uses the handoff as the state: keeps serving requests and retaining keys and shares exactly as at the end of the predecessor. If it is in the committee, submits `X::network::activate` every iteration until a read shows $X$ active (every member does, so no single node delays the switch; losing the race, `0x80010`, is ignored). |
 | A version with a successor | Reads again through the core on the next iteration. |
 
 The node needs no restart and no configuration change: `--ace-deployment-addr` is the core address. Request envelopes and shares are named by epoch-change id, not by version, and the handoff carries the current epoch change, its keys and the previous epoch change, so requests are served throughout. A node without a state store takes part only in activation and `touch`.
@@ -255,13 +256,13 @@ else:
 
 | Step | Effect |
 |---|---|
-| `start_epoch_change` | `epoch_change::new_attempt(version_signer, cur_nodes, nxt_nodes, duration, State.epoch_change, retained, new)`; record `EpochChangeInfo`; protect (current, previous, the attempt) if it requires keys, else (current, previous) |
-| `finish_epoch_change` (DONE) | `epoch += 1`; `epoch_start_time_micros = now`; duration, `cur_nodes` and `secrets` from `epoch_change::results`; proposals reset (one empty slot per new node); `previous_epoch_change = epoch_change`; `epoch_change = session` if it required keys, else `@0x0`; clear `epoch_change_info`; protect (current, previous); then hand over if `next_version ≠ @ace` (§2.3) |
-| `roll_back` (FAILED) | Stay in the epoch (committee, secrets, epoch changes unchanged); drop the triggering proposal (its proposer may propose again); clear `epoch_change_info`; emit `EpochChangeAbandoned { epoch, session_addr, triggering_proposal_idx }`; protect (current, previous) |
+| `start_epoch_change` | `epoch_change::new_attempt(version_signer, cur_nodes, nxt_nodes, duration, State.epoch_change, retained, new)`; record `EpochChangeInfo` |
+| `finish_epoch_change` (DONE) | `epoch += 1`; `epoch_start_time_micros = now`; duration, `cur_nodes` and `secrets` from `epoch_change::results`; proposals reset (one empty slot per new node); `previous_epoch_change = epoch_change`; `epoch_change = session`; `endpoints` / `epoch_keys` from its registrations; clear `epoch_change_info`; then hand over if `next_version ≠ @ace` (§2.3) |
+| `roll_back` (FAILED) | Stay in the epoch (committee, secrets, epoch changes unchanged); drop the triggering proposal (its proposer may propose again); clear `epoch_change_info`; emit `EpochChangeAbandoned { epoch, session_addr, triggering_proposal_idx }` |
 
 - While `epoch_change_info` is set, new proposals abort (`0x30003`).
 - After a scheduled resharing FAILS, the epoch is still overdue, so the next `touch` starts a new attempt (a new session, a new epoch-change id).
-- After a handover, `touch` aborts here (`0x30001`) and continues at the successor.
+- After a handover, `touch` aborts here (`0x3000a`) and continues at the successor.
 
 ### 3.3 Proposal validation
 
@@ -269,7 +270,7 @@ else:
 
 | Check | Abort |
 |---|---|
-| Version live | `0x30001` |
+| Version live | `0x3000a` (core elsewhere), `0x30001` (not activated) |
 | Proposer is a current node | `0x50002` |
 | No epoch change running | `0x30003` |
 | `target_epoch == epoch` | `0x10004` |
@@ -420,7 +421,7 @@ STATE__DEALER_REVEAL (3)
 any non-terminal state ── cancel (creator only) ───────────────────────▶ STATE__CANCELLED (6)
 ```
 
-State code 1 is unused. Every entry function checks the live rule (§2.4).
+State code 1 is unused.
 
 **Stuck dealers need no per-session deadline.** A dealer that never commits, or never finishes uploading $z$ or its reveals, leaves its session open. `pq_vss` does not move it to FAILED by itself. The deadline lives one level up: `pq_dkg` and `pq_dkr` close their dealing phase at the latest `DEALING_PHASE_MICROS` after it started, leave such a session out of $Q$ / $Q_\rho$ and cancel it (§6.3).
 

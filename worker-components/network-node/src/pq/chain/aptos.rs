@@ -4,7 +4,7 @@
 //! [`AptosPqChain`]: [`PqChain`] over the Aptos REST API, each call routed to its version
 //! ([`super::versions`]).
 
-use super::versions::{classify, is_not_live_abort, SessionModule, Versions};
+use super::versions::{classify, SessionModule, Versions};
 use super::{PqChain, PqDkgSession, PqDkrSession, PqVssSession, PqVssSessionBcs, Registration, SessionKind};
 use crate::pq::types::{addr_hex, parse_addr, Addr};
 use crate::pq::vss::{Reveal, OPENING_ELEMENTS};
@@ -55,8 +55,8 @@ impl AptosPqChain {
 
     /// The version other reads go to.
 
-    /// Submit `<version>::<module_fn>`. A write `version` cannot accept (it is not the current
-    /// version, or the transaction aborts with `E_NOT_LIVE`) is skipped and reported as done.
+    /// Submit `<version>::<module_fn>`. A write to a version that is not the current one is
+    /// skipped and reported as done: nothing reads that version's sessions any more.
     async fn submit(&self, version: &Addr, module_fn: &str, args: &[TxnArg<'_>]) -> Result<()> {
         if !self.versions.writable(version) {
             self.note_skipped(version, module_fn);
@@ -64,14 +64,8 @@ impl AptosPqChain {
         }
         let vk = self.sk.verifying_key();
         let function = format!("{}::{}", addr_hex(version), module_fn);
-        match self.rpc.submit_txn(&self.sk, &vk, &self.me_hex, &function, &[], args).await {
-            Ok(_) => Ok(()),
-            Err(e) if is_not_live_abort(&format!("{e:#}")) => {
-                self.note_skipped(version, module_fn);
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
+        self.rpc.submit_txn(&self.sk, &vk, &self.me_hex, &function, &[], args).await?;
+        Ok(())
     }
 
     fn note_skipped(&self, version: &Addr, module_fn: &str) {

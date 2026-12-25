@@ -29,7 +29,7 @@
 //! **Ordering rule for callers.** Write the new epoch change's seed and shares
 //! first, then delete old ones ([`PqState::gc_where`] or the explicit deletes).
 
-use crate::{validate_key, EncryptedStore, StateStore};
+use crate::{validate_key, StateStore};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -167,8 +167,7 @@ pub struct PqState {
 }
 
 impl PqState {
-    /// Load from an already-wrapped store. Callers in production should pass an
-    /// [`EncryptedStore`]; see [`PqState::open_encrypted`].
+    /// Load the typed state from a raw store.
     pub async fn open(store: Arc<dyn StateStore>) -> Result<Self> {
         let manifest = match store.get(MANIFEST_KEY).await.context("read state manifest")? {
             Some(bytes) => serde_json::from_slice::<BTreeSet<String>>(&bytes)
@@ -176,13 +175,6 @@ impl PqState {
             None => BTreeSet::new(),
         };
         Ok(PqState { store, manifest: Mutex::new(manifest) })
-    }
-
-    /// Wrap `raw` in [`EncryptedStore`] keyed from `account_sk` (32-byte
-    /// Ed25519 seed) and load.
-    pub async fn open_encrypted(raw: Arc<dyn StateStore>, account_sk: &[u8]) -> Result<Self> {
-        let enc: Arc<dyn StateStore> = Arc::new(EncryptedStore::from_account_sk(raw, account_sk)?);
-        Self::open(enc).await
     }
 
     async fn persist_manifest(&self, m: &BTreeSet<String>) -> Result<()> {
@@ -410,15 +402,13 @@ mod tests {
     use super::*;
     use crate::{MemoryStore, MAX_KEY_LEN};
 
-    const SK: [u8; 32] = [3u8; 32];
-
     fn ec(b: u8) -> Ec {
         [b; 32]
     }
 
     async fn fresh() -> (Arc<MemoryStore>, PqState) {
         let mem = Arc::new(MemoryStore::new());
-        let st = PqState::open_encrypted(mem.clone(), &SK).await.unwrap();
+        let st = PqState::open(mem.clone()).await.unwrap();
         (mem, st)
     }
 
@@ -494,11 +484,9 @@ mod tests {
         st.put_epoch_seed(&ec(1), &[1u8; 32]).await.unwrap();
         st.put_share("0xa", &ec(1), b"s").await.unwrap();
         drop(st);
-        let st = PqState::open_encrypted(mem.clone(), &SK).await.unwrap();
+        let st = PqState::open(mem.clone()).await.unwrap();
         assert_eq!(st.epoch_changes().await, vec![ec(1)]);
         assert_eq!(st.share_ids(&ec(1)).await, vec!["0xa".to_string()]);
-        // Wrong account key cannot read the manifest: fail loudly at open.
-        assert!(PqState::open_encrypted(mem, &[4u8; 32]).await.is_err());
     }
 
     #[tokio::test]
@@ -522,7 +510,7 @@ mod tests {
         // Idempotent, and survives reopen (manifest persisted).
         assert!(st.gc_where(|e| *e == ec(7) || e[0] > 8).await.unwrap().is_empty());
         drop(st);
-        let st = PqState::open_encrypted(mem, &SK).await.unwrap();
+        let st = PqState::open(mem).await.unwrap();
         assert_eq!(st.epoch_changes().await, vec![ec(7), ec(9)]);
     }
 
@@ -537,7 +525,7 @@ mod tests {
         st.put_ledger_version(&ec(5), 7).await.unwrap();
         assert_eq!(st.epoch_changes().await, vec![ec(4), ec(5)]);
         drop(st);
-        let st = PqState::open_encrypted(mem, &SK).await.unwrap();
+        let st = PqState::open(mem).await.unwrap();
         assert_eq!(st.get_ledger_version(&ec(4)).await.unwrap(), Some(1_234_567_890_123));
         let r = st.gc_where(|e| *e != ec(5)).await.unwrap();
         assert_eq!((r.seeds_deleted, r.ledger_versions_deleted), (vec![ec(5)], vec![ec(5)]));

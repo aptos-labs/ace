@@ -141,7 +141,7 @@ Vetting shows that a version runs given sources; it does not show those sources 
 | Epoch seeds, DKR seeds, shares, received openings | The state store (`--state-store`) | Per epoch change; erased by the retention rule |
 | Epoch decryption keys and share digests | `/secrets` (maintainer → handler, in-memory) | While the epoch change is current or in the buffer window |
 
-- The state store is the node's only copy of its shares. Losing it makes the node sit out until the next resharing; leaking it leaks this node's shares of the current secrets. See [`../operators/state-store.md`](../operators/state-store.md).
+- The state store is the node's only copy of its shares. Losing it makes the node sit out until the next resharing; leaking it leaks this node's shares of the current secrets. The store is not encrypted at rest, so it needs the same protection as the account key. See [`../operators/state-store.md`](../operators/state-store.md).
 - The `/secrets` channel carries epoch decryption keys; it must stay private and authenticated (same host, private network or authenticated service-to-service calls).
 - A leaked account key lets an attacker vote and propose as the node, and register an epoch key for the next attempt in its name. It does not reveal past epochs' traffic, whose decryption keys were erased.
 

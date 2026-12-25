@@ -5,7 +5,7 @@
 name = "ace-state-store"
 version = "0.1.0"
 edition = "2021"
-description = "Maintainer-side persistent state store (epoch seeds, PQ shares, pending dealings) with AEAD at rest."
+description = "Maintainer-side persistent state store (epoch seeds, PQ shares, pending dealings) ."
 
 [lib]
 name = "ace_state_store"
@@ -24,9 +24,6 @@ all-backends = ["sqlite", "postgres", "redis", "s3"]
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
-chacha20poly1305 = "0.10"
-hkdf = "0.12"
-sha2 = "0.10"
 rand = "0.8"
 zeroize = "1"
 url = "2"

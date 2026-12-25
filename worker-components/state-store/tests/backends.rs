@@ -36,11 +36,10 @@ async fn exercise(url: &str) {
     let raw = open(url).await.expect("open backend");
     ace_state_store::conformance::run(raw.as_ref(), &unique_prefix()).await;
 
-    // Typed + encrypted layer end to end, including reopen and GC.
-    let sk = [0x42u8; 32];
+    // Typed layer end to end, including reopen and GC.
     // Fresh namespace per run is not possible for the manifest key, so start
     // by GC'ing everything a previous run may have left behind.
-    let st = PqState::open_encrypted(raw.clone(), &sk).await.expect("open typed");
+    let st = PqState::open(raw.clone()).await.expect("open typed");
     st.gc_where(|_| false).await.unwrap();
     for k in st.pending_keys().await {
         st.delete_pending(&k).await.unwrap();
@@ -56,7 +55,7 @@ async fn exercise(url: &str) {
     drop(st);
 
     let raw = open(url).await.expect("reopen backend");
-    let st = PqState::open_encrypted(raw.clone(), &sk).await.expect("reopen typed");
+    let st = PqState::open(raw.clone()).await.expect("reopen typed");
     assert_eq!(st.epoch_changes().await, vec![ec1, ec2, ec3]);
     assert_eq!(&**st.get_share("0xsecret", &ec3).await.unwrap().unwrap(), &share[..]);
     let r = st.gc_where(|e| *e != ec1).await.unwrap();
@@ -66,7 +65,6 @@ async fn exercise(url: &str) {
     assert_eq!(*st.get_epoch_seed(&ec2).await.unwrap().unwrap(), [2u8; 32]);
 
     // Wrong account key cannot read anything.
-    assert!(PqState::open_encrypted(raw.clone(), &[0x43u8; 32]).await.is_err());
 
     // Clean up.
     st.gc_where(|_| false).await.unwrap();

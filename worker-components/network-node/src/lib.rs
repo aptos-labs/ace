@@ -20,8 +20,7 @@
 //! The maintainer holds only the deployment's core address (`--ace-deployment-addr`). Every
 //! iteration it reads the version that runs the network and its state (`state_view`), activates
 //! a new version after a handover, and touches the network in its rotating slot. With a
-//! persistent state store (`--state-store <url>`, AEAD-encrypted at rest with a key derived from
-//! the account key) it also runs the PQ node ([`pq::PqMaintainer`]): per-epoch-change X-Wing
+//! persistent state store (`--state-store <url>`) it also runs the PQ node ([`pq::PqMaintainer`]): per-epoch-change X-Wing
 //! keys, PQ DKG/DKR roles, the PQ pull route (`POST /pq/v1/fetch`, which handlers forward to the
 //! maintainer), and the epoch decryption keys and shares in the `/secrets` snapshot. Without a
 //! state store the node holds no secrets and serves no requests successfully.

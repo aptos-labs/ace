@@ -12,9 +12,6 @@
 //! * [`StateStore`] — raw `get` / `put` / `delete` over opaque bytes. No
 //!   transactions, no compare-and-swap. Backends are selected by URL scheme
 //!   ([`open`]); every backend except `file://` sits behind a cargo feature.
-//! * [`EncryptedStore`] — wraps any [`StateStore`] and AEAD-encrypts every
-//!   value with `k_state = HKDF-SHA256(account_sk, "ace-state-v1")`, binding
-//!   the key name as associated data.
 //! * [`PqState`] — typed accessors (seed, share, scratch, pending dealing),
 //!   each scoped to an epoch change, plus garbage collection.
 //!
@@ -22,7 +19,6 @@
 //! handlers never touch it; they keep pulling snapshots from the maintainer's
 //! `GET /secrets`.
 
-mod encrypted;
 mod file;
 mod memory;
 mod typed;
@@ -38,7 +34,6 @@ mod sql;
 use anyhow::{bail, Result};
 use std::sync::Arc;
 
-pub use encrypted::{derive_state_key, EncryptedStore, STATE_KEY_INFO};
 pub use file::FileStore;
 pub use memory::MemoryStore;
 pub use typed::{epoch_change_hex, GcReport, PqState};

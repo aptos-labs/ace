@@ -90,7 +90,7 @@ impl Harness {
 
     async fn open(&self, sk: &SigningKey, addr: Addr, dir: &PathBuf, faults: Faults, serve_rate: RateLimit, grace: u64) -> Arc<NodeContext> {
         let raw = ace_state_store::open(&format!("file://{}", dir.display())).await.unwrap();
-        let store = Arc::new(PqState::open_encrypted(raw, &sk.to_bytes()).await.unwrap());
+        let store = Arc::new(PqState::open(raw).await.unwrap());
         let cfg = PqConfig {
             touch: TouchPolicy::All,
             retry: RetryPolicy { initial: Duration::ZERO, max: Duration::ZERO },
@@ -340,7 +340,7 @@ async fn epoch_keys_are_per_attempt() {
     use super::keys::{ensure_attempt_key, KeyAction};
     async fn open_store(h: &Harness) -> PqState {
         let raw = ace_state_store::open(&format!("file://{}", h.nodes[0].dir.display())).await.unwrap();
-        PqState::open_encrypted(raw, &h.nodes[0].sk.to_bytes()).await.unwrap()
+        PqState::open(raw).await.unwrap()
     }
     let mut h = Harness::new(1).await;
     let chain = h.world.client(h.nodes[0].addr);

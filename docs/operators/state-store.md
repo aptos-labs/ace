@@ -27,9 +27,7 @@ Entries are grouped by **epoch change**: the address of the epoch-change attempt
   - uses a snapshot whose response has no usable `X-Aptos-Ledger-Version` header as usual, except that it deletes nothing on it and writes no ledger version from it (logged once per process: `a state view response has no usable X-Aptos-Ledger-Version header`). The rest of the worker does not depend on the header.
 - **Failed epoch changes.** When an epoch-change attempt fails (on chain, `epoch_change::failed`), the network stays in the current epoch and later retries as a new epoch change. As soon as the maintainer sees the failure, it deletes everything that belongs to the failed attempt: its own entries and the `att/<attempt ec>/` entries stored under older epoch changes. The current epoch's shares and key are untouched.
 - **Sizing.** Plan for roughly `2 × (number of PQ secrets) × 550 KB`, plus a few MB of scratch per PQ secret during an epoch change.
-- **Encryption at rest.** Every value is encrypted with XChaCha20-Poly1305 under `k_state = HKDF-SHA256(account_sk, "ace-state-v1")`, with the key name as associated data.
-  - Someone who can read the backend but doesn't have the account key learns nothing beyond the key names. Epochs and secret ids are public on chain anyway.
-  - A value that was tampered with or moved to another key fails to decrypt.
+- **No encryption at rest.** Values are stored exactly as the node writes them: epoch seeds, shares and pending dealings are readable by anyone who can read the backend, and nothing detects a value that was changed there. Treat the store like the account key. The `file://` backend creates its directory with mode `0700` and its files with `0600`. For every other backend, let only the node's own identity read and write it.
 - **Single writer.** Only the process in `maintainer` or `monolith` mode opens the store. `handler` processes never touch it and keep pulling from the maintainer's `GET /secrets`. If `--state-store` is passed to a handler, it is ignored with a warning.
   - **Never let two maintainers share one store.** For example, a Kubernetes rolling update with `maxSurge > 0` briefly runs two. Use the `Recreate` strategy, as the maintainer's `min/max = 1` rule already requires.
 
@@ -159,7 +157,7 @@ Example AWS policy:
 
 ## Operational rule: no backups
 
-Forward security of PQ secrets depends on old shares actually going away. Someone who holds both a retained old copy of the store and, later, a leaked account key can decrypt old shares.
+Forward security of PQ secrets depends on old shares actually going away. Anyone who holds a retained old copy of the store can read the old shares.
 
 **Don't back up the state store.** If your platform forces backups, keep them **no longer than one epoch**.
 
@@ -178,7 +176,7 @@ Deleting a key is a real delete in every backend. The worker always writes new s
 
 ## What happens on state loss
 
-"State loss" covers anything that makes the store unreadable: a deleted volume, a wiped database, a new empty bucket. It also covers **changing the worker's account key**, because the store can only be decrypted with the key that wrote it.
+"State loss" covers anything that makes the store unreadable: a deleted volume, a wiped database, a new empty bucket.
 
 | Lost | When | Effect |
 |---|---|---|
@@ -190,4 +188,4 @@ Deleting a key is a real delete in every backend. The worker always writes new s
 
 There is no share-recovery protocol by design. Recovering from peers or from on-chain backups would weaken forward security.
 
-If the worker can't decrypt the store at startup, it refuses to start. This happens after an account-key change or if the store was tampered with. To recover, point `--state-store` at an empty location, or wipe the old one, and accept the sit-out above.
+If the worker can't read the store at startup (for example its index is corrupt), it refuses to start. To recover, point `--state-store` at an empty location, or wipe the old one, and accept the sit-out above.

@@ -79,7 +79,7 @@ async fn start_pq(
     node: &NodeIdentity,
     sk: &ed25519_dalek::SigningKey,
 ) -> Result<Option<Arc<pq::PqMaintainer>>> {
-    match open_state_store(config.state_store.as_deref(), sk).await? {
+    match open_state_store(config.state_store.as_deref()).await? {
         Some(store) => {
             let endpoint = config.endpoint.clone().filter(|e| !e.is_empty()).ok_or_else(|| {
                 anyhow::anyhow!("--endpoint (ACE_ENDPOINT / ACE_CONFIG_JSON.endpoint) is required with a state store")

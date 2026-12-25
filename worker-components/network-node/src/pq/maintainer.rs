@@ -132,7 +132,7 @@ impl PqMaintainer {
         endpoint: String,
     ) -> Result<Arc<Self>> {
         let chain = Arc::new(AptosPqChain::new(rpc, account_addr, sk.clone())?);
-        let transport = Arc::new(HttpTransport::new(chain.clone()));
+        let transport = Arc::new(HttpTransport::new());
         let node = Arc::new(NodeContext::new(
             chain.clone(),
             store.clone(),

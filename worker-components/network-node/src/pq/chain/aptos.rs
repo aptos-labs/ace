@@ -158,7 +158,7 @@ pub(super) fn xwing_from_pke(ek: pke::EncryptionKey) -> Result<pke_xwing::Encryp
     }
 }
 
-/// `epoch_change::RegData`.
+/// `pq_vss::HolderInfo` as `epoch_change::register` takes it.
 #[derive(Deserialize, Serialize)]
 struct RegDataWire {
     pk: pke::EncryptionKey,

@@ -24,12 +24,12 @@
 ///   and the epoch change retries. Privacy needs only t = f + 1 dealings in Q (one honest),
 ///   which n - f implies.
 ///
-/// Recipient keys: every VSS session pins, per worker, the key the worker registered with the
-/// epoch-change attempt (`ace::epoch_change::register`; the attempt derives the pins from its
-/// registrations when AWAIT_KEYS ends and passes them to `new_session` with its epoch-change id,
-/// the address of its `epoch_change` session). A worker that did not register gets no
-/// ciphertext and is served by the reveal path (counts toward f). The pins are kept in
-/// `worker_keys`. The share is stored under the attempt's epoch-change id (`epoch_change`).
+/// Holder info: every VSS session carries, per worker, the key and endpoint the worker is
+/// reached by (`pq_vss::HolderInfo`; the epoch-change attempt passes the registrations it
+/// collected to `new_session` together with its epoch-change id, the address of its
+/// `epoch_change` session). A worker without a key gets no ciphertext and is served by the
+/// reveal path (counts toward f). The infos are kept in `worker_infos`. The share is stored
+/// under the attempt's epoch-change id (`epoch_change`).
 ///
 /// Client guide: touch the session; for each `vss_sessions[i]`, worker i is the dealer and
 /// every worker (including worker i) is a recipient. Once DONE, sum the shares of the sessions
@@ -43,13 +43,13 @@ module ace::pq_dkg {
     use aptos_framework::event;
     use aptos_framework::object::{Self, ExtendRef};
     use aptos_framework::timestamp;
-    use ace::pq_vss;
+    use ace::pq_vss::{Self, HolderInfo};
     use ace::secret_usage::{Self, Secret};
 
     const E_ONLY_CALLER_CAN_DO_THIS: u64 = 1;
     const E_SESSION_NOT_COMPLETED: u64 = 2;
-    /// `worker_keys` does not have one pin per worker.
-    const E_INVALID_PINS: u64 = 3;
+    /// `worker_infos` does not have one entry per worker.
+    const E_INVALID_HOLDER_INFOS: u64 = 3;
 
     /// VSS sessions are being created one per touch().
     const STATE__START_VSSS: u8 = 0;
@@ -71,9 +71,9 @@ module ace::pq_dkg {
         qualified: vector<bool>,
         /// The epoch-change id of the attempt.
         epoch_change: address,
-        /// worker_keys[i]: the pin every VSS session uses for workers[i] (`some(epoch_change)`
-        /// if the worker registered with the attempt, else `none`).
-        worker_keys: vector<Option<address>>,
+        /// worker_infos[i]: the key and endpoint every VSS session uses for workers[i] (`none`:
+        /// the worker has no key).
+        worker_infos: vector<Option<HolderInfo>>,
         /// Block timestamp at which the session entered VSS_IN_PROGRESS (every VSS session
         /// created): the start of the dealing phase, whose deadline is
         /// `vss_start_micros + pq_vss::dealing_phase_micros()`. 0 before.
@@ -94,18 +94,30 @@ module ace::pq_dkg {
         session_addr: address,
     }
 
+    /// `new_session` as a transaction (`worker_infos` = BCS `vector<Option<pq_vss::HolderInfo>>`).
+    public entry fun new_session_entry(
+        caller: &signer,
+        workers: vector<address>,
+        expected_usage: u64,
+        note: String,
+        epoch_change: address,
+        worker_infos: vector<u8>,
+    ) {
+        new_session(caller, workers, expected_usage, note, epoch_change, pq_vss::parse_holder_infos(worker_infos));
+    }
+
     /// Start a PQ DKG among `workers` (`expected_usage` and `note`: see
     /// `secret_usage::validate_metadata`) for the attempt `epoch_change`, whose VSS sessions
-    /// pin `worker_keys` (one per worker; see module docs).
+    /// carry `worker_infos` (one per worker; see module docs).
     public fun new_session(
         caller: &signer,
         workers: vector<address>,
         expected_usage: u64,
         note: String,
         epoch_change: address,
-        worker_keys: vector<Option<address>>,
+        worker_infos: vector<Option<HolderInfo>>,
     ): address {
-        assert!(worker_keys.length() == workers.length(), error::invalid_argument(E_INVALID_PINS));
+        assert!(worker_infos.length() == workers.length(), error::invalid_argument(E_INVALID_HOLDER_INFOS));
         secret_usage::validate_metadata(expected_usage, &note);
         let threshold = pq_vss::derived_threshold(workers.length());
 
@@ -124,7 +136,7 @@ module ace::pq_dkg {
             vss_sessions: vector[],
             qualified: vector[],
             epoch_change,
-            worker_keys,
+            worker_infos,
             vss_start_micros: 0,
         });
         move_to(&object_signer, SignerStore { extend_ref });
@@ -144,7 +156,7 @@ module ace::pq_dkg {
                 return;
             };
             let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
-            let vss_addr = pq_vss::new_session(&caller, session.workers[idx], session.workers, session.worker_keys);
+            let vss_addr = pq_vss::new_session(&caller, session.workers[idx], session.workers, session.worker_infos);
             session.vss_sessions.push_back(vss_addr);
         } else if (session.state == STATE__VSS_IN_PROGRESS) {
             let (done, fail) = pq_vss::dealing_phase_result(&session.vss_sessions, session.vss_start_micros);
@@ -181,17 +193,20 @@ module ace::pq_dkg {
         exists<Session>(addr)
     }
 
+    #[view]
     public fun completed(session_addr: address): bool acquires Session {
         if (!exists<Session>(session_addr)) return false;
         Session[session_addr].state == STATE__DONE
     }
 
+    #[view]
     public fun failed(session_addr: address): bool acquires Session {
         if (!exists<Session>(session_addr)) return false;
         Session[session_addr].state == STATE__FAIL
     }
 
     /// (vss_sessions, qualified) of a completed session.
+    #[view]
     public fun vss_sessions_and_qualified(session_addr: address): (vector<address>, vector<bool>) acquires Session {
         let session = &Session[session_addr];
         assert!(session.state == STATE__DONE, error::invalid_state(E_SESSION_NOT_COMPLETED));

@@ -26,7 +26,7 @@ export async function buildRustWorkspace(): Promise<void> {
     await runCommand('cargo', ['build'], REPO_ROOT);
 }
 
-function spawnWithLog(args: string[], label: string): ChildProcess {
+export function spawnWithLog(args: string[], label: string): ChildProcess {
     const logPath = path.join(os.tmpdir(), `${label}.log`);
     const logFd = fs.openSync(logPath, 'w');
     nodeLogPaths.push(logPath);

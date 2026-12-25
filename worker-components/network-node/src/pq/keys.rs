@@ -159,17 +159,23 @@ pub async fn ensure_attempt_key(chain: &dyn PqChain, store: &PqState, ec: &Addr,
     Ok(KeyAction::Unusable { epoch_change: *ec })
 }
 
-async fn register(chain: &dyn PqChain, store: &PqState, ec: &Addr, endpoint: &str) -> Result<KeyAction> {
-    // A seed may already be persisted if we crashed between storing it and registering it.
-    let (seed, fresh_seed) = match store.get_epoch_seed(ec).await? {
-        Some(seed) => (seed, false),
+/// The epoch seed stored under `ec`; if there is none, a fresh random one, persisted first.
+/// `true`: it was created now. A seed may already be persisted if a node crashed between storing
+/// it and registering the key derived from it.
+pub async fn ensure_epoch_seed(store: &PqState, ec: &Addr) -> Result<(Zeroizing<[u8; 32]>, bool)> {
+    match store.get_epoch_seed(ec).await? {
+        Some(seed) => Ok((seed, false)),
         None => {
             let mut seed = Zeroizing::new([0u8; 32]);
             rand::rngs::OsRng.fill_bytes(seed.as_mut());
             store.put_epoch_seed(ec, &seed).await.context("persist epoch seed")?;
-            (seed, true)
+            Ok((seed, true))
         }
-    };
+    }
+}
+
+async fn register(chain: &dyn PqChain, store: &PqState, ec: &Addr, endpoint: &str) -> Result<KeyAction> {
+    let (seed, fresh_seed) = ensure_epoch_seed(store, ec).await?;
     let (pk, _) = share_keypair(&seed);
     chain.register(ec, &Registration { pk, endpoint: endpoint.to_string() }).await?;
     Ok(KeyAction::Registered { epoch_change: *ec, fresh_seed })

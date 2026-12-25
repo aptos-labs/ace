@@ -15,7 +15,7 @@ module ace::epoch_change_keys_tests {
         registered, registrations_of, test_reg_data, touch,
     };
     use ace::epoch_change_test_utils::{
-        addrs, completed_secret, create_subsessions, dkg_at, dkr_at, pinned, register, request, setup,
+        addrs, completed_secret, create_subsessions, dkg_at, dkr_at, infos, register, request, setup,
     };
     use ace::pke;
     use ace::pq_dkg;
@@ -49,7 +49,7 @@ module ace::epoch_change_keys_tests {
         let g = dkg_at(ec, 0);
         range(0, 5).for_each(|_| pq_dkg::touch(g));
         let vss = pq_dkg::vss_sessions_for_testing(g);
-        assert!(vss.all(|v| pq_vss::recipient_keys(*v) == pinned(ec, 4)), 6);
+        assert!(vss.all(|v| pq_vss::holder_infos(*v) == infos(vector[1, 2, 3, 4])), 6);
     }
 
     #[test(framework = @0x1, caller = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5)]
@@ -79,12 +79,14 @@ module ace::epoch_change_keys_tests {
         let r = dkr_at(ec, 0);
         range(0, 5).for_each(|_| pq_dkr::touch(r));
         let dual = pq_dkr::vss_sessions_for_testing(r);
-        assert!(dual.all(|v| pq_vss::recipient_keys(*v) == pinned(ec, 8)), 4);
+        let want = infos(vector[0, 1, 2, 3]);
+        want.append(infos(vector[1, 2, 3, 4]));
+        assert!(dual.all(|v| pq_vss::holder_infos(*v) == want), 4);
     }
 
     #[test(framework = @0x1, caller = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     /// After the deadline AWAIT_KEYS settles for n - f old and n' - f' new registrations (here
-    /// n = n' = 4, f = 1). The missing node is pinned none in every VSS session of the DKR and
+    /// n = n' = 4, f = 1). The missing node has no key in every VSS session of the DKR and
     /// the DKG (and cannot ACK).
     fun test_await_keys_deadline_settles_with_n_minus_f(
         framework: signer, caller: signer, a: signer, b: signer, c: signer, d: signer,
@@ -102,17 +104,17 @@ module ace::epoch_change_keys_tests {
         assert!(!awaiting_keys(ec) && !failed(ec) && !registered(ec, address_of(&ws[3])), 1);
         create_subsessions(ec);
 
-        let k = some(ec);
+        let (k0, k1, k2) = (some(pq_vss::test_holder_info(0)), some(pq_vss::test_holder_info(1)), some(pq_vss::test_holder_info(2)));
         let r = dkr_at(ec, 0);
         range(0, 5).for_each(|_| pq_dkr::touch(r));
         let dual = pq_dkr::vss_sessions_for_testing(r);
-        let want_dual = vector[k, k, k, none(), k, k, k, none()];
-        assert!(dual.length() == 4 && dual.all(|v| pq_vss::recipient_keys(*v) == want_dual), 3);
+        let want_dual = vector[k0, k1, k2, none(), k0, k1, k2, none()];
+        assert!(dual.length() == 4 && dual.all(|v| pq_vss::holder_infos(*v) == want_dual), 3);
 
         let g = dkg_at(ec, 0);
         range(0, 5).for_each(|_| pq_dkg::touch(g));
         let single = pq_dkg::vss_sessions_for_testing(g);
-        assert!(single.all(|v| pq_vss::recipient_keys(*v) == vector[k, k, k, none()]), 4);
+        assert!(single.all(|v| pq_vss::holder_infos(*v) == vector[k0, k1, k2, none()]), 4);
 
         // d is not registered: the ACK helper skips it, so the dealer must reveal d's opening.
         pq_vss::deal_and_ack_for_testing(&ws[0], single[0], &ws);
@@ -139,7 +141,7 @@ module ace::epoch_change_keys_tests {
     #[test(framework = @0x1, caller = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x30012, location = ace::pq_vss)]
     /// A holder whose position has no key cannot ACK (it received no ciphertext).
-    fun test_unpinned_holder_cannot_ack(
+    fun test_keyless_holder_cannot_ack(
         framework: signer, caller: signer, a: signer, b: signer, c: signer, d: signer,
     ) {
         setup(&framework);

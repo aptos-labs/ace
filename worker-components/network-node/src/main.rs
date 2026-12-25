@@ -28,6 +28,59 @@ struct Cli {
 enum Commands {
     /// Run the network-node supervisor for one committee member.
     Run(RunArgs),
+    /// Take this node's part in one PQ VSS session (dealer and/or position holder).
+    PqVss(SessionArgs),
+    /// Take this node's part in one PQ DKG session (dealer and recipient of each of its VSS
+    /// sessions).
+    PqDkg(SessionArgs),
+    /// Take this node's part in one PQ DKR session (old holder and/or new holder).
+    PqDkr(SessionArgs),
+}
+
+/// What the per-protocol commands need. The session lists the key and endpoint of every
+/// holder; nothing else is read from the chain's registrations.
+#[derive(Parser)]
+struct SessionArgs {
+    /// Aptos fullnode URL.
+    #[arg(long, default_value = "http://localhost:8080/v1")]
+    ace_deployment_api: String,
+    #[arg(long)]
+    ace_deployment_apikey: Option<String>,
+    #[arg(long)]
+    ace_deployment_gaskey: Option<String>,
+    #[arg(long)]
+    account_addr: String,
+    /// Ed25519 private key hex (0x prefix optional).
+    #[arg(long)]
+    account_sk: String,
+    /// State store URL (`file:///dir`, `sqlite:///path.db`, ...).
+    #[arg(long)]
+    state_store: String,
+    /// The session's object address.
+    #[arg(long)]
+    session: String,
+    /// Port this node serves peer pulls on; the session must list an endpoint that reaches it.
+    #[arg(long)]
+    serve_port: u16,
+    /// 32-byte X-Wing seed (hex) of the key the session lists for this node.
+    #[arg(long)]
+    pke_seed: Option<String>,
+}
+
+impl SessionArgs {
+    fn config(self) -> network_node::SessionConfig {
+        network_node::SessionConfig {
+            ace_deployment_api: self.ace_deployment_api,
+            ace_deployment_apikey: self.ace_deployment_apikey,
+            ace_deployment_gaskey: self.ace_deployment_gaskey,
+            account_addr: self.account_addr,
+            account_sk_hex: self.account_sk,
+            state_store: self.state_store,
+            session: self.session,
+            serve_port: self.serve_port,
+            pke_seed_hex: self.pke_seed,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -296,6 +349,18 @@ fn build_mode(args: &RunArgs) -> network_node::Mode {
     }
 }
 
+async fn run_session_cmd(args: SessionArgs, kind: network_node::SessionRun) {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = shutdown_tx.send(());
+    });
+    if let Err(e) = network_node::run_session_command(args.config(), kind, shutdown_rx).await {
+        network_node::wlog!("network-node: fatal: {:#}", e);
+        std::process::exit(1);
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -315,5 +380,8 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Commands::PqVss(args) => run_session_cmd(args, network_node::SessionRun::Vss).await,
+        Commands::PqDkg(args) => run_session_cmd(args, network_node::SessionRun::Dkg).await,
+        Commands::PqDkr(args) => run_session_cmd(args, network_node::SessionRun::Dkr).await,
     }
 }

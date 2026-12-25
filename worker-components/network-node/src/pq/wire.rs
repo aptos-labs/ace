@@ -20,7 +20,7 @@
 //! **Dealing** (response to a [`MsgKind::Dealing`] pull; `pq_vss` dealer → share holder).
 //! Authenticated by the chain: the recipient accepts it only if `SHA3-256(ct) ==
 //! ct_digests[position]`, which the dealer posted in its signed `on_dealer_commit` transaction.
-//! `ct` is BCS(`pke::Ciphertext::XWing`) under the recipient's pinned per-epoch share key with AD
+//! `ct` is BCS(`pke::Ciphertext::XWing`) under the per-epoch share key the session lists for the recipient with AD
 //! [`super::keys::dealing_ad`], encrypted with the dealing's derandomized `eseed`, so a restarted
 //! dealer regenerates byte-identical ciphertexts. The plaintext is the VSS backend's
 //! point-to-point plaintext (the opening and z, opaque here; pilvi SPEC.md §11.5): z travels
@@ -137,8 +137,8 @@ pub struct OpeningMsg {
     pub recipient: Addr,
     /// New committee index k (= `new_nodes` index).
     pub recipient_pos: u64,
-    /// The epoch change the recipient registered the key `ct` is encrypted to with (its pin,
-    /// `pq_dkr::Session.new_keys[recipient_pos]`).
+    /// The DKR's `epoch_change`: the attempt whose seed derives the key `ct` is encrypted to
+    /// (the one `pq_dkr::Session.new_infos[recipient_pos]` lists).
     pub recipient_epoch_change: Addr,
     /// BCS(`pke::Ciphertext`) of the pilvi masked opening (kind 0x03).
     pub ct: Vec<u8>,

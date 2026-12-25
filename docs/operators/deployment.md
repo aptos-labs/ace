@@ -162,6 +162,18 @@ Requests are served throughout: envelopes and shares are named by epoch change, 
 
 The launch commands that `ace node new` prints do not set a state store; add `--state-store` (or `ACE_STATE_STORE`) before the node joins a committee.
 
+### Running one protocol session by itself
+
+A PQ session lists the key and endpoint of every holder, so one protocol can run without a network around it. This is how the per-protocol scenarios (`test-pq-vss-protocol`, `test-pq-dkg-protocol`, `test-pq-dkr-protocol`) work, and how to debug a single session:
+
+| Command | This node's part |
+|---|---|
+| `network-node pq-vss` | A `pq_vss` session: its dealer (if it is) and the holder of its position |
+| `network-node pq-dkg` | A `pq_dkg` session: dealer and recipient of every VSS session of it |
+| `network-node pq-dkr` | A `pq_dkr` session: old holder and/or new holder |
+
+Flags: `--session <address>`, `--state-store <url>`, `--serve-port <port>` (the port the session's endpoint for this node reaches; peers pull from it), `--account-addr`, `--account-sk`, `--ace-deployment-api` (and the optional API and gas keys), and `--pke-seed <32 bytes hex>`: the seed of the X-Wing key the session lists for this node, if it did not come from an epoch change. The node does its part, then keeps serving peers until it is stopped. The sessions are created by `pq_vss::new_session_entry` / `new_dual_session_entry`, `pq_dkg::new_session_entry` and `pq_dkr::new_session_entry`, which take the holders' keys and endpoints as BCS `vector<Option<HolderInfo>>`.
+
 ## 7. Reading rule (for any reader)
 
 1. $X$ = `C::core::current()`.

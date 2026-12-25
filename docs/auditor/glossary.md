@@ -26,7 +26,7 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **`keypair_id`** — The address of the `pq_dkg` session that created a secret. It names the secret for its whole lifetime, across every resharing and version switch.
 
-- **Epoch-change id** — The address of one epoch-change attempt's `epoch_change` session object. Keys, key sets, shares, seeds and requests name the attempt by it. A retried attempt has a new id. `0x0` means none. Not the epoch number.
+- **Epoch-change id** — The address of one epoch-change attempt's `epoch_change` session object. Registrations, shares, seeds and requests name the attempt by it. A retried attempt has a new id. `0x0` means none. Not the epoch number.
 
 - **`epoch`** — A `u64` counter on the network state, incremented each time an epoch change reaches DONE.
 
@@ -68,7 +68,7 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **Epoch key** — The X-Wing key a node registered with one epoch-change attempt (`epoch_change::register`, together with its endpoint). It receives that transition's dealings and masked openings; after DONE it is the node's request-envelope key for the epoch.
 
-- **Key set** — The epoch keys registered when an attempt's AWAIT_KEYS ends; every sub-session of the attempt pins exactly those.
+- **Holder info** — A holder's X-Wing key and endpoint (`pq_vss::HolderInfo`). A registration is one; every PQ session carries one per position, so it can be read and checked on its own.
 
 - **$R_q$** — $\mathbb{Z}_q[X]/(X^{256}+1)$ with the ACE-PQPRF-v1 prime $q$ ($\log_2 q \approx 318.24$).
 

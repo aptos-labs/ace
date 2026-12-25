@@ -136,9 +136,9 @@ module ace::pq_vss_kat_tests {
 
     // ── Replay ───────────────────────────────────────────────────────────────
 
-    /// `n` positions registered with attempt 0xec1.
-    fun all_pinned(n: u64): vector<std::option::Option<address>> {
-        range(0, n).map(|_| std::option::some(@0xec1))
+    /// `n` holders with a key and an endpoint.
+    fun all_keyed(n: u64): vector<std::option::Option<pq_vss::HolderInfo>> {
+        pq_vss::test_holder_infos(n)
     }
 
     fun check_session_address(session: address) {
@@ -223,7 +223,7 @@ module ace::pq_vss_kat_tests {
     fun test_kat_single_4_2(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
         timestamp::set_time_has_started_for_testing(&framework);
         let hs = vector[a, b, c, d];
-        let session = pq_vss::new_session(&framework, address_of(&dealer), hs.map_ref(|h| address_of(h)), all_pinned(4));
+        let session = pq_vss::new_session(&framework, address_of(&dealer), hs.map_ref(|h| address_of(h)), all_keyed(4));
         check_session_address(session);
         let n = hs.length();
         assert!(n == 4 && pq_vss::threshold(session) == 2 && !pq_vss::is_dual(session), E_LAYOUT);
@@ -255,7 +255,7 @@ module ace::pq_vss_kat_tests {
         let ws = vector[a, b, c, d, e, f, g, h, i];
         let all = ws.map_ref(|w| address_of(w));
         let session = pq_vss::new_dual_session(
-            &framework, address_of(&dealer), range(0, 4).map(|j| all[j]), range(2, 9).map(|j| all[j]), all_pinned(11),
+            &framework, address_of(&dealer), range(0, 4).map(|j| all[j]), range(2, 9).map(|j| all[j]), all_keyed(11),
         );
         check_session_address(session);
         let (n_old, t_old, n_new, t_new) = pq_vss::dual_layout(session);

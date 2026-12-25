@@ -6,13 +6,11 @@
 module ace::network_handover_tests {
     use std::option::some;
     use std::string::utf8;
-    use ace::epoch_change;
     use ace::handoff;
     use ace::network;
     use ace::network_test_utils::{addrs, complete_attempt, endpoints, propose, request, running_attempt, spec_bcs, start};
     use ace::pke;
     use ace::secret_usage;
-    use ace::voting;
     use ace_core::core;
 
     /// Genesis, epoch 1 with a secret, then a code-only switch to @0xb (same committee, the

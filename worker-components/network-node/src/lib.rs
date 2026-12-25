@@ -32,12 +32,15 @@ mod http_server;
 mod maintainer;
 pub mod pq;
 mod secret_usage;
+mod session_cmd;
 pub mod secrets;
 mod state_store;
 mod state_view;
 pub mod verify;
 
 pub use config::{ChainRpcConfig, HandlerLocalConfig, MaintainerConfig, Mode};
+pub use session_cmd::{run_session_command, SessionConfig};
+pub use pq::SessionRun;
 pub use state_store::open_state_store;
 
 use anyhow::Result;

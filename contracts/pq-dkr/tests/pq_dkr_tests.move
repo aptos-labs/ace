@@ -31,14 +31,14 @@ module ace::pq_dkr_tests {
         range(from, to).map(|i| ws[i].address_of())
     }
 
-    /// `n` positions registered with attempt 0xec1.
-    fun pinned(n: u64): vector<std::option::Option<address>> {
-        range(0, n).map(|_| some(@0xec1))
+    /// A key and an endpoint for each of `n` nodes.
+    fun keyed(n: u64): vector<std::option::Option<pq_vss::HolderInfo>> {
+        pq_vss::test_holder_infos(n)
     }
 
     /// A completed pq_dkg among ws[0..n), every dealer qualified.
     fun completed_dkg(framework: &signer, ws: &vector<signer>, n: u64): address {
-        let dkg = pq_dkg::new_session(framework, addrs(ws, 0, n), secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), @0xec1, pinned(n));
+        let dkg = pq_dkg::new_session(framework, addrs(ws, 0, n), secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), @0xec1, keyed(n));
         range(0, n + 1).for_each(|_| pq_dkg::touch(dkg));
         let vss = pq_dkg::vss_sessions_for_testing(dkg);
         range(0, n).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], ws));
@@ -50,8 +50,8 @@ module ace::pq_dkr_tests {
     /// pq_dkr resharing `secret` from `current` (shares stored under 0xec1) to `new_nodes`, every
     /// node of both committees registered with attempt 0xec1.
     fun new_dkr(framework: &signer, secret: Secret, current: vector<address>, new_nodes: vector<address>): address {
-        let (old_keys, new_keys) = (pinned(current.length()), pinned(new_nodes.length()));
-        pq_dkr::new_session(framework, secret, @0xec1, current, new_nodes, @0xec1, old_keys, new_keys)
+        let (old_infos, new_infos) = (keyed(current.length()), keyed(new_nodes.length()));
+        pq_dkr::new_session(framework, secret, @0xec1, current, new_nodes, @0xec1, old_infos, new_infos)
     }
 
     /// pq_dkr from pq_dkg `dkg` (whose holders are ws[0..n_old)) to ws[new_from..new_to), with
@@ -492,31 +492,31 @@ module ace::pq_dkr_tests {
     }
 
     #[test(framework = @0x1)]
-    /// The dual sessions pin both segments exactly as given: old segment first, then new.
-    fun test_dkr_pins_as_given(framework: signer) {
+    /// The dual sessions carry both segments' infos exactly as given: old segment first, then new.
+    fun test_dkr_infos_as_given(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         // Attempt 2: everyone but ws[1] (old and new committee) and ws[6] (new only) registered.
-        let k = some(@0xec2);
-        let old_keys = vector[k, none(), k, k];
-        let new_keys = vector[k, none(), k, k, k, k, none()];
+        let (k0, k2, k3, k4, k5) = (some(pq_vss::test_holder_info(0)), some(pq_vss::test_holder_info(2)), some(pq_vss::test_holder_info(3)), some(pq_vss::test_holder_info(4)), some(pq_vss::test_holder_info(5)));
+        let old_keys = vector[k0, none(), k2, k3];
+        let new_keys = vector[k0, none(), k2, k3, k4, k5, none()];
         let dkr = pq_dkr::new_session(
             &framework, pq_dkg::secret_of(dkg), @0xec1, addrs(&ws, 0, 4), addrs(&ws, 0, 7), @0xec2, old_keys, new_keys,
         );
         range(0, 5).for_each(|_| pq_dkr::touch(dkr));
         let want = old_keys;
         want.append(new_keys);
-        pq_dkr::vss_sessions_for_testing(dkr).for_each(|v| assert!(pq_vss::recipient_keys(v) == want, 0));
+        pq_dkr::vss_sessions_for_testing(dkr).for_each(|v| assert!(pq_vss::holder_infos(v) == want, 0));
     }
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x1000a, location = ace::pq_dkr)]
-    /// One pin per node in each segment.
-    fun test_dkr_pins_length_checked(framework: signer) {
+    /// One info per node in each segment.
+    fun test_dkr_infos_length_checked(framework: signer) {
         let ws = setup(&framework, 4);
         let dkg = completed_dkg(&framework, &ws, 4);
         pq_dkr::new_session(
-            &framework, pq_dkg::secret_of(dkg), @0xec1, addrs(&ws, 0, 4), addrs(&ws, 0, 4), @0xec2, pinned(4), pinned(3),
+            &framework, pq_dkg::secret_of(dkg), @0xec1, addrs(&ws, 0, 4), addrs(&ws, 0, 4), @0xec2, keyed(4), keyed(3),
         );
     }
 

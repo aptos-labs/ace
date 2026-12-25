@@ -62,6 +62,8 @@ export interface TxnOutcome {
     hash: string;
     success: boolean;
     vmStatus: string;
+    /** The events the transaction emitted (module events, e.g. a session's `SessionCreated`). */
+    events: { type: string; data: Record<string, unknown> }[];
 }
 
 /**
@@ -78,7 +80,8 @@ export async function submitTxn(signer: Account, fn: MoveFunction, args: EntryAr
     });
     const pending = await aptos.signAndSubmitTransaction({ signer, transaction });
     const done = await aptos.waitForTransaction({ transactionHash: pending.hash, options: { checkSuccess: false } });
-    return { hash: pending.hash, success: done.success, vmStatus: done.vm_status };
+    const events = (done as { events?: TxnOutcome['events'] }).events ?? [];
+    return { hash: pending.hash, success: done.success, vmStatus: done.vm_status, events };
 }
 
 /** `submitTxn`, throwing unless the transaction succeeded. */

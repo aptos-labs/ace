@@ -22,7 +22,6 @@
 //! 503 not ready or busy (retry); 410 will never be served (session over, opening withheld, old
 //! share erased: stop asking); 500 local failure (retry).
 
-use super::chain::PqChain;
 use super::types::Addr;
 pub use super::wire::{MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PULL_PATH};
 use axum::{
@@ -57,9 +56,9 @@ impl std::fmt::Display for FetchError {
 
 #[async_trait::async_trait]
 pub trait PqTransport: Send + Sync {
-    /// One pull attempt: send the BCS `SignedPullRequest` to `from`, at the endpoint it
-    /// registered with attempt `epoch_change`, and return the response body.
-    async fn fetch(&self, from: &Addr, epoch_change: &Addr, request: Vec<u8>) -> Result<Vec<u8>, FetchError>;
+    /// One pull attempt: send the BCS `SignedPullRequest` to `from`, which serves at `endpoint`
+    /// (the one the session lists for it), and return the response body.
+    async fn fetch(&self, from: &Addr, endpoint: &str, request: Vec<u8>) -> Result<Vec<u8>, FetchError>;
 }
 
 /// Why a pull was not served (server side).
@@ -122,8 +121,6 @@ pub trait PqServe: Send + Sync {
 
 // ── HTTP client ──────────────────────────────────────────────────────────────
 
-const ENDPOINT_CACHE_TTL: Duration = Duration::from_secs(60);
-
 /// Read a response body, refusing more than `max` bytes.
 async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
     if resp.content_length().is_some_and(|l| l > max as u64) {
@@ -139,58 +136,32 @@ async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>,
     Ok(out)
 }
 
-/// Pulls from the endpoint the responder registered with the attempt.
+/// Pulls over HTTP from the endpoint a session lists for the responder.
 pub struct HttpTransport {
-    chain: Arc<dyn PqChain>,
     client: reqwest::Client,
-    /// (epoch change, node) → its registered endpoint, read at most once per
-    /// [`ENDPOINT_CACHE_TTL`] per epoch change.
-    endpoints: Mutex<HashMap<(Addr, Addr), (String, Instant)>>,
+}
+
+impl Default for HttpTransport {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HttpTransport {
-    pub fn new(chain: Arc<dyn PqChain>) -> Self {
+    pub fn new() -> Self {
         HttpTransport {
-            chain,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .build()
                 .expect("reqwest client"),
-            endpoints: Mutex::new(HashMap::new()),
         }
-    }
-
-    /// The endpoint `of` registered with attempt `ec`. One read fills the cache for every
-    /// registered holder of the attempt.
-    async fn endpoint(&self, of: &Addr, ec: &Addr) -> Result<String, FetchError> {
-        if let Some((e, at)) = self.endpoints.lock().unwrap().get(&(*ec, *of)) {
-            if at.elapsed() < ENDPOINT_CACHE_TTL {
-                return Ok(e.clone());
-            }
-        }
-        let regs = self
-            .chain
-            .registrations(ec)
-            .await
-            .map_err(|e| FetchError::Retry(format!("registrations lookup: {e:#}")))?;
-        let now = Instant::now();
-        let mut cache = self.endpoints.lock().unwrap();
-        for (holder, reg) in &regs {
-            if let Some(reg) = reg {
-                cache.insert((*ec, *holder), (reg.endpoint.clone(), now));
-            }
-        }
-        cache
-            .get(&(*ec, *of))
-            .map(|(e, _)| e.clone())
-            .ok_or_else(|| FetchError::Retry("responder did not register with this epoch change".into()))
     }
 }
 
 #[async_trait::async_trait]
 impl PqTransport for HttpTransport {
-    async fn fetch(&self, from: &Addr, epoch_change: &Addr, request: Vec<u8>) -> Result<Vec<u8>, FetchError> {
-        let url = format!("{}{}", self.endpoint(from, epoch_change).await?.trim_end_matches('/'), PULL_PATH);
+    async fn fetch(&self, _from: &Addr, endpoint: &str, request: Vec<u8>) -> Result<Vec<u8>, FetchError> {
+        let url = format!("{}{}", endpoint.trim_end_matches('/'), PULL_PATH);
         let resp = self
             .client
             .post(&url)

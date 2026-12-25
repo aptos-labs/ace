@@ -10,13 +10,12 @@
 ///    (`pq_vss::new_dual_session`, old segment = `current_nodes`, new segment = `new_nodes`): a
 ///    fresh uniform mask rho_j, shared with the old code (a_j, degree <= t-1) and the new code
 ///    (b_j, degree <= t'-1), a_j(0) = b_j(0). The joint-code Π_LA enforces the shared constant.
-///    `touch` creates one session per call. Every dual session pins, per holder in either
-///    committee, the key the holder registered with the epoch-change attempt
-///    (`ace::epoch_change::register`; the attempt derives the pins from its registrations when
-///    AWAIT_KEYS ends and passes them to `new_session` with its epoch-change id, the address of
-///    its `epoch_change` session). The pins are kept in `old_keys` / `new_keys`. A holder that
-///    did not register gets no ciphertext, cannot ACK, and is served by the reveal path,
-///    counting toward that segment's reveal cap.
+///    `touch` creates one session per call. Every dual session carries, per holder in either
+///    committee, the key and endpoint the holder is reached by (`pq_vss::HolderInfo`; the
+///    epoch-change attempt passes the registrations it collected to `new_session` with its
+///    epoch-change id, the address of its `epoch_change` session). The infos are kept in
+///    `old_infos` / `new_infos`. A holder without a key gets no ciphertext, cannot ACK, and is
+///    served by the reveal path, counting toward that segment's reveal cap.
 /// 2. Freeze Q_rho. No race: the dealing phase over the n dual sessions closes by
 ///    `pq_vss::dealing_phase_result`, the rule `pq_dkg` uses too. It starts when the last dual
 ///    session is created (`vss_start_micros`) and lasts at most `pq_vss::dealing_phase_micros()`.
@@ -62,7 +61,7 @@ module ace::pq_dkr {
     use aptos_framework::event;
     use aptos_framework::object::{Self, ExtendRef};
     use aptos_framework::timestamp;
-    use ace::pq_vss;
+    use ace::pq_vss::{Self, HolderInfo};
     use ace::secret_usage::{Self, Secret};
 
     const E_SESSION_NOT_COMPLETED: u64 = 2;
@@ -72,8 +71,8 @@ module ace::pq_dkr {
     const E_INVALID_DIGEST: u64 = 6;
     const E_ONLY_CALLER_CAN_DO_THIS: u64 = 8;
     const E_OPENING_WINDOW_CLOSED: u64 = 9;
-    /// `old_keys` / `new_keys` do not have one pin per node.
-    const E_INVALID_PINS: u64 = 10;
+    /// `old_infos` / `new_infos` do not have one entry per node.
+    const E_INVALID_HOLDER_INFOS: u64 = 10;
 
     /// Dual VSS sessions are being created, one per touch().
     const STATE__START_VSSS: u8 = 0;
@@ -119,11 +118,11 @@ module ace::pq_dkr {
         agreed_digest: vector<u8>,
         /// The epoch-change id of the attempt.
         epoch_change: address,
-        /// old_keys[i]: the pin every dual session uses for current_nodes[i]
-        /// (`some(epoch_change)` if it registered with the attempt, else `none`).
-        old_keys: vector<Option<address>>,
-        /// new_keys[k]: the same for new_nodes[k].
-        new_keys: vector<Option<address>>,
+        /// old_infos[i]: the key and endpoint every dual session uses for current_nodes[i]
+        /// (`none`: no key).
+        old_infos: vector<Option<HolderInfo>>,
+        /// new_infos[k]: the same for new_nodes[k].
+        new_infos: vector<Option<HolderInfo>>,
         /// Block timestamp at which the session entered VSS_IN_PROGRESS (every dual session
         /// created): the start of the dealing phase, whose deadline is
         /// `vss_start_micros + pq_vss::dealing_phase_micros()`. 0 before.
@@ -153,10 +152,33 @@ module ace::pq_dkr {
         session_addr: address,
     }
 
+    /// `new_session` as a transaction. `secret` is given as its parts (`keypair_id`, `session`,
+    /// `expected_usage`, `note`: the fields of `secret_usage::Secret`); `old_infos` and
+    /// `new_infos` are BCS `vector<Option<pq_vss::HolderInfo>>`.
+    public entry fun new_session_entry(
+        caller: &signer,
+        keypair_id: address,
+        previous_session: address,
+        expected_usage: u64,
+        note: String,
+        old_epoch_change: address,
+        current_nodes: vector<address>,
+        new_nodes: vector<address>,
+        epoch_change: address,
+        old_infos: vector<u8>,
+        new_infos: vector<u8>,
+    ) {
+        new_session(
+            caller, secret_usage::new_secret(keypair_id, previous_session, expected_usage, note),
+            old_epoch_change, current_nodes, new_nodes, epoch_change,
+            pq_vss::parse_holder_infos(old_infos), pq_vss::parse_holder_infos(new_infos),
+        );
+    }
+
     /// Reshare `secret` from `current_nodes`, which store their shares of it under
     /// `old_epoch_change`, to `new_nodes`, for the attempt `epoch_change`. Both thresholds are
-    /// derived from the committee sizes. The dual sessions pin `old_keys` (one per current node)
-    /// and `new_keys` (one per new node); see module docs.
+    /// derived from the committee sizes. The dual sessions carry `old_infos` (one per current
+    /// node) and `new_infos` (one per new node); see module docs.
     public fun new_session(
         caller: &signer,
         secret: Secret,
@@ -164,11 +186,11 @@ module ace::pq_dkr {
         current_nodes: vector<address>,
         new_nodes: vector<address>,
         epoch_change: address,
-        old_keys: vector<Option<address>>,
-        new_keys: vector<Option<address>>,
+        old_infos: vector<Option<HolderInfo>>,
+        new_infos: vector<Option<HolderInfo>>,
     ): address {
-        let pins_ok = old_keys.length() == current_nodes.length() && new_keys.length() == new_nodes.length();
-        assert!(pins_ok, error::invalid_argument(E_INVALID_PINS));
+        let infos_ok = old_infos.length() == current_nodes.length() && new_infos.length() == new_nodes.length();
+        assert!(infos_ok, error::invalid_argument(E_INVALID_HOLDER_INFOS));
         let current_threshold = pq_vss::derived_threshold(current_nodes.length());
         let new_threshold = pq_vss::derived_threshold(new_nodes.length());
 
@@ -194,8 +216,8 @@ module ace::pq_dkr {
             new_holder_digests: vector[],
             agreed_digest: vector[],
             epoch_change,
-            old_keys,
-            new_keys,
+            old_infos,
+            new_infos,
             vss_start_micros: 0,
             opening_deadline_micros: 0,
         });
@@ -216,10 +238,10 @@ module ace::pq_dkr {
                 return;
             };
             let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
-            let pins = session.old_keys;
-            pins.append(session.new_keys);
+            let infos = session.old_infos;
+            infos.append(session.new_infos);
             let vss_addr = pq_vss::new_dual_session(
-                &caller, session.current_nodes[idx], session.current_nodes, session.new_nodes, pins,
+                &caller, session.current_nodes[idx], session.current_nodes, session.new_nodes, infos,
             );
             session.vss_sessions.push_back(vss_addr);
         } else if (session.state_code == STATE__VSS_IN_PROGRESS) {
@@ -305,11 +327,13 @@ module ace::pq_dkr {
         exists<Session>(addr)
     }
 
+    #[view]
     public fun completed(session_addr: address): bool {
         if (!exists<Session>(session_addr)) return false;
         Session[session_addr].state_code == STATE__DONE
     }
 
+    #[view]
     public fun failed(session_addr: address): bool {
         if (!exists<Session>(session_addr)) return false;
         Session[session_addr].state_code == STATE__FAIL

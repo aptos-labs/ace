@@ -18,7 +18,7 @@ mod tests;
 pub mod versions;
 
 pub use aptos::AptosPqChain;
-pub use sessions::{PqDkgSession, PqDkrSession, PqVssSession, PqVssSessionBcs};
+pub use sessions::{HolderInfo, PqDkgSession, PqDkrSession, PqVssSession, PqVssSessionBcs};
 
 use super::types::Addr;
 use super::vss::Reveal;
@@ -59,7 +59,7 @@ pub enum SessionKind {
     Other,
 }
 
-/// What a holder registers with an epoch-change attempt (`epoch_change::RegData`,
+/// What a holder registers with an epoch-change attempt (BCS `pq_vss::HolderInfo`,
 /// wire-formats §5.7): its X-Wing key and its endpoint for the epoch the attempt sets up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registration {

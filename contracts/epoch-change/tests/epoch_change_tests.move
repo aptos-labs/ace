@@ -11,7 +11,7 @@ module ace::epoch_change_tests {
         must_register, new_attempt, registered, results, touch,
     };
     use ace::epoch_change_test_utils::{
-        addrs, create_subsessions, dkg_at, dkr_at, fail_dealer, pinned, register, request, setup,
+        addrs, create_subsessions, dkg_at, dkr_at, fail_dealer, infos, register, request, setup,
     };
     use ace::pq_dkg;
     use ace::pq_dkr;
@@ -29,7 +29,7 @@ module ace::epoch_change_tests {
         let dkg = dkg_at(ec1, 0);
         range(0, 5).for_each(|_| pq_dkg::touch(dkg));
         let vss = pq_dkg::vss_sessions_for_testing(dkg);
-        assert!(pq_vss::threshold(vss[0]) == 2 && pq_vss::recipient_keys(vss[0]) == pinned(ec1, 4), 22);
+        assert!(pq_vss::threshold(vss[0]) == 2 && pq_vss::holder_infos(vss[0]) == infos(vector[0, 1, 2, 3]), 22);
         range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], ws));
         pq_dkg::touch(dkg); // every session closed: DONE with Q = all four
         touch(ec1);
@@ -42,7 +42,7 @@ module ace::epoch_change_tests {
     #[test(framework = @0x1, caller = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5)]
     /// A secret request goes to pq_dkg; resharing it goes to pq_dkr from the old committee's
     /// epoch change; the epoch change waits for both. Every attempt collects its own
-    /// registrations and every sub-session pins them.
+    /// registrations and every sub-session carries them.
     fun test_dispatches_dkg_then_dkr(
         framework: signer, caller: signer, a: signer, b: signer, c: signer, d: signer, e: signer,
     ) {
@@ -58,7 +58,9 @@ module ace::epoch_change_tests {
         let dkr = dkr_at(ec2, 0);
         range(0, 5).for_each(|_| pq_dkr::touch(dkr));
         let vss = pq_dkr::vss_sessions_for_testing(dkr);
-        assert!(pq_vss::is_dual(vss[0]) && pq_vss::recipient_keys(vss[0]) == pinned(ec2, 9), 10);
+        let want = infos(vector[0, 1, 2, 3]);
+        want.append(infos(vector[0, 1, 2, 3, 4]));
+        assert!(pq_vss::is_dual(vss[0]) && pq_vss::holder_infos(vss[0]) == want, 10);
         range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
         pq_dkr::touch(dkr);
         touch(ec2);

@@ -5,7 +5,6 @@
 /// Proposals: who may propose, what a spec may contain, and the n - f quorum.
 module ace::network_proposal_tests {
     use std::bcs;
-    use std::signer::address_of;
     use std::string::utf8;
     use std::vector::range;
     use aptos_framework::account::create_signer_for_test;

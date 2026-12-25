@@ -17,9 +17,9 @@ module ace::pq_dkg_tests {
         workers.map_ref(|w| address_of(w))
     }
 
-    /// Every worker registered with attempt 0xec1.
-    fun pins(workers: &vector<address>): vector<Option<address>> {
-        workers.map_ref(|_| some(@0xec1))
+    /// A key and an endpoint for every worker.
+    fun infos(workers: &vector<address>): vector<Option<pq_vss::HolderInfo>> {
+        pq_vss::test_holder_infos(workers.length())
     }
 
     fun touch_n(session: address, times: u64) {
@@ -35,7 +35,7 @@ module ace::pq_dkg_tests {
     /// (session, vss_sessions, dealing-phase deadline).
     fun started_dkg(framework: &signer, ws: &vector<signer>): (address, vector<address>, u64) {
         let workers = setup(framework, ws);
-        let session = pq_dkg::new_session(framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), @0xec1, pins(&workers));
+        let session = pq_dkg::new_session(framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), @0xec1, infos(&workers));
         touch_n(session, 5);
         let start = pq_dkg::vss_start_micros_for_testing(session);
         assert!(start == timestamp::now_microseconds(), 900);
@@ -131,7 +131,7 @@ module ace::pq_dkg_tests {
     /// Usage bit 0 is not supported by this version.
     fun test_dkg_rejects_unsupported_usage(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let workers = setup(&framework, &vector[a, b, c, d]);
-        pq_dkg::new_session(&framework, workers, 1, utf8(b""), @0xec1, pins(&workers));
+        pq_dkg::new_session(&framework, workers, 1, utf8(b""), @0xec1, infos(&workers));
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
@@ -139,7 +139,7 @@ module ace::pq_dkg_tests {
     /// `secret_of` needs a completed session.
     fun test_secret_of_requires_done(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let workers = setup(&framework, &vector[a, b, c, d]);
-        let session = pq_dkg::new_session(&framework, workers, 16, utf8(b""), @0xec1, pins(&workers));
+        let session = pq_dkg::new_session(&framework, workers, 16, utf8(b""), @0xec1, infos(&workers));
         pq_dkg::secret_of(session);
     }
 
@@ -149,29 +149,29 @@ module ace::pq_dkg_tests {
     fun test_dkg_rejects_committee_above_20(framework: signer) {
         timestamp::set_time_has_started_for_testing(&framework);
         let workers = range(0, 21).map(|i| aptos_std::from_bcs::to_address(std::bcs::to_bytes(&((i as u256) + 0x1000))));
-        let unpinned = workers.map_ref(|_| none());
-        pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b""), @0xec1, unpinned);
+        let keyless = workers.map_ref(|_| none());
+        pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b""), @0xec1, keyless);
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    /// Every VSS session pins exactly the pins the DKG was created with.
-    fun test_dkg_pins_as_given(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+    /// Every VSS session carries exactly the holder infos the DKG was created with.
+    fun test_dkg_infos_as_given(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
         let workers = setup(&framework, &ws);
-        let pins = vector[some(@0xec2), none(), some(@0xec2), some(@0xec2)];
-        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), @0xec2, pins);
+        let given = vector[some(pq_vss::test_holder_info(0)), none(), some(pq_vss::test_holder_info(2)), some(pq_vss::test_holder_info(3))];
+        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), @0xec2, given);
         touch_n(session, 5);
         pq_dkg::vss_sessions_for_testing(session).for_each(|v| {
-            assert!(pq_vss::recipient_keys(v) == pins, 0);
+            assert!(pq_vss::holder_infos(v) == given, 0);
         });
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x10003, location = ace::pq_dkg)]
-    /// One pin per worker.
-    fun test_dkg_pins_length_checked(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+    /// One info per worker.
+    fun test_dkg_infos_length_checked(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let workers = setup(&framework, &vector[a, b, c, d]);
-        pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), @0xec2, vector[some(@0xec2)]);
+        pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), @0xec2, vector[some(pq_vss::test_holder_info(0))]);
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
@@ -197,7 +197,7 @@ module ace::pq_dkg_tests {
     fun test_dkg_cancel_cancels_vss(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let ws = vector[a, b, c, d];
         let workers = setup(&framework, &ws);
-        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), @0xec1, pins(&workers));
+        let session = pq_dkg::new_session(&framework, workers, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), @0xec1, infos(&workers));
         touch_n(session, 5);
         let vss = pq_dkg::vss_sessions_for_testing(session);
         pq_vss::deal_and_ack_for_testing(&ws[0], vss[0], &ws);

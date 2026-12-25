@@ -478,7 +478,7 @@ struct PqVssSession {
     dealer:               [u8; 32],
     share_holders:        Vec<[u8; 32]>,   // dual: old ++ new (n + n')
     threshold:            u64,             // t (dual: of the old segment)
-    recipient_keys:       Vec<Option<[u8; 32]>>, // pin per position: Some(epoch change it registered with) or None (§5.7)
+    holder_infos:         Vec<Option<HolderInfo>>, // per position: key and endpoint of the holder, or None (§5.7)
     state_code:           u8,              // 0 COMMIT, 2 ACK, 3 REVEAL, 4 SUCCESS, 5 FAILED, 6 CANCELLED (1 unused)
     deal_time_micros:     u64,             // commit time = ACK window start
     commitments:          Vec<Vec<u8>>,    // c_p, 32 B each
@@ -530,8 +530,8 @@ struct PqDkrSession {
     new_holder_digests: Vec<Vec<u8>>,  // empty until frozen, then n' entries (empty = not posted)
     agreed_digest:      Vec<u8>,       // 32 B once DONE
     epoch_change:       [u8; 32],      // the attempt's epoch-change id (§5.7)
-    old_keys:           Vec<Option<[u8; 32]>>, // [j] pin of current_nodes[j] from the attempt's key set
-    new_keys:           Vec<Option<[u8; 32]>>, // [k] pin of new_nodes[k]
+    old_infos:          Vec<Option<HolderInfo>>, // [j] key and endpoint of current_nodes[j]
+    new_infos:          Vec<Option<HolderInfo>>, // [k] the same for new_nodes[k]
     vss_start_micros:   u64,           // start of the dealing phase (move to VSS_IN_PROGRESS); 0 before
     opening_deadline_micros: u64,      // exclusive, 0 until Q_rho freezes, then freeze time + 300,000,000
 }
@@ -550,19 +550,19 @@ struct PqDkgSession {
     vss_sessions:     Vec<[u8; 32]>,          // [j] dealt by workers[j]
     qualified:        Vec<bool>,              // [j]: session j succeeded; empty until DONE (then ≥ n − f true)
     epoch_change:     [u8; 32],
-    worker_keys:      Vec<Option<[u8; 32]>>,  // [i] pin of workers[i]
+    worker_infos:     Vec<Option<HolderInfo>>, // [i] key and endpoint of workers[i]
     vss_start_micros: u64,
 }
 ```
 
-The dealing phase of either module ends at the latest at `vss_start_micros + pq_vss::dealing_phase_micros()` ([`protocols.md`](./protocols.md) §6.3). A pin is `Some(epoch_change)` or `None` (no key). Both modules take the attempt's epoch-change id and the pins (one per worker; `pq_dkr`: one per old and one per new node) in `new_session` and create every VSS session with `pq_vss::new_session` / `new_dual_session` (old segment first) from these pins. `pq_dkg::cancel` / `pq_dkr::cancel` (creator only; `epoch_change` on FAILED) cancel every open VSS session and move the DKG/DKR to its FAIL state.
+The dealing phase of either module ends at the latest at `vss_start_micros + pq_vss::dealing_phase_micros()` ([`protocols.md`](./protocols.md) §6.3). A holder info is `Some(HolderInfo)` or `None` (no key; §5.7). Both modules take the attempt's epoch-change id and the infos (one per worker; `pq_dkr`: one per old and one per new node) in `new_session` and create every VSS session with `pq_vss::new_session` / `new_dual_session` (old segment first) from these infos. Each also has a `new_session_entry` that takes the infos as BCS `vector<Option<HolderInfo>>`, so a session can be created by a transaction without an epoch change around it. `pq_dkg::cancel` / `pq_dkr::cancel` (creator only; `epoch_change` on FAILED) cancel every open VSS session and move the DKG/DKR to its FAIL state.
 
 ### 5.7 Per-epoch worker keys and epoch-change ids
 
 - **Epoch-change id.** The address of the attempt's `epoch_change` session (32 B). Every attempt is a session of its own, so a retried transition has a new id; it is not the epoch number. `0x0` means "none". Epoch-change views: `must_register(session, node)` (in `nxt_nodes`, or in `cur_nodes` and a secret is reshared), `registered(session, node)`, `holders(session)`, `registrations_bcs(session)` (below), `awaiting_keys(session)`, `failed(session)`, `failure_reason(session)` (0 none, 1 keys, 2 sub-session, 3 deadline), `deadlines_micros(session) → (AWAIT_KEYS deadline, overall deadline)`. `state_code`: 0 START_DKRS, 1 START_DKGS, 2 AWAIT_SUBSESSION_COMPLETION, 3 DONE, 4 AWAIT_KEYS, 5 FAILED.
 - **Epoch changes in effect.** `StateView.epoch_change` (current) and `previous_epoch_change` (§4.5). Clients look up each node's endpoint and key for `epoch_change` (`NodeView`), not anything newer, which may already belong to the next transition. A FAILED attempt is rolled back by `network::touch` (event `EpochChangeAbandoned { epoch, session_addr, triggering_proposal_idx }`) and never recorded.
 - **Registration** (`contracts/epoch-change/sources/epoch_change.move`). `register(worker, session, reg_data)` with `reg_data` = BCS `RegData { pk: pke::EncryptionKey, endpoint: String }` = `02 | c0 09 | 1216 B | ULEB ‖ UTF-8`: X-Wing only (`0x10007`), endpoint of 1 to 256 bytes (`0x10008`), nothing after it (`0x10006`). Only a holder of the attempt (`0x50003`), once (`0x10005`), while the attempt is in AWAIT_KEYS (`0x30002`). `registrations_bcs(session)` = BCS `Registrations { holders: vector<address>, regs: vector<Option<RegData>> }` = `ULEB(h) ‖ h × 32B ‖ ULEB(h) ‖ h × (00 | 01 ‖ RegData)`; `regs[i]` is `holders[i]`'s registration. Final once the attempt left AWAIT_KEYS. At DONE `network` copies the new committee's registrations into the epoch (`NodeView`, §4.5); at activation it takes them from the handoff (§4.4). There is no per-worker registry and nothing is retained across attempts.
-- **Pins.** A VSS session's `recipient_keys` (§5.5) hold one pin per position: `Some(epoch_change)` if the holder registered with the attempt, `None` otherwise, as BCS `00` / `01 ‖ 32 B`. `epoch_change` derives them from its registrations and passes them to `pq_dkg::new_session` / `pq_dkr::new_session`, which pass them to `pq_vss::new_session` / `new_dual_session`. A `None` position gets no ciphertext (the dealer commits an all-zero `ct_digest`, which the chain ignores) and cannot ACK (`E_NO_KEY_PINNED`, `0x30012`); it is served by the reveal path. Wrong pin count: `E_INVALID_PINS` (`0x10013` in `pq_vss`, `0x10003` in `pq_dkg`, `0x1000a` in `pq_dkr`).
+- **Holder info.** `HolderInfo { pk: pke::EncryptionKey, endpoint: String }` is the same BCS as a registration (`RegData` above); a registration is a `HolderInfo`. A VSS session's `holder_infos` (§5.5) hold one `Option<HolderInfo>` per position, as BCS `00` / `01 ‖ HolderInfo`: `epoch_change` passes its registrations (`None` for a holder that did not register) to `pq_dkg::new_session` / `pq_dkr::new_session`, which pass them to `pq_vss::new_session` / `new_dual_session`. The session keeps them; nobody looks a key or an endpoint up anywhere else. A `None` position gets no ciphertext (the dealer commits an all-zero `ct_digest`, which the chain ignores) and cannot ACK (`E_NO_KEY`, `0x30012`); it is served by the reveal path. It has no endpoint either, so its own dealing cannot be pulled. Wrong info count: `E_INVALID_HOLDER_INFOS` (`0x10013` in `pq_vss`, `0x10003` in `pq_dkg`, `0x1000a` in `pq_dkr`); trailing bytes in an entry function's BCS: `E_MALFORMED_HOLDER_INFOS` (`0x10014`, `pq_vss`).
 - **Key derivation** (off chain, [`protocols.md`](./protocols.md) §6.5): `epoch_seed` is 32 random bytes persisted in the state store under the epoch change its key is registered with; the X-Wing key pair is `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))`. The dealing seed of VSS session `s` (32 raw address bytes) is `KDF(epoch_seed, s)` for a DKG dealer (seed of the session's `epoch_change`) and `KDF(dkr_seed, s)` for a DKR dealer, where `dkr_seed` is 32 random bytes per attempt, persisted under the DKR's `old_epoch_change` before the first dual dealing is committed. `KDF` is `vss_common::crypto::kdf`.
 
 ### 5.8 Point-to-point PQ messages (pulled by the recipient)
@@ -598,14 +598,14 @@ struct SignedPullRequest {
 //         "ACE-PQ-PULL-v1" ‖ session ‖ u64 requester_pos ‖ SHA3-256(BCS(request))
 //   served only if SHA3-256(requester_pk ‖ 0x00) is the requester's on-chain authentication key, and
 //     dealing: responder = dealer, share_holders[requester_pos] = requester, state RECIPIENT_ACK or DEALER_REVEAL,
-//              recipient_keys[requester_pos] is Some;
+//              holder_infos[requester_pos] is Some;
 //     opening: responder = current_nodes[i], new_nodes[requester_pos] = requester, Q_rho frozen,
-//              new_keys[requester_pos] is Some, responder still holds its old share,
+//              new_infos[requester_pos] is Some, responder still holds its old share,
 //              and position i ACKed at least f + 1 of the Q_rho sessions (protocols.md §6.4 step 3)
 //   rate-limited per requester (token bucket; default 120 at once, 4 per second)
 
 struct DealingMsg { version: u8 /* 1 */, vss_session: [u8; 32], position: u64, ct: Vec<u8> }
-//   ct = BCS(pke::Ciphertext::XWing) to the position's pinned key, AD = "ACE-PQVSS-v1/dealing-ct" ‖ vss_session ‖ u64 position,
+//   ct = BCS(pke::Ciphertext::XWing) to the key the session lists for the position, AD = "ACE-PQVSS-v1/dealing-ct" ‖ vss_session ‖ u64 position,
 //        derandomized with the dealing's eseed (pilvi SPEC.md §11.3), so a restarted dealer serves the same bytes;
 //        the plaintext carries the opening and z (pilvi SPEC.md §11.5)
 //   accepted only if (vss_session, position) is what was asked and SHA3-256(ct) equals the on-chain ct_digests[position]
@@ -616,14 +616,14 @@ struct OpeningMsg {
     ct: Vec<u8>, sender_pk: Vec<u8> /* 32 B Ed25519 */, sig: Vec<u8> /* 64 B */,
 }
 //   ct  = BCS(pke::Ciphertext::XWing) of the pilvi masked opening (wire kind 0x03) to the recipient's key
-//         for `recipient_epoch_change` (its pin in the attempt's key set, `new_keys[k]`),
+//         listed in `new_infos[k]` (`recipient_epoch_change` names the attempt whose seed derives it),
 //         AD = "ACE-PQ-DKR-OPENING-v1/ct" ‖ dkr_session ‖ u64 sender_pos ‖ u64 recipient_pos
 //   sig = Ed25519 by the sender's account key over
 //         "ACE-PQ-DKR-OPENING-v1" ‖ dkr_session ‖ u64 sender_pos ‖ recipient ‖ SHA3-256(ct)
 //   accepted only if (dkr_session, sender_pos, recipient, recipient_pos) is what was asked,
 //   SHA3-256(sender_pk ‖ 0x00) is the sender's on-chain authentication key,
 //   sender = current_nodes[sender_pos], recipient = new_nodes[recipient_pos] = this node,
-//   and recipient_epoch_change equals that pin
+//   and recipient_epoch_change is the DKR's `epoch_change`
 ```
 
 Source: `worker-components/network-node/src/pq/wire.rs` (`pull_signing_message`, `opening_signing_message`, `opening_ad`), `pq/transport.rs` (route, status codes, limits) and `pq/keys.rs` (`dealing_ad`).
@@ -679,6 +679,7 @@ Source: `worker-components/network-node/src/pq/wire.rs` (`pull_signing_message`,
 | `pilvi.test.ts` (TS) | `ts-sdk/tests/` | Client reconstruction and robust decoding reproduce `test-fixtures/pilvi-dprf-kat-v1.json` |
 | Move `pq_rq::test_*_known_answers`, `test_eval_at_root_split` | `contracts/pq-vss/sources/pq_rq.move` | $R_q$ multiply-accumulate and evaluation against Python reference values |
 | Move `pq_vss_tests`, `pq_vss_kat_tests` | `contracts/pq-vss/tests/` | §5.2–§5.5: dual layout, per-segment caps and evaluation, dual challenge preimage, `z_hash` known answer, z upload, cancellation; dealing KAT `test-fixtures/pq-vss-dealing-kat-v1.json` |
+| `test-pq-vss-protocol`, `test-pq-dkg-protocol`, `test-pq-dkr-protocol` (scenarios) | `scenarios/` | §5.5–§5.7 end to end, one protocol at a time: sessions created from a list of holder keys and endpoints, real nodes (`network-node pq-vss | pq-dkg | pq-dkr`), pulls over HTTP, ACKs, completion on chain, shares stored |
 | pilvi `test-fixtures/pilvi-dkr-c-kat-v1.json` | pilvi crate (normative for §5.6) | DKR opening digest `d_k`; the Move side only compares opaque digests |
 
 If a wire format changes and some of these break while others pass, the implementations have drifted apart.

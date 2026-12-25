@@ -142,6 +142,9 @@ jobs:
     strategy:
       matrix:
         scenario:
+          - test-pq-vss-protocol
+          - test-pq-dkg-protocol
+          - test-pq-dkr-protocol
           - test-pq-dkg-derive
           - test-pq-dkr-derive
           - test-pq-fault-tolerance

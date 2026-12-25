@@ -20,6 +20,7 @@ use super::vss::{CommitView, Reveal, VssBackend, VssParams, OPENING_ELEMENTS};
 use super::wire::ed25519_auth_key;
 use anyhow::{anyhow, bail, ensure, Result};
 use std::collections::{HashMap, HashSet};
+use vss_common::pke;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,18 +32,18 @@ struct Vss {
     reveals: HashMap<u64, ([u8; 32], Vec<Vec<u64>>)>,
 }
 
-/// An attempt's epoch change and the nodes that had registered with it when the snapshot was
-/// taken (AWAIT_KEYS ended): what `epoch_change` derives its sub-sessions' pins from.
+/// An attempt's epoch change and what the nodes that had registered with it had registered when
+/// the snapshot was taken (AWAIT_KEYS ended): what `epoch_change` passes to its sub-sessions.
 #[derive(Clone, Debug)]
 pub struct KeySet {
     pub epoch_change: Addr,
-    has_key: HashSet<Addr>,
+    infos: HashMap<Addr, HolderInfo>,
 }
 
 impl KeySet {
-    /// `Some(epoch_change)` for a registered node, `None` otherwise.
-    fn pins(&self, nodes: &[Addr]) -> Vec<Option<Addr>> {
-        nodes.iter().map(|n| self.has_key.contains(n).then_some(self.epoch_change)).collect()
+    /// The registration of each node, `None` for one that did not register.
+    fn infos(&self, nodes: &[Addr]) -> Vec<Option<HolderInfo>> {
+        nodes.iter().map(|n| self.infos.get(n).cloned()).collect()
     }
 }
 
@@ -103,9 +104,9 @@ impl State {
         a
     }
 
-    /// `pq_vss::new_session_with_pins` / `new_dual_session_with_pins`.
-    fn create_vss(&mut self, dealer: Addr, holders: Vec<Addr>, layout: VssLayout, pins: Vec<Option<Addr>>) -> Result<Addr> {
-        ensure!(pins.len() == holders.len(), "E_INVALID_PINS");
+    /// `pq_vss::new_session` / `new_dual_session`.
+    fn create_vss(&mut self, dealer: Addr, holders: Vec<Addr>, layout: VssLayout, infos: Vec<Option<HolderInfo>>) -> Result<Addr> {
+        ensure!(infos.len() == holders.len(), "E_INVALID_HOLDER_INFOS");
         let n = holders.len();
         let (t, old_size, new_threshold) = match layout {
             VssLayout::Single { t, .. } => (t, 0, 0),
@@ -119,7 +120,7 @@ impl State {
                     dealer,
                     share_holders: holders,
                     threshold: t as u64,
-                    recipient_keys: pins,
+                    holder_infos: infos,
                     state_code: VSS_STATE_DEALER_COMMIT,
                     deal_time_micros: 0,
                     commitments: vec![],
@@ -239,17 +240,19 @@ impl FakeWorld {
         self.st.lock().unwrap().txns
     }
 
-    /// The nodes of `nodes` registered with `epoch_change` now: what the epoch change pins its
-    /// sub-sessions from when AWAIT_KEYS ends.
+    /// What the nodes of `nodes` registered with `epoch_change` now: what the epoch change
+    /// passes to its sub-sessions when AWAIT_KEYS ends.
     pub fn key_set_snapshot(&self, epoch_change: &Addr, nodes: &[Addr]) -> KeySet {
         let st = self.st.lock().unwrap();
-        let regs = st.regs.get(epoch_change);
-        let has_key = nodes
-            .iter()
-            .filter(|n| regs.is_some_and(|rs| rs.iter().any(|(h, _)| h == *n)))
-            .copied()
+        let infos = st
+            .regs
+            .get(epoch_change)
+            .into_iter()
+            .flatten()
+            .filter(|(h, _)| nodes.contains(h))
+            .map(|(h, r)| (*h, HolderInfo { pk: pke::EncryptionKey::XWing(r.pk.clone()), endpoint: r.endpoint.clone() }))
             .collect();
-        KeySet { epoch_change: *epoch_change, has_key }
+        KeySet { epoch_change: *epoch_change, infos }
     }
 
     /// The address of a new epoch-change session of an attempt (the session is not simulated).
@@ -282,7 +285,7 @@ impl FakeWorld {
     /// `pq_dkg::new_session` (the epoch change's caller) with the attempt's key set.
     pub fn new_pq_dkg(&self, workers: Vec<Addr>, key_set: &KeySet) -> Addr {
         let epoch_change = key_set.epoch_change;
-        let worker_keys = key_set.pins(&workers);
+        let worker_infos = key_set.infos(&workers);
         let mut st = self.st.lock().unwrap();
         let addr = st.new_addr(2);
         let t = threshold(workers.len()) as u64;
@@ -298,7 +301,7 @@ impl FakeWorld {
                 vss_sessions: vec![],
                 qualified: vec![],
                 epoch_change,
-                worker_keys,
+                worker_infos,
                 vss_start_micros: 0,
             },
         );
@@ -320,8 +323,8 @@ impl FakeWorld {
         };
         let addr = st.new_addr(3);
         let nt = threshold(new_nodes.len()) as u64;
-        let old_keys = key_set.pins(&current);
-        let new_keys = key_set.pins(&new_nodes);
+        let old_infos = key_set.infos(&current);
+        let new_infos = key_set.infos(&new_nodes);
         st.dkrs.insert(
             addr,
             PqDkrSession {
@@ -341,8 +344,8 @@ impl FakeWorld {
                 new_holder_digests: vec![],
                 agreed_digest: vec![],
                 epoch_change,
-                old_keys,
-                new_keys,
+                old_infos,
+                new_infos,
                 vss_start_micros: 0,
                 opening_deadline_micros: 0,
             },
@@ -384,8 +387,8 @@ impl FakeWorld {
                 g.vss_start_micros = st.now;
             } else {
                 let n = g.workers.len();
-                let pins = g.worker_keys.clone();
-                let v = st.create_vss(g.workers[idx], g.workers.clone(), VssLayout::Single { n, t: threshold(n) }, pins)?;
+                let infos = g.worker_infos.clone();
+                let v = st.create_vss(g.workers[idx], g.workers.clone(), VssLayout::Single { n, t: threshold(n) }, infos)?;
                 g.vss_sessions.push(v);
             }
         } else if g.state == DKG_STATE_VSS_IN_PROGRESS {
@@ -420,9 +423,9 @@ impl FakeWorld {
                     n_new: d.new_nodes.len(),
                     t_new: d.new_threshold as usize,
                 };
-                let mut pins = d.old_keys.clone();
-                pins.extend(d.new_keys.iter().copied());
-                let v = st.create_vss(d.current_nodes[idx], holders, layout, pins)?;
+                let mut infos = d.old_infos.clone();
+                infos.extend(d.new_infos.iter().cloned());
+                let v = st.create_vss(d.current_nodes[idx], holders, layout, infos)?;
                 d.vss_sessions.push(v);
             }
         } else if d.state_code == DKR_STATE_VSS_IN_PROGRESS {
@@ -620,7 +623,7 @@ impl PqChain for FakeChain {
                     p
                 }
             };
-            ensure!(v.s.recipient_keys[p].is_some(), "E_NO_KEY_PINNED");
+            ensure!(v.s.holder_infos[p].is_some(), "E_NO_KEY");
             ensure!(!v.s.share_holder_acks[p], "E_ALREADY_ACKED");
             v.s.share_holder_acks[p] = true;
             if v.s.share_holder_acks.iter().all(|a| *a) {
@@ -772,7 +775,7 @@ impl FakeNet {
 
 #[async_trait::async_trait]
 impl PqTransport for FakeNet {
-    async fn fetch(&self, from: &Addr, _epoch_change: &Addr, request: Vec<u8>) -> std::result::Result<Vec<u8>, FetchError> {
+    async fn fetch(&self, from: &Addr, _endpoint: &str, request: Vec<u8>) -> std::result::Result<Vec<u8>, FetchError> {
         self.requests.lock().unwrap().push((*from, request.clone()));
         if self.offline.lock().unwrap().contains(from) {
             return Err(FetchError::Retry("connection refused".into()));

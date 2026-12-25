@@ -8,9 +8,26 @@ use super::{
     DEALING_PHASE_MICROS, DKG_STATE_VSS_IN_PROGRESS, DKR_STATE_VSS_IN_PROGRESS, VSS_STATE_CANCELLED,
     VSS_STATE_FAILED, VSS_STATE_SUCCESS,
 };
+use super::aptos::xwing_from_pke;
 use crate::pq::types::{Addr, VssLayout};
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
+use vss_common::{pke, pke_xwing};
+
+/// BCS of `pq_vss::HolderInfo`: what a session knows about one holder (wire-formats §5.7): the
+/// key its ciphertexts are encrypted to and the endpoint where it serves peer pulls.
+#[derive(Clone, Debug, Deserialize)]
+pub struct HolderInfo {
+    pub pk: pke::EncryptionKey,
+    pub endpoint: String,
+}
+
+impl HolderInfo {
+    /// The holder's X-Wing key (anything else is an error: this network uses no other).
+    pub fn xwing_key(&self) -> Result<pke_xwing::EncryptionKey> {
+        xwing_from_pke(self.pk.clone())
+    }
+}
 
 /// BCS of `pq_vss::Session` (wire-formats §5.5).
 #[derive(Clone, Debug, Deserialize)]
@@ -19,10 +36,10 @@ pub struct PqVssSessionBcs {
     pub share_holders: Vec<Addr>,
     /// t (dual sessions: t of the old segment).
     pub threshold: u64,
-    /// Per position, the epoch change whose key of `share_holders[p]` the position's ciphertext
-    /// is encrypted to (the key set's pin); `None`: the holder has no key in the attempt's key
-    /// set (no ciphertext, no ACK; served by the reveal path).
-    pub recipient_keys: Vec<Option<Addr>>,
+    /// Per position, the key `share_holders[p]`'s ciphertext is encrypted to and the endpoint it
+    /// serves pulls at; `None`: the holder has no key (no ciphertext, no ACK; served by the
+    /// reveal path).
+    pub holder_infos: Vec<Option<HolderInfo>>,
     pub state_code: u8,
     pub deal_time_micros: u64,
     pub commitments: Vec<Vec<u8>>,
@@ -85,6 +102,16 @@ impl PqVssSession {
             .collect()
     }
 
+    /// The endpoint `holder` serves pulls at: its info at the first position it holds (in a
+    /// dual session the old segment comes first, where dealers are).
+    pub fn endpoint_of(&self, holder: &Addr) -> Result<String> {
+        let p = self.s.share_holders.iter().position(|a| a == holder).ok_or_else(|| anyhow!("not a holder of this session"))?;
+        match self.s.holder_infos.get(p) {
+            Some(Some(info)) => Ok(info.endpoint.clone()),
+            _ => Err(anyhow!("holder at position {p} has no endpoint in this session")),
+        }
+    }
+
     pub fn commitments32(&self) -> Result<Vec<[u8; 32]>> {
         self.s
             .commitments
@@ -112,9 +139,9 @@ pub struct PqDkgSession {
     /// The epoch-change id of the attempt that created the session (the address of its
     /// `epoch_change` session); the output share is stored under it.
     pub epoch_change: Addr,
-    /// `worker_keys[i]`: what every VSS session pins for `workers[i]`: `Some(epoch_change)`, or
-    /// `None` if the worker has no key in the attempt's key set.
-    pub worker_keys: Vec<Option<Addr>>,
+    /// `worker_infos[i]`: the key and endpoint every VSS session carries for `workers[i]`, or
+    /// `None` if the worker has no key.
+    pub worker_infos: Vec<Option<HolderInfo>>,
     /// Start of the dealing phase (the move to VSS_IN_PROGRESS); 0 before.
     pub vss_start_micros: u64,
 }
@@ -150,10 +177,10 @@ pub struct PqDkrSession {
     pub agreed_digest: Vec<u8>,
     /// The attempt's epoch-change id (as for [`PqDkgSession::epoch_change`]).
     pub epoch_change: Addr,
-    /// Pins of `current_nodes` / `new_nodes` in every dual session (as for
-    /// [`PqDkgSession::worker_keys`]).
-    pub old_keys: Vec<Option<Addr>>,
-    pub new_keys: Vec<Option<Addr>>,
+    /// Infos of `current_nodes` / `new_nodes` in every dual session (as for
+    /// [`PqDkgSession::worker_infos`]).
+    pub old_infos: Vec<Option<HolderInfo>>,
+    pub new_infos: Vec<Option<HolderInfo>>,
     /// Start of the dealing phase (the move to VSS_IN_PROGRESS); 0 before.
     pub vss_start_micros: u64,
     /// Exclusive ledger-time deadline, set on the transition to AWAIT_DIGESTS.
@@ -161,6 +188,14 @@ pub struct PqDkrSession {
 }
 
 impl PqDkrSession {
+    /// The endpoint old holder `i` serves masked openings at.
+    pub fn old_endpoint(&self, i: usize) -> Result<String> {
+        match self.old_infos.get(i) {
+            Some(Some(info)) => Ok(info.endpoint.clone()),
+            _ => Err(anyhow!("old holder {i} has no endpoint in this session")),
+        }
+    }
+
     /// Q_ρ is frozen (it then holds at least n − f sessions, so it is never empty).
     pub fn frozen(&self) -> bool {
         !self.q_rho.is_empty()

@@ -17,6 +17,8 @@ pub(super) async fn advance(node: &Arc<NodeContext>, id: Addr, children: &mut vs
     if node.is_erased(&ec) || g.state == DKG_STATE_FAIL {
         return Ok(true);
     }
+    // Whatever stage the DKG is in (also after a restart), its sessions belong to `ec`.
+    node.note_sessions(&ec, std::iter::once(id).chain(g.vss_sessions.iter().copied()));
     if dkg_dealing(g.state) {
         let can_deal = node.store.get_epoch_seed(&ec).await?.is_some();
         let mut discover = |g: &PqDkgSession| {

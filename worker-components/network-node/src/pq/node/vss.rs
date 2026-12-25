@@ -69,7 +69,7 @@ impl Clients {
         Self { round: true, ..Self::default() }
     }
 
-    #[cfg(test)]
+    /// Wait until every launched client is done (they end when their duties do).
     pub(super) async fn finish(&mut self) {
         tokio::join!(self.dealers.finish(), self.recipients.finish());
     }

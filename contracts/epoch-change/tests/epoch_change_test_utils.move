@@ -10,7 +10,7 @@ module ace::epoch_change_test_utils {
     use aptos_framework::timestamp;
     use ace::epoch_change;
     use ace::pq_dkg;
-    use ace::pq_vss;
+    use ace::pq_vss::{Self, HolderInfo};
     use ace::secret_usage::{Self, Secret, SecretRequest};
 
     public fun setup(framework: &signer) {
@@ -30,17 +30,17 @@ module ace::epoch_change_test_utils {
         secret_usage::new_request(secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"))
     }
 
-    /// `n` copies of `some(ec)`.
-    public fun pinned(ec: address, n: u64): vector<Option<address>> {
-        range(0, n).map(|_| some(ec))
+    /// What `register` made the chain hold for ws[i]: `some(info)` for each `i` in `idx`.
+    public fun infos(idx: vector<u64>): vector<Option<HolderInfo>> {
+        idx.map(|i| some(pq_vss::test_holder_info((i as u8))))
     }
 
-    /// A completed pq_dkg among `nodes` (= ws[0..n)) pinning attempt `ec` for every node: every
-    /// dealer completes and every holder ACKs, so it finishes at once.
+    /// A completed pq_dkg among `nodes` (= ws[0..n)) with a key for every node, under attempt
+    /// `ec`: every dealer completes and every holder ACKs, so it finishes at once.
     public fun completed_secret(framework: &signer, ws: &vector<signer>, nodes: vector<address>, ec: address): Secret {
         let n = nodes.length();
         let dkg = pq_dkg::new_session(
-            framework, nodes, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), ec, pinned(ec, n),
+            framework, nodes, secret_usage::usage_pilvi_dprf_13824_q318(), utf8(b"pq"), ec, pq_vss::test_holder_infos(n),
         );
         range(0, n + 1).for_each(|_| pq_dkg::touch(dkg));
         let vss = pq_dkg::vss_sessions_for_testing(dkg);

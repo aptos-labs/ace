@@ -34,8 +34,8 @@
 //!
 //! Everything is stored under an epoch change: the address of an attempt's `epoch_change`
 //! session (nodes register their epoch keys with it). A session's *attempt* is its
-//! `epoch_change` field (the attempt that created it; every VSS session of it pins exactly that
-//! epoch change, or no key); its output share is stored under it. A DKR's *old epoch change* is
+//! `epoch_change` field (the attempt that created it; every VSS session of it belongs to that
+//! attempt); its output share is stored under it. A DKR's *old epoch change* is
 //! its `old_epoch_change` field, under which the old share `s_i` is stored. A DKR old holder
 //! checks that the stored `s_i` was produced by `previous_session`. `<A>` below is the
 //! attempt's epoch change as 64 hex digits ([`keys::attempt_prefix`]).
@@ -49,7 +49,7 @@
 //! | received masked opening from old slot `i` | scratch `open/<dkr>/<i>` under the attempt | once `s'_k` is persisted |
 //! | opening digest | scratch `digest/<dkr>` under the attempt | once posted |
 //!
-//! Positions with no pinned key (no key in the attempt's key set) have no ciphertext and no
+//! Positions with no key (no registration in the attempt) have no ciphertext and no
 //! scratch: their share is recomputed from the public reveal when needed.
 //!
 //! **Erasing an epoch change** (protocols.md §6.5). [`NodeContext::erase_attempt`] deletes everything
@@ -73,8 +73,8 @@
 //! matter: a malicious dealer can get any honest recipient revealed, and revealing an honest
 //! node's share of a malicious dealer's polynomial leaks nothing the dealer did not know. An
 //! honest node that was online ACKed every honest dealing (at least n − f ≥ f + 1), so it always
-//! serves. A node below the bound (it missed the ACK window, or had no key in the attempt's key
-//! set) withholds `y_i`; it counts toward f. A new holder with no pinned opening key receives no
+//! serves. A node below the bound (it missed the ACK window, or had no key in the attempt)
+//! withholds `y_i`; it counts toward f. A new holder with no key receives no
 //! openings and sits the DKR out.
 
 mod client;
@@ -83,6 +83,8 @@ mod dkr;
 pub(super) mod epoch_change;
 #[cfg(test)]
 mod manual;
+mod standalone;
+pub use standalone::{run_session, SessionRun};
 #[cfg(test)]
 pub(super) use manual::Round;
 mod vss;
@@ -209,6 +211,9 @@ pub struct PqConfig {
     /// This node's public endpoint, registered with every epoch-change attempt it takes part in
     /// (`--endpoint`).
     pub endpoint: String,
+    /// Decrypt with this key instead of the one the seed of the session's attempt derives
+    /// (the per-protocol commands, which are given the key directly).
+    pub dk_override: Option<pke_xwing::DecryptionKey>,
     #[cfg(test)]
     pub faults: Faults,
 }
@@ -224,6 +229,7 @@ impl Default for PqConfig {
             chain_limits: ChainLimits::default(),
             reveal_grace_micros: 20_000_000,
             endpoint: String::new(),
+            dk_override: None,
             #[cfg(test)]
             faults: Faults::default(),
         }
@@ -301,7 +307,6 @@ pub struct NodeContext {
     opening_msgs: Mutex<HashMap<(Addr, u64), Arc<Vec<u8>>>>,
     /// Attempt → its registrations, read once they are final (the attempt left AWAIT_KEYS
     /// before any of its sub-sessions existed) and dropped with the attempt.
-    registrations: Mutex<HashMap<Addr, Arc<Vec<(Addr, Option<super::chain::Registration>)>>>>,
     backoff: Backoff,
     warned: Mutex<HashSet<String>>,
 }
@@ -357,28 +362,41 @@ impl NodeContext {
             masked: Mutex::new(HashMap::new()),
             masked_src: Mutex::new(HashMap::new()),
             opening_msgs: Mutex::new(HashMap::new()),
-            registrations: Mutex::new(HashMap::new()),
             backoff: Backoff::default(),
             warned: Mutex::new(HashSet::new()),
         }
     }
 
-    /// The X-Wing key `holder` registered with attempt `ec`.
-    async fn registered_key(&self, holder: &Addr, ec: &Addr) -> Result<pke_xwing::EncryptionKey> {
-        let cached = self.registrations.lock().unwrap().get(ec).cloned();
-        let regs = match cached {
-            Some(r) => r,
-            None => {
-                let r = Arc::new(self.chain.registrations(ec).await.context("read registrations")?);
-                self.registrations.lock().unwrap().insert(*ec, r.clone());
-                r
-            }
+    /// The attempt (the state namespace) session `id` belongs to, noted by its parent before
+    /// anything of it is worked on.
+    fn attempt_of(&self, id: &Addr) -> Result<Addr> {
+        self.session_attempts.lock().unwrap().get(id).copied().ok_or_else(|| anyhow!("session {} has no known attempt yet", short(id)))
+    }
+
+    /// The attempt to key this node's state by for position `p` of `v`: `None` if the position
+    /// has no key (it receives nothing and stores nothing).
+    fn position_attempt(&self, v: &PqVssSession, p: usize) -> Result<Option<Addr>> {
+        match v.s.holder_infos.get(p) {
+            None => bail!("position {p} out of range"),
+            Some(None) => Ok(None),
+            Some(Some(_)) => Ok(Some(self.attempt_of(&v.addr)?)),
+        }
+    }
+
+    /// The decryption key for what `info` (a holder of a session of attempt `attempt`) is sent:
+    /// the one this node's seed of `attempt` derives, checked against the key the session lists.
+    async fn holder_dk(&self, attempt: &Addr, info: &HolderInfo) -> Result<pke_xwing::DecryptionKey> {
+        let listed = info.xwing_key()?;
+        let dk = match &self.cfg.dk_override {
+            Some(dk) => dk.clone(),
+            None => keys::share_dk(&self.store, attempt)
+                .await?
+                .ok_or_else(|| anyhow!("no epoch seed for epoch change {}", addr_hex(attempt)))?,
         };
-        regs.iter()
-            .find(|(h, _)| h == holder)
-            .and_then(|(_, r)| r.as_ref())
-            .map(|r| r.pk.clone())
-            .ok_or_else(|| anyhow!("{} did not register with epoch change {}", addr_hex(holder), addr_hex(ec)))
+        if pke_xwing::derive_encryption_key(&dk)? != listed {
+            bail!("the key this session lists for this node is not the one its seed derives");
+        }
+        Ok(dk)
     }
 
     pub fn me(&self) -> Addr {
@@ -435,7 +453,6 @@ impl NodeContext {
 
     /// Drop the in-memory caches of every session of attempt `ec`.
     fn forget_attempt(&self, ec: &Addr) {
-        self.registrations.lock().unwrap().remove(ec);
         let sessions: Vec<Addr> = {
             let mut m = self.session_attempts.lock().unwrap();
             let s = m.iter().filter(|(_, a)| *a == ec).map(|(s, _)| *s).collect();
@@ -541,9 +558,9 @@ impl NodeContext {
     }
 
     /// One pull of `kind` for `session` / `requester_pos` from `from` (answered in-process when
-    /// it is this node), once one of `from`'s pull slots is free. `from` is reached at the
-    /// endpoint it registered with attempt `ec`.
-    async fn fetch_item(&self, from: &Addr, ec: &Addr, kind: MsgKind, session: &Addr, requester_pos: u64) -> Result<Vec<u8>, FetchError> {
+    /// it is this node), once one of `from`'s pull slots is free. `from` is reached at
+    /// `endpoint`, the one the session lists for it.
+    async fn fetch_item(&self, from: &Addr, endpoint: &str, kind: MsgKind, session: &Addr, requester_pos: u64) -> Result<Vec<u8>, FetchError> {
         let req = SignedPullRequest::signed(&self.sk, kind, *session, self.me(), requester_pos, *from);
         if *from == self.me() {
             return self.serve_verified(kind, &req.request).await.map_err(ServeError::into_fetch_error);
@@ -552,13 +569,13 @@ impl NodeContext {
             Arc::new(Semaphore::new(self.cfg.max_pulls_per_peer.max(1)))
         }).clone();
         let _slot = slots.acquire().await.map_err(|e| FetchError::Retry(e.to_string()))?;
-        self.transport.fetch(from, ec, wire::encode(&req)).await
+        self.transport.fetch(from, endpoint, wire::encode(&req)).await
     }
 
-    /// Pull item `(kind, session, slot)` from `from` (reached at the endpoint it registered with
-    /// attempt `ec`) unless it is backing off, check and store it with `accept`. `true` = stored
-    /// now. A "never" answer stops further pulls of the item.
-    async fn pull<F, Fut>(&self, from: &Addr, ec: &Addr, kind: MsgKind, session: &Addr, slot: u64, requester_pos: u64, accept: F) -> bool
+    /// Pull item `(kind, session, slot)` from `from` (reached at `endpoint`) unless it is
+    /// backing off, check and store it with `accept`. `true` = stored now. A "never" answer
+    /// stops further pulls of the item.
+    async fn pull<F, Fut>(&self, from: &Addr, endpoint: &str, kind: MsgKind, session: &Addr, slot: u64, requester_pos: u64, accept: F) -> bool
     where
         F: FnOnce(Vec<u8>) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
@@ -566,7 +583,7 @@ impl NodeContext {
         if !self.backoff.due(kind, session, slot) {
             return false;
         }
-        let r = match self.fetch_item(from, ec, kind, session, requester_pos).await {
+        let r = match self.fetch_item(from, endpoint, kind, session, requester_pos).await {
             Ok(body) => accept(body).await.map_err(|e| FetchError::Retry(format!("{e:#}"))),
             Err(e) => Err(e),
         };
@@ -591,16 +608,11 @@ impl NodeContext {
     }
 
     /// Where this node keeps its verified share at `position` of `v` (module docs): `None` for a
-    /// position with no pinned key (nothing is stored); `att/<A>/vss/…` under the DKR's old epoch
-    /// change for an old-segment position; `vss/…` under the pinned epoch change (the attempt)
+    /// position with no key (nothing is stored); `att/<A>/vss/…` under the DKR's old epoch
+    /// change for an old-segment position; `vss/…` under the session's attempt
     /// otherwise. Errors while the parent DKR of a dual session has not been seen yet.
     fn vss_scratch_slot(&self, v: &PqVssSession, position: usize) -> Result<Option<(Addr, String)>> {
-        let pin = *v
-            .s
-            .recipient_keys
-            .get(position)
-            .ok_or_else(|| anyhow!("position {position} out of range"))?;
-        let Some(pin) = pin else { return Ok(None) };
+        let Some(pin) = self.position_attempt(v, position)? else { return Ok(None) };
         if let VssLayout::Dual { n_old, .. } = v.layout {
             if position < n_old {
                 let old = self.vss_old_epoch_changes.lock().unwrap().get(&v.addr).copied();
@@ -686,7 +698,7 @@ impl NodeContext {
         }
     }
 
-    /// [`NodeContext::dealing`], computed. A position with no pinned key gets no ciphertext and a zero
+    /// [`NodeContext::dealing`], computed. A position with no key gets no ciphertext and a zero
     /// digest (the chain ignores it; the position can only be served by the reveal path).
     async fn make_dealing(&self, v: &PqVssSession, src: SeedSource, create: bool) -> Result<Arc<CachedDealing>> {
         let seed = self.dealing_source_seed(src, create).await?;
@@ -699,13 +711,12 @@ impl NodeContext {
         let mut cts = Vec::with_capacity(n);
         let mut digests = Vec::with_capacity(n);
         for p in 0..n {
-            let holder = &v.s.share_holders[p];
-            let Some(pin) = v.s.recipient_keys[p] else {
+            let Some(info) = &v.s.holder_infos[p] else {
                 digests.push([0u8; 32]);
                 cts.push(Vec::new());
                 continue;
             };
-            let ek = self.registered_key(holder, &pin).await?;
+            let ek = info.xwing_key().with_context(|| format!("key of position {p}"))?;
             let ct = pke_xwing::encrypt_derand(
                 &ek,
                 &dealing.plaintexts[p],
@@ -732,11 +743,12 @@ impl NodeContext {
         self.note_sessions(&d.epoch_change, std::iter::once(*d_addr).chain(d.vss_sessions.iter().copied()));
     }
 
-    /// The epoch change of the key new holder `k` receives masked openings under: its pin in the
-    /// attempt's key set (`new_keys[k]`, the same in every dual session; sender and receiver both
-    /// read it from chain). `None`: no key in the key set.
+    /// The epoch change new holder `k` receives masked openings under: the DKR's attempt if the
+    /// session lists a key for it (`new_infos[k]`, the same in every dual session; sender and
+    /// receiver both read it from chain), `None` if it has no key.
     fn opening_key(d: &PqDkrSession, k: usize) -> Result<Option<Addr>> {
-        d.new_keys.get(k).copied().ok_or_else(|| anyhow!("new holder {k} out of range"))
+        let info = d.new_infos.get(k).ok_or_else(|| anyhow!("new holder {k} out of range"))?;
+        Ok(info.as_ref().map(|_| d.epoch_change))
     }
 
     /// f of the DKR's old committee.
@@ -821,8 +833,8 @@ impl NodeContext {
             return Ok(b.clone());
         }
         let to = d.new_nodes[k];
-        let pin = Self::opening_key(d, k)?.ok_or_else(|| anyhow!("new holder {k} has no pinned key"))?;
-        let ek = self.registered_key(&to, &pin).await?;
+        let pin = Self::opening_key(d, k)?.ok_or_else(|| anyhow!("new holder {k} has no key"))?;
+        let ek = d.new_infos[k].as_ref().ok_or_else(|| anyhow!("new holder {k} has no key"))?.xwing_key()?;
         let ct = pke_xwing::encrypt(&ek, y, &wire::opening_ad(d_addr, i as u64, k as u64))?;
         let ct_bytes = bcs::to_bytes(&pke::Ciphertext::XWing(ct))?;
         let msg = OpeningMsg::signed(&self.sk, *d_addr, self.me(), i as u64, to, k as u64, pin, ct_bytes);
@@ -832,14 +844,15 @@ impl NodeContext {
     }
 
     /// Check a pulled dealing for position `p` of `v` and decrypt and verify it: digest against
-    /// the chain, X-Wing under the pinned key, Π_LA against the commitments and `z_hash`.
+    /// the chain, X-Wing under the key the session lists, Π_LA against the commitments and `z_hash`.
     async fn verify_dealing(&self, v: &PqVssSession, p: usize, body: &[u8]) -> Result<pilvi::Share> {
         let m = wire::decode_dealing(body)?;
         if m.vss_session != v.addr || m.position != p as u64 {
             bail!("dealing is for another session or position");
         }
-        let pin = v.s.recipient_keys.get(p).ok_or_else(|| anyhow!("position {p} out of range"))?;
-        let Some(pin) = pin else { bail!("this position has no pinned key and receives no dealing") };
+        let info = v.s.holder_infos.get(p).ok_or_else(|| anyhow!("position {p} out of range"))?;
+        let Some(info) = info else { bail!("this position has no key and receives no dealing") };
+        let attempt = self.attempt_of(&v.addr)?;
         if v.s.ct_digests.get(p).map(|d| d.as_slice()) != Some(&wire::sha3(&m.ct)[..]) {
             bail!("ciphertext digest does not match the on-chain ct_digest");
         }
@@ -847,9 +860,7 @@ impl NodeContext {
             Ok(pke::Ciphertext::XWing(c)) => c,
             _ => bail!("not a BCS X-Wing ciphertext"),
         };
-        let dk = keys::share_dk(&self.store, pin)
-            .await?
-            .ok_or_else(|| anyhow!("no epoch seed for epoch change {}", addr_hex(pin)))?;
+        let dk = self.holder_dk(&attempt, info).await?;
         let pt = Zeroizing::new(
             pke_xwing::decrypt(&dk, &ct, &keys::dealing_ad(&v.addr, m.position)).map_err(|e| anyhow!("decryption: {e:#}"))?,
         );
@@ -892,9 +903,8 @@ impl NodeContext {
             Ok(pke::Ciphertext::XWing(c)) => c,
             _ => bail!("not a BCS X-Wing ciphertext"),
         };
-        let dk = keys::share_dk(&self.store, open)
-            .await?
-            .ok_or_else(|| anyhow!("no epoch seed for epoch change {}", addr_hex(open)))?;
+        let info = d.new_infos[k].as_ref().ok_or_else(|| anyhow!("new holder {k} has no key"))?;
+        let dk = self.holder_dk(open, info).await?;
         let pt = Zeroizing::new(
             pke_xwing::decrypt(&dk, &ct, &wire::opening_ad(d_addr, m.sender_pos, m.recipient_pos))
                 .map_err(|e| anyhow!("decryption: {e:#}"))?,
@@ -907,6 +917,11 @@ impl NodeContext {
     }
 
     #[cfg(test)]
+    pub fn note_sessions_for_testing(&self, ec: &Addr, sessions: impl IntoIterator<Item = Addr>) {
+        self.note_sessions(ec, sessions);
+    }
+
+    #[cfg(test)]
     pub async fn verify_dealing_for_testing(&self, vss: &Addr, p: usize, body: &[u8]) -> Result<()> {
         let v = self.chain.pq_vss(vss).await?;
         self.verify_dealing(&v, p, body).await.map(|_| ())
@@ -915,7 +930,7 @@ impl NodeContext {
     #[cfg(test)]
     pub async fn verify_opening_for_testing(&self, d_addr: &Addr, i: usize, k: usize, body: &[u8]) -> Result<()> {
         let d = self.chain.pq_dkr(d_addr).await?;
-        let open = Self::opening_key(&d, k)?.ok_or_else(|| anyhow!("new holder {k} has no pinned key"))?;
+        let open = Self::opening_key(&d, k)?.ok_or_else(|| anyhow!("new holder {k} has no key"))?;
         self.verify_opening(d_addr, &d, i, k, &open, body).await.map(|_| ())
     }
 
@@ -978,8 +993,8 @@ impl NodeContext {
             VSS_STATE_RECIPIENT_ACK | VSS_STATE_DEALER_REVEAL => {}
             _ => return Err(gone("session is over")),
         }
-        if v.s.recipient_keys[p].is_none() {
-            return Err(gone("this position has no pinned key and receives no dealing"));
+        if v.s.holder_infos[p].is_none() {
+            return Err(gone("this position has no key and receives no dealing"));
         }
         #[cfg(test)]
         if self.cfg.faults.withhold_dealing_to == Some(p) {
@@ -998,7 +1013,7 @@ impl NodeContext {
     }
 
     /// This node's masked opening (as old holder `i`) for new holder `k = requester_pos`, signed
-    /// and encrypted to `k`'s pinned key. Old share retention does not extend the opening window.
+    /// and encrypted to the key the session lists for `k`. Old share retention does not extend the opening window.
     async fn serve_opening(&self, r: &PullRequest) -> ServeResult {
         let d_addr = r.session;
         let d = self.chain.pq_dkr(&d_addr).await.map_err(|e| not_ready(format!("pq_dkr session not readable: {e:#}")))?;

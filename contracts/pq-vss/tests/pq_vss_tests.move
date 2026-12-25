@@ -21,9 +21,9 @@ module ace::pq_vss_tests {
         salts: vector<vector<u8>>,
     }
 
-    /// `n` positions registered with attempt 0xec1.
-    fun all_pinned(n: u64): vector<Option<address>> {
-        range(0, n).map(|_| some(@0xec1))
+    /// `n` holders with a key and an endpoint.
+    fun all_keyed(n: u64): vector<Option<pq_vss::HolderInfo>> {
+        pq_vss::test_holder_infos(n)
     }
 
     fun addrs(holders: &vector<signer>): vector<address> {
@@ -138,7 +138,7 @@ module ace::pq_vss_tests {
 
     fun setup(framework: &signer, holders: &vector<signer>): address {
         timestamp::set_time_has_started_for_testing(framework);
-        pq_vss::new_session(framework, @0xd0, addrs(holders), all_pinned(holders.length()))
+        pq_vss::new_session(framework, @0xd0, addrs(holders), all_keyed(holders.length()))
     }
 
     // ── Threshold derivation ─────────────────────────────────────────────────
@@ -181,7 +181,7 @@ module ace::pq_vss_tests {
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x10002, location = ace::pq_vss)]
     fun test_new_session_rejects_duplicates(framework: signer) {
-        pq_vss::new_session(&framework, @0xd0, vector[@0xa1, @0xa2, @0xa3, @0xa1], all_pinned(4));
+        pq_vss::new_session(&framework, @0xd0, vector[@0xa1, @0xa2, @0xa3, @0xa1], all_keyed(4));
     }
 
     // ── Happy path ───────────────────────────────────────────────────────────
@@ -439,7 +439,7 @@ module ace::pq_vss_tests {
     fun test_commit_requires_32_byte_z_hash(framework: signer, dealer: signer, a: signer, b: signer, c: signer) {
         let _hs = vector[a, b, c];
         timestamp::set_time_has_started_for_testing(&framework);
-        let session = pq_vss::new_session(&framework, @0xd0, vector[@0xa1, @0xa2, @0xa3, @0xa4], all_pinned(4));
+        let session = pq_vss::new_session(&framework, @0xd0, vector[@0xa1, @0xa2, @0xa3, @0xa4], all_keyed(4));
         let digests = range(0, 4).map(|k| sha3_256(bcs::to_bytes(&k)));
         pq_vss::commit_for_testing(&dealer, session, digests, digests, b"too short");
     }
@@ -454,22 +454,22 @@ module ace::pq_vss_tests {
         assert!(z_hash_of(@0xdead, &z) == expected, 1);
     }
 
-    // ── Pinned sessions (pq_dkg / pq_dkr after epoch_change AWAIT_KEYS) ──────
+    // ── Sessions with holders without a key ──────────────────────────────────
 
-    /// Only a registered with attempt 0xec2: b, c and d are pinned none.
+    /// Only a has a key: b, c and d have none.
     fun setup_mostly_unpinned(framework: &signer, hs: &vector<signer>): address {
         timestamp::set_time_has_started_for_testing(framework);
-        pq_vss::new_session(framework, @0xd0, addrs(hs), vector[some(@0xec2), none(), none(), none()])
+        pq_vss::new_session(framework, @0xd0, addrs(hs), vector[some(pq_vss::test_holder_info(0)), none(), none(), none()])
     }
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    /// A session keeps exactly the pins it was created with. Unpinned positions count as
+    /// A session keeps exactly the holder infos it was created with. Keyless positions count as
     /// non-ACKers: three of them exceed the cap f = 1, so the session cannot take the reveal
     /// path.
-    fun test_pins_are_kept_and_unpinned_count_as_non_ackers(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
+    fun test_infos_are_kept_and_keyless_count_as_non_ackers(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
         let hs = vector[a, b, c, d];
         let session = setup_mostly_unpinned(&framework, &hs);
-        assert!(pq_vss::recipient_keys(session) == vector[some(@0xec2), none(), none(), none()], 1);
+        assert!(pq_vss::holder_infos(session) == vector[some(pq_vss::test_holder_info(0)), none(), none(), none()], 1);
         let dealing = make_dealing(7, 4, 2);
         let z = deal(&dealer, session, &dealing, &dealing.openings, 2);
         pq_vss::on_share_holder_ack(&hs[0], session);
@@ -480,13 +480,13 @@ module ace::pq_vss_tests {
     }
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    /// One unpinned holder (within the cap) is revealed publicly and the session completes.
-    fun test_single_unpinned_holder_revealed(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
+    /// One keyless holder (within the cap) is revealed publicly and the session completes.
+    fun test_single_keyless_holder_revealed(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
         let hs = vector[a, b, c, d];
         timestamp::set_time_has_started_for_testing(&framework);
-        let pins = vector[some(@0xec2), some(@0xec2), none(), some(@0xec2)];
-        let session = pq_vss::new_session(&framework, @0xd0, addrs(&hs), pins);
-        assert!(pq_vss::recipient_keys(session) == pins, 0);
+        let infos = vector[some(pq_vss::test_holder_info(0)), some(pq_vss::test_holder_info(1)), none(), some(pq_vss::test_holder_info(3))];
+        let session = pq_vss::new_session(&framework, @0xd0, addrs(&hs), infos);
+        assert!(pq_vss::holder_infos(session) == infos, 0);
         let dealing = make_dealing_revealing(8, 4, 2, vector[2]);
         let z = deal(&dealer, session, &dealing, &dealing.openings, 2);
         pq_vss::ack_for_testing(session, &hs);
@@ -499,8 +499,8 @@ module ace::pq_vss_tests {
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
     #[expected_failure(abort_code = 0x30012, location = ace::pq_vss)]
-    /// A holder whose position pins no key cannot ACK.
-    fun test_unpinned_holder_cannot_ack(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
+    /// A holder without a key cannot ACK.
+    fun test_keyless_holder_cannot_ack(framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer) {
         let hs = vector[a, b, c, d];
         let session = setup_mostly_unpinned(&framework, &hs);
         let dealing = make_dealing(9, 4, 2);
@@ -509,19 +509,41 @@ module ace::pq_vss_tests {
     }
 
     #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    #[expected_failure(abort_code = 0x10013, location = ace::pq_vss)]
-    /// The pin vector must have one entry per holder.
-    fun test_pins_length_checked(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+    /// The entry function takes the infos as BCS and creates the same session `new_session` would.
+    fun test_entry_parses_holder_infos(framework: signer, a: signer, b: signer, c: signer, d: signer) {
         let hs = vector[a, b, c, d];
         timestamp::set_time_has_started_for_testing(&framework);
-        pq_vss::new_session(&framework, @0xd0, addrs(&hs), all_pinned(3));
+        let infos = vector[some(pq_vss::test_holder_info(0)), none(), some(pq_vss::test_holder_info(2)), some(pq_vss::test_holder_info(3))];
+        assert!(pq_vss::parse_holder_infos(bcs::to_bytes(&infos)) == infos, 0);
+        pq_vss::new_session_entry(&framework, @0xd0, addrs(&hs), bcs::to_bytes(&infos));
+        pq_vss::new_dual_session_entry(
+            &framework, @0xd0, addrs(&hs), addrs(&hs), bcs::to_bytes(&pq_vss::test_holder_infos(8)),
+        );
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 0x10014, location = ace::pq_vss)]
+    /// The BCS of the infos must be consumed exactly.
+    fun test_entry_rejects_trailing_bytes() {
+        let bytes = bcs::to_bytes(&pq_vss::test_holder_infos(4));
+        bytes.push_back(0);
+        pq_vss::parse_holder_infos(bytes);
+    }
+
+    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    #[expected_failure(abort_code = 0x10013, location = ace::pq_vss)]
+    /// The holder-info vector must have one entry per holder.
+    fun test_infos_length_checked(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        let hs = vector[a, b, c, d];
+        timestamp::set_time_has_started_for_testing(&framework);
+        pq_vss::new_session(&framework, @0xd0, addrs(&hs), all_keyed(3));
     }
 
     #[test(framework = @0x1, dealer = @0xd0, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5, f = @0xa6, g = @0xa7, h = @0xa8, i = @0xa9)]
     #[expected_failure(abort_code = 0x30012, location = ace::pq_vss)]
-    /// Dual session: each position is pinned independently (old segment first); an unpinned
-    /// new-segment position cannot ACK.
-    fun test_dual_pins_and_unpinned_ack(
+    /// Dual session: each position has its own info (old segment first); a keyless new-segment
+    /// position cannot ACK.
+    fun test_dual_infos_and_keyless_ack(
         framework: signer, dealer: signer, a: signer, b: signer, c: signer, d: signer, e: signer, f: signer, g: signer, h: signer, i: signer,
     ) {
         let ws = vector[a, b, c, d, e, f, g, h, i];
@@ -529,11 +551,11 @@ module ace::pq_vss_tests {
         let all = addrs(&ws);
         let old = range(0, 4).map(|k| all[k]);
         let new = range(2, 9).map(|k| all[k]);
-        // i (only in the new committee, position 10) did not register with attempt 0xec4.
-        let pins = range(0, 10).map(|_| some(@0xec4));
-        pins.push_back(none());
-        let session = pq_vss::new_dual_session(&framework, @0xd0, old, new, pins);
-        assert!(pq_vss::recipient_keys(session) == pins, 0);
+        // i (only in the new committee, position 10) has no key.
+        let infos = pq_vss::test_holder_infos(10);
+        infos.push_back(none());
+        let session = pq_vss::new_dual_session(&framework, @0xd0, old, new, infos);
+        assert!(pq_vss::holder_infos(session) == infos, 0);
         pq_vss::deal_dummy_for_testing(&dealer, session);
         pq_vss::on_share_holder_ack_at(&ws[8], session, 10);
     }
@@ -599,11 +621,11 @@ module ace::pq_vss_tests {
         z
     }
 
-    /// The dual session old = [a, b, c, d], new = [c, d, e, f, g, h, i], every position pinned.
+    /// The dual session old = [a, b, c, d], new = [c, d, e, f, g, h, i], every position keyed.
     fun setup_dual(framework: &signer, ws: &vector<signer>): address {
         timestamp::set_time_has_started_for_testing(framework);
         let all = addrs(ws);
-        pq_vss::new_dual_session(framework, @0xd0, range(0, 4).map(|i| all[i]), range(2, 9).map(|i| all[i]), all_pinned(11))
+        pq_vss::new_dual_session(framework, @0xd0, range(0, 4).map(|i| all[i]), range(2, 9).map(|i| all[i]), all_keyed(11))
     }
 
     /// ACK every position in `positions` (by whoever holds it).
@@ -641,7 +663,7 @@ module ace::pq_vss_tests {
         timestamp::set_time_has_started_for_testing(&framework);
         let ws = range(0, 12).map(|j| aptos_framework::account::create_signer_for_test(aptos_std::from_bcs::to_address(bcs::to_bytes(&((j as u256) + 0xb00)))));
         let all = addrs(&ws);
-        let session = pq_vss::new_dual_session(&framework, @0xd0, range(0, 7).map(|j| all[j]), range(2, 12).map(|j| all[j]), all_pinned(17));
+        let session = pq_vss::new_dual_session(&framework, @0xd0, range(0, 7).map(|j| all[j]), range(2, 12).map(|j| all[j]), all_keyed(17));
         let (n, t, n_new, t_new) = pq_vss::dual_layout(session);
         assert!(n == 7 && t == 3 && n_new == 10 && t_new == 4, 0);
         assert!(pq_vss::z_length_for_testing(session) == 6, 1);
@@ -834,7 +856,7 @@ module ace::pq_vss_tests {
     /// Overlap across segments is fine; a duplicate inside one segment is not.
     fun test_dual_rejects_duplicate_within_segment(framework: signer, a: signer, b: signer, c: signer, d: signer, e: signer) {
         let _ws = vector[a, b, c, d, e];
-        pq_vss::new_dual_session(&framework, @0xd0, vector[@0xa1, @0xa2, @0xa3, @0xa4], vector[@0xa2, @0xa3, @0xa4, @0xa5, @0xa2], all_pinned(9));
+        pq_vss::new_dual_session(&framework, @0xd0, vector[@0xa1, @0xa2, @0xa3, @0xa4], vector[@0xa2, @0xa3, @0xa4, @0xa5, @0xa2], all_keyed(9));
     }
 
     // ── Cancellation ─────────────────────────────────────────────────────────

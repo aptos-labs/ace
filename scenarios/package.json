@@ -5,6 +5,9 @@
   "type": "module",
   "description": "ACE integration tests",
   "scripts": {
+    "test-pq-vss-protocol": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-vss-protocol.ts",
+    "test-pq-dkg-protocol": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-dkg-protocol.ts",
+    "test-pq-dkr-protocol": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-dkr-protocol.ts",
     "test-pq-dkg-derive": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-dkg-derive.ts",
     "test-pq-dkr-derive": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-dkr-derive.ts",
     "test-pq-fault-tolerance": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-fault-tolerance.ts",

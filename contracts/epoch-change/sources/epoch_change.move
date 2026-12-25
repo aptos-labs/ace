@@ -48,7 +48,7 @@ module ace::epoch_change {
     use ace::pke::{Self, EncryptionKey};
     use ace::pq_dkg;
     use ace::pq_dkr;
-    use ace::pq_vss;
+    use ace::pq_vss::{Self, HolderInfo};
     use ace::secret_usage::{Self, Secret, SecretRequest};
 
     const E_SESSION_NOT_COMPLETED: u64 = 1;
@@ -102,18 +102,12 @@ module ace::epoch_change {
     /// stalled sub-session can hold the network in the old epoch before a retry.
     const TRANSITION_DEADLINE_MICROS: u64 = 3_600_000_000;
 
-    /// What a holder registers for one attempt (docs/auditor/wire-formats.md §5.7).
-    struct RegData has copy, drop, store {
-        /// The node's X-Wing key for the epoch this attempt sets up.
-        pk: EncryptionKey,
-        /// Where the node serves requests and peer pulls during that epoch.
-        endpoint: String,
-    }
-
-    /// `registrations_bcs`: the holders and their registrations, aligned.
+    /// `registrations_bcs`: the holders and their registrations, aligned. A registration is a
+    /// `pq_vss::HolderInfo`: the node's X-Wing key for the epoch this attempt sets up and where
+    /// it serves requests and peer pulls during that epoch (docs/auditor/wire-formats.md §5.7).
     struct Registrations has drop {
         holders: vector<address>,
-        regs: vector<Option<RegData>>,
+        regs: vector<Option<HolderInfo>>,
     }
 
     struct Session has key {
@@ -135,7 +129,7 @@ module ace::epoch_change {
         holders: vector<address>,
         /// regs[i]: holders[i]'s registration, none until it registers. Final once AWAIT_KEYS
         /// is over.
-        regs: vector<Option<RegData>>,
+        regs: vector<Option<HolderInfo>>,
         /// `FAILURE__*`; `FAILURE__NONE` unless FAILED.
         failure: u8,
     }
@@ -201,7 +195,7 @@ module ace::epoch_change {
     }
 
     /// A holder registers its X-Wing key and endpoint for the attempt `session_addr`, while it
-    /// is in AWAIT_KEYS. `reg_data` = BCS `RegData { pk: pke::EncryptionKey, endpoint: String }`
+    /// is in AWAIT_KEYS. `reg_data` = BCS `HolderInfo { pk: pke::EncryptionKey, endpoint: String }`
     /// (X-Wing only). Once per holder per attempt. Aborts unless this version is live.
     public entry fun register(worker: &signer, session_addr: address, reg_data: vector<u8>) {
         let session = &mut Session[session_addr];
@@ -212,15 +206,15 @@ module ace::epoch_change {
         session.regs[idx] = option::some(parse_reg_data(reg_data));
     }
 
-    fun parse_reg_data(bytes: vector<u8>): RegData {
+    fun parse_reg_data(bytes: vector<u8>): HolderInfo {
         let s = bcs_stream::new(bytes);
-        let pk = pke::deserialize_enc_key(&mut s);
-        let endpoint = bcs_stream::deserialize_string(&mut s);
+        let info = pq_vss::deserialize_holder_info(&mut s);
         assert!(!bcs_stream::has_remaining(&mut s), error::invalid_argument(E_MALFORMED_REG_DATA));
+        let pk = pq_vss::holder_info_key(&info);
         assert!(pke::get_enc_key_scheme(&pk) == pke::scheme_xwing(), error::invalid_argument(E_REQUIRES_XWING));
-        let len = string::length(&endpoint);
+        let len = string::length(&pq_vss::holder_info_endpoint(&info));
         assert!(len > 0 && len <= MAX_ENDPOINT_BYTES, error::invalid_argument(E_BAD_ENDPOINT));
-        RegData { pk, endpoint }
+        info
     }
 
     /// How many of `nodes` have registered.
@@ -235,10 +229,13 @@ module ace::epoch_change {
         found && session.regs[i].is_some()
     }
 
-    /// The pin of each of `nodes` for the attempt's sub-sessions: `some(session_addr)` for a
-    /// registered node, `none` otherwise.
-    fun pins(session: &Session, session_addr: address, nodes: &vector<address>): vector<Option<address>> {
-        nodes.map_ref(|n| if (is_registered(session, n)) option::some(session_addr) else option::none())
+    /// The registration of each of `nodes`, `none` for a node that did not register: what the
+    /// attempt's sub-sessions carry.
+    fun infos(session: &Session, nodes: &vector<address>): vector<Option<HolderInfo>> {
+        nodes.map_ref(|n| {
+            let (found, i) = session.holders.index_of(n);
+            if (found) session.regs[i] else option::none()
+        })
     }
 
     /// AWAIT_KEYS: returns (proceed, fail). proceed: every holder registered, or the deadline
@@ -296,7 +293,7 @@ module ace::epoch_change {
         let dkr = pq_dkr::new_session(
             &caller, session.secrets_to_reshare[idx], session.old_epoch_change,
             session.cur_nodes, session.nxt_nodes, session_addr,
-            pins(session, session_addr, &session.cur_nodes), pins(session, session_addr, &session.nxt_nodes),
+            infos(session, &session.cur_nodes), infos(session, &session.nxt_nodes),
         );
         session.dkrs.push_back(dkr);
     }
@@ -312,7 +309,7 @@ module ace::epoch_change {
         let request = &session.new_secret_requests[idx];
         let dkg = pq_dkg::new_session(
             &caller, session.nxt_nodes, secret_usage::request_expected_usage(request),
-            secret_usage::request_note(request), session_addr, pins(session, session_addr, &session.nxt_nodes),
+            secret_usage::request_note(request), session_addr, infos(session, &session.nxt_nodes),
         );
         session.dkgs.push_back(dkg);
     }
@@ -410,15 +407,12 @@ module ace::epoch_change {
     /// (endpoint, key) registered by each of `nodes`, none where a node did not register.
     public fun registrations_of(session_addr: address, nodes: &vector<address>): (vector<Option<String>>, vector<Option<EncryptionKey>>) {
         let session = &Session[session_addr];
-        let regs: vector<Option<RegData>> = nodes.map_ref(|n| {
-            let (found, i) = session.holders.index_of(n);
-            if (found) session.regs[i] else option::none()
+        let regs = infos(session, nodes);
+        let endpoints = regs.map_ref(|r: &Option<HolderInfo>| {
+            if (r.is_some()) option::some(pq_vss::holder_info_endpoint(r.borrow())) else option::none()
         });
-        let endpoints = regs.map_ref(|r: &Option<RegData>| {
-            if (r.is_some()) option::some(r.borrow().endpoint) else option::none()
-        });
-        let keys = regs.map_ref(|r: &Option<RegData>| {
-            if (r.is_some()) option::some(r.borrow().pk) else option::none()
+        let keys = regs.map_ref(|r: &Option<HolderInfo>| {
+            if (r.is_some()) option::some(pq_vss::holder_info_key(r.borrow())) else option::none()
         });
         (endpoints, keys)
     }
@@ -446,10 +440,11 @@ module ace::epoch_change {
     }
 
     #[test_only]
-    /// BCS `RegData` for tests: a dummy X-Wing key tweaked by `tweak`, endpoint `endpoint`.
+    /// BCS registration data for tests: a dummy X-Wing key tweaked by `tweak`, endpoint
+    /// `endpoint`.
     public fun test_reg_data(tweak: u8, endpoint: vector<u8>): vector<u8> {
         let pk = pke::enc_key_from_bytes(pke::test_xwing_ek_bytes(tweak));
-        bcs::to_bytes(&RegData { pk, endpoint: string::utf8(endpoint) })
+        bcs::to_bytes(&pq_vss::new_holder_info(pk, string::utf8(endpoint)))
     }
 
     #[test_only]

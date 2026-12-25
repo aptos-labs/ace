@@ -43,15 +43,16 @@
 /// violation: an honest node that missed the ACK window may be revealed while every session
 /// still succeeds.
 ///
-/// ## Recipient keys
+/// ## Holder info
 ///
-/// A session pins one key per position at creation (`recipient_keys`): `some(ec)` names the
-/// X-Wing key `share_holders[k]` registered with the epoch-change attempt `ec`
-/// (`ace::epoch_change::register`; the dealer reads it from `epoch_change::registrations_bcs`),
-/// `none` means the holder has no key. `pq_dkg` and `pq_dkr` pass the pins the attempt derived
-/// from its registrations when AWAIT_KEYS ended; the chain never stores a key here. A `none`
-/// position gets no ciphertext (its ct digest is ignored) and cannot ACK, so its opening goes
-/// through the reveal path and counts toward the reveal cap f (per segment).
+/// A session carries what everyone needs to talk to its holders (`holder_infos`, one entry per
+/// position, fixed at creation): `some(HolderInfo { pk, endpoint })` is the X-Wing key the
+/// dealer encrypts the position's ciphertext to and the endpoint where the holder serves peer
+/// pulls, `none` means the holder has no key. The session refers to nothing else on chain:
+/// whoever creates it passes the infos in (`pq_dkg` and `pq_dkr` pass the registrations the
+/// epoch-change attempt collected). A `none` position gets no ciphertext (its ct digest is
+/// ignored) and cannot ACK, so its opening goes through the reveal path and counts toward the
+/// reveal cap f (per segment).
 ///
 /// ## Threshold
 ///
@@ -113,13 +114,16 @@ module ace::pq_vss {
     use std::error;
     use std::hash::sha3_256;
     use std::option::Option;
+    use std::string::String;
     use std::signer::address_of;
     use std::vector::range;
     use aptos_framework::event;
     use aptos_framework::object::{Self, ExtendRef};
     use aptos_framework::timestamp;
+    use aptos_std::bcs_stream::{Self, BCSStream};
     use aptos_std::from_bcs;
     use aptos_std::table::{Self, Table};
+    use ace::pke::{Self, EncryptionKey};
     use ace::pq_rq;
 
     // ── Error codes ──────────────────────────────────────────────────────────
@@ -142,10 +146,12 @@ module ace::pq_vss {
     /// A reveal needs all of z uploaded (and matching z_hash) first.
     const E_Z_NOT_UPLOADED: u64 = 16;
     const E_INVALID_Z_CHUNK: u64 = 17;
-    /// The position has no key pinned (`none`): it received no ciphertext.
-    const E_NO_KEY_PINNED: u64 = 18;
-    /// The pin vector does not match the holders.
-    const E_INVALID_PINS: u64 = 19;
+    /// The position has no key (`none`): it received no ciphertext.
+    const E_NO_KEY: u64 = 18;
+    /// The holder-info vector does not match the holders.
+    const E_INVALID_HOLDER_INFOS: u64 = 19;
+    /// The BCS of a `vector<Option<HolderInfo>>` is malformed or has trailing bytes.
+    const E_MALFORMED_HOLDER_INFOS: u64 = 20;
 
     // ── Protocol constants ───────────────────────────────────────────────────
 
@@ -203,19 +209,48 @@ module ace::pq_vss {
 
     // ── On-chain session state ───────────────────────────────────────────────
 
+    /// What a holder is reachable by: the X-Wing key its ciphertexts are encrypted to and the
+    /// endpoint where it serves peer pulls (docs/auditor/wire-formats.md §5.7).
+    struct HolderInfo has copy, drop, store {
+        pk: EncryptionKey,
+        endpoint: String,
+    }
+
+    public fun new_holder_info(pk: EncryptionKey, endpoint: String): HolderInfo {
+        HolderInfo { pk, endpoint }
+    }
+
+    public fun holder_info_key(info: &HolderInfo): EncryptionKey { info.pk }
+
+    public fun holder_info_endpoint(info: &HolderInfo): String { info.endpoint }
+
+    /// Decode one `HolderInfo` (BCS `{ pk: pke::EncryptionKey, endpoint: String }`).
+    public fun deserialize_holder_info(stream: &mut BCSStream): HolderInfo {
+        let pk = pke::deserialize_enc_key(stream);
+        HolderInfo { pk, endpoint: bcs_stream::deserialize_string(stream) }
+    }
+
+    /// Decode BCS `vector<Option<HolderInfo>>` (the form entry functions take it in).
+    public fun parse_holder_infos(bytes: vector<u8>): vector<Option<HolderInfo>> {
+        let s = bcs_stream::new(bytes);
+        let infos = bcs_stream::deserialize_vector(&mut s, |s| {
+            bcs_stream::deserialize_option(s, |s| deserialize_holder_info(s))
+        });
+        assert!(!bcs_stream::has_remaining(&mut s), error::invalid_argument(E_MALFORMED_HOLDER_INFOS));
+        infos
+    }
+
     /// Small, frequently read session state. In a dual session the per-position vectors
-    /// (`share_holders`, `recipient_keys`, `commitments`, `ct_digests`, `share_holder_acks`,
+    /// (`share_holders`, `holder_infos`, `commitments`, `ct_digests`, `share_holder_acks`,
     /// `reveal_verified`) have n + n' entries, old segment first, and `threshold` is the old t.
     struct Session has key {
         dealer: address,
         share_holders: vector<address>,
         /// Derived: floor((n-1)/3) + 1.
         threshold: u64,
-        /// The epoch-change attempt whose registration of share_holders[k] holds the key pinned
-        /// at session creation; the dealer encrypts ct_k to the key share_holders[k] registered
-        /// with attempt `ec` where `recipient_keys[k] = some(ec)`. `none`: not registered, no
-        /// ciphertext, no ACK (see "Recipient keys").
-        recipient_keys: vector<Option<address>>,
+        /// holder_infos[k]: the key the dealer encrypts ct_k to and the endpoint of
+        /// share_holders[k]. `none`: no key, no ciphertext, no ACK (see "Holder info").
+        holder_infos: vector<Option<HolderInfo>>,
         state_code: u8,
         /// When the dealer committed (ACK window start).
         deal_time_micros: u64,
@@ -300,35 +335,58 @@ module ace::pq_vss {
 
     // ── Session creation ─────────────────────────────────────────────────────
 
-    /// Create a session where `dealer` shares toward `share_holders`, with one pin per holder
-    /// (see "Recipient keys"): `none` means no ciphertext, no ACK, reveal path. The threshold
-    /// is derived from `share_holders.length()`. Used by `pq_dkg`.
+    /// Create a session where `dealer` shares toward `share_holders`, with one `HolderInfo`
+    /// per holder (see "Holder info"): `none` means no ciphertext, no ACK, reveal path. The
+    /// threshold is derived from `share_holders.length()`. Used by `pq_dkg`.
     public fun new_session(
         caller: &signer,
         dealer: address,
         share_holders: vector<address>,
-        pins: vector<Option<address>>,
+        holder_infos: vector<Option<HolderInfo>>,
     ): address {
         let threshold = derived_threshold(share_holders.length());
         assert_no_duplicates(&share_holders);
-        assert!(pins.length() == share_holders.length(), error::invalid_argument(E_INVALID_PINS));
-        let (session_addr, _) = create_session(caller, dealer, share_holders, threshold, pins, 0, 0);
+        assert!(holder_infos.length() == share_holders.length(), error::invalid_argument(E_INVALID_HOLDER_INFOS));
+        let (session_addr, _) = create_session(caller, dealer, share_holders, threshold, holder_infos, 0, 0);
         session_addr
+    }
+
+    /// `new_session` as a transaction: `holder_infos` = BCS `vector<Option<HolderInfo>>`. The
+    /// session is an inert object, so anyone may create one (the creator may cancel it).
+    public entry fun new_session_entry(
+        caller: &signer,
+        dealer: address,
+        share_holders: vector<address>,
+        holder_infos: vector<u8>,
+    ) {
+        new_session(caller, dealer, share_holders, parse_holder_infos(holder_infos));
     }
 
     /// Create a dual session (see module docs): `dealer` deals rho to `old_holders` (threshold
     /// t derived from n) and to `new_holders` (threshold t' derived from n') with a shared
-    /// constant term, with one pin per position (old segment first). Both committee sizes must
-    /// be in [4, 20]. An address may be in both lists. Used by `pq_dkr`.
+    /// constant term, with one `HolderInfo` per position (old segment first). Both committee
+    /// sizes must be in [4, 20]. An address may be in both lists. Used by `pq_dkr`.
     public fun new_dual_session(
         caller: &signer,
         dealer: address,
         old_holders: vector<address>,
         new_holders: vector<address>,
-        pins: vector<Option<address>>,
+        holder_infos: vector<Option<HolderInfo>>,
     ): address {
-        assert!(pins.length() == old_holders.length() + new_holders.length(), error::invalid_argument(E_INVALID_PINS));
-        create_dual(caller, dealer, old_holders, new_holders, pins)
+        let n = old_holders.length() + new_holders.length();
+        assert!(holder_infos.length() == n, error::invalid_argument(E_INVALID_HOLDER_INFOS));
+        create_dual(caller, dealer, old_holders, new_holders, holder_infos)
+    }
+
+    /// `new_dual_session` as a transaction (`holder_infos` as for `new_session_entry`).
+    public entry fun new_dual_session_entry(
+        caller: &signer,
+        dealer: address,
+        old_holders: vector<address>,
+        new_holders: vector<address>,
+        holder_infos: vector<u8>,
+    ) {
+        new_dual_session(caller, dealer, old_holders, new_holders, parse_holder_infos(holder_infos));
     }
 
     fun create_dual(
@@ -336,7 +394,7 @@ module ace::pq_vss {
         dealer: address,
         old_holders: vector<address>,
         new_holders: vector<address>,
-        pins: vector<Option<address>>,
+        holder_infos: vector<Option<HolderInfo>>,
     ): address {
         let old_size = old_holders.length();
         let threshold = derived_threshold(old_size);
@@ -345,7 +403,7 @@ module ace::pq_vss {
         assert_no_duplicates(&new_holders);
         let share_holders = old_holders;
         share_holders.append(new_holders);
-        let (session_addr, _) = create_session(caller, dealer, share_holders, threshold, pins, old_size, new_threshold);
+        let (session_addr, _) = create_session(caller, dealer, share_holders, threshold, holder_infos, old_size, new_threshold);
         session_addr
     }
 
@@ -363,7 +421,7 @@ module ace::pq_vss {
         dealer: address,
         share_holders: vector<address>,
         threshold: u64,
-        recipient_keys: vector<Option<address>>,
+        holder_infos: vector<Option<HolderInfo>>,
         old_size: u64,
         new_threshold: u64,
     ): (address, signer) {
@@ -376,7 +434,7 @@ module ace::pq_vss {
             dealer,
             share_holders,
             threshold,
-            recipient_keys,
+            holder_infos,
             state_code: STATE__DEALER_COMMIT,
             deal_time_micros: 0,
             commitments: vector[],
@@ -452,7 +510,7 @@ module ace::pq_vss {
         assert!(session.state_code == STATE__RECIPIENT_ACK, error::invalid_state(E_WRONG_STATE));
         let (found, idx) = session.share_holders.index_of(&address_of(recipient));
         assert!(found, error::permission_denied(E_RECIPIENT_NOT_FOUND));
-        assert!(session.recipient_keys[idx].is_some(), error::invalid_state(E_NO_KEY_PINNED));
+        assert!(session.holder_infos[idx].is_some(), error::invalid_state(E_NO_KEY));
         assert!(!session.share_holder_acks[idx], error::invalid_state(E_ALREADY_ACKED));
         session.share_holder_acks[idx] = true;
         if (session.share_holder_acks.all(|ack| *ack)) {
@@ -470,7 +528,7 @@ module ace::pq_vss {
             position < session.share_holders.length() && session.share_holders[position] == address_of(recipient),
             error::permission_denied(E_RECIPIENT_NOT_FOUND),
         );
-        assert!(session.recipient_keys[position].is_some(), error::invalid_state(E_NO_KEY_PINNED));
+        assert!(session.holder_infos[position].is_some(), error::invalid_state(E_NO_KEY));
         assert!(!session.share_holder_acks[position], error::invalid_state(E_ALREADY_ACKED));
         session.share_holder_acks[position] = true;
         if (session.share_holder_acks.all(|ack| *ack)) {
@@ -745,16 +803,19 @@ module ace::pq_vss {
         exists<Session>(addr)
     }
 
+    #[view]
     public fun completed(session_addr: address): bool acquires Session {
         if (!exists<Session>(session_addr)) return false;
         Session[session_addr].state_code == STATE__SUCCESS
     }
 
+    #[view]
     public fun failed(session_addr: address): bool acquires Session {
         if (!exists<Session>(session_addr)) return false;
         Session[session_addr].state_code == STATE__FAILED
     }
 
+    #[view]
     public fun cancelled(session_addr: address): bool acquires Session {
         if (!exists<Session>(session_addr)) return false;
         Session[session_addr].state_code == STATE__CANCELLED
@@ -779,10 +840,9 @@ module ace::pq_vss {
     }
 
     #[view]
-    /// The key pinned per position: `some(epoch_change)` names the key `share_holders[k]`
-    /// registered with that attempt; `none` where the holder did not register.
-    public fun recipient_keys(session_addr: address): vector<Option<address>> acquires Session {
-        Session[session_addr].recipient_keys
+    /// The key and endpoint of each position's holder; `none` where it has no key.
+    public fun holder_infos(session_addr: address): vector<Option<HolderInfo>> acquires Session {
+        Session[session_addr].holder_infos
     }
 
     /// Per-position ACK flags of a completed session (1 = ACKed, 0 = revealed publicly).
@@ -914,23 +974,35 @@ module ace::pq_vss {
 
     #[test_only]
     /// ACKs from every signer in `ackers` for every position it holds (skipping positions with
-    /// no pinned key, which cannot ACK).
+    /// no key, which cannot ACK).
     public fun ack_for_testing(session_addr: address, ackers: &vector<signer>) acquires Session {
         let dual = is_dual(session_addr);
         ackers.for_each_ref(|a| {
             let holders = Session[session_addr].share_holders;
-            let pins = Session[session_addr].recipient_keys;
+            let infos = Session[session_addr].holder_infos;
             if (dual) {
                 range(0, holders.length()).for_each(|p| {
-                    if (holders[p] == address_of(a) && pins[p].is_some()) {
+                    if (holders[p] == address_of(a) && infos[p].is_some()) {
                         on_share_holder_ack_at(a, session_addr, p);
                     }
                 });
             } else {
                 let (found, p) = holders.index_of(&address_of(a));
-                if (found && pins[p].is_some()) on_share_holder_ack(a, session_addr);
+                if (found && infos[p].is_some()) on_share_holder_ack(a, session_addr);
             }
         });
+    }
+
+    #[test_only]
+    /// A `HolderInfo` with a dummy X-Wing key tweaked by `tweak` and the endpoint `http://n`.
+    public fun test_holder_info(tweak: u8): HolderInfo {
+        HolderInfo { pk: pke::enc_key_from_bytes(pke::test_xwing_ek_bytes(tweak)), endpoint: std::string::utf8(b"http://n") }
+    }
+
+    #[test_only]
+    /// `some(test_holder_info(i))` for every `i` in `0..n`.
+    public fun test_holder_infos(n: u64): vector<Option<HolderInfo>> {
+        range(0, n).map(|i| std::option::some(test_holder_info((i as u8))))
     }
 
     #[test_only]

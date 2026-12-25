@@ -8,13 +8,33 @@ use super::super::*;
 use crate::pq::types::VssLayout;
 use vss_common::pke;
 
+/// `pq_vss::HolderInfo`.
+#[derive(serde::Serialize, Clone)]
+struct InfoMirror {
+    pk: pke::EncryptionKey,
+    endpoint: String,
+}
+
+fn info() -> InfoMirror {
+    let (ek, _) = vss_common::pke_xwing::keygen_from_seed(&[1u8; vss_common::pke_xwing::DECAPSULATION_KEY_BYTES]);
+    InfoMirror { pk: pke::EncryptionKey::XWing(ek), endpoint: "http://n".into() }
+}
+
+fn keyed(pattern: &[bool]) -> Vec<Option<InfoMirror>> {
+    pattern.iter().map(|k| k.then(info)).collect()
+}
+
+fn has_key(v: &[Option<HolderInfo>]) -> Vec<bool> {
+    v.iter().map(Option::is_some).collect()
+}
+
 /// Field order of `pq_vss::Session` (wire-formats §5.5).
 #[derive(serde::Serialize)]
 struct VssMirror {
     dealer: Addr,
     share_holders: Vec<Addr>,
     threshold: u64,
-    recipient_keys: Vec<Option<Addr>>,
+    holder_infos: Vec<Option<InfoMirror>>,
     state_code: u8,
     deal_time_micros: u64,
     commitments: Vec<Vec<u8>>,
@@ -32,7 +52,7 @@ fn vss_mirror(holders: usize, old_size: u64, new_threshold: u64) -> VssMirror {
         dealer: [1; 32],
         share_holders: vec![[2; 32]; holders],
         threshold: 2,
-        recipient_keys: (0..holders).map(|i| (i != 1).then_some([5; 32])).collect(),
+        holder_infos: (0..holders).map(|i| (i != 1).then(info)).collect(),
         state_code: 2,
         deal_time_micros: 77,
         commitments: vec![vec![9; 32]; holders],
@@ -50,7 +70,10 @@ fn vss_mirror(holders: usize, old_size: u64, new_threshold: u64) -> VssMirror {
 fn pq_vss_single_session_bcs_and_layout() {
     let m = vss_mirror(4, 0, 0);
     let s: PqVssSessionBcs = bcs::from_bytes(&bcs::to_bytes(&m).unwrap()).unwrap();
-    assert_eq!(s.recipient_keys, vec![Some([5; 32]), None, Some([5; 32]), Some([5; 32])]);
+    assert_eq!(has_key(&s.holder_infos), vec![true, false, true, true]);
+    let first = s.holder_infos[0].as_ref().unwrap();
+    assert_eq!(first.endpoint, "http://n");
+    assert_eq!(first.xwing_key().unwrap(), xwing_from_pke(info().pk).unwrap());
     assert_eq!(s.deal_time_micros, 77);
     assert_eq!(s.share_holder_acks, vec![true, false, false, false]);
     assert_eq!(s.layout().unwrap(), VssLayout::Single { n: 4, t: 2 });
@@ -80,7 +103,7 @@ fn pq_dkg_session_bcs_layout() {
         vss_sessions: Vec<Addr>,
         qualified: Vec<bool>,
         epoch_change: Addr,
-        worker_keys: Vec<Option<Addr>>,
+        worker_infos: Vec<Option<InfoMirror>>,
         vss_start_micros: u64,
     }
     let g = Dkg {
@@ -93,12 +116,12 @@ fn pq_dkg_session_bcs_layout() {
         vss_sessions: vec![[3; 32]],
         qualified: vec![],
         epoch_change: [9; 32],
-        worker_keys: vec![Some([9; 32]), Some([9; 32]), Some([9; 32]), None],
+        worker_infos: keyed(&[true, true, true, false]),
         vss_start_micros: 1234,
     };
     let back: PqDkgSession = bcs::from_bytes(&bcs::to_bytes(&g).unwrap()).unwrap();
     assert_eq!(back.epoch_change, [9; 32]);
-    assert_eq!(back.worker_keys, vec![Some([9; 32]), Some([9; 32]), Some([9; 32]), None]);
+    assert_eq!(has_key(&back.worker_infos), vec![true, true, true, false]);
     assert_eq!(back.vss_start_micros, 1234);
     assert!(!back.dealing_phase_expired(1234 + DEALING_PHASE_MICROS - 1));
     assert!(back.dealing_phase_expired(1234 + DEALING_PHASE_MICROS));
@@ -124,8 +147,8 @@ fn pq_dkr_session_bcs_layout() {
         new_holder_digests: Vec<Vec<u8>>,
         agreed_digest: Vec<u8>,
         epoch_change: Addr,
-        old_keys: Vec<Option<Addr>>,
-        new_keys: Vec<Option<Addr>>,
+        old_infos: Vec<Option<InfoMirror>>,
+        new_infos: Vec<Option<InfoMirror>>,
         vss_start_micros: u64,
         opening_deadline_micros: u64,
     }
@@ -146,16 +169,18 @@ fn pq_dkr_session_bcs_layout() {
         new_holder_digests: vec![vec![]; 4],
         agreed_digest: vec![],
         epoch_change: [5; 32],
-        old_keys: vec![Some([5; 32]), None, Some([5; 32]), Some([5; 32])],
-        new_keys: vec![Some([5; 32]); 4],
+        old_infos: keyed(&[true, false, true, true]),
+        new_infos: keyed(&[true; 4]),
         vss_start_micros: 77,
         opening_deadline_micros: 300_000_100,
     };
     let back: PqDkrSession = bcs::from_bytes(&bcs::to_bytes(&d).unwrap()).unwrap();
     assert_eq!((back.previous_session, back.old_epoch_change), ([3; 32], [4; 32]));
     assert_eq!(back.epoch_change, [5; 32]);
-    assert_eq!(back.old_keys, vec![Some([5; 32]), None, Some([5; 32]), Some([5; 32])]);
-    assert_eq!(back.new_keys, vec![Some([5; 32]); 4]);
+    assert_eq!(has_key(&back.old_infos), vec![true, false, true, true]);
+    assert_eq!(has_key(&back.new_infos), vec![true; 4]);
+    assert_eq!(back.old_endpoint(0).unwrap(), "http://n");
+    assert!(back.old_endpoint(1).is_err());
     assert_eq!(back.vss_start_micros, 77);
     assert_eq!(back.opening_deadline_micros, 300_000_100);
     // AWAIT_DIGESTS: the dealing phase is over, whatever the time.

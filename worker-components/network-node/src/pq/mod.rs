@@ -62,7 +62,7 @@ mod tests;
 pub use chain::{AptosPqChain, PqChain};
 pub use limits::ChainLimits;
 pub use maintainer::{NetworkObservation, PqMaintainer, RunningEpochChange};
-pub use node::{NodeContext, PqConfig, TouchPolicy};
+pub use node::{run_session, NodeContext, PqConfig, SessionRun, TouchPolicy};
 pub use transport::{pq_router, HttpTransport, PqServe, PqServeTarget, PqTransport};
 pub use types::{Addr, VssLayout};
 pub use vss::{PilviVss, VssBackend};

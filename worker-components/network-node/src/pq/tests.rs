@@ -98,6 +98,7 @@ impl Harness {
             max_concurrent_serves: 64,
             reveal_grace_micros: grace,
             endpoint: format!("http://{}", hex::encode(&addr[..4])),
+            dk_override: None,
             faults,
             max_pulls_per_peer: 1,
             chain_limits: ChainLimits::default(),
@@ -382,29 +383,32 @@ async fn epoch_keys_are_per_attempt() {
     assert_eq!(ensure_attempt_key(chain.as_ref(), &st, &ec4, EP).await.unwrap(), KeyAction::Existing { epoch_change: ec4 });
 }
 
-/// BFT n = 4 (f = 1): one worker does not register in AWAIT_KEYS (offline), so it has no key in
-/// the attempt's key set and in every dealing: it gets no ciphertext, cannot ACK, and its
-/// positions are revealed (one per session, within f). It comes back right after the snapshot
-/// and registers: too late, the key is never pinned. It still deals from this attempt's seed;
-/// the DKG reaches DONE and all four shares are consistent.
+/// BFT n = 4 (f = 1): one worker does not register in AWAIT_KEYS (offline), so every session
+/// lists neither a key nor an endpoint for it: it gets no ciphertext, cannot ACK, its positions
+/// are revealed (one per session, within f), and nobody can pull its own dealing, so its session
+/// never completes and is cancelled when the dealing phase closes. It comes back right after the
+/// snapshot and registers: too late, the sessions never list it. The DKG reaches DONE with the
+/// other three dealers and the three live workers' shares are consistent.
 #[tokio::test]
 async fn dkg_n4_one_node_not_registering_is_revealed() {
     let mut h = Harness::new(4).await;
     let members = [0, 1, 2, 3];
+    let live = [0, 1, 2];
     let stale = 3;
     h.set_offline(stale);
     let (g, ec) = start_dkg(&mut h, &members).await; // snapshot taken here
     set_online(&mut h, stale);
     assert!(key_ids(&h, stale).await.is_empty());
-    let pinned = vec![Some(ec), Some(ec), Some(ec), None];
-    assert_eq!(h.world.dkg(&g).worker_keys, pinned);
+    let keyed = vec![true, true, true, false];
+    let has_key = |infos: &[Option<HolderInfo>]| infos.iter().map(Option::is_some).collect::<Vec<_>>();
+    assert_eq!(has_key(&h.world.dkg(&g).worker_infos), keyed);
 
     let view = Round { epoch_change: Some(ec), sessions: vec![g] };
     let mut done = false;
-    for _ in 0..30 {
+    for _ in 0..PHASE_ROUNDS {
         h.round(&members, &view).await;
         let mut all = true;
-        for &i in &members {
+        for &i in &live {
             all &= h.share(i, &g, &ec).await.is_some_and(|(s, _)| s == g);
         }
         if all {
@@ -414,19 +418,20 @@ async fn dkg_n4_one_node_not_registering_is_revealed() {
     }
     let dkg = h.world.dkg(&g);
     assert!(done, "DKG did not finish: {dkg:?}");
+    assert_eq!(dkg.qualified, vec![true, true, true, false]);
     assert_eq!(key_ids(&h, stale).await.last(), Some(&ec), "late key registered");
     for (j, v) in dkg.vss_sessions.iter().enumerate() {
-        let pins = h.world.client(h.nodes[0].addr).pq_vss(v).await.unwrap().s.recipient_keys;
-        assert_eq!(pins, pinned, "session {j}");
+        let infos = h.world.client(h.nodes[0].addr).pq_vss(v).await.unwrap().s.holder_infos;
+        assert_eq!(has_key(&infos), keyed, "session {j}");
         let (state, acks, revealed) = h.world.vss_state(v);
         if state == VSS_STATE_SUCCESS {
             assert!(!acks[stale] && revealed[stale]);
         }
     }
     let (state, _, _) = h.world.vss_state(&dkg.vss_sessions[stale]);
-    assert_ne!(state, VSS_STATE_DEALER_COMMIT, "the stale worker still deals from this attempt's seed");
+    assert_eq!(state, VSS_STATE_CANCELLED, "nobody can pull the stale worker's dealing");
     let mut shares = Vec::new();
-    for i in members {
+    for i in live {
         shares.push(h.share(i, &g, &ec).await.unwrap().1);
     }
     consistent_prf(&shares, 2);
@@ -514,23 +519,23 @@ async fn dkr_4_to_7(fault: DkrFault, restart: usize, forge_checks: bool) {
     assert!(done, "DKR did not finish: state {} q_rho {:?} digests {:?}", s.state_code, s.q_rho, s.new_holder_digests);
     // Q_ρ = every session that succeeded (at least n − f = 3), by dealer index.
     match fault {
-        DkrFault::Offline(i) => {
+        // A dealer the sessions list no endpoint for cannot be pulled from either.
+        DkrFault::Offline(i) | DkrFault::StaleKey(i) => {
             let want: Vec<u64> = (0..4u64).filter(|j| *j != i as u64).collect();
-            assert_eq!(s.q_rho, want, "frozen at the deadline without the offline dealer");
+            assert_eq!(s.q_rho, want, "frozen at the deadline without the unreachable dealer");
             let (state, _, _) = h.world.vss_state(&s.vss_sessions[i]);
-            assert_eq!(state, VSS_STATE_CANCELLED, "the offline dealer's session was cancelled");
+            assert_eq!(state, VSS_STATE_CANCELLED, "the unreachable dealer's session was cancelled");
         }
         _ => assert_eq!(s.q_rho, vec![0, 1, 2, 3]),
     }
     assert!(!forge_checks || forged);
-    // Every Q_rho session pinned exactly this attempt's epoch change, except a stale node's
-    // positions.
+    // Every Q_rho session carries a key for every position, except a stale node's.
     for &j in &s.q_rho {
-        let pins = h.world.client(h.nodes[0].addr).pq_vss(&s.vss_sessions[j as usize]).await.unwrap().s.recipient_keys;
-        for (p, pin) in pins.iter().enumerate() {
+        let infos = h.world.client(h.nodes[0].addr).pq_vss(&s.vss_sessions[j as usize]).await.unwrap().s.holder_infos;
+        for (p, info) in infos.iter().enumerate() {
             let node = if p < 4 { p } else { p - 4 };
             let stale = matches!(fault, DkrFault::StaleKey(s) if s == node);
-            assert_eq!(*pin, (!stale).then_some(ec2), "session {j} position {p}");
+            assert_eq!(info.is_some(), !stale, "session {j} position {p}");
         }
     }
     if let DkrFault::Offline(i) | DkrFault::StaleKey(i) = fault {
@@ -609,9 +614,9 @@ async fn forged_openings_are_rejected(h: &Harness, d: &Addr) {
     let target = &h.nodes[4];
     let k = 4u64;
     let v0 = h.world.client(target.addr).pq_vss(&s.vss_sessions[s.q_rho[0] as usize]).await.unwrap();
-    let pinned = v0.s.recipient_keys[4 + k as usize].expect("new holder 4 has a pinned key");
-    let regs = h.world.client(target.addr).registrations(&pinned).await.unwrap();
-    let ek = regs.iter().find(|(a, _)| *a == target.addr).unwrap().1.clone().unwrap().pk;
+    let ek = v0.s.holder_infos[4 + k as usize].as_ref().expect("new holder 4 has a key").xwing_key().unwrap();
+    // The recipient's key belongs to this DKR's attempt.
+    let pinned = s.epoch_change;
     let fake_y = pilvi::serialize_masked_opening(&pilvi::DualPolynomial::from_seed(&[9; 32], 2, 1).unwrap().eval_old(0).unwrap());
     let ct = |i: u64| {
         bcs::to_bytes(&pke::Ciphertext::XWing(pke_xwing::encrypt(&ek, &fake_y, &wire::opening_ad(d, i, k)).unwrap())).unwrap()
@@ -752,7 +757,7 @@ async fn dkr_4_to_4_failed_attempt_is_erased_then_retry_succeeds() {
     let ec2 = begin_attempt_at(&h, &nodes, 300).await;
     let ks = h.world.key_set_snapshot(&ec2, &h.addrs(&nodes));
     let d2 = h.world.new_pq_dkr(g, h.addrs(&nodes), &ks).unwrap();
-    assert_eq!((h.world.dkr(&d2).old_keys, h.world.dkr(&d2).new_keys), (vec![Some(ec2); 4], vec![Some(ec2); 4]));
+    assert!(h.world.dkr(&d2).old_infos.iter().chain(&h.world.dkr(&d2).new_infos).all(Option::is_some));
     let c = h.world.client(h.nodes[0].addr);
     while h.world.dkr(&d2).state_code == DKR_STATE_START_VSSS {
         c.touch_pq_dkr(&d2).await.unwrap();
@@ -950,6 +955,7 @@ async fn pull_serving_rules_and_dealer_restart_serves_identical_bytes() {
 
     let first = h.nodes[0].node.serve(&h.pull_req(&sk3, n3, MsgKind::Dealing, v, 3, 0)).await.unwrap();
     assert_eq!(wire::sha3(&wire::decode_dealing(&first).unwrap().ct).to_vec(), digest);
+    h.nodes[3].node.note_sessions_for_testing(&ec, [v]);
     h.nodes[3].node.verify_dealing_for_testing(&v, 3, &first).await.unwrap();
 
     let (osk, oaddr) = outsider(&h);

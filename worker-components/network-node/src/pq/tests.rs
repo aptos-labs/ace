@@ -906,6 +906,43 @@ async fn session_dealt_by(h: &Harness, g: &Addr, dealer: usize) -> Option<Addr> 
     None
 }
 
+/// The standalone recipient needs only what `pq-vss-recipient` is given: a session, an account,
+/// the decryption key and a state store. Node 3 never ran a node of its own here; a `Recipient`
+/// built from those four pulls its ciphertext from the dealer, verifies, stores and ACKs.
+#[tokio::test]
+async fn standalone_recipient_acks_from_the_session_alone() {
+    use super::recipient::{vss_name, Recipient};
+    let mut h = Harness::new(4).await;
+    let members = [0, 1, 2, 3];
+    let (g, ec) = start_dkg(&mut h, &members).await;
+    h.set_offline(3);
+    let view = Round { epoch_change: Some(ec), sessions: vec![g] };
+    let mut dealt = None;
+    for _ in 0..3 {
+        h.round(&members, &view).await;
+        if let Some(s) = session_dealt_by(&h, &g, 0).await {
+            if h.world.vss_state(&s).0 == VSS_STATE_RECIPIENT_ACK {
+                dealt = Some(s);
+                break;
+            }
+        }
+    }
+    let v = dealt.expect("node 0 committed its dealing");
+    // Node 3's key, from the seed its own node registered; nothing else of the node is used.
+    let seed = h.nodes[3].node.store_for_testing().get_epoch_seed(&ec).await.unwrap().expect("seed");
+    let dk = super::keys::share_keypair(&seed).1;
+    let raw = ace_state_store::open(&format!("file://{}", h.nodes[3].dir.display())).await.unwrap();
+    let store = Arc::new(PqState::open(raw).await.unwrap());
+    let r = Recipient::new(h.world.client(h.nodes[3].addr), store.clone(), h.nodes[3].sk.clone(), dk, h.net.clone());
+    for _ in 0..5 {
+        if r.advance(&v).await.unwrap() {
+            break;
+        }
+    }
+    assert!(h.world.vss_state(&v).1[3], "position 3 ACKed");
+    assert!(store.get_scratch(&v, &vss_name(&v, 3)).await.unwrap().is_some(), "the share is stored under the session");
+}
+
 /// Pull requests sent by node `requester` to node `responder` so far.
 fn pulls(h: &Harness, requester: usize, responder: usize) -> usize {
     h.net

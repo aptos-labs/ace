@@ -29,7 +29,7 @@ pub(in crate::pq::node) async fn advance(
     }
     node.note_dkr_sessions(&id, &d, &d.old_epoch_change);
     if dkr_dealing(d.state_code) {
-        children.discover(node, &d.vss_sessions, d.current_nodes.len() + k, None);
+        children.discover(node, &d.vss_sessions, Positions::Segment(Segment::New), None);
         return Ok(false);
     }
     if d.state_code != DKR_STATE_AWAIT_DIGESTS || node.chain.now_micros().await? >= d.opening_deadline_micros {

@@ -31,7 +31,7 @@ pub(in crate::pq::node) async fn advance(
         let mut discover = |d: &PqDkrSession| {
             let dealer =
                 if can_deal { node.bind_dealer(&d.vss_sessions, i, SeedSource::Dkr { old, attempt }) } else { None };
-            children.discover(node, &d.vss_sessions, i, dealer);
+            children.discover(node, &d.vss_sessions, Positions::Segment(Segment::Old), dealer);
         };
         discover(&d);
         if node.should_touch(d.state_code == DKR_STATE_START_VSSS, Some(i), d.current_nodes.len())

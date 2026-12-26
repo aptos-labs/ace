@@ -214,3 +214,21 @@ mod tests {
         assert!(pke_xwing::decrypt(&dk, &c1, &dealing_ad(&[6u8; 32], 3)).is_err());
     }
 }
+
+/// The X-Wing decryption key of the wire form `pke.DecryptionKey.toBytes()` (`02 ‖ ULEB(32) ‖
+/// seed`), as hex.
+pub fn xwing_dk_from_wire_hex(hex_str: &str) -> Result<pke_xwing::DecryptionKey> {
+    let b = hex::decode(hex_str.trim_start_matches("0x")).context("decryption key is not hex")?;
+    match b.split_first() {
+        Some((2, rest)) => pke_xwing::DecryptionKey::from_bytes(rest),
+        _ => anyhow::bail!("not an X-Wing decryption key (scheme byte 02 expected)"),
+    }
+}
+
+/// Error unless `info` (what a session lists for a holder) is the key `dk` belongs to.
+pub fn check_listed_key(dk: &pke_xwing::DecryptionKey, info: &super::chain::HolderInfo) -> Result<()> {
+    if pke_xwing::derive_encryption_key(dk)? != info.xwing_key()? {
+        anyhow::bail!("the key this session lists for this node is not the one its seed derives");
+    }
+    Ok(())
+}

@@ -24,7 +24,7 @@ pub(super) async fn advance(node: &Arc<NodeContext>, id: Addr, children: &mut vs
         let mut discover = |g: &PqDkgSession| {
             node.note_sessions(&ec, std::iter::once(id).chain(g.vss_sessions.iter().copied()));
             let dealer = if can_deal { node.bind_dealer(&g.vss_sessions, i, SeedSource::Epoch(ec)) } else { None };
-            children.discover(node, &g.vss_sessions, i, dealer);
+            children.discover(node, &g.vss_sessions, Positions::All, dealer);
         };
         discover(&g);
         if node.should_touch(g.state == DKG_STATE_START_VSSS, Some(i), g.workers.len())

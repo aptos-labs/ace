@@ -679,7 +679,7 @@ Source: `worker-components/network-node/src/pq/wire.rs` (`pull_signing_message`,
 | `pilvi.test.ts` (TS) | `ts-sdk/tests/` | Client reconstruction and robust decoding reproduce `test-fixtures/pilvi-dprf-kat-v1.json` |
 | Move `pq_rq::test_*_known_answers`, `test_eval_at_root_split` | `contracts/pq-vss/sources/pq_rq.move` | $R_q$ multiply-accumulate and evaluation against Python reference values |
 | Move `pq_vss_tests`, `pq_vss_kat_tests` | `contracts/pq-vss/tests/` | §5.2–§5.5: dual layout, per-segment caps and evaluation, dual challenge preimage, `z_hash` known answer, z upload, cancellation; dealing KAT `test-fixtures/pq-vss-dealing-kat-v1.json` |
-| `test-pq-vss-protocol`, `test-pq-dkg-protocol`, `test-pq-dkr-protocol` (scenarios) | `scenarios/` | §5.5–§5.7 end to end, one protocol at a time: sessions created from a list of holder keys and endpoints, real nodes (`network-node pq-vss | pq-dkg | pq-dkr`), pulls over HTTP, ACKs, completion on chain, shares stored |
+| `test-pq-vss-protocol`, `test-pq-dkg-protocol`, `test-pq-dkr-protocol` (scenarios) | `scenarios/` | §5.5–§5.7 end to end, one protocol at a time: sessions created from a list of holder keys and endpoints, real nodes (`network-node pq-vss-dealer | pq-vss-recipient | pq-dkg | pq-dkr`), pulls over HTTP, ACKs, completion on chain, shares stored |
 | pilvi `test-fixtures/pilvi-dkr-c-kat-v1.json` | pilvi crate (normative for §5.6) | DKR opening digest `d_k`; the Move side only compares opaque digests |
 
 If a wire format changes and some of these break while others pass, the implementations have drifted apart.

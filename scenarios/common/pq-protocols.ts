@@ -4,8 +4,8 @@
 /**
  * Helpers for the per-protocol scenarios (`test-pq-vss-protocol`, `-dkg-`, `-dkr-`): a session
  * of one protocol is created by a transaction that lists every holder's key and endpoint, and
- * each node runs its part with its own command (`network-node pq-vss | pq-dkg | pq-dkr`). There
- * is no network, epoch change or registration around it.
+ * each node runs its part with its own command (`network-node pq-vss-dealer | pq-vss-recipient |
+ * pq-dkg | pq-dkr`). There is no network, epoch change or registration around it.
  */
 
 import { Account, AccountAddress, Deserializer, Serializer } from '@aptos-labs/ts-sdk';
@@ -30,12 +30,15 @@ export interface ProtocolNode {
     port: number;
     /** What the sessions list as its endpoint. */
     endpoint: string;
-    /** 32-byte X-Wing seed of its key (`--pke-seed`). */
-    seed: Uint8Array;
+    /** The wire form of its decryption key, hex (`--pke-dk`). */
+    dkHex: string;
     pk: ACE.pke.EncryptionKey;
     /** State store URL (`file://…`, a directory of its own). */
     stateStore: string;
     stateDir: string;
+    /** A second store, for a dealer that runs next to this node's recipient: one process per
+     *  store. */
+    dealerStateStore: string;
 }
 
 export interface ProtocolTest {
@@ -50,17 +53,20 @@ const ENDPOINT_HOST = 'http://127.0.0.1';
 
 function newNode(i: number): ProtocolNode {
     const seed = Uint8Array.from(randomBytes(32));
-    const { encryptionKey } = ACE.pke.xwing.keygenFromSeed(seed);
+    const { encryptionKey, decryptionKey } = ACE.pke.xwing.keygenFromSeed(seed);
+    const scheme = ACE.pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305;
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), `ace-protocol-node${i}-`));
+    const dealerDir = fs.mkdtempSync(path.join(os.tmpdir(), `ace-protocol-dealer${i}-`));
     const port = WORKER_BASE_PORT + i;
     return {
         account: accountFromSeed(100 + i),
         port,
         endpoint: `${ENDPOINT_HOST}:${port}`,
-        seed,
-        pk: new ACE.pke.EncryptionKey(ACE.pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305, encryptionKey),
+        dkHex: Buffer.from(new ACE.pke.DecryptionKey(scheme, decryptionKey).toBytes()).toString('hex'),
+        pk: new ACE.pke.EncryptionKey(scheme, encryptionKey),
         stateStore: `file://${stateDir}`,
         stateDir,
+        dealerStateStore: `file://${dealerDir}`,
     };
 }
 
@@ -114,19 +120,29 @@ export function createdSession(out: TxnOutcome, module: 'pq_vss' | 'pq_dkg' | 'p
     return AccountAddress.fromString(String(e.data.session_addr), { maxMissingChars: 63 });
 }
 
-type Command = 'pq-vss' | 'pq-dkg' | 'pq-dkr';
+type Command = 'pq-vss-dealer' | 'pq-vss-recipient' | 'pq-dkg' | 'pq-dkr';
+
+/** What each command takes besides the chain, the account and the state store: the flag that
+ *  names its session, whether it serves peers (`--serve-port`), whether it decrypts (`--pke-dk`). */
+const COMMANDS: Record<Command, { session: string; serves: boolean; decrypts: boolean }> = {
+    'pq-vss-dealer': { session: '--vss-session', serves: true, decrypts: false },
+    'pq-vss-recipient': { session: '--vss-session', serves: false, decrypts: true },
+    'pq-dkg': { session: '--dkg-session', serves: true, decrypts: true },
+    'pq-dkr': { session: '--dkr-session', serves: true, decrypts: true },
+};
 
 /** Spawn `network-node <command>` for `node` on `session`. */
 export function spawnProtocol(test: ProtocolTest, command: Command, node: ProtocolNode, session: AccountAddress): ChildProcess {
+    const c = COMMANDS[command];
     const args = [
         command,
         '--ace-deployment-api', LOCALNET_URL,
         '--account-addr', node.account.accountAddress.toStringLong(),
         '--account-sk', `0x${ed25519PrivateKeyHex(node.account)}`,
-        '--state-store', node.stateStore,
-        '--session', session.toStringLong(),
-        '--serve-port', String(node.port),
-        '--pke-seed', Buffer.from(node.seed).toString('hex'),
+        '--state-store', command === 'pq-vss-dealer' ? node.dealerStateStore : node.stateStore,
+        c.session, session.toStringLong(),
+        ...(c.serves ? ['--serve-port', String(node.port)] : []),
+        ...(c.decrypts ? ['--pke-dk', `0x${node.dkHex}`] : []),
     ];
     const proc = spawnWithLog(args, `ace-${command}-${node.account.accountAddress.toStringLong().slice(0, 10)}`);
     test.processes.push(proc);

@@ -91,10 +91,11 @@ mod vss;
 
 use super::chain::*;
 use super::keys;
+use super::recipient::{revealed_share, vss_name, PullSlots, Positions, Recipient};
 use super::limits::{ChainLimits, LimitedChain};
 use super::transport::{Backoff, FetchError, PqServe, PqTransport, RateLimit, RateLimiter, RetryPolicy, ServeError};
 use super::types::{addr_hex, Addr, Segment, VssLayout};
-use super::vss::{CommitView, Dealing, VssBackend, VssParams};
+use super::vss::{Dealing, VssBackend, VssParams};
 use super::wire::{self, DealingMsg, MsgKind, OpeningMsg, PullRequest, SignedPullRequest, WIRE_VERSION};
 use crate::wlog;
 use client::Children;
@@ -142,10 +143,6 @@ fn share_record_session(b: &[u8]) -> Option<Addr> {
         return None;
     }
     b[1..33].try_into().ok()
-}
-
-fn vss_name(vss: &Addr, position: usize) -> String {
-    format!("vss/{}/{}", hex::encode(vss), position)
 }
 
 /// Old-segment share of attempt `attempt`, stored under the DKR's old epoch change.
@@ -282,8 +279,8 @@ pub struct NodeContext {
     cfg: PqConfig,
     limiter: RateLimiter,
     serve_slots: Semaphore,
-    /// Peer → its pull slots ([`PqConfig::max_pulls_per_peer`]).
-    peer_pulls: Mutex<HashMap<Addr, Arc<Semaphore>>>,
+    /// Pulls in flight per peer ([`PqConfig::max_pulls_per_peer`]), shared with the recipients.
+    pull_slots: Arc<PullSlots>,
     /// Held while an attempt's `dkr_seed` may be created: every DKR of the attempt deals from
     /// the same one, so two dealers must never both sample it.
     seed_lock: tokio::sync::Mutex<()>,
@@ -350,7 +347,7 @@ impl NodeContext {
             sk,
             limiter: RateLimiter::new(cfg.serve_rate),
             serve_slots: Semaphore::new(cfg.max_concurrent_serves.max(1)),
-            peer_pulls: Mutex::new(HashMap::new()),
+            pull_slots: Arc::new(PullSlots::new(cfg.max_pulls_per_peer)),
             seed_lock: tokio::sync::Mutex::new(()),
             cfg,
             serve_src: Mutex::new(HashMap::new()),
@@ -565,10 +562,7 @@ impl NodeContext {
         if *from == self.me() {
             return self.serve_verified(kind, &req.request).await.map_err(ServeError::into_fetch_error);
         }
-        let slots = self.peer_pulls.lock().unwrap().entry(*from).or_insert_with(|| {
-            Arc::new(Semaphore::new(self.cfg.max_pulls_per_peer.max(1)))
-        }).clone();
-        let _slot = slots.acquire().await.map_err(|e| FetchError::Retry(e.to_string()))?;
+        let _slot = self.pull_slots.acquire(from).await.map_err(|e| FetchError::Retry(e.to_string()))?;
         self.transport.fetch(from, endpoint, wire::encode(&req)).await
     }
 
@@ -634,12 +628,7 @@ impl NodeContext {
             }
         }
         if v.s.state_code == VSS_STATE_SUCCESS && v.s.reveal_verified.get(position).copied().unwrap_or(false) {
-            let reveal = self.chain.vss_revealed_opening(&v.addr, position as u64).await?;
-            let z = self.chain.vss_z(&v.addr).await?;
-            let commitments = v.commitments32()?;
-            let z_hash = v.z_hash32()?;
-            let view = CommitView { commitments: &commitments, z_hash: &z_hash };
-            let share = self.vss.share_from_reveal(&Self::params(v), position, &reveal, &z, &view)?;
+            let share = revealed_share(self.chain.as_ref(), v, position).await?;
             if let Some((ec, name)) = &slot {
                 self.store.put_scratch(ec, name, &pilvi::serialize_share(&share)).await?;
             }
@@ -843,31 +832,37 @@ impl NodeContext {
         Ok(body)
     }
 
-    /// Check a pulled dealing for position `p` of `v` and decrypt and verify it: digest against
-    /// the chain, X-Wing under the key the session lists, Π_LA against the commitments and `z_hash`.
-    async fn verify_dealing(&self, v: &PqVssSession, p: usize, body: &[u8]) -> Result<pilvi::Share> {
-        let m = wire::decode_dealing(body)?;
-        if m.vss_session != v.addr || m.position != p as u64 {
-            bail!("dealing is for another session or position");
-        }
-        let info = v.s.holder_infos.get(p).ok_or_else(|| anyhow!("position {p} out of range"))?;
-        let Some(info) = info else { bail!("this position has no key and receives no dealing") };
-        let attempt = self.attempt_of(&v.addr)?;
-        if v.s.ct_digests.get(p).map(|d| d.as_slice()) != Some(&wire::sha3(&m.ct)[..]) {
-            bail!("ciphertext digest does not match the on-chain ct_digest");
-        }
-        let ct = match bcs::from_bytes::<pke::Ciphertext>(&m.ct) {
-            Ok(pke::Ciphertext::XWing(c)) => c,
-            _ => bail!("not a BCS X-Wing ciphertext"),
+    /// The recipient of `id`'s positions of this node (`positions`): the key it decrypts with is
+    /// the one this node's seed for the session's attempt derives, and it keeps what it receives
+    /// where [`NodeContext::vss_scratch_slot`] says. `None`: the node has no seed for the
+    /// attempt, so it cannot receive anything (it does not ACK, and its positions are revealed).
+    async fn recipient_for(self: &Arc<Self>, id: Addr, positions: Positions) -> Result<Option<Recipient>> {
+        let attempt = self.attempt_of(&id)?;
+        let dk = match &self.cfg.dk_override {
+            Some(dk) => dk.clone(),
+            None => match keys::share_dk(&self.store, &attempt).await? {
+                Some(dk) => dk,
+                None => {
+                    self.warn_once(format!("no-seed/{}", hex::encode(attempt)), || {
+                        format!("pq: no epoch seed for epoch change {}: this node cannot receive its shares", addr_hex(&attempt))
+                    });
+                    return Ok(None);
+                }
+            },
         };
-        let dk = self.holder_dk(&attempt, info).await?;
-        let pt = Zeroizing::new(
-            pke_xwing::decrypt(&dk, &ct, &keys::dealing_ad(&v.addr, m.position)).map_err(|e| anyhow!("decryption: {e:#}"))?,
-        );
-        let commitments = v.commitments32()?;
-        let z_hash = v.z_hash32()?;
-        let view = CommitView { commitments: &commitments, z_hash: &z_hash };
-        self.vss.verify(&Self::params(v), p, &pt, &view).map_err(|e| anyhow!("VSS verification failed: {e:#}"))
+        let (node, wanted_node) = (self.clone(), self.clone());
+        let mut r = Recipient::new(self.chain.clone(), self.store.clone(), self.sk.clone(), dk, self.transport.clone());
+        r.local = Some(self.clone());
+        r.slots = self.pull_slots.clone();
+        r.retry = self.cfg.retry;
+        r.slot = Arc::new(move |v, p| node.vss_scratch_slot(v, p));
+        r.wanted = Arc::new(move || wanted_node.session_active(&id));
+        r.positions = positions;
+        #[cfg(test)]
+        {
+            r.withhold_acks_from_others = self.cfg.faults.withhold_acks_from_others;
+        }
+        Ok(Some(r))
     }
 
     /// Check a pulled masked opening from old holder `i` to this node (new holder `k`): sender
@@ -922,9 +917,10 @@ impl NodeContext {
     }
 
     #[cfg(test)]
-    pub async fn verify_dealing_for_testing(&self, vss: &Addr, p: usize, body: &[u8]) -> Result<()> {
+    pub async fn verify_dealing_for_testing(self: &Arc<Self>, vss: &Addr, p: usize, body: &[u8]) -> Result<()> {
         let v = self.chain.pq_vss(vss).await?;
-        self.verify_dealing(&v, p, body).await.map(|_| ())
+        let r = self.recipient_for(*vss, Positions::All).await?.ok_or_else(|| anyhow!("no epoch seed"))?;
+        r.verify_dealing(&v, p, body).map(|_| ())
     }
 
     #[cfg(test)]

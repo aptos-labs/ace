@@ -5,7 +5,7 @@
 
 use super::*;
 
-pub(super) async fn run(node: Arc<NodeContext>, id: Addr) {
+pub(in crate::pq::node) async fn run(node: Arc<NodeContext>, id: Addr) {
     while node.session_active(&id) && client::retry("vss dealer", &id, advance(&node, id).await).await {}
 }
 

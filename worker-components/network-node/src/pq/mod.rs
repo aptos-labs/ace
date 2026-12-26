@@ -27,6 +27,9 @@
 //! * [`transport`] — the pull client ([`PqTransport`], HTTP implementation),
 //!   pull backoff, the per-requester rate limiter and the one HTTP route
 //!   (`POST /pq/v1/fetch`). Nodes accept no unsolicited large uploads.
+//! * [`recipient`] — the VSS recipient client: a session, an account, a key and a state store
+//!   are all it needs (`network-node pq-vss-recipient`); the DKG and DKR clients start it with
+//!   their own handles.
 //! * `epoch_cli` — one async client per committee membership, including
 //!   both sides of an epoch change for a returning worker.
 //! * [`node`] — epoch change, DKG, DKR and VSS clients. A parent
@@ -48,6 +51,7 @@ pub mod keys;
 pub mod limits;
 pub mod maintainer;
 pub mod node;
+pub mod recipient;
 pub mod retention;
 pub mod transport;
 pub mod types;

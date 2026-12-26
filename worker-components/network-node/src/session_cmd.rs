@@ -1,10 +1,11 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! The per-protocol commands (`network-node pq-vss | pq-dkg | pq-dkr`): this node's part of one
-//! PQ session, without a maintainer or an epoch change around it. The session names everything
-//! the node needs: who the holders are, the key and endpoint of each. The node serves peer pulls
-//! on its own port and keeps what it receives in its state store.
+//! The per-protocol commands that serve peers (`network-node pq-vss-dealer | pq-dkg | pq-dkr`):
+//! this node's part of one PQ session, without a maintainer or an epoch change around it. The
+//! session names everything the node needs: who the holders are, the key and endpoint of each.
+//! The node serves peer pulls on its own port and keeps what it receives in its state store.
+//! (The VSS recipient serves nobody: `network-node pq-vss-recipient`, [`crate::pq::recipient`].)
 
 use crate::pq::{
     run_session, AptosPqChain, HttpTransport, NodeContext, PilviVss, PqConfig, PqServeTarget, SessionRun,
@@ -19,7 +20,6 @@ use vss_common::{normalize_account_addr, parse_ed25519_signing_key_hex, AptosRpc
 pub struct SessionConfig {
     pub ace_deployment_api: String,
     pub ace_deployment_apikey: Option<String>,
-    pub ace_deployment_gaskey: Option<String>,
     pub account_addr: String,
     pub account_sk_hex: String,
     /// `--state-store <url>`.
@@ -28,14 +28,10 @@ pub struct SessionConfig {
     pub session: String,
     /// Port of the pull route; the endpoint the session lists for this node must reach it.
     pub serve_port: u16,
-    /// 32-byte X-Wing seed (hex) of the key the session lists for this node. If absent, the key
-    /// is the one the node's own epoch seed derives, as in a real epoch change.
-    pub pke_seed_hex: Option<String>,
-}
-
-fn parse_seed(hex_str: &str) -> Result<[u8; 32]> {
-    let b = hex::decode(hex_str.trim_start_matches("0x")).context("--pke-seed is not hex")?;
-    b.as_slice().try_into().map_err(|_| anyhow!("--pke-seed must be 32 bytes"))
+    /// The wire form of the decryption key of the key the session lists for this node, hex
+    /// (`pke.DecryptionKey.toBytes()`). Only the DKG and DKR commands take it; the VSS dealer
+    /// decrypts nothing.
+    pub pke_dk_hex: Option<String>,
 }
 
 /// Run `kind` on the configured session until this node's duties are done, then keep serving
@@ -44,13 +40,13 @@ pub async fn run_session_command(cfg: SessionConfig, kind: SessionRun, shutdown_
     let rpc = AptosRpc::new_with_gas_key(
         cfg.ace_deployment_api.clone(),
         cfg.ace_deployment_apikey.clone(),
-        cfg.ace_deployment_gaskey.clone(),
+        None,
     );
     let sk = parse_ed25519_signing_key_hex(&cfg.account_sk_hex)?;
     let store = open_state_store(Some(&cfg.state_store)).await?.ok_or_else(|| anyhow!("--state-store is required"))?;
     let chain = Arc::new(AptosPqChain::new(rpc, &normalize_account_addr(&cfg.account_addr), sk.clone())?);
-    let dk_override = match &cfg.pke_seed_hex {
-        Some(h) => Some(vss_common::pke_xwing::keygen_from_seed(&parse_seed(h)?).1),
+    let dk_override = match &cfg.pke_dk_hex {
+        Some(h) => Some(crate::pq::keys::xwing_dk_from_wire_hex(h)?),
         None => None,
     };
     let node = Arc::new(NodeContext::new(

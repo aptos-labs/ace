@@ -28,57 +28,96 @@ struct Cli {
 enum Commands {
     /// Run the network-node supervisor for one committee member.
     Run(RunArgs),
-    /// Take this node's part in one PQ VSS session (dealer and/or position holder).
-    PqVss(SessionArgs),
-    /// Take this node's part in one PQ DKG session (dealer and recipient of each of its VSS
-    /// sessions).
-    PqDkg(SessionArgs),
-    /// Take this node's part in one PQ DKR session (old holder and/or new holder).
-    PqDkr(SessionArgs),
+    /// The dealer of one PQ VSS session: commit its dealing, serve the ciphertexts, reveal.
+    PqVssDealer(VssDealerArgs),
+    /// The recipient of one PQ VSS session: pull this account's ciphertext, verify, store, ACK.
+    PqVssRecipient(VssRecipientArgs),
+    /// This node's part in one PQ DKG session (dealer and recipient of each of its VSS sessions).
+    PqDkg(DkgArgs),
+    /// This node's part in one PQ DKR session (old holder and/or new holder).
+    PqDkr(DkrArgs),
 }
 
-/// What the per-protocol commands need. The session lists the key and endpoint of every
-/// holder; nothing else is read from the chain's registrations.
+/// Flags of the commands that serve peers (they host a dealer): the chain, the account, the
+/// state store and the port peers pull from.
 #[derive(Parser)]
-struct SessionArgs {
-    /// Aptos fullnode URL.
+struct HostArgs {
     #[arg(long, default_value = "http://localhost:8080/v1")]
     ace_deployment_api: String,
     #[arg(long)]
     ace_deployment_apikey: Option<String>,
     #[arg(long)]
-    ace_deployment_gaskey: Option<String>,
+    account_addr: String,
+    /// Ed25519 private key hex (0x prefix optional).
+    #[arg(long)]
+    account_sk: String,
+    #[arg(long)]
+    state_store: String,
+    /// Port this node serves peer pulls on; the session must list an endpoint that reaches it.
+    #[arg(long)]
+    serve_port: u16,
+}
+
+#[derive(Parser)]
+struct VssDealerArgs {
+    #[arg(long)]
+    vss_session: String,
+    #[command(flatten)]
+    host: HostArgs,
+}
+
+#[derive(Parser)]
+struct DkgArgs {
+    #[arg(long)]
+    dkg_session: String,
+    /// The decryption key (`pke.DecryptionKey.toBytes()`, hex) of the key the session lists.
+    #[arg(long)]
+    pke_dk: String,
+    #[command(flatten)]
+    host: HostArgs,
+}
+
+#[derive(Parser)]
+struct DkrArgs {
+    #[arg(long)]
+    dkr_session: String,
+    #[arg(long)]
+    pke_dk: String,
+    #[command(flatten)]
+    host: HostArgs,
+}
+
+/// As `vss-recipient run` of the v5 stack, plus the state store the shares are kept in.
+#[derive(Parser)]
+struct VssRecipientArgs {
+    #[arg(long, default_value = "http://localhost:8080/v1")]
+    ace_deployment_api: String,
+    #[arg(long)]
+    ace_deployment_apikey: Option<String>,
+    #[arg(long)]
+    vss_session: String,
+    #[arg(long)]
+    pke_dk: String,
     #[arg(long)]
     account_addr: String,
     /// Ed25519 private key hex (0x prefix optional).
     #[arg(long)]
     account_sk: String,
-    /// State store URL (`file:///dir`, `sqlite:///path.db`, ...).
     #[arg(long)]
     state_store: String,
-    /// The session's object address.
-    #[arg(long)]
-    session: String,
-    /// Port this node serves peer pulls on; the session must list an endpoint that reaches it.
-    #[arg(long)]
-    serve_port: u16,
-    /// 32-byte X-Wing seed (hex) of the key the session lists for this node.
-    #[arg(long)]
-    pke_seed: Option<String>,
 }
 
-impl SessionArgs {
-    fn config(self) -> network_node::SessionConfig {
+impl HostArgs {
+    fn config(self, session: String, pke_dk: Option<String>) -> network_node::SessionConfig {
         network_node::SessionConfig {
             ace_deployment_api: self.ace_deployment_api,
             ace_deployment_apikey: self.ace_deployment_apikey,
-            ace_deployment_gaskey: self.ace_deployment_gaskey,
             account_addr: self.account_addr,
             account_sk_hex: self.account_sk,
             state_store: self.state_store,
-            session: self.session,
+            session,
             serve_port: self.serve_port,
-            pke_seed_hex: self.pke_seed,
+            pke_dk_hex: pke_dk,
         }
     }
 }
@@ -349,13 +388,35 @@ fn build_mode(args: &RunArgs) -> network_node::Mode {
     }
 }
 
-async fn run_session_cmd(args: SessionArgs, kind: network_node::SessionRun) {
+fn shutdown_on_ctrl_c() -> oneshot::Receiver<()> {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
         let _ = shutdown_tx.send(());
     });
-    if let Err(e) = network_node::run_session_command(args.config(), kind, shutdown_rx).await {
+    shutdown_rx
+}
+
+async fn run_recipient_cmd(a: VssRecipientArgs) {
+    let cfg = network_node::pq::recipient::RunConfig {
+        rpc_url: a.ace_deployment_api,
+        rpc_api_key: a.ace_deployment_apikey,
+        rpc_gas_key: None,
+        vss_session: a.vss_session,
+        account_addr: a.account_addr,
+        account_sk_hex: a.account_sk,
+        pke_dk_hex: a.pke_dk,
+        state_store: a.state_store,
+    };
+    if let Err(e) = network_node::pq::recipient::run(cfg, shutdown_on_ctrl_c()).await {
+        eprintln!("vss-recipient: fatal: {:#}", e);
+        std::process::exit(1);
+    }
+}
+
+async fn run_session_cmd(cfg: network_node::SessionConfig, kind: network_node::SessionRun) {
+    let shutdown_rx = shutdown_on_ctrl_c();
+    if let Err(e) = network_node::run_session_command(cfg, kind, shutdown_rx).await {
         network_node::wlog!("network-node: fatal: {:#}", e);
         std::process::exit(1);
     }
@@ -380,8 +441,11 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        Commands::PqVss(args) => run_session_cmd(args, network_node::SessionRun::Vss).await,
-        Commands::PqDkg(args) => run_session_cmd(args, network_node::SessionRun::Dkg).await,
-        Commands::PqDkr(args) => run_session_cmd(args, network_node::SessionRun::Dkr).await,
+        Commands::PqVssDealer(a) => {
+            run_session_cmd(a.host.config(a.vss_session, None), network_node::SessionRun::VssDealer).await
+        }
+        Commands::PqVssRecipient(a) => run_recipient_cmd(a).await,
+        Commands::PqDkg(a) => run_session_cmd(a.host.config(a.dkg_session, Some(a.pke_dk)), network_node::SessionRun::Dkg).await,
+        Commands::PqDkr(a) => run_session_cmd(a.host.config(a.dkr_session, Some(a.pke_dk)), network_node::SessionRun::Dkr).await,
     }
 }

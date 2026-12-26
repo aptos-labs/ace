@@ -5,11 +5,11 @@
 
 use super::*;
 
-mod dealer;
+pub(super) mod dealer;
 mod recipient;
 
-/// One recipient position across all sessions, plus our own dealer (if any).
-/// The parent resolves both the position and the dealer's seed binding.
+/// One recipient per session (for the positions it serves), plus our own dealer (if any). The
+/// parent resolves the dealer's seed binding.
 #[derive(Default)]
 pub(super) struct Clients {
     dealers: Children,
@@ -24,7 +24,7 @@ impl Clients {
         &mut self,
         node: &Arc<NodeContext>,
         sessions: &[Addr],
-        position: usize,
+        positions: Positions,
         dealer: Option<Addr>,
     ) {
         if self.stopped {
@@ -35,11 +35,11 @@ impl Clients {
             #[cfg(test)]
             if self.round {
                 self.recipients.start(id, async move {
-                    manual::check(recipient::advance(&node, id, position).await);
+                    manual::check(recipient::advance(&node, id, positions).await);
                 });
                 continue;
             }
-            self.recipients.start(id, recipient::run(node, id, position));
+            self.recipients.start(id, recipient::run(node, id, positions));
         }
         if let Some(id) = dealer {
             let node = node.clone();

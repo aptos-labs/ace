@@ -2,6 +2,8 @@
 
 This example shows how to gate ACE-encrypted content behind a Solana payment: users pay on-chain, then prove the payment to ACE workers via a signed Solana transaction to obtain the decryption key.
 
+> This example uses threshold IBE, which release-v5 ACE networks serve. Run its local ACE network from a checkout of the `release-v5` branch.
+
 ## Overview
 
 This demo shows how to:
@@ -72,7 +74,7 @@ pay-to-download-solana/
 
 ### Step 1: Start the ACE Local Network
 
-From the repo root:
+From the root of a `release-v5` checkout:
 
 ```bash
 cd scenarios

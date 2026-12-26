@@ -11,6 +11,8 @@ minimal pay-to-download marketplace. You will:
 5. Confirm the buyer **still cannot** decrypt the unpaid item — domain-binding
    isolates each ciphertext to its specific item name.
 
+> This tutorial uses threshold IBE, which release-v5 ACE networks (such as the public testnet deployment below) serve.
+
 The whole tutorial uses the public ACE testnet deployment, bundled in the SDK
 as `ACE.knownDeployments.preview20260610`. You only need to visit the faucet
 once: a single click funds **Alice** with ~10 APT, and she will send Bob a

@@ -35,7 +35,6 @@ function templateInputsFromNode(node: TrackedNode): TemplateInputs {
     return {
         identity: {
             accountAddr: node.accountAddr,
-            pkeEk:       node.pkeEk ?? '',
         },
         blob: {
             rpcUrl:        node.rpcUrl,
@@ -162,7 +161,6 @@ export async function editNodeCommand(opts: { profile?: string; account?: string
     const nodeArgs = {
         accountAddr: node.accountAddr,
         accountSk:   node.accountSk ?? '',
-        pkeDk:       node.pkeDk ?? '',
     };
     const { image, rpcApiKey, gasStationKey } = updatedNode;
     const chainRpc = updatedNode.chainRpc;
@@ -172,7 +170,7 @@ export async function editNodeCommand(opts: { profile?: string; account?: string
         console.log('Metadata-management-only profile saved.');
         console.log('This CLI only saved local profile metadata; it did not update a running service.');
         if (node.endpoint !== updatedNode.endpoint) {
-            console.log('Not automatic: node edit does not update endpoint registration on-chain.');
+            console.log('Not automatic: the node registers its endpoint at each epoch change; restart it with the new one.');
         }
         console.log('Apply these changes through the deployment system that runs this node.');
         return;

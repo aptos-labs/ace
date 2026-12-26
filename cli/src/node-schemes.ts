@@ -98,7 +98,6 @@ export interface TemplateInputs {
     /** This node's identity (auto-generated). Shown read-only in the form. */
     identity: {
         accountAddr: string;
-        pkeEk:       string;
     };
     /** Deployment blob values, used for the read-only block + key pre-fill. */
     blob: {
@@ -160,9 +159,6 @@ const CHAIN_RPC_PLACEHOLDERS: Record<keyof ChainRpcOverrides, string> = {
     aptosShelbynetApikey: 'AG-yourkey...',
     aptosShelbyPrivateBetaApi:    'https://<your-shelby-private-beta-fullnode>/v1',
     aptosShelbyPrivateBetaApikey: 'AG-yourkey...',
-    solanaMainnetBetaRpc: 'https://api.mainnet-beta.solana.com',
-    solanaTestnetRpc:     'https://api.testnet.solana.com',
-    solanaDevnetRpc:      'https://api.devnet.solana.com',
 };
 
 const CHAIN_RPC_KEYS = Object.keys(CHAIN_RPC_PLACEHOLDERS) as (keyof ChainRpcOverrides)[];
@@ -251,7 +247,6 @@ function readonlyIdentityBlock(t: TemplateInputs): string {
     return [
         `# ── Read-only identity / deployment binding (do NOT uncomment) ────────────────`,
         `#  accountAddr     = "${t.identity.accountAddr}"`,
-        `#  pkeEk           = "${t.identity.pkeEk}"`,
         `#  aceAddr         = "${t.blob.aceAddr}"`,
         ...(t.blob.nodeRpcUrl ? ['#  rpcUrl is the admin-facing RPC URL.'] : []),
         `#  rpcUrl          = "${t.blob.rpcUrl}"`,
@@ -487,7 +482,7 @@ export interface ParsedNodeForm {
 }
 
 const FORBIDDEN_TOP = new Set([
-    'accountAddr', 'pkeEk', 'pkeDk', 'accountSk', 'aceAddr', 'rpcUrl', 'nodeRpcUrl',
+    'accountAddr', 'accountSk', 'aceAddr', 'rpcUrl', 'nodeRpcUrl',
     'platform', 'mode', 'gcp', 'docker', 'local',
 ]);
 

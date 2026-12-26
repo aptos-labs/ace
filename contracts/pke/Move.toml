@@ -2,8 +2,12 @@
 name = "PKE"
 version = "1.0.0"
 authors = []
+upgrade_policy = "immutable"
 
 [addresses]
+ace = "_"
+
+[dev-addresses]
 ace = "0xcafe"
 
 [dependencies.AptosFramework]

@@ -1,21 +1,19 @@
 # ACE Trust Model
 
-This document is the threat model for the ACE protocol — who is trusted, what they're trusted for, what an adversary can do, and what specifically is *not* protected.
+The threat model of the network: who is trusted, for what, what an adversary can do, and what is not protected.
 
-For cryptographic constructions, see [`cryptography/`](./cryptography/). For protocol state machines, see [`protocols.md`](./protocols.md). For shared term definitions, see [`glossary.md`](./glossary.md).
+Constructions: [`cryptography/`](./cryptography/). State machines: [`protocols.md`](./protocols.md). Terms: [`glossary.md`](./glossary.md).
 
 ---
 
 ## 0. Deployment model
 
-This version of ACE is a **permissioned protocol**. Operators are explicitly admitted by the existing committee (or by the admin in the bootstrap epoch) via on-chain proposals + threshold-vote approval. There is no on-chain reward, fee, or stake mechanism for operators; the design assumes operators are **incentivized by default** — typically because they are part of a consortium that wants the system to exist, or are compensated out-of-band by the admin.
+The network is **permissioned**. The committee admits and removes nodes, creates and drops secrets, and switches versions, all by proposals that need $n - f$ votes of the current committee of $n$, $f = \lfloor (n-1)/3 \rfloor$ ([`protocols.md`](./protocols.md) §3.5). Nobody else controls the contracts: the core and every version are immutable, a version's account has no key, and the deployment operator's only act is genesis ([`protocols.md`](./protocols.md) §2). There is no on-chain reward, fee or stake for nodes; the design assumes they are motivated outside the protocol (a consortium that wants the service to exist, or compensation agreed off chain).
 
-**Implications for the threat model.**
-
-- **Sybil resistance is operational, not cryptoeconomic.** The protocol does not gate operator admission on stake, work, or external identity. The committee's vote *is* the gate. An admin or supermajority that admits unqualified operators bypasses ACE's security entirely.
-- **No on-chain accountability.** A misbehaving operator (returns wrong shares, refuses to deal, refuses to ACK) is removed via committee-change vote, not by automatic slashing. ACE has no "punish a worker" primitive.
-- **Operators trust other operators institutionally.** The committee is small (typically 3–10), known to each other, and aligned by incentives outside the protocol.
-- **Threat actors are a *subset* of admitted operators**, plus the usual external parties (decryption requesters, RPC providers, chain validators).
+- **Admission is the committee's vote**, not stake, work or external identity. A committee quorum that admits unqualified nodes bypasses the network's security.
+- **No on-chain accountability.** A node that misbehaves (wrong partials, no dealing, no ACKs) is removed by a proposal; there is no slashing.
+- **Nodes trust each other institutionally.** The committee is small (4 to 20) and its members know each other.
+- **Adversaries are a subset of the admitted nodes**, plus requesters, RPC providers and chain validators.
 
 ---
 
@@ -23,179 +21,139 @@ This version of ACE is a **permissioned protocol**. Operators are explicitly adm
 
 | Actor | What they hold | What they're trusted for |
 |-------|----------------|--------------------------|
-| **App developer** | The Move/Anchor access-control contract; the encryption key (public) | Writing a contract whose ACE hook view function returns `true` only for legitimate decryption requests. **Their contract is the access gate; ACE just enforces what the contract says.** |
-| **End user (encrypter)** | The plaintext; the contract address it's bound to | Choosing the right contract + app-specific label for their privacy goal. |
-| **End user (decrypter)** | A valid permission predicate (signature / ZK proof / Solana txn) | Constructing a request the contract will accept. |
-| **Operator** | One Ed25519 account-signing key + one PKE decryption key + one Shamir share of every active master secret per epoch | Running a worker that (a) participates honestly in DKG/DKR, (b) only releases IDK shares to requests that pass the on-chain ACE hook, (c) cooperates in epoch transitions. |
-| **Admin** | Permissions to deploy the ACE contract, propose committee changes, and trigger initial epoch | Bootstrapping; admitting/rotating operators; setting `epoch_duration_micros`. |
-| **RPC provider** | API endpoint(s) the worker queries to verify proofs | **In production: trusted to return correct view-function results and correct chain state.** This is the weakest link in the trust chain — covered below. |
-| **Aptos validators / Solana validators** | The chain itself | Truth about contract state. ACE reduces its security to the chain's. |
-
-The actors not on this list — block explorer operators, gas station providers, package registries — are intentionally outside the trust boundary.
+| **App developer** | The Aptos module with the `on_ace_prf_request` view | A view that returns `true` only for legitimate requests, and only for proofs that bind the request's response key (§7). **Their module is the access gate; the network enforces what it says.** |
+| **Requester** | Whatever proof the app accepts | Nothing; the app's view checks every request. ACE does not authenticate requesters. |
+| **Node operator** | An Ed25519 account key; one X-Wing key per epoch change; a Shamir share of every current secret; the state store holding seeds and shares | Running a node that (a) deals and receives honestly in epoch changes, (b) releases a partial only for requests the app's view accepts, (c) erases what the protocol says to erase, (d) vets a version before voting for it. |
+| **Deployment operator** | The core account's key | Publishing the core and running a correct genesis. No power afterwards: `core::initialize` runs once, and the core is immutable. |
+| **Version deployer** | Nothing after the deployment | Nothing; vetting shows the version's account has no key and its code matches the sources ([`protocols.md`](./protocols.md) §2.7). |
+| **RPC provider** | The fullnode API a node or client reads | **Trusted to return correct view results and chain state.** The weakest link; see §3. |
+| **Aptos validators** | The chain | Ordering, timestamps and the truth of contract state. The network's security reduces to the chain's. |
 
 ---
 
 ## 2. Core security claims
 
-### Claim 1: Threshold confidentiality
+### Claim 1: Threshold privacy of secrets
 
-> **No coalition of `t-1` operators in a given epoch can decrypt any ciphertext encrypted to a master public key from that epoch's DKG/DKR.**
+> **No coalition of at most $f$ nodes of one committee learns a secret or can compute an output for an input no permitted request was answered for.**
 
-This reduces to:
-- Boneh–Franklin IBE security on BLS12-381 ([`cryptography/t-ibe.md`](./cryptography/t-ibe.md)) under the BDH assumption + ROM.
-- Shamir secret sharing's (`t-1`)-privacy.
-- The honesty of the DKG: with at least `t` honest dealers contributing, the master secret is uniformly random in Fr from the adversary's viewpoint.
+This rests on Pilvi's security (LWR/LWE over the rank-54 module lattice; `worker-components/pilvi/SPEC.md`), Shamir privacy at threshold $t = f + 1$, at most $f$ revealed openings per committee in every dealing (the reveal cap), and the DKG and DKR arguments whose open proof obligations are listed in [`protocols.md`](./protocols.md) §6.4.
 
-A coalition of size `t-1` learns at most `t-1` Lagrange-shares of the master secret, which gives them no information about `s` itself, so cannot reconstruct any `idk = s · Q_id`.
+### Claim 2: Permission-gated partials
 
-### Claim 2: Permission-gated decryption
+> **A node releases a partial for `(keypair_id, contract_id, label)` only if the app's view `on_ace_prf_request(label, response_enc_key, proof)` returned `true` for that request.**
 
-> **A worker only releases an IDK share for a `(keypair_id, epoch, identity)` triple if the fixed on-chain ACE hook returns `true` for that exact request.**
+Enforced by `worker-components/network-node/src/verify/` ([`wire-formats.md`](./wire-formats.md) §3.5). The node recomputes the derivation input from the payload; it never takes it from the client. Who may derive is entirely the app's decision; the network does not authenticate requesters.
 
-Enforced by `worker-components/network-node/src/verify.rs::verify_basic` / `verify_custom`. For Aptos, this means a successful Aptos view-function call returning literal `true`. For Solana, this means a successful `simulateTransaction` with `sigVerify=true` against a known-program-id instruction whose embedded request bytes match.
+### Claim 3: No replay or redirection
 
-### Claim 3: No replay across sessions
+> **A partial is useful only to the holder of the request's response key, for that request's input and epoch change. A captured request can be sent again with another response key only if the app's view accepts its proof with that key.**
 
-> **A captured proof-of-permission cannot be replayed by a different requester or to extract a share encrypted to a different ephemeral public key.**
+Responses are encrypted to `response_enc_key` with associated data binding SHA3-256 of the payload (epoch change, input, response key and proof); the envelope binds the epoch change. Binding the response key into the proof is the app's part ([`wire-formats.md`](./wire-formats.md) §3.4): if the view accepts a proof with any response key, a node that served a request can replay its label and proof to the other nodes with a key of its own and learn the output. The network cannot detect this.
 
-For Aptos: the Ed25519 signature covers the pretty-printed message including `keypairId`, `epoch`, `contractId`, `label`, **and `ephemeralEncKey`**. Substituting any field invalidates the signature. (`worker-components/network-node/src/verify.rs::aptos_decryption_request_message`.)
+### Claim 4: Robust output
 
-For Solana: the program instruction binds `keypair_id`, `epoch`, `enc_pk` (ephemeral key), and `label` into the data, and the worker compares those bytes against its own reconstruction. (`ace_anchor_kit::build_full_request_bytes`.)
+> **With at most $f$ faulty responders, the client outputs the correct PRF value or fails; it never outputs a value the faulty nodes chose.**
 
-### Claim 4: No silent dealer cheating
+The client accepts $V$ only if some $t + f$ responders have every $t$-subset reconstructing to $V$ ([`protocols.md`](./protocols.md) §7).
 
-> **A VSS dealer that publishes inconsistent shares (one polynomial encrypted to recipient `i`, a different polynomial committed in `pcs_commitment`) is detected.**
+### Claim 5: No silent dealer cheating
 
-Recipients run Pedersen opening verification (`worker-components/vss-common/src/vss_types.rs::pedersen_verify_private_share`) before ACKing. A failed verification leads to the recipient *not* ACKing within `ACK_WINDOW_MICROS = 10s`; the dealer must then publicly reveal the opening (via `on_dealer_open`), and Move verifies that opening on-chain before accepting the corresponding public share key.
+> **A dealer whose shares are not consistent with its commitments is detected.**
 
-### Claim 5: No silent reshare from unknown source
+Each recipient checks its opening against the hash commitment and the Π_LA relation before it ACKs. A recipient that does not ACK forces the dealer to reveal that opening on chain, where Move checks the commitment and the relation ([`protocols.md`](./protocols.md) §6.1). In a DKR, the mask's two sharings are bound by a shared $z_0$, and new holders agree on a digest of the opened value before the DKR is DONE ([`protocols.md`](./protocols.md) §6.4).
 
-> **A DKR dealer cannot reshare a secret it does not actually hold a share of.**
+### Claim 6: Code integrity
 
-The resharing-VSS uses the parent committee's pre-published share-PK $P_j = s_jB$ as a binding target. The dealer must prove knowledge of $(s_j,r_j)$ such that $s_jB=P_j$ and $s_jG+r_jH=V_0$, where $V_0$ is the Pedersen commitment at position 0. This forces the dealer's polynomial constant term to equal the known share $s_j$ without revealing the Pedersen blinding value.
+> **Only code the committee voted in runs the network, and nobody can change it afterwards.**
+
+The core and every package of a version are immutable; a version's account key is zero once it is deployed; the core moves only by the current version's own code at the end of an epoch change a proposal started. Each node vets the target version before it backs the switch ([`protocols.md`](./protocols.md) §2.7).
 
 ---
 
-## 3. What each actor can do (and what they can't)
+## 3. What each adversary can do (and what it can't)
 
-The §2 claims are organized by security guarantee; this section organizes the same surface by adversary class — the view auditors use when threat-modeling.
+| Adversary | Can | Cannot |
+|-----------|-----|--------|
+| **Requester** | Send any request to every node; choose any label, response key and proof. | Obtain a partial for a request the app's view rejects. |
+| **Single malicious node** | Refuse to serve; return a wrong partial (robust decoding absorbs it); withhold its dealing (the dealing phase completes with $n - f$ dealers); see the metadata and proofs of requests it handles. If an app's view does not bind the response key: replay a request it served with its own key and learn that output (§7). | Compute an output alone for a request whose proof binds its response key. Corrupt a secret (dealings are checked; DKR digests must agree). Make other nodes accept a request the app's view rejects (each node asks the view on its own). |
+| **Coalition of at most $f$ nodes** | All of the above together. Make a DKG or DKR phase run to its deadline. | Learn a secret, or an output of a request whose proof binds its response key. Make the client accept a wrong output. Make an epoch change succeed with inconsistent shares. Block a proposal ($n - f$ honest votes pass it). |
+| **Coalition of $f + 1$ or more** | **Trust assumption broken.** Reconstruct any secret they hold shares of and compute any output. Block every proposal (fewer than $n - f$ votes remain). | — *(no protocol defense; mitigated by committee composition)* |
+| **Coalition reaching the quorum $n - f$** | Pass any proposal: admit colluders, drop secrets, switch to a version of their choice (vetting by honest nodes does not stop a quorum). | — |
+| **Deployment operator** | Write a bad genesis (a committee of their choice, or a handoff `activate` rejects, which leaves the core unusable). | Anything after genesis. |
+| **Version deployer** | Deploy a version with different code at an address of their choice. | Have it voted in without vetting flagging it (non-zero key, extra or upgradable packages, modules that differ from the sources). Change it after deployment. |
+| **RPC provider** | Return arbitrary view results and chain state to the node or client that queries it: a forged `true` from the app's view, a forged state view (wrong committee or keys to a client). | — *(defense: run your own fullnode or use one you trust; light-client verification and multi-RPC quorum are out of scope)* |
 
-| Adversary class | Can | Cannot |
-|-----------------|-----|--------|
-| **Decrypter (single user)** | Submit any proof-of-permission to all workers; choose any ephemeral encryption key. | Recover the master secret. Force a worker to release a share for a request the on-chain ACE hook rejects. Replay a signed message across `(keypair_id, epoch, contract_id, label, ephemeralEncKey)` tuples — the signature binds all five. Replay a captured Solana proof-txn — `simulateTransaction` checks against current account state and a recent blockhash. |
-| **Single malicious operator** | Refuse to serve; return a wrong share (SDK detects via on-chain share-PK pairing check and discards); withhold their dealer contribution (protocol completes from $\geq t$ other dealers); see request metadata they handle. | Decrypt anything alone. Pollute the master public key (DKG/DKR-protected). Cause a false positive on the on-chain ACE hook for any other worker (each verifies independently on-chain). |
-| **$t-1$ malicious-operator coalition** | All of the above in aggregate. Stall any decryption by collective refusal. Stall DKG/DKR by collective non-dealing (but the protocol completes if $\geq t$ honest workers deal). Stall an epoch transition if they form a recipient-blocking majority of the next committee. | Decrypt any ciphertext. Forge a master public key. Inject false-positive shares (SDK pairing-check rejects them, regardless of source). |
-| **$t$ malicious-operator coalition** | **Trust assumption broken.** Reconstruct any master secret they hold shares for; decrypt every ciphertext bound to those `keypair_id`s. With admin collusion, push a committee-change proposal admitting more colluders. | — *(no protocol-level defense; mitigated only operationally — committee composition, organizational diversity)* |
-| **Admin** | Deploy / upgrade the ACE contract (a malicious upgrade can change ACE hook semantics or add an exfiltrating view — the upgrade policy on Aptos is the critical control). Propose committee changes (subject to vote). Set `epoch_duration_micros` ($\geq 30\,\text{s}$). | Decrypt anything (holds no shares). Bypass the voting threshold (admin proposals also require committee votes). Freeze the protocol — any committee member can also propose; auto-rotation triggers on epoch-duration expiry. |
-| **RPC provider** | Return arbitrary view-function results, arbitrary chain state (e.g., forged `authentication_key`), arbitrary `simulateTransaction` results — to whichever worker queries them. **Thinnest part of the trust model.** | — *(defense is "run your own fullnode" or trust one you trust; light-client verification, fraud proofs, and multi-RPC quorum are out of scope.)* |
+A client that reads a forged state view sends requests to the wrong endpoints and keys; robust decoding still refuses any output that fewer than $t + f$ consistent responders support, but a forged committee of the attacker's choosing can make it fail or answer with partials of a key the attacker controls. Clients must read from a fullnode they trust.
 
 ---
 
 ## 4. What is NOT protected
 
-These are explicit non-goals or known limitations. Auditors should confirm they are documented elsewhere and not introduce surprise findings.
+### 4.1 Metadata privacy
 
-### 4.1 Plaintext length
+Every node sees, in each request it opens: the app contract, the label, the secret, the proof and the response key. A node that logs requests can build an access pattern per label, and per user if the label or the proof identifies one. There is no mixing layer; the client sends the same request to every node.
 
-Both PKE and t-IBE leak the plaintext length in their ciphertext size (no padding). Applications that need length-hiding must pad upstream.
+### 4.2 Front-running and timing
 
-### 4.2 Metadata privacy
+Partials are encrypted to the requester's response key, so a node that delays its answer learns nothing from the others' answers. Ordering and front-running on the chain are those of Aptos.
 
-Workers see, in plaintext:
-- Every decryption request body (the proof-of-permission, the requester's `userAddr` for basic-flow Aptos, the ephemeral pubkey).
-- The `(keypair_id, epoch, contract_id, label)` of every request.
+### 4.3 Retired material
 
-A worker that logs requests can reconstruct a per-user access pattern across all encrypted assets bound to that worker's committee. **There is no on-chain or off-chain mixing layer.** Applications that need access-pattern privacy (private information retrieval, oblivious workers) are out of scope.
+Shares, epoch seeds and DKR scratch values are erased by the node's retention rule ([`protocols.md`](./protocols.md) §6.5): the previous epoch change's material 30 s after the epoch ends, a FAILED attempt's as soon as it is seen FAILED. Erasure is the node's behaviour, not something the chain can check: a node that keeps its old shares keeps what it had. Forward security against a later leak of the account key holds because epoch decryption keys are erased with the epoch.
 
-The SDK fans out to **all** committee workers in parallel; each gets the same request body (encrypted under that worker's key). A single malicious worker that ignores or stalls a request learns no more than its honest peers — they all see the same metadata. See [`protocols.md`](./protocols.md) §8.6 for the latency model.
+### 4.4 Sybil resistance and incentives
 
-### 4.3 Front-running and timing
+Out of scope: stake-based admission, per-request fees or rewards, slashing. A permissionless variant would be a different protocol.
 
-A worker that delays its response to gain visibility into other workers' responses or transaction order learns nothing exploitable: shares are encrypted to the requester's ephemeral pubkey, so even an eavesdropping worker cannot decrypt another worker's response.
+### 4.5 Denial of service
 
-The chain itself is subject to whatever ordering / front-running properties the underlying L1 (Aptos / Solana) has. ACE inherits these.
+`POST /` has a concurrency limit (`--max-concurrent`, 429 beyond it) and a 1 MiB body cap; the PQ pull route has a per-requester token bucket and a serving limit ([`protocols.md`](./protocols.md) §6.6). There is no per-source limit on `POST /`, no proof of work and no IP filtering; mitigations are operational (gateway rate limits, autoscaling).
 
-### 4.4 Long-term secret rotation
+### 4.6 Implementation faults
 
-Master secrets rotate on every epoch (auto every `epoch_duration_micros` ≥ 30s, or on `CommitteeChange`). However:
-- A *retired* committee member who held a share at epoch `e` retains that share's bytes on disk after they leave the committee. If `t-1` retired members for the same generation collude later with one current member that still holds a backwards-compatible share for any reason, decryption is possible. A retained PKE decryption key can also decrypt that worker's historical on-chain VSS private share messages and re-derive any VSS dealer polynomials created with that key. Operationally, deleting old shares and rotating/deleting old PKE keys is the operator's responsibility; the protocol does not enforce it.
-- Workers retain old shares for ~30s after rotation to handle in-flight requests.
+Out of scope for this model: Move / Rust / TS bugs that break format compatibility (covered by the tests in [`wire-formats.md`](./wire-formats.md) §7), a compromised machine during node setup, and side channels in the primitives' libraries.
 
-### 4.5 Sybil resistance and cryptoeconomic incentives
+### 4.7 Broken versions
 
-Per §0, ACE is permissioned and assumes external incentives for operators. Out of scope:
-
-- **Sybil-resistant operator admission.** Anyone the committee votes in can join; the protocol does not check stake, work, or identity.
-- **Per-request fees / rewards.** Workers do not earn on-chain rewards for serving decryption requests, dealing in DKG/DKR, or staying online.
-- **Slashing for verifiable misbehavior.** Wrong shares, refusal to deal, or refusal to ACK are addressed by manual `CommitteeChange`, not by an automatic on-chain penalty.
-
-A future permissionless variant that adds stake / rewards / slashing is a *different protocol*; the analysis here doesn't carry over.
-
-### 4.6 Denial-of-service
-
-The HTTP server has a concurrency semaphore (`worker-components/network-node/src/http_server.rs:36`) but no per-source rate limit, no PoW, no IP filtering. A worker exposed to the public internet can be DoS'd cheaply. Mitigations are operational (Cloud Run autoscaling, gateway rate limits) and not in the protocol layer.
-
-### 4.7 Implementation faults
-
-Out of scope for the protocol-level trust model:
-- TS / Rust / Move bugs that break wire-format compatibility (covered by integration tests).
-- A compromised operator-CLI machine during onboarding (the PKE dk is generated locally and submitted to the operator's container as an env var; if the local machine is compromised, all downstream security is too).
-- Side channels in the underlying primitives (`@hpke/core`, `curve25519-dalek`, `ark-bls12-381`, etc.).
+Vetting shows that a version runs given sources; it does not show those sources are correct. A version whose epoch change cannot complete can never hand over to a fixed one. Every version must complete a full epoch change on a test network before a committee votes it in.
 
 ---
 
-## 5. Cryptographic assumptions (in one place)
+## 5. Cryptographic and system assumptions
 
 | Primitive | Assumption | Used by |
 |-----------|------------|---------|
-| ElGamal-OTP-Ristretto255 | DDH on Ristretto255 + ROM (KDF, HMAC) | PKE scheme 0 *(test-only; see [`cryptography/pke.md`](./cryptography/pke.md))* |
-| HPKE-X25519-HKDF-SHA256-ChaCha20Poly1305 | RFC 9180 base-mode security: GapDH on X25519, HKDF-SHA256, ChaCha20-Poly1305 IND-CCA | PKE scheme 1 *(production)* |
-| BFIBE-BLS12381-ShortPK-OTP-HMAC | BDH on BLS12-381 + ROM, threshold via Shamir | t-IBE scheme 0 *(test-only; see [`cryptography/t-ibe.md`](./cryptography/t-ibe.md))* |
-| BFIBE-BLS12381-ShortSig-AEAD | BDH on BLS12-381 + ROM, ChaCha20-Poly1305 IND-CCA | t-IBE scheme 1 *(production)* |
-| Pedersen PCS + sigma linear-DLog | DLog on BLS12-381, unknown log relation between PCS generators, Fiat-Shamir ROM | VSS opening verification and public-key binding |
-| Ed25519 | EUF-CMA (RFC 8032) | ProofOfPermission (Aptos) |
-| Aptos chain | BFT honest 2/3 supermajority | Truth of view-function results |
-| Solana chain | BFT honest 2/3 supermajority | Truth of `simulateTransaction` and account-state queries |
-| Aptos `randomness` | Threshold honest validator quorum | DKG basepoint sampling on-chain (`epoch_change::touch`) |
-
-A break of any of the above invalidates the corresponding claim in §2. The composition is no stronger than its weakest link.
+| Pilvi distributed PRF | LWR/LWE hardness at the SPEC.md parameters; ROM for $H$ and the KDF | Secrets and partials |
+| X-Wing (ML-KEM-768 + X25519), HKDF-SHA256, ChaCha20-Poly1305 | IND-CCA of the hybrid KEM if either component holds; AEAD security | Dealings, masked openings, requests, responses |
+| SHA3-256 | Collision resistance; ROM for Fiat–Shamir | Commitments, `z_hash`, challenges, digests |
+| Ed25519 | EUF-CMA | Nodes' pull and opening signatures |
+| Synchrony | Honest recipients ACK within 5 minutes; honest dealers finish within the 20-minute dealing phase | `pq_vss`, `pq_dkg`, `pq_dkr` ([`protocols.md`](./protocols.md) §6) |
+| Aptos chain | BFT with an honest 2/3 supermajority | Ordering, clock, truth of view results |
 
 ---
 
 ## 6. Operator-side secret handling
 
-The worker process expects two pieces of secret material at startup, both passed as CLI arguments today:
+| Material | Where | Lifetime |
+|---|---|---|
+| Account key (`--account-sk`, or `ACE_CONFIG_JSON.accountSk`) | The node's configuration | Long-lived |
+| Epoch seeds, DKR seeds, shares, received openings | The state store (`--state-store`) | Per epoch change; erased by the retention rule |
+| Epoch decryption keys and share digests | `/secrets` (maintainer → handler, in-memory) | While the epoch change is current or in the buffer window |
 
-| Flag | Meaning | Lifetime |
-|------|---------|----------|
-| `--account-sk` | Ed25519 signing key for the worker's on-chain account | Long-lived (rotated only via re-onboarding) |
-| `--pke-dk` | PKE decryption key (hex of the BCS-encoded `DecryptionKey`) | Long-lived (matches the public `EncryptionKey` registered in `worker_config`) |
-
-(`worker-components/network-node/src/main.rs:42-46`.)
-
-The CLI's onboarding wizard (`cli/src/onboarding.ts`) generates both secrets locally, prints a `gcloud run deploy` / `docker run` command that writes them as Cloud Run secrets / env vars, and registers the public counterparts on-chain.
-
-**Audit hooks:**
-- A worker that loses its `pke-dk` cannot be replaced with a fresh PKE dk without losing access to on-chain VSS ciphertexts encrypted to that key and the ability to re-derive its own VSS dealer polynomials. Recovery requires either a DKR (which fails if the worker's dk is unrecoverable and they hold above-threshold shares) or admin intervention via `CommitteeChange`.
-- A leaked `pke-dk` reveals historical on-chain VSS ciphertexts encrypted to that worker and all VSS dealer polynomials derived from that key; it will reveal future ciphertexts and future derived polynomials until the key is rotated out.
-- Storing the dk as a Cloud Run env var places trust in the cloud provider's secret-manager. Field-level KMS encryption is not currently used.
-
-Recommended operator practices (not enforced):
-- Run on a single-tenant VM or Cloud Run service.
-- Use an HSM-backed signing key for `--account-sk` (custom worker build required).
-- Rotate the `pke-dk` via re-onboarding on a fixed schedule; coordinate with the admin to time-align with `CommitteeChange`.
+- The state store is the node's only copy of its shares. Losing it makes the node sit out until the next resharing; leaking it leaks this node's shares of the current secrets. The store is not encrypted at rest, so it needs the same protection as the account key. See [`../operators/state-store.md`](../operators/state-store.md).
+- The `/secrets` channel carries epoch decryption keys; it must stay private and authenticated (same host, private network or authenticated service-to-service calls).
+- A leaked account key lets an attacker vote and propose as the node, and register an epoch key for the next attempt in its name. It does not reveal past epochs' traffic, whose decryption keys were erased.
 
 ---
 
-## 7. On-chain "contract is truth" caveat
+## 7. The app's module is the truth
 
-The ACE worker treats the on-chain view-function result as gospel. Specifically:
-- The worker calls `{moduleAddr}::{moduleName}::on_ace_decryption_request(label, account, origin)` (basic flow Aptos) or `{moduleAddr}::{moduleName}::on_ace_decryption_request_custom_flow(label, encPk, payload)` (custom flow Aptos), via the configured RPC.
-- A `bool == true` response → the worker releases its share.
-- The worker does **not** sandbox, fuzz, or verify the view function semantically.
+The node calls `<module_addr>::<module_name>::on_ace_prf_request(label, response_enc_key, proof)` through its configured RPC and serves the request only on `true`. It does not inspect the view's logic or the proof.
 
-This means:
-- A buggy ACE hook is a security hole the protocol cannot mitigate.
-- A maliciously-upgraded contract that broadens the ACE hook retroactively decrypts all prior content bound to that contract.
+- A buggy view is a hole the network cannot close.
+- **A view that does not bind `response_enc_key` in its proof check lets any node that served a request learn its output**, by replaying the label and proof to the other nodes with its own response key. The proof must cover the response key, for example a signature or zero-knowledge proof over `(label, response_enc_key)` ([`wire-formats.md`](./wire-formats.md) §3.4).
+- A view that accepts proofs anyone can produce makes the outputs for those labels public.
+- An upgrade that broadens the view applies to every future request.
 
-**Defense.** Apps SHOULD deploy ACE hooks as part of an immutable / governance-locked module. Aptos's package upgrade policies (`upgrade_policy: arbitrary` vs `compatible` vs `immutable`) are the primary control here. Auditors of an ACE-using application MUST check the upgrade policy on the access-control contract.
+Apps should publish the module holding the view as immutable or under governance they trust; auditors of an app must check that module's upgrade policy.

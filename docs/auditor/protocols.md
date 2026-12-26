@@ -1,558 +1,632 @@
 # ACE Protocols
 
-This document describes the protocols ACE runs (sub-protocols + roles + the off-chain decryption-request flow), then drills into how each is realized as an on-chain state machine. For cryptographic primitives, see [`cryptography/`](./cryptography/). For wire formats, see [`wire-formats.md`](./wire-formats.md). For terms used without definition (`keypair_id`, `label`, `epoch`, dealer/recipient roles, etc.), see [`glossary.md`](./glossary.md).
+This document describes the network: the core and its versions, the committee and epoch state, epoch changes, voting, the post-quantum (PQ) secret protocols, and the request path that serves derivations. Byte layouts are in [`wire-formats.md`](./wire-formats.md); cryptographic primitives in [`cryptography/`](./cryptography/); terms in [`glossary.md`](./glossary.md).
 
-> **Convention.** State-code values listed below are the literal `u8` constants in the corresponding Move module (`STATE__*`). Function signatures are abridged; see the source for full types.
+> **Convention.** State-code values are the literal `u8` constants of the Move module (`STATE__*`). Abort codes are written as the full Move error code (`error::invalid_state(1)` = `0x30001`). Function signatures are abridged; see the source for full types.
 
 ---
 
 ## 1. Overview
 
-### 1.1 Sub-protocols and what they do
+### 1.1 What the network does
 
-ACE runs four orchestration sub-protocols plus one request/response flow. Each is described below at the conceptual level; the state-machine realizations are §2 onward.
-
-- **VSS — Verifiable Secret Sharing** (single-dealer building block). One designated *dealer* commits to a secret-bearing polynomial of degree $t-1$ and distributes Pedersen-opened shares to $n$ designated *recipients*. After a synchrony window, the dealer publicly reveals openings for any recipient who failed to acknowledge. Outputs: a public commitment vector and per-recipient share-PKs that anyone can verify on-chain. Used as a primitive by DKG and DKR.
-
-- **DKG — Distributed Key Generation.** Each member of the committee runs one VSS as dealer (and is a recipient in all $n$ VSS sessions). The joint master secret $s$ is the sum of the constant terms of the $\geq t$ contributing dealer polynomials; nobody ever holds $s$ in the clear. Each committee member ends up holding a Shamir share of $s$. Outputs: the master public key $\mathsf{mpk}$ on-chain, and one share per committee member off-chain (re-derivable from the on-chain VSS messages by that member).
-
-- **DKR — Distributed Key Resharing.** Hands an existing master secret from an *old committee* $(C_{\text{old}}, t)$ to a *new committee* $(C_{\text{new}}, t')$ without $s$ ever existing in cleartext. Each old node runs a fresh VSS as dealer, *bound* by an on-chain resharing-challenge check to be resharing their actual current share (not a fresh secret). New shares are Lagrange combinations of the contributing old reshares at $x=0$. See [`cryptography/dkr.md`](./cryptography/dkr.md) for the construction and references.
-
-- **Epoch-change orchestrator.** Runs zero-or-more DKRs (one per master secret being preserved) and zero-or-more DKGs (one per fresh master secret) in parallel, then signals the network module to advance the epoch. Triggered either by a passed proposal (committee change, fresh secret) or automatically when the current epoch's duration expires.
-
-- **Decryption-request flow.** A user assembles a proof-of-permission, encrypts it (PKE) to each committee member's registered key, and POSTs to all of them in parallel. Each worker decrypts the request, verifies the proof against the user-specified contract on the appropriate chain, and (if accepted) returns a partial t-IBE identity decryption key share encrypted to a fresh ephemeral key the user supplied. The user assembles $\geq t$ valid shares and decrypts.
+- A **committee** of 4 to 20 nodes holds **secrets**. Every secret is a key of the Pilvi distributed PRF over $R_q$ (`worker-components/pilvi/SPEC.md`), Shamir-shared among the committee with threshold $t = f + 1$, $f = \lfloor (n-1)/3 \rfloor$. Nobody ever holds a secret in the clear.
+- A **client** asks every node for a partial evaluation at an input bound to `(secret, app contract, label)`. A node answers only if the app's contract approves the request's proof; ACE does not authenticate the requester. The client robust-decodes the partials into one 32-byte output (§7).
+- The network runs in **epochs**. An **epoch change** reshares every retained secret to the next committee (`pq_dkr`) and creates new secrets (`pq_dkg`). It runs when the committee passes a proposal, or when the epoch's duration is over (same committee, every secret).
+- The code that runs all this is a **version**: a set of immutable Move packages at one address. A fixed **core** records which version runs the network. The committee moves the network to another version by passing a proposal that names it (§2).
 
 ### 1.2 Roles
 
 | Role | Who | What they do |
 |------|-----|--------------|
-| **App developer** | A team using ACE | Deploys the access-control contract; encrypts data; integrates the SDK in their app. Off-chain, no protocol participation. |
-| **Encrypter** | An end user (or their app) | Computes a t-IBE ciphertext bound to `(keypair_id, contract_id, label)`. No on-chain action. |
-| **Decrypter** | An end user | Constructs a proof-of-permission the contract will accept; runs the decryption-request flow. |
-| **Operator** | Runs one worker process | Holds an Ed25519 account key + a PKE decryption key. Participates in DKG (as dealer + recipient), DKR (as dealer if in old committee, as recipient if in new committee), and serves decryption requests. |
-| **Admin** | Controls the ACE contract | Bootstraps the initial epoch; can propose committee changes; cannot decrypt or hold shares. |
-| **Aptos chain** | Validators | Hosts the orchestration state, agrees on every transition, provides timestamps, executes view functions truthfully. The chain *is* the trust anchor; see [`trust-model.md`](./trust-model.md). |
+| **App developer** | A team using ACE | Deploys an Aptos module with the `on_ace_prf_request` view (the access policy), which must bind the request's response key (§7); integrates the SDK. No protocol participation. |
+| **Requester** | An end user (or their app) | Obtains a proof the app's view accepts, over the session's response key; runs the request path (§7). No on-chain action. |
+| **Node operator** | Runs one node of the committee | Holds an Ed25519 account key, a state store and an endpoint. Registers its endpoint and one X-Wing key with every epoch change it takes part in, deals and receives shares in epoch changes, serves requests, proposes and votes. |
+| **Deployment operator** | Whoever starts a deployment | Publishes the core at their account, deploys the first version and runs genesis (§2.9). Has no power over the network after genesis. |
+| **Version deployer** | Anyone (usually a node operator) | Deploys a version at a resource account of their own (§2.6). Has no power over it after the deployment. |
+| **Aptos chain** | Validators | Orders every transition, provides the clock, executes views truthfully. The chain is the trust anchor; see [`trust-model.md`](./trust-model.md). |
 
-### 1.3 Why on-chain state machines?
+### 1.3 Why on-chain state machines
 
-ACE's sub-protocols are realized as Move state machines. This is a common pattern: **off-chain workers follow on-chain orchestration.** A few notes on why and what it costs:
+The sub-protocols are Move state machines: **off-chain nodes follow on-chain orchestration.**
 
-- **Tamper-resistant transcript.** A round-based protocol like VSS / DKG / DKR needs every honest party to see the same messages and the same state at the same logical time. The chain provides this for free — every `vss::new_session(...)`, `vss::on_dealer_contribution_0(...)`, `on_share_holder_ack(...)` is a totally-ordered, BFT-agreed-upon, immutable record. ACE doesn't need a separate broadcast or BA primitive.
-- **State-as-instruction.** Workers don't run their own copy of the protocol logic and try to reach consensus. Instead, each worker periodically reads the on-chain state and acts on whatever the contract says it should do next: "I'm in `STATE__RECIPIENT_ACK` and my Pedersen opening check passed → submit `on_share_holder_ack`". The contract is the single source of truth for "what step are we at".
-- **Move's gas budget forces incremental progress.** A single Move transaction has bounded gas. Some on-chain steps (like deriving $n$ share-PKs by MSM after DC1, or computing Lagrange coefficients in DKR) don't fit in one txn. The state machines split this work over multiple `touch()` calls — anyone can `touch()`, each call ratchets state forward by one increment, the protocol completes when enough `touch()`es have happened. This is a realization detail; it doesn't affect security.
-- **Clocks come from the chain.** `aptos_framework::timestamp::now_microseconds` gives every observer a consistent monotonic clock. Synchrony-bounded steps (e.g., the 10-second VSS ACK window) are enforced by comparing the chain's view of "now" against a recorded time, not by local wall-clock. A liveness halt of the chain stalls the timer too — a *liveness* concern, not a *safety* concern.
+- **Tamper-resistant transcript.** Every commitment, ACK, reveal and digest is a totally ordered, agreed-upon record. ACE needs no broadcast or agreement layer of its own.
+- **State as instruction.** Nodes do not run their own copy of the protocol logic. Each reads the on-chain state and does what it says comes next ("this session is in RECIPIENT_ACK and my opening checks out: ACK it").
+- **Incremental progress.** A transaction has bounded gas, so multi-step work (creating one sub-session per secret, uploading a reveal in chunks) is split over many calls. Anyone can `touch`; each call moves the state forward by one step.
+- **The chain's clock.** Deadlines compare `timestamp::now_microseconds()` with recorded times. A chain halt stalls the clocks too: a liveness concern, not a safety one.
 
-The cost: a small per-transaction gas footprint for every protocol step, and a dependency on the underlying L1 for liveness and order. The benefit: no separate consensus / broadcast / agreement infrastructure for ACE itself.
+The cost is gas per protocol step and a dependency on the chain for liveness and ordering.
 
-### 1.4 Map of Move modules
+### 1.4 Map of packages
 
-| Module | File | Purpose |
-|--------|------|---------|
-| `ace::worker_config` | `contracts/worker_config/sources/worker_config.move` | Each worker registers `(endpoint, pke_enc_key)`. Read by `vss::new_session`, `network::start_initial_epoch`, etc. |
-| `ace::vss` | `contracts/vss/sources/vss.move` | Single-dealer Verifiable Secret Sharing session. |
-| `ace::dkg` | `contracts/dkg/sources/dkg.move` | Distributed Key Generation: composes `n` parallel VSS sessions. |
-| `ace::dkr` | `contracts/dkr/sources/dkr.move` | Distributed Key Resharing: hands a secret from an old committee to a new one via `n_old` resharing-VSS sessions + Lagrange. |
-| `ace::voting` | `contracts/voting/sources/voting.move` | Generic threshold-vote primitive. |
-| `ace::epoch_change` | `contracts/epoch-change/sources/epoch_change.move` | Orchestrator that launches the DKR/DKG sessions for an epoch transition. |
-| `ace::network` | `contracts/network/sources/network.move` | The top-level state: epoch, committee, active secrets, pending proposals. Drives `epoch_change`. |
-| `ace::group` | `contracts/group/sources/group.move` (+ `group_bls12381_g1.move`, `group_bls12381_g2.move`) | Abstract `Element` enum over BLS12-381 G1 / G2; MSM, hash-to-curve, generators. |
-| `ace::pke` | `contracts/pke/sources/pke.move` | Decoders for `EncryptionKey` / `Ciphertext` enums (no on-chain encrypt or decrypt). |
+The core is one package. A version is eight packages, published in this order (each after its dependencies). Every package is immutable (`upgrade_policy = "immutable"`).
+
+| Package (`contracts/…`) | Modules | Purpose |
+|-------------------------|---------|---------|
+| `core` (`AceCore`, address `ace_core`) | `core` | Which version runs the network, and the handoff it was given (§2.1). Not part of a version. |
+| `pke` | `pke`, `pke_xwing`, `pke_hpke_x25519_chacha20poly1305`, `pke_elgamal_otp_ristretto255` | Decoders for `EncryptionKey` / `Ciphertext`; no on-chain encryption. |
+| `secret-usage` | `secret_usage` | `Secret`, `SecretRequest`, usage masks. |
+| `pq-vss` | `pq_rq`, `pq_vss` | $R_q$ arithmetic; PQ VSS sessions, single and dual (§6.1, §6.2). |
+| `pq-dkg` | `pq_dkg` | Creates a secret (§6.3). |
+| `pq-dkr` | `pq_dkr` | Reshares a secret by mask-and-open (§6.4). |
+| `epoch-change` | `epoch_change` | One epoch-change attempt (§4), holding the endpoint and X-Wing key each of its nodes registers with it (§6.5). |
+| `voting` | `voting` | Threshold vote (§5). |
+| `network` | `epoch_spec`, `handoff`, `network_view`, `network` | Committee, epoch, secrets, proposals, activation and handover (§2, §3). Published last. |
 
 ---
 
-## 2. VSS — Verifiable Secret Sharing (single dealer)
+## 2. Core and versions
 
-A single dealer commits to a degree-`t-1` polynomial over `Fr` with Pedersen polynomial commitments and distributes privately-opened shares to `n` recipients. Used as a building block by DKG and DKR.
+### 2.1 The core and versions
 
-The state machine below implements §5 / Algorithm 1 of [Das, Xiang, Tomescu, Spiegelman, Pinkas, Ren — "Verifiable Secret Sharing Simplified", IACR ePrint 2023/1196](https://eprint.iacr.org/2023/1196), with the crypto-relevant implementation choices enumerated in [`cryptography/vss.md`](./cryptography/vss.md) §1.1 (Pedersen PCS, PKE-as-private-channel, the chain as broadcast channel, on-chain ACK, selective reveal as `Option<Opening>` vector, and a sigma linear-DLog proof tying reshared `p(0)` to the previous public key).
+A **deployment** is one core and a chain of versions. Readers (nodes, SDKs, the CLI) hold only the core address $C$.
 
-### 2.1 Session struct (abridged)
+**The core** (`ace_core::core`, published once at the deployment operator's account $C$):
 
 ```move
-struct Session {
-    dealer: address,
-    share_holders: vector<address>,
-    threshold: u64,
-    public_base_element: group::Element,            // base B; output is p(0) * B
-    previous_public_key: Option<group::Element>,    // present only for resharing
-    pcs_context: pedersen_polynomial_commitment::PublicParams,
+struct Core has key {
+    current: address,     // the version that runs the network
+    handoff: vector<u8>,  // what `current` was handed (§2.3); opaque to the core
+}
+```
+
+| Function | Who | Effect | Aborts |
+|---|---|---|---|
+| `initialize(operator, first_version, initial_handoff)` (entry) | The signer at $C$, once | `current := first_version`, `handoff := initial_handoff` | `0x50001` not $C$; `0x80002` already initialized |
+| `update(version, next, handoff)` (public) | The current version, with its own signer | `current := next`, `handoff := handoff` | `0x50003` signer is not `current`; `0x30004` not initialized |
+| `current()`, `handoff()` (views) | Anyone | Read | `0x30004` before `initialize` |
+| `initialized()` (view) | Anyone | Whether `initialize` ran | |
+
+Each change emits `VersionChanged { previous, current }` (`previous = @0x0` at `initialize`). The core checks nothing about `first_version`, `next` or the handoff bytes: versions parse handoffs, and the committee decides which version to name (§2.7).
+
+**A version $X$** is a resource account holding the eight packages of §1.4, built with the named addresses `ace = X`, `ace_core = C`, `deployer = D` (the account that created $X$). `network` is published last; its `init_module` takes $X$'s signer capability (`resource_account::retrieve_resource_account_cap`), which sets $X$'s authentication key to zero. From then on only the version's own code can sign for $X$ (`network::version_signer`).
+
+A version owns its resources at $X$ (`network::State`) and every session object it creates, including the registrations kept in its `epoch_change` sessions. Sessions stay with the version that created them; nothing is migrated except through the handoff.
+
+**Life of a version.**
+
+| Stage | `core::current()` | `State` at $X$ | `network::touch` / `new_proposal` | Views |
+|---|---|---|---|---|
+| Deployed | another address | no | abort `0x3000a` (so does `activate`) | readable; `state_view_bcs` aborts (no state) |
+| Current, not activated | $X$ | no | abort `0x30001`; only `network::activate` succeeds | `state_view_bcs` aborts (no state) |
+| Live | $X$ | yes | as usual | readable |
+| Retired (handed over) | another address | yes | abort `0x3000a` | readable; `successor` names the next version |
+
+Sessions check nothing about their version's stage: a dealing, an ACK, a vote or a registration is accepted by a retired version's session under that session's own rules. Nothing reads such a session any more (the live version has its own), so the freeze would buy nothing; what must stop at a retired or not-yet-activated version is only what `network` does, and that is gated (§2.4).
+
+### 2.2 Epoch specs and proposals
+
+A proposal's content is an `epoch_spec::EpochSpec`, a BCS enum ([`wire-formats.md`](./wire-formats.md) §4.3):
+
+```move
+enum EpochSpec {
+    V1 {
+        version: address,                 // @ace: stay; another address: switch to it at DONE
+        nodes: vector<address>,           // the next committee
+        epoch_duration_secs: u64,
+        secrets_to_retain: vector<address>,  // keypair ids of current secrets, reshared to `nodes`
+        new_secrets: vector<SecretRequest>,  // one pq_dkg each
+    }
+}
+```
+
+- This version parses variant 0 only and rejects other indices and trailing bytes (`0x10001`). A later version may add variants. A proposal that moves away from this version is parsed and executed by this version, so it can use only this version's variants.
+- There is no threshold input. The vote quorum is $n - f$ of the current committee, and every secret's threshold is $f + 1$ of its committee (§3.5).
+- `network::new_proposal(proposer, spec_bcs, description, target_epoch)`: a current node proposes for the current epoch; the proposal counts as its vote (validation: §3.3). Other nodes vote with `voting::vote(voter, voting_session)`.
+- One spec can change the committee, create and drop secrets, and switch versions at once. The whole epoch change runs in the current version; the switch happens only once it is DONE (§2.3). If the attempt FAILS, nothing switches.
+
+### 2.3 Handoff and handover
+
+A `handoff::Handoff` is what a version hands its successor: the state the successor cannot read itself, because the predecessor's resources have the predecessor's types. The genesis state is a handoff too ([`wire-formats.md`](./wire-formats.md) §4.4).
+
+| Field (`V1`) | Content |
+|---|---|
+| `epoch`, `epoch_start_time_micros`, `epoch_duration_micros` | The epoch the successor continues |
+| `nodes`, `endpoints` | The committee and the endpoint each node registered with `epoch_change` (none if it did not; at genesis, the operator's list) |
+| `epoch_change` | The epoch change that set up the epoch (`@0x0`: none) |
+| `epoch_keys` | `epoch_keys[i]`: `nodes[i]`'s key registered with `epoch_change`, or none |
+| `previous_epoch_change` | `epoch_change` of the epoch before (buffer window) |
+| `secrets` | The secrets the committee holds (`Secret { keypair_id, session, expected_usage, note }`) |
+
+**Handover.** When an epoch change whose spec names `next_version ≠ @ace` reaches DONE, `network::touch` first starts the new epoch in this version (§3.2), then:
+
+1. sets `State.successor = next`;
+2. builds the handoff of the new epoch from `State`: the committee with the endpoints and keys it registered with `State.epoch_change`;
+3. calls `core::update(version_signer, next, bcs(handoff))`.
+
+From then on this version is retired (§2.1). Not handed over: proposals and voting sessions (an epoch change drops them anyway), registrations with other epoch changes, and sessions (they stay readable at the old version). A secret needs nothing more than its `Secret` record and the epoch change its holders stored their shares under, so a handed-over secret reshares like any other.
+
+### 2.4 Activation and the live rule
+
+`network` decides whether a version runs the network:
+
+| Predicate | Definition |
+|---|---|
+| `is_current()` | `core::initialized() && core::current() == @ace` |
+| `is_active()` | `State` exists at `@ace` (created once by `activate`) |
+| live | both |
+
+- `network::touch` and `network::new_proposal` require the version to be live (`0x3000a` if the core does not point at it, `0x30001` if it is not activated). They are what starts epoch changes and hands over, so a retired version can do neither.
+- Nothing else checks liveness. Session functions (`pq_vss`, `pq_dkg`, `pq_dkr`, `epoch_change`, `voting`) act only on the session passed to them, under that session's own rules (§2.1).
+
+**Activation.** `network::activate()` (entry, anyone):
+
+1. The core points at this version (else `0x3000a`) and it is not active yet (else `0x80010`).
+2. Parse `core::handoff()` (aborts if malformed or followed by trailing bytes) and validate it: committee of 4 to 20 distinct nodes (`0x10008`, `0x10009`); `endpoints` and `epoch_keys` as long as `nodes`, and no secrets without an epoch change (`0x1000e`); duration ≥ 30 s (`0x1000b`); no duplicate keypair ids (`0x1000d`).
+3. Create `State` from the handoff: the committee with its `endpoints` and `epoch_keys` as registered with `epoch_change`, `epoch_start_time_micros = min(handoff start, now)`, empty proposal slots, `successor = @0x0`. Nothing is written anywhere else.
+
+Until `activate` runs, `touch` cannot create a session at the version, so nothing exists at $X$ that the handoff does not describe.
+
+### 2.5 Reading rule
+
+Every reader reads in two steps and never caches the version across reads:
+
+1. $X$ = `C::core::current()`.
+2. `X::network::state_view_bcs()` ([`wire-formats.md`](./wire-formats.md) §4.5). If it aborts because $X$ is not activated yet (`X::network::is_active()` is false), read `C::core::handoff()` instead: it holds the epoch, committee, endpoints, epoch keys and secrets that $X$ will import unchanged.
+
+A view that names a `successor` means the core moved between the two reads; the reader reads again. Writes go to $X$; `touch` and `new_proposal` of any other version abort `0x3000a`.
+
+The node routes chain calls about a session to the version that created it (the resource type at the session's address, e.g. `0x<v>::pq_dkg::Session`), and key lookups for an epoch change to the version of that `epoch_change` session (`worker-components/network-node/src/pq/chain/versions.rs`). A write to a non-current version is skipped and treated as done: nothing reads that version's sessions any more.
+
+### 2.6 Deploying a version
+
+Anyone can deploy a version; deploying gives no power over the network.
+
+1. Deployer $D$ calls `0x1::resource_account::create_resource_account_and_fund(seed, [], amount)`. The version address is $X$ = SHA3-256($D$ ‖ seed ‖ `0xFF`); `amount` pays $X$'s publish gas.
+2. $D$ publishes the eight packages in the order of §1.4 with `aptos move publish --sender-account X --named-addresses ace=X,ace_core=C,deployer=D`.
+3. Publishing `network` runs its `init_module`, which takes $X$'s signer capability and zeroes $X$'s authentication key. $D$ can no longer sign for $X$.
+
+`X::network::deployer()` returns $D$. The CLI does all of it with `ace version deploy` ([`../operators/deployment.md`](../operators/deployment.md)).
+
+### 2.7 Vetting a version
+
+Before backing a switch, each node checks the target address $X$ (`ace version vet`; `ace proposal new/review/vote` run it automatically for a spec whose `version` is not the current one):
+
+| Check | Why |
+|---|---|
+| $X$'s authentication key is all zeros | No key can sign for $X$ (publish more code, move its resources) |
+| `0x1::code::PackageRegistry` at $X$ lists exactly the eight packages, each immutable, with the expected modules | Nothing extra, nothing upgradable |
+| Every module at $X$ equals, byte for byte, the module rebuilt from local sources with `ace=X`, `ace_core=C`, `deployer=X::network::deployer()` | The code at $X$ is the reviewed source |
+
+Vetting proves that $X$ runs specific sources; it does not review those sources. The rebuild matches only from the same sources (the release tag $X$ was built from) and the same Move compiler (aptos CLI version). Vetting cannot show that the new version's epoch change works: a version whose epoch change is broken can never hand over to a fixed one, so every version must complete a full epoch change on a test network before a committee votes it in.
+
+### 2.8 Node behaviour across a switch
+
+A node reads once per maintainer iteration (every 5 s, §2.5) and acts on what it reads:
+
+| What it reads | What it does |
+|---|---|
+| $X$ live, no successor | Normal operation. In its rotating slot (one committee member per wall-clock second), submits `X::network::touch` when an epoch change runs, the epoch is over, or a proposal passed. |
+| $X$ current, not activated | Uses the handoff as the state: keeps serving requests and retaining keys and shares exactly as at the end of the predecessor. If it is in the committee, submits `X::network::activate` every iteration until a read shows $X$ active (every member does, so no single node delays the switch; losing the race, `0x80010`, is ignored). |
+| A version with a successor | Reads again through the core on the next iteration. |
+
+The node needs no restart and no configuration change: `--ace-deployment-addr` is the core address. Request envelopes and shares are named by epoch-change id, not by version, and the handoff carries the current epoch change, its keys and the previous epoch change, so requests are served throughout. A node without a state store takes part only in activation and `touch`.
+
+### 2.9 Genesis
+
+1. The deployment operator publishes `core` at their account $C$ (`ace_core = C`).
+2. Someone deploys the first version $X$ (§2.6).
+3. The operator calls `C::core::initialize(X, handoff)` with the genesis handoff: epoch 0, the start time, the epoch duration, the first committee (4 to 20 nodes) with their endpoints, no epoch change, no keys, no secrets.
+4. Anyone calls `X::network::activate()`.
+
+The first secret comes from a proposal with `new_secrets`. `core::initialize` does not validate the handoff and cannot run twice; a handoff that `activate` rejects leaves the core unusable. `ace deployment new` builds and checks the handoff and runs both transactions.
+
+---
+
+## 3. network: committee, epoch, top-level state
+
+`contracts/network/sources/network.move`. One `State` resource at the version's address.
+
+### 3.1 State
+
+```move
+struct State has key {
+    epoch: u64,
+    epoch_start_time_micros: u64,
+    epoch_duration_micros: u64,
+    cur_nodes: vector<address>,
+    secrets: vector<Secret>,
+    epoch_change: address,           // the epoch change that set up the epoch (@0x0: none)
+    previous_epoch_change: address,  // epoch_change of the previous epoch (@0x0: none)
+    proposals: vector<Option<ProposalState>>,  // [i]: cur_nodes[i]'s proposal in this epoch
+    epoch_change_info: Option<EpochChangeInfo>,
+    successor: address,              // @0x0 while this version runs the network
+}
+struct ProposalState { epoch_spec: EpochSpec, description: String, target_epoch: u64, voting_session: address }
+struct EpochChangeInfo { triggering_proposal_idx: Option<u64>, session_addr: address, next_version: address }
+```
+
+### 3.2 Driver: `network::touch`
+
+`touch()` (entry, anyone; nodes call it in their rotating slot):
+
+```
+if epoch_change_info is some:
+    epoch_change::touch(session)              # one step; applies the overall deadline
+    if completed(session): finish_epoch_change
+    elif failed(session):  roll_back
+else:
+    voting::touch every open proposal
+    if some proposal passed (first by slot):
+        start_epoch_change(idx, spec.version, spec.nodes, spec.epoch_duration_secs·10⁶,
+                           secrets_to_retain → their Secret records, spec.new_secrets)
+    elif now − epoch_start_time_micros ≥ epoch_duration_micros:
+        start_epoch_change(none, @ace, cur_nodes, epoch_duration_micros, all secrets, none)   # scheduled resharing
+```
+
+| Step | Effect |
+|---|---|
+| `start_epoch_change` | `epoch_change::new_attempt(version_signer, cur_nodes, nxt_nodes, duration, State.epoch_change, retained, new)`; record `EpochChangeInfo` |
+| `finish_epoch_change` (DONE) | `epoch += 1`; `epoch_start_time_micros = now`; duration, `cur_nodes` and `secrets` from `epoch_change::results`; proposals reset (one empty slot per new node); `previous_epoch_change = epoch_change`; `epoch_change = session`; `endpoints` / `epoch_keys` from its registrations; clear `epoch_change_info`; then hand over if `next_version ≠ @ace` (§2.3) |
+| `roll_back` (FAILED) | Stay in the epoch (committee, secrets, epoch changes unchanged); drop the triggering proposal (its proposer may propose again); clear `epoch_change_info`; emit `EpochChangeAbandoned { epoch, session_addr, triggering_proposal_idx }` |
+
+- While `epoch_change_info` is set, new proposals abort (`0x30003`).
+- After a scheduled resharing FAILS, the epoch is still overdue, so the next `touch` starts a new attempt (a new session, a new epoch-change id).
+- After a handover, `touch` aborts here (`0x3000a`) and continues at the successor.
+
+### 3.3 Proposal validation
+
+`new_proposal(proposer, spec_bcs, description, target_epoch)`:
+
+| Check | Abort |
+|---|---|
+| Version live | `0x3000a` (core elsewhere), `0x30001` (not activated) |
+| Proposer is a current node | `0x50002` |
+| No epoch change running | `0x30003` |
+| `target_epoch == epoch` | `0x10004` |
+| `description` ≤ 1024 bytes | `0x10005` |
+| Proposer has no proposal in this epoch | `0x30006` |
+| Spec parses (§2.2) | `0x10001` (`epoch_spec`) |
+| `version ≠ @0x0` | `0x10007` |
+| `nodes`: 4 to 20, distinct | `0x10008`, `0x10009` |
+| 30 ≤ `epoch_duration_secs` ≤ ⌊u64::MAX / 10⁶⌋ | `0x1000b`, `0x1000f` |
+| `secrets_to_retain`: distinct, each a current secret's keypair id | `0x1000d`, `0x1000c` |
+| Each new secret: usage a non-empty subset of the supported mask (16), note ≤ 256 bytes | `0x10001`, `0x10003` (`secret_usage`) |
+
+Nothing about the proposed nodes is checked beyond the committee rules: a node new to the committee needs nothing on chain beforehand. Its endpoint and key are registered with the epoch change itself, which waits for them (§6.5).
+
+### 3.4 Views
+
+| View | Returns |
+|---|---|
+| `state_view_bcs()` | BCS `network_view::StateView` ([`wire-formats.md`](./wire-formats.md) §4.5): the whole state with endpoints, epoch keys, votes and the running epoch change's status. Aborts before activation (`network::E_NOT_ACTIVE`, `0x30001`); readable after a handover. |
+| `is_active()` | Whether the version was activated (it may have handed over since) |
+| `deployer()` | The account that created the version's resource account |
+
+Nodes, the SDK and the CLI read only `state_view_bcs` (through the reading rule, §2.5). A node makes every network-level decision of one iteration (activation, `touch`, registration, erasure) from one such read.
+
+### 3.5 Committee size and thresholds
+
+Nobody chooses a threshold. Every threshold is a function of a committee size $n$ ($4 \le n \le 20$), with $f = \lfloor (n-1)/3 \rfloor$:
+
+| Threshold | Value | Computed in | Applied to |
+|---|---|---|---|
+| Proposal quorum | $n - f$ of the current committee | `network::proposal_quorum` | every proposal's `voting::Session` |
+| Secret threshold | $t = f + 1$ | `pq_vss::derived_threshold` | every `pq_dkg` / `pq_dkr` / `pq_vss` session |
+| Dealings needed | $n - f$ successful dealer sessions | `pq_vss::dealing_phase_result` | `pq_dkg`, `pq_dkr` (§6.3) |
+| Digest quorum | All $n'$ digests equal before the deadline, or $n' - f'$ equal at the deadline | `pq_dkr` | DKR DONE (§6.4) |
+| Client decoding | $t + f$ consistent partials | client | request path (§7) |
+
+For example $n = 4$: $f = 1$, quorum 3, $t = 2$; $n = 7$: $f = 2$, quorum 5, $t = 3$; $n = 20$: $f = 6$, quorum 14, $t = 7$. A committee change changes every threshold with it: each DKR deals from the old committee's $(n, t)$ to the new one's $(n', t')$. Why the secret threshold cannot be configured higher is in [`cryptography/pilvi-security.md`](./cryptography/pilvi-security.md) §2.
+
+---
+
+## 4. epoch_change
+
+`contracts/epoch-change/sources/epoch_change.move`. One session object per attempt; its address is the attempt's **epoch-change id** (§6.5).
+
+### 4.1 Session
+
+```move
+struct Session has key {
+    caller: address,                      // the version
+    cur_nodes: vector<address>,
+    nxt_nodes: vector<address>,
+    nxt_epoch_duration_micros: u64,
+    old_epoch_change: address,            // cur_nodes store their shares of secrets_to_reshare under it
+    secrets_to_reshare: vector<Secret>,
+    new_secret_requests: vector<SecretRequest>,
     state_code: u8,
-    deal_time_micros: u64,                          // set when DC0 arrives
-    dealer_contribution_0: Option<DealerContribution0>,
-    dealer_commitment_check: pedersen_polynomial_commitment::DegreeCheckState,
-    share_holder_acks: vector<bool>,                // length = n
-    dealer_contribution_1: Option<DealerContribution1>,
-    next_public_key_to_verify: u64,
-    public_keys: vector<group::Element>,            // p(i) * B over positions {0, ..., n}
+    dkgs: vector<address>,
+    dkrs: vector<address>,
+    start_micros: u64,                    // creation: start of AWAIT_KEYS and of the overall deadline
+    holders: vector<address>,             // nxt_nodes, then the nodes only in cur_nodes if a secret is reshared
+    regs: vector<Option<RegData>>,        // regs[i]: holders[i]'s registration (§6.5); final once AWAIT_KEYS ends
+    failure: u8,                          // 0 none, 1 keys, 2 sub-session failed, 3 deadline
 }
 ```
 
-### 2.2 State machine
-
-```
-   ┌──────────────────────┐
-   │  STATE__DEALER_DEAL  │ ← new_session_entry()
-   └──────────┬───────────┘
-              │ on_dealer_contribution_0(payload)
-              │   • verifies DC0 consistency proof if previous_public_key is present
-              │   • starts Pedersen PCS degree check
-              │
-              │ touch()  (called repeatedly; advances degree check)
-              │   • moves to RECIPIENT_ACK once the commitment degree check passes
-              ▼
-   ┌────────────────────────────┐
-   │   STATE__RECIPIENT_ACK     │
-   └──────┬─────────────────────┘
-          │ on_share_holder_ack()  ← each recipient who Pedersen-verifies
-          │ (toggles their ack flag; no state change)
-          │
-          │ on_dealer_open(payload)  ← after ACK_WINDOW_MICROS = 10s
-          │   • requires ≥ threshold acks
-          │   • requires every non-acker has a revealed opening in payload
-          │   • records public keys and sigma proofs/openings for later verification
-          ▼
-   ┌──────────────────────────────────────┐
-   │ STATE__VERIFY_DEALER_OPENING         │
-   └──────┬───────────────────────────────┘
-          │ touch()  (called repeatedly; one public key per call)
-          │   for j in 0..n:
-          │     if j == 0 or holder j ACKed: verify sigma proof for public_keys[j]
-          │     else: verify revealed Pedersen opening and derive public_keys[j]
-          │   when all n+1 positions done:
-          ▼
-   ┌──────────────────────┐
-   │   STATE__SUCCESS     │     ← public_keys fully populated
-   └──────────────────────┘
-```
-
-`STATE__FAILED` is defined (`vss.move:53`) but currently unreachable; the dealer-open path always converges given enough acks.
-
-### 2.3 Entry function summary
-
-| Function | Caller | Pre-state | Post-state | Notes |
-|----------|--------|-----------|------------|-------|
-| `new_session_entry(dealer, share_holders, threshold, public_base_element, previous_public_key)` | any | n/a | `DEALER_DEAL` | All share_holders must have a registered `pke_enc_key`. `previous_public_key=None` for fresh DKG; `Some(s · B)` for resharing. |
-| `on_dealer_contribution_0(session_addr, payload)` | session.dealer only | `DEALER_DEAL` | `DEALER_DEAL` | Stores DC0 and starts the touch-driven Pedersen degree check. Aborts if resharing is expected and the DC0 consistency proof is missing or invalid. |
-| `on_share_holder_ack(session_addr)` | any holder in `share_holders` | `RECIPIENT_ACK` | (same) | Toggles `share_holder_acks[idx] = true`. |
-| `on_dealer_open(session_addr, payload)` | session.dealer only | `RECIPIENT_ACK`, `now ≥ deal_time_micros + 10s`, `acks ≥ threshold`, every holder either acked or revealed | `VERIFY_DEALER_OPENING` | Reveals Pedersen openings for every non-acker. |
-| `touch(session_addr)` | any | `DEALER_DEAL` or `VERIFY_DEALER_OPENING` | next state when finished | Advances either the DC0 degree check or one DC1 public-key verification per call. |
-
-### 2.4 Failure modes and operator response
-
-- **Dealer never sends DC0.** Session stuck in `DEALER_DEAL`. The composing protocol (DKG / DKR) tolerates this — only `t` of `n` VSS need to complete. The owning DKG `touch` will see this VSS not in `STATE__SUCCESS` and skip it.
-- **Recipient cannot decrypt the share message** (PKE decryption fails or Pedersen opening verification fails). Recipient MUST NOT call `on_share_holder_ack`. After the 10s window, dealer opens the share publicly; if the publicly-revealed opening also fails on-chain Pedersen verification, `on_dealer_open` aborts with `E_INVALID_REVEALED_SHARE` and the VSS session is unrecoverable. (Composing protocol then proceeds without this VSS.)
-- **`< threshold` recipients ack within the window.** `on_dealer_open` aborts with `E_NOT_ENOUGH_ACKS`. The composing protocol skips this VSS.
-
----
-
-## 3. DKG — Distributed Key Generation
-
-`contracts/dkg/sources/dkg.move`. Composes `n` parallel VSS sessions: each worker is a dealer in one VSS and a recipient in all `n`. The joint master secret is `Σ_{k done} a_0^(k)` for the `t`+ contributing dealers; share `i` for worker `i` is `Σ_{k done} f_k(i+1)` where `f_k` is dealer `k`'s polynomial.
-
-### 3.1 Session struct (abridged)
-
-`dkg.move:43-56`
-
-```move
-struct Session {
-    caller: address,
-    workers: vector<address>,
-    threshold: u64,
-    public_base_element: group::Element,
-    state: u8,
-    vss_sessions: vector<address>,      // one per worker; built lazily
-    done_flags: vector<bool>,            // populated when entering AGGREGATE
-    secretly_scaled_element: Option<group::Element>,  // = master_pk; set when AGGREGATE entered
-    share_pks: vector<group::Element>,   // one per worker; built lazily in AGGREGATE
-}
-```
-
-### 3.2 State machine
-
-```
-   ┌──────────────────────┐
-   │ STATE__START_VSSS    │ ← new_session_entry()
-   └──────┬───────────────┘
-          │ touch()  (lazy: one VSS::new_session per call)
-          │   for idx in 0..n:
-          │     vss::new_session(dealer = workers[idx],
-          │                      share_holders = workers,
-          │                      threshold,
-          │                      base_point = public_base_element,
-          │                      secretly_scaled_element = None)
-          │   when idx == n:
-          ▼
-   ┌──────────────────────────────┐
-   │  STATE__VSS_IN_PROGRESS      │
-   └──────┬───────────────────────┘
-          │ touch()
-          │   done = count(vss::completed(vs) for vs in vss_sessions)
-          │   if done >= threshold:
-          │     done_flags := [vss::completed(vs) for vs in ...]
-          │     master_pk := Σ vss::result_pk(vs) for done vs
-          ▼
-   ┌──────────────────────────────────┐
-   │ STATE__AGGREGATE_SHARE_PKS       │
-   └──────┬───────────────────────────┘
-          │ touch()  (one share_pk per call)
-          │   for j in 0..n:
-          │     share_pks[j] := Σ vss::share_pks(vs)[j] for done vs
-          │   when j == n:
-          ▼
-   ┌──────────────────────┐
-   │   STATE__DONE        │
-   └──────────────────────┘
-```
-
-Plus `STATE__FAIL` reached only via `cancel(caller, ...)` (`dkg.move:161-167`).
-
-### 3.3 Worker behavior
-
-Each worker monitors `network::state_view_v0_bcs`, sees DKG sessions where it is in `workers`, and runs the matching dealer + recipient roles concurrently:
-
-- **Dealer role** (`worker-components/vss-dealer/src/lib.rs`): builds `DealerContribution0` (commitments + per-recipient ciphertexts + dealer state ciphertext); after `ACK_WINDOW_MICROS`, builds `DealerContribution1` revealing openings for non-ackers.
-- **Recipient role** (`worker-components/vss-recipient/src/lib.rs`): for each VSS where the worker is a holder, fetches DC0 from the chain, decrypts its share opening, runs Pedersen verification, calls `on_share_holder_ack` if good.
-- **Touch role** (`worker-components/dkg-worker/src/lib.rs`): periodically calls `dkg::touch` to drive the state machine.
-
-### 3.4 Output
-
-After `STATE__DONE`:
-- `master_pk = secretly_scaled_element` (call `dkg::params_for_resharing` or compose via `network::state_view_v0`).
-- Each worker reads its share via `share_reconstruction::reconstruct_share` (`worker-components/vss-common/src/share_reconstruction.rs`):
-  ```
-  share_i := Σ_{k: done_flags[k]} decrypt_pke(dk, vss[k].private_share_messages[my_idx]).y
-  ```
-  and `share_pk_i = share_i · public_base_element` (also available on-chain in `dkg::share_pks`).
-
----
-
-## 4. DKR — Distributed Key Resharing
-
-`contracts/dkr/sources/dkr.move`. Re-distributes an existing master secret from an old committee `(current_nodes, current_threshold)` to a new committee `(new_nodes, new_threshold)`, **without** the secret ever existing in cleartext. Each old worker runs one resharing-VSS as dealer, with the resharing challenge bound to their own old share PK.
-
-### 4.1 Session struct (abridged)
-
-`dkr.move:26-48`
-
-```move
-struct Session {
-    caller: address,
-    public_base_element: group::Element,        // copied from previous DKG/DKR
-    secretly_scaled_element: group::Element,    // = master_pk being reshared
-    original_session: address,                  // root DKG (for keypair_id stability)
-    previous_session: address,                  // direct predecessor (DKG or DKR)
-    current_nodes: vector<address>, current_threshold: u64,    // old committee
-    new_nodes: vector<address>,     new_threshold: u64,        // new committee
-    state_code: u8,
-    src_share_pks: vector<group::Element>,      // pre-fetched share_pks of previous_session
-    vss_sessions: vector<address>,              // one per old node
-    vss_contribution_flags: vector<bool>,
-    lagrange_coeffs_at_zero: vector<group::Scalar>,
-    share_pks: vector<group::Element>,          // per new node
-}
-```
+`new_attempt(caller, cur_nodes, nxt_nodes, duration, old_epoch_change, secrets_to_reshare, new_secret_requests)` aborts if either committee is outside $[4, 20]$ (`0x10004`) or a request is invalid.
 
 ### 4.2 State machine
 
 ```
-   ┌──────────────────────┐
-   │ STATE__START_VSSS    │ ← new_session_entry()
-   └──────┬───────────────┘
-          │ touch()  (lazy: one VSS::new_session per call)
-          │   for idx in 0..n_curr:
-          │     vss::new_session(dealer = current_nodes[idx],
-          │                      share_holders = new_nodes,
-          │                      threshold = new_threshold,
-          │                      public_base_element = public_base_element,
-          │                      previous_public_key = Some(src_share_pks[idx]))
-          │     # ↑ this becomes the resharing binding target; dealer must prove
-          │     #   p(0) maps to src_share_pks[idx] and opens V_0.
-          │   when idx == n_curr:
-          ▼
-   ┌──────────────────────────────┐
-   │ STATE__VSS_IN_PROGRESS       │
-   └──────┬───────────────────────┘
-          │ touch()
-          │   done = #completed VSS
-          │   if done >= current_threshold:
-          ▼
-   ┌──────────────────────────────────────┐
-   │ STATE__CALC_LAGRANGE_COEFFS          │  (single touch)
-   └──────┬───────────────────────────────┘
-          │ touch()
-          │   contributing := { j : vss_contribution_flags[j] }
-          │   evals := { j+1 : j in contributing }    in Fr
-          │   lagrange_coeffs_at_zero := { Π_{k≠i} (-evals[k])/(evals[i]-evals[k]) }
-          ▼
-   ┌──────────────────────────────────────┐
-   │ STATE__AGGREGATE_SHARE_PKS           │
-   └──────┬───────────────────────────────┘
-          │ touch()  (one new-node share_pk per call)
-          │   for new_idx in 0..n_new:
-          │     share_pks[new_idx] := MSM(
-          │         vss[j].share_pks[new_idx]  for j in contributing,
-          │         lagrange_coeffs_at_zero
-          │     )
-          │   when new_idx == n_new:
-          ▼
-   ┌──────────────────────┐
-   │   STATE__DONE        │
-   └──────────────────────┘
+   STATE__AWAIT_KEYS (4)    → initial. touch() waits until every holder (nxt_nodes, plus cur_nodes
+                              if a secret is reshared) has registered its key and endpoint with this
+                              attempt (register()), or until KEY_WAIT_DEADLINE (600 s) if then
+                              ≥ n'−f' of nxt_nodes (and, if a secret is reshared, ≥ n−f of cur_nodes)
+                              have; below that → FAILED. Once it ends, register() aborts.
+   STATE__START_DKRS (0)    → touch() creates one pq_dkr::new_session per secret to reshare
+                              (old_epoch_change, cur_nodes → nxt_nodes, registrations), one per call
+   STATE__START_DKGS (1)    → touch() creates one pq_dkg::new_session per new secret request
+                              (nxt_nodes, registrations), one per call
+   STATE__AWAIT_SUBSESSION_COMPLETION (2)
+                            → touch(): any sub-session failed → FAILED; all completed → DONE
+   STATE__DONE (3)          → results() = (nxt_nodes, reshared secrets in order then new ones, duration)
+   STATE__FAILED (5)        → terminal; results() aborts. Entered from AWAIT_KEYS (keys below threshold
+                              at its deadline), from AWAIT_SUBSESSION_COMPLETION (a sub-session failed),
+                              or from any non-terminal state once TRANSITION_DEADLINE (1 h) has passed
+                              since creation (applied by touch() and check_failed()). Every unfinished
+                              pq_dkg / pq_dkr is cancelled; event EpochChangeFailed { session_addr, reason }.
 ```
 
-The reshared master_pk is unchanged: `secretly_scaled_element` is copied from the previous session. Auditors can verify this by checking that `vss[j].result_pk()` for each contributing `j` equals `src_share_pks[j]`, and that the new committee can recover the same master secret via Lagrange-at-zero.
+An attempt with no secret to reshare or create still collects the new committee's registrations in AWAIT_KEYS, then reaches DONE in three touches.
 
-### 4.3 Worker behavior
+Views: `is_session`, `failed`, `failure_reason`, `deadlines_micros` (AWAIT_KEYS deadline, overall deadline), `must_register(session, node)`, `registered(session, node)`, `holders`, `registrations_bcs`, `awaiting_keys`.
 
-Same three roles as DKG (dealer / recipient / touch) but each old-committee worker is also a dealer whose Pedersen commitment at position 0 is tied by sigma proof to the pre-published $P_j$ — the parent session's `src_share_pks[j]`. The on-chain consistency proof check forces the dealer's polynomial constant term `a_0` to equal `s_j` regardless of dealer behaviour.
+**Deadlines.** `KEY_WAIT_DEADLINE_MICROS` = 10 min: a node registers with one transaction as soon as it sees the attempt, and the wait ends early once every holder has. `TRANSITION_DEADLINE_MICROS` = 1 h from creation, AWAIT_KEYS included. The slowest expected transition ($n = n' = 20$, a few secrets) takes about 35 minutes: the 10-minute key wait, a dealing phase of at most 20 minutes (§6.3), and a few minutes for masked openings and digests. The deadline also covers sub-sessions that stall without failing (too few dealers ever complete).
 
 ---
 
 ## 5. Voting
 
-`contracts/voting/sources/voting.move`. Generic `t-of-n` boolean voting primitive used by `network::new_proposal`. Trivial:
+`contracts/voting/sources/voting.move`. A `t`-of-`n` vote; `network::new_proposal` opens one per proposal with $t = n - f$ of the current committee (§3.5).
 
 ```
-   STATE__ACCEPTING_VOTES → (touch passes when count(votes) ≥ threshold)
-                          → STATE__PASSED
-                          → (or owner.cancel())
-                          → STATE__CANCELLED
+   STATE__ACCEPTING_VOTES (0) → touch(): count(votes) ≥ threshold → STATE__PASSED (1)
+                              → cancel() (owner only)              → STATE__CANCELLED (2)
 ```
 
-A voter calls `vote(proposal_addr)` exactly once. `cancel(proposal_addr)` is owner-only.
+`vote(voter, session)` (entry, live): a qualified voter votes once. `ProposalView.voting_passed` in the state view is `count(votes) ≥ threshold`, so a node knows a proposal has passed before the `touch` that records it.
 
 ---
 
-## 6. epoch_change
+## 6. PQ threshold-PRF secrets (`pq_vss`, `pq_dkg`, `pq_dkr`)
 
-`contracts/epoch-change/sources/epoch_change.move`. Orchestrates the multi-session sequence that an epoch transition needs: zero or more DKR (one per secret to reshare) + zero or more DKG (one per fresh secret in the new epoch).
+Every secret has usage `USAGE__PILVI_DPRF_13824_Q318 = 16` (primitive 4). The session modules have no group elements, no homomorphic commitments and no public keys. Dealings are bound by SHA3-256 hash commitments and by the Π_LA linear-relation check over $R_q = \mathbb{Z}_q[X]/(X^{256}+1)$ (`pq_rq`). Shares never touch the chain. A committee of $n$ nodes ($4 \le n \le 20$) has $f = \lfloor (n-1)/3 \rfloor$ and $t = f + 1$. Byte layouts: [`wire-formats.md`](./wire-formats.md) §5.
 
-### 6.1 Session struct (abridged)
+**Network model.** The PQ protocols assume a **synchronous** network; their safety relies on it.
+- **VSS timing** (`pq_vss::ACK_WINDOW_MICROS`): an honest recipient fetches, verifies, stores and ACKs its share within the window after the dealer's commit. An honest dealer finishes its session (commit, then the reveal path for non-ACKers) within the dealing phase of `pq_dkg` / `pq_dkr` (`pq_vss::DEALING_PHASE_MICROS`, §6.3).
+- **An honest node that misses the window counts toward $f$.** Its shares may be published by the reveal path (§6.1), so for privacy it is treated like a corrupted node. A node with no registration in the attempt (§6.5) is in the same position.
+- **DKR timing.** Once $Q_\rho$ freezes, every honest new holder must discover the session state, obtain enough old openings, decode, persist its share and get its digest included within five minutes. Old holders must serve during this interval. The bound includes polling, contention across secrets, retries and transaction latency. Missing the window counts toward the relevant committee's fault budget. The same budget covers Byzantine members.
+- **Detection is partial.** Under synchrony every honest dealer's session succeeds, so at least $n - f$ do. `pq_dkg` and `pq_dkr` FAIL an attempt with fewer (§6.3), and the epoch change rolls back and retries. That check catches some violations of the model, not all: an honest node that missed the window can be revealed while every session still succeeds.
+- **The values: ACK window 5 minutes, dealing phase 20 minutes.** Both cover a node restart or an RPC outage of a few minutes; a node that is away longer during the window becomes one of the $f$. They cost time only when a node really is offline or misbehaving: when everyone ACKs, a session succeeds at once, and the dealing phase closes as soon as no session is open. The node works on all its sessions at once (below) and sends its ACKs concurrently, each transaction waiting for its commit (about 1–2 s on mainnet). At $n = 20$ a node in both committees of a DKR sends up to 40 ACKs per secret; with 16 transactions in flight, $k$ secrets in one transition take $\lceil 40k/16 \rceil$ rounds of commits (3 for one secret). The rest of the window is for restarts and outages. The dealing-phase budget is in §6.3.
+- **Epoch clients.** The maintainer reads the network every 5 s. It uses one ledger snapshot for membership, promotion and retention. An epoch is a number in `network::State`. A separate `epoch_change` session identifies each attempt, so a retry can replace the candidate without advancing the number. A worker with a state store runs one [epoch client](../../worker-components/network-node/src/pq/epoch_cli.rs) for each committee it belongs to. A returning worker runs both clients during a transition. The current client deals for DKR and handles the old VSS positions. The incoming client handles the new positions, pulls openings and runs new DKGs. A pull from the same worker uses the local serving path. Both clients share one key registration per attempt. On success the incoming client stays running and the old client exits. On failure the old epoch stays active, drops its outgoing attempt and the candidate epoch exits. The previous epoch buffer serves requests (§6.5). It never extends a DKR opening window.
+- **Protocol clients.** Each epoch can receive its own shares and start handing them to its successor at the same time. Its [epoch-change client](../../worker-components/network-node/src/pq/node/epoch_change.rs) discovers the DKG and DKR sessions as they appear on chain. The incoming committee starts one DKG worker per new secret and one DKR destination per retained secret. The outgoing committee starts the corresponding DKR sources. Each DKG worker or DKR source starts a dealer for its own VSS session. Each participant starts a recipient for its position in each VSS session. The two committees use separate recipients even when the worker is the same.
+- **Concurrency.** Each client polls its own session and retries every 2 s. A parent starts each child once and cancels its children on retirement. After promotion a worker can finish local DKG assembly. A missed DKR share must wait for the next resharing. The clients share a limit of 16 chain reads, 16 transactions and one pull per peer (§6.6). A separate budget of 8 reveal transactions keeps slow reveals from delaying ACKs. Transactions use a per-process nonce. Each dealer uploads $z$ and then each opening in order, one chunk at a time.
+
+### 6.1 `pq_vss` single-dealer session
+
+`contracts/pq-vss/sources/pq_vss.move`. One dealer shares a vector of 54 $R_q$ polynomials of degree $\le t-1$ (plus the Π_LA mask polynomial $r$) to $n$ recipients. Recipient $k$ gets its opening (55 $R_q$ elements and a 32-byte salt) point-to-point, encrypted with X-Wing to its pinned epoch key, together with the public Π_LA polynomial $z$: it **pulls** the ciphertext from the dealer once the commitment is on chain (§6.6).
+
+**$z$ by hash.** The chain stores only `z_hash` = H($z$), never $z$ itself, in the normal path. Each recipient checks the $z$ it received against `z_hash`, and the opening against $c_k$ and $z(\beta_k)$, before it ACKs. A recipient that did not get a matching $z$ does not ACK. $z$ goes on chain only on the reveal path, uploaded once per session. This is enough because Π_LA needs every recipient to check against the same $z$, not $z$ on chain: all honest recipients compare with the same `z_hash`, so they use the same $z$. The Fiat–Shamir challenge is computed from the commitments alone. In the normal path this keeps $z$ ($t$ elements of $R_q$, or $t + t' - 1$ in a dual session, about 10 KB each) off chain.
+
+```
+STATE__DEALER_COMMIT (0)
+   │ on_dealer_commit(commitments c_0..c_{n-1}, ct_digests, z_hash)   one transaction;
+   │   fixes the Π_LA challenge (from the commitments only), starts the ACK window
+   ▼
+STATE__RECIPIENT_ACK (2)
+   │ on_share_holder_ack ...   all ACKed ──────────────────────────────▶ STATE__SUCCESS (4)
+   │ on_dealer_upload_z (first call): needs ACK_WINDOW elapsed and ≤ f non-ACKers
+   ▼
+STATE__DEALER_REVEAL (3)
+   │ on_dealer_upload_z chunks (≤ 5 elements per call, in order, once per session)
+   │   last chunk: H(uploaded z) ≠ z_hash ─────────────────────────────▶ STATE__FAILED (5)
+   │ on_dealer_reveal chunks (≤ 5 elements per call, in order; only after all of z)
+   │   last chunk of an opening: check c_p and the R_q relation
+   │     either check fails ───────────────────────────────────────────▶ STATE__FAILED (5)
+   │   every non-ACKer verified ───────────────────────────────────────▶ STATE__SUCCESS (4)
+
+any non-terminal state ── cancel (creator only) ───────────────────────▶ STATE__CANCELLED (6)
+```
+
+State code 1 is unused.
+
+**Stuck dealers need no per-session deadline.** A dealer that never commits, or never finishes uploading $z$ or its reveals, leaves its session open. `pq_vss` does not move it to FAILED by itself. The deadline lives one level up: `pq_dkg` and `pq_dkr` close their dealing phase at the latest `DEALING_PHASE_MICROS` after it started, leave such a session out of $Q$ / $Q_\rho$ and cancel it (§6.3).
+
+- **Reveal cap.** The reveal phase (the first `on_dealer_upload_z`) may start only if at most $f$ recipients did not ACK. Every non-ACKer must then be revealed, so at most $f$ openings ever become public. Non-ACKers count toward the cap whether or not they are faulty.
+- **Relation check.** On the last chunk of opening $p$, the chain recomputes $c_p$ from the revealed elements and salt, and checks $e_{54} + \sum_{m<54} d_m e_m = z(\beta_p)$ in $R_q$, using the uploaded $z$ that already matched `z_hash`. Here $\beta_p = X^{16p}$, so evaluation is signed rotations plus scalar multiply-accumulate; there is no ring multiplication.
+- **Cancellation.** `cancel(caller, session)` succeeds only for the object owner, i.e. the `caller` passed at creation. On a non-terminal session it sets `STATE__CANCELLED`, after which every dealer and recipient entry point aborts with `E_WRONG_STATE`. On a terminal session it is a no-op. `pq_dkg` and `pq_dkr` cancel the sessions still open when their dealing phase closes (§6.3, §6.4). `pq_dkg::cancel` / `pq_dkr::cancel` (called by `epoch_change` on FAILED) cancel every open session of theirs.
+- **Holder info.** A session carries, per position, what everyone needs to talk to that holder (`holder_infos: vector<Option<HolderInfo>>`, fixed at creation): `some(HolderInfo { pk, endpoint })` is the X-Wing key the dealer encrypts the position's ciphertext to and the endpoint where the holder serves peer pulls, `none` means the position has no key. The session refers to nothing else on chain, so it can be created by anyone with these inputs (`new_session_entry`, `new_dual_session_entry`) and verified on its own. `pq_dkg` and `pq_dkr` take the infos from `epoch_change`, which passes the registrations it collected once AWAIT_KEYS is over (§6.5). Every session of the attempt carries the same infos, and nothing can be registered after AWAIT_KEYS. A position with no key gets no ciphertext (its `ct_digest` is ignored), cannot ACK (`E_NO_KEY`), and is served by the reveal path, so it counts toward the reveal cap $f$ (per segment). A holder without an info also has no endpoint, so nobody can pull its own dealing: its session never completes and is cancelled when the dealing phase closes.
+
+### 6.2 `pq_vss` dual (two-segment) session
+
+`pq_vss::new_dual_session(caller, dealer, old_holders, new_holders, holder_infos)`, used only by `pq_dkr`. The dealer shares one fresh mask $\rho$ to two committees at once:
+
+- toward the $n$ old holders with polynomials $a^{(m)}$ of degree $\le t-1$, and
+- toward the $n'$ new holders with polynomials $b^{(m)}$ of degree $\le t'-1$,
+- with $a^{(m)}(0) = b^{(m)}(0)$. Here $t$ and $t'$ are derived from $n$ and $n'$ separately.
+
+Together the two sharings form one codeword of a linear code of dimension $t + t' - 1$, and Π_LA runs over that code without change. The differences from single mode are:
+
+| Aspect | Dual session |
+|---|---|
+| Positions | Global: old holder $i$ is position $p = i$, new holder $k$ is $p = n + k$. `share_holders` = `old_holders ++ new_holders`; every per-position vector has $n + n'$ entries, old segment first. |
+| Overlap | An address may appear once in each segment (a node in both committees holds two positions). Duplicates inside one segment are rejected. |
+| Evaluation points | Restart per segment: position $i$ uses $\beta_i$, position $n + k$ uses $\beta_k$. |
+| Threshold fields | `Session.threshold` = $t$, `old_size` = $n$, `new_threshold` = $t'$ (a single session has `old_size = new_threshold = 0`). Views `is_dual`, `dual_layout` → $(n, t, n', t')$. |
+| Challenge | Own domain `ACE-PQVSS-v1/dual-challenge`, binding $n, n', t, t'$ and all $n + n'$ commitments. |
+| $z$ | Off chain, committed by `z_hash` and uploaded only on the reveal path, as in single mode. $t + t' - 1$ elements laid out $[z_0, z^a_1..z^a_{t-1}, z^b_1..z^b_{t'-1}]$. Position $i$ is checked against $(z_0, z^a_1, ..)(\beta_i)$, position $n + k$ against $(z_0, z^b_1, ..)(\beta_k)$. The shared $z_0$ is what enforces $a(0) = b(0)$. |
+| ACK | `on_share_holder_ack_at(recipient, session, position)`. The address-based `on_share_holder_ack` aborts (`E_POSITION_REQUIRED`) because an address may hold two positions. |
+| Reveal cap | Per segment: the reveal phase needs at most $f$ non-ACKers among old positions **and** at most $f'$ among new positions. |
+| Success | Every position of both segments ACKed or verified. |
+
+The state codes, the $z$-by-hash commit and the reveal path are the same as in §6.1. A single session's commitment and challenge formats and its checks do not depend on the dual mode.
+
+### 6.3 `pq_dkg`
+
+`contracts/pq-dkg/sources/pq_dkg.move`. Every worker deals one single-mode `pq_vss` session toward all workers; worker $k$'s share is $s_k = \sum_{j \in Q} f_j(\beta_k)$, computed off chain. No public key is produced. `new_session(caller, workers, expected_usage, note, epoch_change, worker_infos)` records the attempt's epoch-change id (`Session.epoch_change`) and the holder infos the caller passes (`Session.worker_infos`, one per worker, else `E_INVALID_HOLDER_INFOS`); every VSS session carries exactly those (§6.1). The worker stores $s_k$ under the attempt's epoch change and derives its dealing seed from that epoch change's epoch seed (§6.5). The secret's keypair id is the `pq_dkg` session address.
+
+States: START_VSSS (0) → VSS_IN_PROGRESS (1) → DONE (2) or FAIL (3). `touch` (public) and `touch_entry` (entry, live) advance it.
+
+**Dealing phase: wait for a deadline, then take every success.** There is no race to finalize. The touch that moves the session to VSS_IN_PROGRESS (all $n$ VSS sessions created) records `vss_start_micros`. The phase ends at the latest at `vss_start_micros + DEALING_PHASE_MICROS` (`pq_vss::dealing_phase_micros()`). `touch` applies `pq_vss::dealing_phase_result`, the rule `pq_dkr` uses too (§6.4), with $f = \lfloor (n-1)/3 \rfloor$:
+
+| Condition at a `touch` | Outcome |
+|---|---|
+| No session is open (each SUCCESS, FAILED or CANCELLED) and at least $n - f$ succeeded | DONE early, $Q$ = every successful session |
+| The deadline passed and at least $n - f$ succeeded | DONE, $Q$ = every successful session; every session still open is cancelled |
+| The deadline passed with fewer than $n - f$ successes | FAIL |
+| Fewer than $n - f$ sessions can still succeed (the others FAILED or were cancelled) | FAIL at once |
+| Otherwise | keep waiting |
+
+Every session still open is cancelled whenever the phase closes (DONE or FAIL). The creator's `cancel` (`epoch_change` on FAILED) also moves the DKG to FAIL. Nodes `touch` again once the deadline has passed, whatever their rotating slot, since the chain closes the phase only on a `touch`.
+
+*Rationale.* Under synchrony every honest dealer succeeds: at most $f$ recipients are faulty, and the dealer can always reveal them (the reveal cap is $f$). So at least $n - f$ sessions succeed, and fewer means the model was violated in this attempt: the DKG FAILS, and the epoch change rolls back and retries. Privacy needs only $t = f + 1$ dealings in $Q$ (one honest dealer), which $n - f \ge 2f + 1$ implies. The check does not catch every violation (see the network model above).
+
+*Deadline.* 20 minutes covers an honest dealer's worst case with margin: its commit delayed by its own restart (up to about 5 minutes), the 5-minute ACK window, the node's 20 s reveal grace, then $z$ (at most 3 transactions, in order) and up to $f$ reveals per segment of 11 transactions each (each in order, the reveals in parallel). A dual session at $n = n' = 20$ has up to 135 such transactions; with 8 reveal-path transactions in flight that is about $3 + \lceil 132/8 \rceil = 20$ rounds of commits, under a minute at 1–2 s per commit, and about $3 + \lceil 132k/8 \rceil$ rounds when a node reveals in $k$ sessions at once. That is about 11 minutes in all for one session; the rest is margin. A whole transition then takes at worst about 35 minutes, inside the 1-hour overall deadline (§4.2).
+
+### 6.4 `pq_dkr`: mask-and-open resharing
+
+`contracts/pq-dkr/sources/pq_dkr.move`. Mask-and-open resharing (called "Option C" in the code and in `worker-components/pilvi/SPEC.md` §10). No old holder reshares its own share, so no constant term has to be proven equal to a share, which hash commitments could not do. Instead, the old committee deals a fresh uniform mask $\rho$ to both committees, as $A$ toward the old committee and $B$ toward the new one, with $A(0) = B(0) = \rho$. Each old holder adds its share of the mask to its share $s_i = S(\beta_i)$ of the secret $r = S(0)$, which opens the masked secret $x = r + \rho$. Each new holder then subtracts its share of the mask: $s'_k = x - B(\beta'_k)$.
 
 ```move
 struct Session {
-    caller, cur_nodes, cur_threshold,
-    nxt_nodes, nxt_threshold,
-    nxt_epoch_duration_micros,
-    secrets_to_reshare: vector<address>,       // DKG/DKR session addresses
-    new_secret_schemes: vector<u8>,            // group schemes for fresh DKGs
+    caller: address,
+    original_session: address,              // the secret's pq_dkg session = keypair id
+    previous_session: address,              // the pq_dkg / pq_dkr session whose output current_nodes hold
+    old_epoch_change: address,              // the epoch change current_nodes store their shares under
+    expected_usage: u64, note: String,
+    current_nodes: vector<address>, current_threshold: u64,   // old committee (n, t), derived
+    new_nodes: vector<address>,     new_threshold: u64,       // new committee (n', t'), derived
     state_code: u8,
-    dkgs: vector<address>,
-    dkrs: vector<address>,
+    vss_sessions: vector<address>,          // [j] = dual pq_vss dealt by current_nodes[j]
+    q_rho: vector<u64>,                     // every successful dual session (indices into vss_sessions),
+                                            //   ascending; empty until frozen, then >= n - f entries
+    new_holder_digests: vector<vector<u8>>, // [k] = digest posted by new_nodes[k] (empty = not yet)
+    agreed_digest: vector<u8>,              // empty until DONE
+    epoch_change: address,                  // the attempt's epoch-change id (§6.5)
+    old_infos: vector<Option<HolderInfo>>,  // key and endpoint of current_nodes[i] (none: no key)
+    new_infos: vector<Option<HolderInfo>>,  // the same for new_nodes
+    vss_start_micros: u64,                  // start of the dealing phase (§6.3); 0 before
+    opening_deadline_micros: u64,           // exclusive deadline, 0 until Q_rho freezes
 }
 ```
 
-### 6.2 State machine
+`new_session(caller, secret, old_epoch_change, current_nodes, new_nodes, epoch_change, old_infos, new_infos)` takes the holder infos of both committees from the caller (one per node, else `E_INVALID_HOLDER_INFOS`) and `original_session` and `previous_session` from the `Secret` (its `keypair_id` and `session`). At DONE, `secret_of` returns `Secret { keypair_id: original_session, session: <this session>, expected_usage, note }`.
 
 ```
-   STATE__START_DKRS        → touch() lazily creates one dkr::new_session per secret_to_reshare
-   STATE__START_DKGS        → touch() lazily creates one dkg::new_session per new_secret_scheme
-                              (each fresh DKG uses a freshly-sampled basePoint via aptos_framework::randomness)
-   STATE__AWAIT_SUBSESSION_COMPLETION
-                            → touch() polls; if all (dkrs + dkgs) report completed(), transition
-   STATE__DONE              → results() returns the new secrets list to network
+   ┌──────────────────────────┐
+   │ STATE__START_VSSS (0)    │ ← new_session(...)
+   └──────┬───────────────────┘
+          │ touch(), one call per old node j:
+          │   pq_vss::new_dual_session(dealer = current_nodes[j],
+          │       old = current_nodes, new = new_nodes, old_infos ++ new_infos)
+          │   last touch: vss_start_micros := now
+          ▼
+   ┌──────────────────────────┐
+   │ STATE__VSS_IN_PROGRESS(1)│  dealing phase, at most DEALING_PHASE_MICROS (§6.3)
+   └──────┬───────────────────┘
+          │ touch(), pq_vss::dealing_phase_result over the n dual sessions:
+          │   ≥ n − f succeeded and (none open, or the deadline passed):
+          │     q_rho := every successful session, ascending
+          │     pq_vss::cancel every session still open (no-op on finished ones)
+          │     opening_deadline_micros := now + 300,000,000
+          │     emit MaskDealersFrozen { q_rho }
+          │   < n − f can still succeed, or deadline passed with < n − f → FAIL (open ones cancelled)
+          │ cancel() (creator, i.e. epoch_change on FAILED) → FAIL, open sessions cancelled
+          ▼
+   ┌──────────────────────────┐
+   │ STATE__AWAIT_DIGESTS (4) │
+   └──────┬───────────────────┘
+          │ on_new_holder_digest(new_holder, digest): once per new holder, 32 bytes
+          │   before deadline, all n' equal → DONE
+          │ touch() at or after deadline, counting only earlier posts:
+          │   ≥ n' − f' equal → DONE, otherwise → FAIL
+          ▼
+   ┌──────────────────────────┐        ┌──────────────────────────┐
+   │ STATE__DONE (2)          │        │ STATE__FAIL (3)          │
+   └──────────────────────────┘        └──────────────────────────┘
 ```
+
+DONE (2) and FAIL (3) have the same codes as in `pq_dkg`. `result()` returns `(vss_sessions, q_rho, agreed_digest)`. `q_rho()` is a view that is readable as soon as $Q_\rho$ is frozen. There is no Lagrange set and no chain randomness.
+
+**Node behavior.**
+
+1. *Old holder $j$, as dealer.* Deal the dual session `vss_sessions[j]`: sample $a_j$, $b_j$ with $a_j(0) = b_j(0) = \rho_j$ uniform, all from the dealing seed KDF(`dkr_seed`, session address). `dkr_seed` is a separate random seed per attempt, persisted (before the first dual dealing is committed) under the DKR's `old_epoch_change`, which $s_j$ is stored under, so $a_j$, $b_j$ become unrecoverable no later than $s_j$, or as soon as the attempt FAILS. An old holder that does not hold $s_j$ does not deal. Commit (commitments, ct digests and `z_hash`), serve every position its opening plus $z$ when it is pulled (§6.6), and on complaint upload $z$ and reveal, as in §6.2.
+2. *Every holder, as recipient.* For each dual session, pull each position's ciphertext from the dealer (§6.6), check $z$ against `z_hash`, verify the opening for each position you hold, persist it, and ACK each position with `on_share_holder_ack_at`. A received $a_j(\beta_i)$ is stored under the old epoch change, named after the attempt (erased with $s_i$, or when the attempt FAILS); a received $b_j(\beta'_k)$ under the attempt's epoch change. A position with no key receives nothing and uses the public reveal.
+3. *Old holder $i$, after $Q_\rho$ is frozen.* Compute $\rho_i = \sum_{j \in Q_\rho} a_j(\beta_i)$ and add it to the share: $y_i = s_i + \rho_i$. Serve $y_i$ off chain to every new holder that pulls it (§6.6), X-Wing-encrypted to the recipient's key in the attempt's key set and signed with the sender's account key ([`wire-formats.md`](./wire-formats.md) §5.8), only during AWAIT_DIGESTS and strictly before the opening deadline. **Erase $\rho_i$ together with $s_i$.**
+   **Withholding rule: old holder $i$ serves $y_i$ only if position $i$ ACKed at least $f + 1$ of the $Q_\rho$ sessions** (`share_holder_acks[i]` in the old segment); otherwise it withholds $y_i$ and counts as one of the tolerated faults. Reason: at most $f$ dealers are faulty, so among $f + 1$ ACKed sessions at least one has an honest dealer $j$. $j$ never reveals an ACKed position (`pq_vss` rejects that), so $a_j(\beta_i)$ is known only to $j$ and $i$, $\rho_i$ has a uniform term the adversary does not know, and $y_i$ hides $s_i$. A rule that looks only at reveals is not enough: a faulty dealer can keep its own share away from an honest holder and reveal it (§6.1); with a rule "withhold if revealed in any $Q_\rho$ session", one such dealer in $Q_\rho$ with $|Q_\rho| = t$ could push honest openings below $t + f$ and stall every retry. Under synchrony an honest old holder ACKs every honest dealer's session, and $Q_\rho$ holds at least $n - 2f \ge f + 1$ of them, so honest old holders always serve.
+4. *New holder $k$.* Pull $y_i$ from every old holder (§6.6), then RS-decode the unique degree-$(t-1)$ polynomial $\Delta$ that agrees with at least $t + f$ of the received $y_i$. Set $x = \Delta(0)$, which is $r + \rho$, and subtract the share of the mask: $s'_k = x - \sum_{j \in Q_\rho} b_j(\beta'_k)$. Persist $s'_k$ (under the DKR's `epoch_change`), erase $x$ and the $b_j(\beta'_k)$, then call `on_new_holder_digest` with the opening digest $d_k$ = SHA3-256(`ACE-PQPRF-v1/DKR-X` ‖ dkr session as 32 raw bytes ‖ module-element body of $x$). The body is 551,232 bytes of NTT-domain values with no header and no length prefixes. **`worker-components/pilvi/SPEC.md` §10.5 (`pilvi::opening_digest`) is normative.** The chain only compares these opaque 32-byte digests and never computes one ([`wire-formats.md`](./wire-formats.md) §5.6). A new holder with no key in the attempt's key set receives no openings and sits this DKR out (it gets a share at the next one).
+5. *Anyone.* Call `touch` at or after the opening deadline. Old holders keep polling and call it even if no new holder posts. At the deadline outstanding requests expire and the contract rejects further digests, even before the first such call. A quorum alone cannot close the window early because a slow honest holder may still be collecting openings. Only unanimity ends it early. A mismatch waits for the deadline too.
+
+**After closing.** Neither side resumes opening exchange after DONE, including after a restart. A member that missed its share can receive a new one in a subsequent DKR if the old committee still has enough participating holders. It cannot deal or supply an opening for the missing share. Old share retention for requests is independent of this cutoff.
+
+**What DONE certifies.** At least $n' - f'$ new holders submitted the same digest. At most $f'$ can be faulty, so at least $n' - 2f' \ge t'$ honest new holders decoded the same $x$, so the honest new shares are mutually consistent shares on $S' = x - B$, with $B = \sum_{j \in Q_\rho} b_j$, whose constant term is $x - \rho = r$. $Q_\rho$ has at least $n - f \ge 2f + 1$ dealers, so it contains at least $f + 1$ honest ones. With $n' \ge 3f' + 1$, the honest new holders alone can reach the $n' - f'$ quorum under the timing assumption above. A digest alone does not prove possession of a share.
+
+**What the chain does not check.** The chain never sees $y_i$, $x$ or any share. Wrong or missing $y_i$ are absorbed by RS decoding: liveness needs at least $t + f$ old holders that serve a correct $y_i$. Under synchrony all $n - f \ge t + f$ honest old holders do (step 3), however the faulty dealers and holders behave; a faulty dealer can make the phase run to its deadline, but not stall the DKR.
+
+**Open proof obligations.** Mask-and-open rests on these arguments, which are not yet written up as proofs (status table, a sketch for jointly generated keys, and concerns about the source paper: [`cryptography/pilvi-security.md`](./cryptography/pilvi-security.md) §3–§5):
+- **Π_LA over the dual code.** Π_LA is published for Shamir (and packed Shamir) sharings. Running it over the joint code of the two sharings is a routine generalization, but it must be written down. The proof must show that if the honest recipients' values do not come from one codeword, a random challenge lets $z$ pass with probability at most about $2^{-256}$ per NTT slot, with 256-bit (not full $\mathbb{Z}_q$) challenge scalars. It needs at least $t$ honest old and $t'$ honest new positions. DKR correctness rests on this step.
+- **Privacy of the public $\Delta = S + A$.** The adversary can learn the whole polynomial $\Delta$, not just $t - 1$ points of it. Its constant term $x = r + \rho$ is independent of $r$ because $\rho$ is uniform and unknown. A simulation proof must show that the whole of $\Delta$ reveals nothing about $r$, including under mobile corruption across the two epochs, given that $\rho_i$ is erased together with $s_i$.
+- **Reveal cap.** The rule that at most $f$ openings per committee become public is safe only because every non-ACKer counts toward the cap, faulty or not (§6.1). The proofs must state this assumption.
+- **Withholding rule and synchrony.** The privacy of $y_i$ rests on step 3: $i$ ACKed at least $f + 1$ sessions of $Q_\rho$, so at least one honest dealer's $a_j(\beta_i)$ stays hidden. Liveness rests on the network model at the top of §6: honest old holders ACK every honest dealer's session within the window and the dealing phase is long enough for every honest dealer to finish, so $Q_\rho$ holds every honest dealer. An honest node that misses the window is counted toward $f$. The proofs must state this model; the $n - f$ check of §6.3 detects only some violations of it.
+
+Two further questions apply to PQ secrets in general and are also open. Pilvi's security proof assumes a trusted dealer, so a key generated by `pq_dkg` needs its own argument. And there is no known result on security when one root key has two sharings across epochs with rounded partials published under both.
+
+**Adaptive corruption.**
+- *Within one committee and epoch: covered by the parameters.* A reduction can guess the corrupted set up front; it is right with probability $1/\binom{n}{f}$, so an adaptive adversary's advantage is at most $\binom{n}{f}$ times the static one. Only the LWE step pays this factor: the statistical term (the rounding swap of Pilvi Thm 6) bounds a bad event that does not depend on who is corrupted, so $q$, $p$ and the noise are unchanged. The module rank is sized for it: the static lattice target is $128 + \log_2 \binom{20}{6} \approx 143.2$ bits (worst case over $n \le 20$, $f = \lfloor (n-1)/3 \rfloor$), met by rank 53 (145.6 bits); rank 54 (148.5 bits) adds one rank of margin (pilvi SPEC.md §1). This is an argument, not yet a written proof.
+- *Open: the DKR window.* While a resharing runs, two committees hold shares of the same $r$. Naive guessing over both corrupted sets would cost $\binom{n}{f}\binom{n'}{f'}$, about 30 bits at $n = n' = 20$, which the parameters do not absorb.
+- *Open: across epochs.* Adaptive (mobile) corruption across epochs needs its own argument, together with the privacy of $\Delta$ above.
+
+### 6.5 Per-epoch registrations, AWAIT_KEYS, epoch-change ids and FAILED
+
+**Each node registers exactly once with each epoch-change attempt it takes part in** (`epoch_change::register`): one X-Wing key and one endpoint, kept in the attempt's session (`Session.regs`, aligned with its `holders`). The key receives the transition's dealings and masked openings and, if the attempt reaches DONE, it is the node's request-envelope key for the whole epoch; the endpoint is where clients and peers reach the node during that epoch. There is no per-worker registry: nothing a node registers outlives the epoch its attempt set up, and a node new to the committee needs nothing on chain before it is proposed.
+
+- **Epoch-change id.** Every epoch-change attempt is an `epoch_change` session object, and the address of that object is the attempt's epoch-change id. Registrations, shares, seeds and requests name the attempt by this address. A retry after a FAILED attempt is a new session, so it has a new id and collects new registrations; the id is not the epoch number. `@0x0` means "none" (no object has that address).
+- **AWAIT_KEYS** (first state of every transition, §4.2). The holders are `epoch_change::holders` (view `must_register(session, node)`): `nxt_nodes`, plus `cur_nodes` if a secret is reshared (a DKG-only transition needs no old-committee registrations). When a holder sees the attempt (the state view's `epoch_change_info`, with `failed` not set), its maintainer samples a fresh 32-byte `epoch_seed`, persists it in its state store, and calls `register(session, bcs(RegData { pk: keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk")), endpoint }))` (store before chain, so a crash in between re-registers the same seed). `register` accepts a holder (`0x50003`) once (`0x10005`), only while the attempt is in AWAIT_KEYS (`0x30002`), X-Wing keys only (`0x10007`) and endpoints of 1 to 256 bytes (`0x10008`). The epoch change proceeds once every holder has registered, or at the 600 s deadline once at least $n' - f'$ of the new committee (and, if a secret is reshared, $n - f$ of the old) have. Below that at the deadline the attempt FAILS.
+- **What the sub-sessions carry.** Once AWAIT_KEYS is over the registrations are final (`register` aborts). Every sub-session of the attempt is created with them (§6.1): a holder's info is its registration, `none` if it did not register (no ciphertext, its share is revealed, counting toward $f$). Success still needs every position ACKed or revealed. Dealers and recipients read keys and endpoints from the session itself; clients read them from `registrations_bcs(session)` ([`wire-formats.md`](./wire-formats.md) §5.7).
+- **After DONE.** `network` records the attempt as `State.epoch_change`, the old one as `previous_epoch_change` (§3.2), and copies the new committee's registrations into the epoch (`State.endpoints`, `State.epoch_keys`). The state view lists each node's endpoint and key for `epoch_change` (`NodeView`); clients use those, not anything newer, which may already belong to the next transition. The maintainer passes this key's decryption key (and the previous epoch change's, during the buffer window) to its handlers in the `/secrets` snapshot ([`wire-formats.md`](./wire-formats.md) §5.9). The transition out of the epoch does not use this key: every node registers its next key first.
+- **Across a version switch.** The handoff carries `epoch_change`, `previous_epoch_change` and every committee node's endpoint and key for `epoch_change`; `activate` takes them as the new version's `State` (§2.4). Shares stay under the same epoch-change ids, so nothing changes for the node.
+- **FAILED** (§4.2). `network` stays in the old epoch (old committee, old shares, old secrets; new secrets of the attempt are not created), records nothing, drops the triggering proposal, and allows a new attempt (a new session, so a new epoch-change id). Until `network::touch` rolls back, the state view still shows the attempt as the running epoch change, with `failed` set; afterwards it does not show it at all.
+- **Seeds and erasure.** A DKG dealing derives from `KDF(epoch_seed, vss_session)`, a DKR dual dealing from `KDF(dkr_seed, vss_session)` (§6.4). The maintainer stores every share and scratch value under an epoch-change id: a DKG/DKR output share, received $f_j(\beta_k)$ / $b_j(\beta'_k)$, openings and the epoch seed under the attempt's id; a DKR old share under the old epoch change, and with it, named after the attempt, the received old-segment values $a_j(\beta_i)$ and the `dkr_seed`. For each epoch change it holds material of, the maintainer decides locally from one state view (`retention::needed`, `worker-components/network-node/src/pq/retention.rs`):
+  - `epoch_change` (current): kept.
+  - the running epoch change: kept unless `failed`.
+  - `previous_epoch_change`: kept for a 30-second buffer window after the node first sees the (current, previous) pair, then erased.
+  - anything else, i.e. not shown (a FAILED attempt after the rollback, an epoch change older than previous): erased.
+
+  **Stale snapshots.** An epoch change's life is one-way: running → FAILED (final), or running → DONE → current → previous → not shown. A snapshot therefore decides correctly about an epoch change if it is not older than the snapshot in which the node first saw it. Reads may be served by different fullnodes, so a later read can return an older snapshot. Each view response carries its ledger version (`X-Aptos-Ledger-Version`), and the node uses it twice:
+  - Before it stores anything for an epoch change (the running attempt it takes part in, or the current one it holds a share of), it persists the ledger version of the snapshot that showed it, in the state store next to that material (`v1/ec/<ec>/ledger-version`, written once). It erases the epoch change only on a snapshot whose ledger version is at least the stored one; an older snapshot keeps it, and so does a failed read of the stored version. This holds across restarts.
+  - It never acts on a snapshot older than the newest one it has already used: it skips it and logs. This guard is per process.
+  - A response without a usable ledger version cannot be ordered: the node uses the snapshot, but erases nothing on it and records no version from it.
+
+  Material stored without a ledger version is decided by any snapshot the second check lets through; the version is stored on the first snapshot that shows its epoch change as running or current for this node.
+
+  So a stale read cannot erase what is still needed. A snapshot at least as new as the stored version shows the attempt the node takes part in as running (kept), FAILED (final), current (kept) or previous (buffer window), or no longer shows it because it was rolled back or is older than previous. So $A(\beta_i)$ and the dealer's seed die with $s_i$, and old shares are never erased before DONE. New holders erase $x$ and $b_j(\beta'_k)$ as soon as $s'_k$ is persisted. **A FAILED attempt's material is erased as soon as the node sees it FAILED**: its epoch seed, `dkr_seed`, received $a_j(\beta_i)$ / $b_j(\beta'_k)$ / $f_j(\beta_k)$, received openings and any share assembled in it; $\rho_i$, $\Delta(0)$ and $x$ never leave memory. Old shares are untouched.
+- **Lost seed.** A node whose registered key for the running attempt has no seed in its store cannot replace it within the attempt (a holder registers once per attempt); it does not ACK, its positions are revealed, and it sits out until the next attempt, where it registers a key from a new seed. A node that lost its old share sits out the DKR as an old holder (it does not deal and sends no masked opening) and gets a new share as a new holder.
+
+### 6.6 Off-chain delivery: recipients pull
+
+Nothing is pushed: the party that is missing something asks for it and drives the retries, and nodes accept no unsolicited large uploads. Every node serves one route at the endpoint its sessions list for it (the one it registered, §6.5), `POST /pq/v1/fetch` ([`wire-formats.md`](./wire-formats.md) §5.8). In handler/maintainer deployments the handlers forward it to the maintainer, which holds the seeds and shares.
+
+| What | Who asks, when | Who answers, until | Served only to |
+|---|---|---|---|
+| `ct_{j,p}` (opening and $z$ inside, §6.1) | The holder of position $p$, once the session is in RECIPIENT_ACK (the commitment is on chain), with backoff until it stored it or the session left RECIPIENT_ACK | Dealer $j$, while the session is in RECIPIENT_ACK or DEALER_REVEAL. It stores nothing extra: after a restart it regenerates byte-identical ciphertexts from its dealing seed (derandomized X-Wing), so they still match the on-chain `ct_digests` | The holder of position $p$ |
+| Masked opening $y_i$ (§6.4 step 3) | Every new holder $k$, from every old holder, during the opening window until $s'_k$ is assembled | Old holder $i$, only in AWAIT_DIGESTS before the deadline and while holding $s_i$. A withheld $y_i$ (position $i$ ACKed fewer than $f + 1$ of the $Q_\rho$ sessions) is answered "never" | New holder $k$, encrypted to the key it registered with the attempt |
+
+- **Requests** are signed by the requester's account key over (session, requester position, H(request)) and name the responder. The responder checks the signature against the requester's on-chain authentication key, then that the requester holds that position in the session: `share_holders[p]` for a dealing, `new_nodes[k]` for an opening. A request for another responder is refused. Responses are useless to anyone else (encrypted to the requester, and checked against on-chain digests or signed by the old holder), so the signature only limits who can make a node spend bandwidth.
+- **Limits.** The responder rate-limits per requester (token bucket, default 120 at once, 4 per second) and bounds concurrent serving (default 8, then "busy"); request bodies are capped at 1 KiB and the requester reads at most 4 MiB of response. The requester pulls from all its dealers (or old holders) at once but keeps at most one pull outstanding per peer (`PqConfig::max_pulls_per_peer`), so a responder sees at most $n - 1$ concurrent pulls, and a peer that does not answer holds up only the pulls from itself.
+- **Recipient side.** A pulled item is verified (ciphertext digest against the chain, X-Wing decryption, Π_LA against the commitments and `z_hash`; for an opening, the old holder's signature and positions) and **stored before the on-chain ACK**. Retries back off exponentially (1 s to 30 s); an answer "never" (HTTP 410) stops the retries for that item. After a restart a node simply pulls what its store is missing.
+- **Liveness.** Every node needs an endpoint reachable by the other committee members. A node that cannot be reached as a dealer gets no ACKs and takes the reveal path; one that cannot be reached as an old holder counts as one of the $f$ missing openings.
 
 ---
 
-## 7. network — committee, epoch, top-level state
+## 7. PQ PRF request path
 
-`contracts/network/sources/network.move`. Owns the global ACE state singleton.
+A client derives a 32-byte value for `(keypair_id, app contract, label)`. ACE does not authenticate the requester: the app's view decides, from an opaque proof, whether a request is served. Bytes: [`wire-formats.md`](./wire-formats.md) §3.
 
-### 7.1 State
+| Step | Who | What |
+|---|---|---|
+| 1. Read | Client | Reading rule (§2.5): `C::core::current()` → $X$, then `X::network::state_view_bcs()` (or the core's handoff while $X$ is not activated). From that one snapshot: the committee (`nodes`, each with `endpoint` and `epoch_key`), the secret (`secrets`, with usage bit 16) and `epoch_change` $E$ (must not be `@0x0`). $n$ = committee size, $f = \lfloor (n-1)/3 \rfloor$, $t = f + 1$. |
+| 2. Prove | Requester | The client makes a fresh X-Wing response key. The requester builds, or gets from the app's backend, a `proof` the app's view accepts for `(label, BCS(response_enc_key))`, for example a signature over both by a key the app trusts. |
+| 3. Send | Client | Builds `PqPrfRequestPayload { keypair_id, epoch_change: E, contract_id (Aptos), label, response_enc_key, proof }`. To every node $k$: `POST <endpoint_k>` with the hex of an X-Wing ciphertext of `BCS(WorkerRequest::PqPrf)` to `epoch_key_k`, associated data `"ACE-PQPRF-v1/request" ‖ E`. All nodes at once, 8 s timeout each. |
+| 4. Open | Node | Tries its epoch keys, current epoch change first, then the previous one during the buffer window. None opens it: 503. Any envelope that is not X-Wing, or a variant other than 4: 400. `payload.epoch_change` must be the epoch change of the key that opened it (400). |
+| 5. Preflight | Node | Holds a share of `(keypair_id, E)` (else 404, "sits out until the next resharing"); the secret's usage allows bit 16; `response_enc_key` is X-Wing; the contract is on Aptos (else 400). |
+| 6. Check | Node | The app's view `<contract>::on_ace_prf_request(label, BCS(response_enc_key), proof)` returns `true`. Else 403. |
+| 7. Answer | Node | Computes $x$ from the payload, $y = H(x)$, the partial $c_i$ = `ParEval(s_i, y)` and returns it X-Wing-encrypted to `response_enc_key` with associated data `"ACE-PQPRF-v1/response" ‖ SHA3-256(BCS(payload))`. |
+| 8. Decode | Client | A response from node $k$ counts only if it decrypts under that associated data, parses as a partial and carries slot $k$. As soon as some $t + f$ responders have every $t$-subset reconstructing to the same $V$, outputs SHA3-256(`"ACE-PQPRF-v1/KDF"` ‖ $V$ ‖ $x$). Otherwise it fails; it never returns a value that up to $f$ faulty nodes could have chosen. |
 
-`network.move:47-57`
-
-```move
-struct State {
-    epoch: u64,
-    epoch_start_time_micros: u64,
-    epoch_duration_micros: u64,
-    cur_nodes: vector<address>,
-    cur_threshold: u64,
-    secrets: vector<address>,                 // active DKG/DKR sessions
-    proposals: vector<Option<ProposalState>>, // length = n+1 (admin slot at index n)
-    epoch_change_info: Option<EpochChangeInfo>,
-}
-```
-
-A `ProposalState` carries a `ProposedEpochConfig` (next nodes, next threshold, fresh secret schemes, secrets to retain, target epoch) and the address of its `voting::Session`.
-
-### 7.2 Driver: `network::touch`
-
-`network.move:230-308`
-
-```
-if epoch_change_info.is_some():
-    if epoch_change::completed(info.session_addr):
-        # apply results
-        epoch     += 1
-        cur_nodes  = info.nxt_nodes
-        cur_threshold = info.nxt_threshold
-        secrets   = epoch_change::results(info.session_addr).secrets
-        proposals = []
-        epoch_change_info = None
-        epoch_start_time_micros = now()
-    else:
-        return  # epoch_change::touch is responsible for progress
-else:
-    # 1. Touch all open voting sessions (drains threshold-met proposals)
-    for proposal in proposals: voting::touch(proposal.voting_session)
-    # 2. Look for the first completed (PASSED) voting session
-    for i, proposal in enumerate(proposals):
-        if voting::completed(proposal.voting_session):
-            epoch_change_info = epoch_change::new_session(
-                cur_nodes, cur_threshold,
-                proposal.proposal.nodes, proposal.proposal.threshold,
-                proposal.proposal.epoch_duration,
-                secrets that aren't in secrets_to_retain → reshare,
-                proposal.proposal.new_secrets schemes,
-            )
-            return
-    # 3. No proposal accepted; auto-rotate if epoch duration expired
-    if now() ≥ epoch_start_time_micros + epoch_duration_micros:
-        epoch_change_info = epoch_change::new_session(
-            cur_nodes, cur_threshold,
-            cur_nodes, cur_threshold,           # identity committee change
-            epoch_duration_micros,
-            all current secrets → reshare,
-            no new secrets,
-        )
-```
-
-Key invariants:
-- `epoch_change_info.is_some()` **and** `proposals.is_empty()` is the in-flight epoch state. New proposals are rejected while it's set (`E_EPOCH_CHANGE_ALREADY_IN_PROGRESS`).
-- A node can only have one open proposal per epoch (`E_YOU_ALREADY_PROPOSED_IN_THIS_EPOCH`). Admin has a separate slot.
-
-### 7.3 Proposal validation
-
-`network.move:352-376` checks:
-- `target_epoch == current epoch`
-- `2t > n`, `t ≥ 2`, `t ≤ n` (Byzantine threshold preconditions)
-- All next nodes are in `worker_config`
-- `epoch_duration_micros ≥ MIN_RESHARING_INTERVAL_SECS = 30s`
-- All `new_secrets` schemes are recognized by `group::`
-- `secrets_to_retain ⊆ current secrets`
-
-### 7.4 View functions
-
-- `state_bcs() → Vec<u8>`: full `State` BCS.
-- `state_view_v0_bcs() → Vec<u8>`: a richer composed snapshot. For each secret, fetches `(keypair_id, scheme)` via `dkg::keypair_id_and_scheme` or `dkr::keypair_id_and_scheme`. For each proposal, fetches `(votes, threshold)` via `voting::session_votes_and_threshold`. For an in-flight epoch change, includes `(nxt_nodes, nxt_threshold)` via `epoch_change::nxt_nodes_and_threshold`.
-
-This view is the SDK's primary read path (`ts-sdk/src/network/index.ts`).
-
----
-
-## 8. End-to-end decryption-request flow
-
-The full flow that turns a user's "decrypt this ciphertext" intent into plaintext.
-
-### 8.1 Encrypt (client side)
-
-1. SDK reads on-chain state via `network::state_view_v0_bcs()` to find the active `(keypair_id, master_pk, scheme, epoch)` for the application's chosen `keypair_id`.
-2. SDK validates that `master_pk`'s group matches the chosen t-IBE scheme (`tibe::MasterPublicKey::fromGroupElements`).
-3. Computes IBE identity: `identity = keypair_id || BCS(contract_id) || BCS(label)`.
-4. Encrypts via `tibe::encrypt(master_pk, identity, plaintext)` ([`cryptography/t-ibe.md`](./cryptography/t-ibe.md)).
-
-The output `Ciphertext` is what the application persists / publishes.
-
-### 8.2 Decrypt — basic flow (Aptos)
-
-```
-SDK                                    Workers (n in committee, threshold t)
-─────────────────────────────────      ─────────────────────────────────────────
-(1) Generate ephemeral PKE keypair
-    (encryptionKey, decryptionKey)
-
-(2) Build DecryptionRequestPayload =
-    { keypairId, epoch, contractId,
-      label, ephemeralEncKey }
-
-(3) User signs `pretty(payload)`
-    with their Ed25519 account
-
-(4) Build DecryptionBasicFlowRequest =
-    { payload-fields ||
-      AptosProofOfPermission { userAddr,
-        pk_scheme=0, pubkey, sig_scheme=0,
-        sig, fullMessage } ||
-      tibe_scheme }
-
-(5) PKE-encrypt that BCS body to each
-    worker's registered enc_key.
-
-(6) HTTP POST /  hex-encoded ciphertext
-    in parallel to ALL committee workers.
-                                       (7) PKE-decrypt with worker's pke_dk
-                                       (8) bcs::from_bytes::<WorkerRequest>
-                                           → DecryptionBasicFlowRequest
-                                       (9) verify_basic:
-                                           a. verifySig: fullMessage contains
-                                              (or hex-contains) pretty(payload),
-                                              and Ed25519 verify
-                                           b. checkAuthKey: SHA3-256(pk||0x00) ==
-                                              on-chain authentication_key for userAddr
-                                              (a + RPC call)
-                                           c. view-call
-                                              {moduleAddr}::{moduleName}::on_ace_decryption_request
-                                              (label, userAddr, origin) → expects true
-                                       (10) Look up cached share for (keypairId, epoch)
-                                            → (scalar_le32, group_scheme)
-                                            assert t_ibe_scheme_group(tibe_scheme)
-                                                == share.group_scheme
-                                       (11) eval_point := my position in cur_nodes + 1
-                                       (12) Compute idk_share = scalar · hashToCurve(identity)
-                                            in G2 (group_scheme 0) or G1 (group_scheme 1)
-                                       (13) Encrypt response = pke_encrypt(
-                                                ephemeralEncKey, BCS(idk_share))
-                                       (14) HTTP 200 hex-encoded ciphertext
-
-(15) For each response: PKE-decrypt
-     with ephemeral decryptionKey;
-     run share-verification pairing
-     check against on-chain share_pks.
-
-(16) When ≥ t valid shares collected,
-     Lagrange-reconstruct full IDK
-     and run t-IBE decrypt.
-```
-
-### 8.3 Decrypt — basic flow (Solana)
-
-Steps 1-2 and 5-16 are identical. Steps 3-4 and 9 differ:
-
-3'. User builds a Solana txn that calls a known program-id with instruction data containing `build_full_request_bytes(keypair_id, epoch, encKey, label)` (`ace-anchor-kit/src/lib.rs:28-36`). They sign that txn but do NOT submit it to the chain. The ACL program is a no-op happy-path; the txn is structurally valid + recently-blockhash-bound but never lands.
-
-4'. Build `DecryptionBasicFlowRequest` with `SolanaProofOfPermission { inner_scheme, txn_bytes }` plus `tibe_scheme`.
-
-9'. `verify_solana`:
-- Parses the Solana txn (legacy or versioned).
-- Asserts exactly one instruction with `program_id == contract_id.program_id`.
-- Asserts the instruction data carries `build_full_request_bytes(...)` matching the worker's reconstruction.
-- Calls Solana `simulateTransaction` with `sigVerify=true, commitment=confirmed`. A success means the chain accepted the user's signature, the program ran without error, and the recent-blockhash is fresh.
-
-The Solana ACL program is responsible for asserting access (e.g. that a payment Receipt PDA exists owned by the ACL program). The worker doesn't sandbox the program — it just trusts `simulateTransaction`.
-
-### 8.4 Decrypt — custom flow (Aptos)
-
-Steps 1-2 are identical. Step 3 differs: instead of an Ed25519 signature, the user supplies a `payload: Vec<u8>` that the contract's `on_ace_decryption_request_custom_flow(label, encPk, payload) -> bool` will verify.
-
-The `DecryptionCustomFlowRequest` carries `CustomFlowProof::Aptos(payload)` plus `tibe_scheme`. The worker view-calls `on_ace_decryption_request_custom_flow(label, encPk, payload)` on the chain via the configured RPC.
-
-A typical use: payload is a Groth16 ZK proof bound to `encPk` so a captured proof cannot be reused with a different ephemeral keypair.
-
-### 8.5 Decrypt — custom flow (Solana)
-
-Same shape but the proof is again a structurally-valid Solana txn that calls an `assert_custom_acl` instruction; the worker decodes `CustomFullRequestBytes` from the instruction data and matches all five fields (`keypair_id, epoch, enc_pk, label, payload`) against its reconstruction. Then `simulateTransaction`.
-
-### 8.6 Latency, timeouts, and partial response
-
-The SDK fans out to all $n$ workers in parallel via `Promise.all` over fetches with a per-worker 8-second `AbortController` timeout. There is **no short-circuit on $t$ valid shares** — the SDK waits for every worker (success, HTTP error, or 8s timeout) before assembling the share set:
-
-- Latency = max over the $n$ per-worker round-trips, capped by the 8s individual timeout.
-- Concretely: with $t = 3, n = 4$, three workers responding in 1s and the fourth in 5s → the user gets the plaintext at $\approx 5\,\text{s}$, not 1s.
-- A worker that takes longer than 8s contributes `null` (counts as a non-responder) and the SDK keeps the rest.
-
-After collection, the SDK filters out failed/null responses and verifies each remaining share against the on-chain share-PK list (pairing check from [`cryptography/t-ibe.md`](./cryptography/t-ibe.md) §1). If $\geq t$ valid shares remain, it Lagrange-reconstructs the IDK and runs t-IBE decrypt. Otherwise it errors and the client may retry (typically with a fresh ephemeral keypair).
-
-A future optimization (not in this version): switch to a t-of-n short-circuit (`Promise.any` with quorum) so latency tracks the $t$-th-fastest response instead of the slowest.
+- **The app's view must bind the response key.** Every node sees the proof of every request it serves. If the view accepted a proof with any `response_enc_key`, a node could send the same label and proof to the other nodes with a key of its own, decrypt their partials and compute the output. ACE cannot tell such a request from a genuine one; only the app's check can stop it ([`wire-formats.md`](./wire-formats.md) §3.4).
+- The node never takes $x$ from the client: it recomputes it from the payload as `BCS("ACE-PQPRF-v1/input") ‖ keypair_id ‖ BCS(contract_id) ‖ BCS(label)`. $x$ names no requester; per-user separation is the app's, through the label.
+- The associated data of the response binds the exact payload (epoch change, $x$, response key and proof), so a partial from another request or another epoch change cannot be mixed in.
+- Requests keep working across an epoch change and a version switch: a client that read the previous epoch change is still served during the 30-second buffer window, and a switch changes neither epoch-change ids nor keys (§2.8).

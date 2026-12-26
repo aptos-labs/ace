@@ -232,5 +232,5 @@ Derivation is reproducible only for the exact ACE deployment key identifier, con
 ## Ready-To-Run Examples
 
 - [`examples/presigned-access-aptos`](../../../examples/presigned-access-aptos): derives per-blob access keys, then uses off-chain identity access for readers.
-- [`scenarios/test-threshold-vrf-derive-flow.ts`](../../../scenarios/test-threshold-vrf-derive-flow.ts): end-to-end localnet VRF derivation scenario.
-- [`scenarios/threshold-vrf-origin`](../../../scenarios/threshold-vrf-origin): minimal origin-check Move hook.
+- [`scenarios/test-threshold-vrf-derive-flow.ts`](https://github.com/aptos-labs/ace/blob/release-v5/scenarios/test-threshold-vrf-derive-flow.ts) (on the `release-v5` branch): end-to-end localnet VRF derivation scenario.
+- [`scenarios/threshold-vrf-origin`](https://github.com/aptos-labs/ace/tree/release-v5/scenarios/threshold-vrf-origin) (on the `release-v5` branch): minimal origin-check Move hook.

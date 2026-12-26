@@ -4,18 +4,16 @@
 //! `network-node` binary — thin CLI over [`network_node::run`].
 //!
 //! Modes:
-//! * `monolith` (default): one process maintains secrets and serves user
-//!   requests. Same flags as before.
-//! * `maintainer`: secret maintenance only. Serves `GET /secrets` on
-//!   `--secrets-port`. Skip chain-RPC flags — they are not needed.
-//! * `handler`: user request handling only. Pulls from a peer maintainer
-//!   given by `--s0-url`. Skip on-chain account / `pke-dk` / `ace-deployment-*`
-//!   flags — they are not needed.
+//! * `monolith` (default): one process maintains the network and its secrets and
+//!   serves user requests.
+//! * `maintainer`: maintenance only. Serves `GET /secrets` on `--port`. The
+//!   per-chain Aptos RPC flags are not needed.
+//! * `handler`: user request handling only. Pulls from a peer maintainer given by
+//!   `--maintainer-url`. The account and `--ace-deployment-*` flags are not needed.
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use std::env;
-use std::time::Duration;
 use tokio::sync::oneshot;
 use vss_common::AptosRpc;
 
@@ -30,6 +28,98 @@ struct Cli {
 enum Commands {
     /// Run the network-node supervisor for one committee member.
     Run(RunArgs),
+    /// The dealer of one PQ VSS session: commit its dealing, serve the ciphertexts, reveal.
+    PqVssDealer(VssDealerArgs),
+    /// The recipient of one PQ VSS session: pull this account's ciphertext, verify, store, ACK.
+    PqVssRecipient(VssRecipientArgs),
+    /// This node's part in one PQ DKG session (dealer and recipient of each of its VSS sessions).
+    PqDkg(DkgArgs),
+    /// This node's part in one PQ DKR session (old holder and/or new holder).
+    PqDkr(DkrArgs),
+}
+
+/// Flags of the commands that serve peers (they host a dealer): the chain, the account, the
+/// state store and the port peers pull from.
+#[derive(Parser)]
+struct HostArgs {
+    #[arg(long, default_value = "http://localhost:8080/v1")]
+    ace_deployment_api: String,
+    #[arg(long)]
+    ace_deployment_apikey: Option<String>,
+    #[arg(long)]
+    account_addr: String,
+    /// Ed25519 private key hex (0x prefix optional).
+    #[arg(long)]
+    account_sk: String,
+    #[arg(long)]
+    state_store: String,
+    /// Port this node serves peer pulls on; the session must list an endpoint that reaches it.
+    #[arg(long)]
+    serve_port: u16,
+}
+
+#[derive(Parser)]
+struct VssDealerArgs {
+    #[arg(long)]
+    vss_session: String,
+    #[command(flatten)]
+    host: HostArgs,
+}
+
+#[derive(Parser)]
+struct DkgArgs {
+    #[arg(long)]
+    dkg_session: String,
+    /// The decryption key (`pke.DecryptionKey.toBytes()`, hex) of the key the session lists.
+    #[arg(long)]
+    pke_dk: String,
+    #[command(flatten)]
+    host: HostArgs,
+}
+
+#[derive(Parser)]
+struct DkrArgs {
+    #[arg(long)]
+    dkr_session: String,
+    #[arg(long)]
+    pke_dk: String,
+    #[command(flatten)]
+    host: HostArgs,
+}
+
+/// As `vss-recipient run` of the v5 stack, plus the state store the shares are kept in.
+#[derive(Parser)]
+struct VssRecipientArgs {
+    #[arg(long, default_value = "http://localhost:8080/v1")]
+    ace_deployment_api: String,
+    #[arg(long)]
+    ace_deployment_apikey: Option<String>,
+    #[arg(long)]
+    vss_session: String,
+    #[arg(long)]
+    pke_dk: String,
+    #[arg(long)]
+    account_addr: String,
+    /// Ed25519 private key hex (0x prefix optional).
+    #[arg(long)]
+    account_sk: String,
+    #[arg(long)]
+    state_store: String,
+}
+
+impl HostArgs {
+    fn config(self, session: String, pke_dk: Option<String>) -> network_node::SessionConfig {
+        network_node::SessionConfig {
+            ace_deployment_api: self.ace_deployment_api,
+            ace_deployment_apikey: self.ace_deployment_apikey,
+            account_addr: self.account_addr,
+            account_sk_hex: self.account_sk,
+            state_store: self.state_store,
+            session,
+            serve_port: self.serve_port,
+            pke_dk_hex: pke_dk,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -48,8 +138,7 @@ struct RunArgs {
     #[arg(long, value_enum, default_value = "monolith")]
     mode: CliMode,
 
-    // ── Maintainer / monolith params (ignored in handler mode) ───────────────
-    /// Aptos fullnode URL for the ACE deployment (DKG/DKR operations).
+    /// Aptos fullnode URL for the ACE deployment (maintainer / monolith).
     #[arg(long, default_value = "http://localhost:8080/v1")]
     ace_deployment_api: String,
     /// Optional API key for the ACE deployment Aptos fullnode.
@@ -58,7 +147,8 @@ struct RunArgs {
     /// Gas station API key for fee-sponsored transactions.
     #[arg(long)]
     ace_deployment_gaskey: Option<String>,
-    /// ACE contract address on Aptos.
+    /// The deployment's core address (`ace_core::core`): the node reads which version runs
+    /// the network from it.
     #[arg(long, default_value = "")]
     ace_deployment_addr: String,
     #[arg(long, default_value = "")]
@@ -66,32 +156,34 @@ struct RunArgs {
     /// Ed25519 private key hex (0x prefix optional).
     #[arg(long, default_value = "")]
     account_sk: String,
-    /// PKE decryption key hex (0x prefix optional).
-    #[arg(long, default_value = "")]
-    pke_dk: String,
-    /// Optional disaster-recovery reconstructor public key: hex of the BCS-serialized
-    /// generic `sig::PublicKey`. When set, this node answers signed reconstruction
-    /// requests by releasing its raw scalar share. Leave unset to disable the feature.
+    /// Optional persistent state store for post-quantum secret material
+    /// (maintainer / monolith only). One of `file:///dir`, `sqlite:///path.db`,
+    /// `redis://host:6379/0`, `postgres://user@host/db`,
+    /// `s3://bucket/prefix?endpoint=…&region=…`. Unset = no state store.
+    /// Falls back to `ACE_STATE_STORE` / `ACE_CONFIG_JSON.stateStore`.
     #[arg(long)]
-    reconstructor_pk: Option<String>,
+    state_store: Option<String>,
+    /// This node's public endpoint, e.g. `https://node1.example.com` (maintainer / monolith).
+    /// The node registers it, with its epoch key, for every epoch change it takes part in;
+    /// clients and peers reach the node there during that epoch. Required with a state store.
+    /// Falls back to `ACE_ENDPOINT` / `ACE_CONFIG_JSON.endpoint`.
+    #[arg(long)]
+    endpoint: Option<String>,
 
-    // ── HTTP-server port (all modes) ─────────────────────────────────────────
-    /// TCP port. In monolith and handler modes serves `POST /` (user requests);
+    /// TCP port (all modes). In monolith and handler modes serves `POST /` (user requests);
     /// in maintainer mode serves `GET /secrets` for peer handlers to pull from.
-    /// Optional in monolith mode (omitting it runs chain-touching only, useful
-    /// for DKG-only test setups).
+    /// Optional in monolith mode (omitting it runs maintenance only).
     #[arg(long)]
     port: Option<u16>,
     /// Maximum concurrent in-flight HTTP requests.
     #[arg(long)]
     max_concurrent: Option<usize>,
 
-    // ── Handler-only ─────────────────────────────────────────────────────────
     /// URL of the peer maintainer's `/secrets` endpoint. Required in handler mode.
     #[arg(long)]
     maintainer_url: Option<String>,
 
-    // ── Per-chain Aptos RPC endpoints (used by user-request verification) ────
+    /// Per-chain Aptos fullnode URLs and API keys, used by user-request verification.
     #[arg(long, default_value = "https://api.mainnet.aptoslabs.com/v1")]
     aptos_mainnet_api: String,
     #[arg(long)]
@@ -112,20 +204,14 @@ struct RunArgs {
     aptos_shelby_private_beta_api: Option<String>,
     #[arg(long)]
     aptos_shelby_private_beta_apikey: Option<String>,
-    #[arg(long, default_value = "https://api.mainnet-beta.solana.com")]
-    solana_mainnet_beta_rpc: String,
-    #[arg(long, default_value = "https://api.testnet.solana.com")]
-    solana_testnet_rpc: String,
-    #[arg(long, default_value = "https://api.devnet.solana.com")]
-    solana_devnet_rpc: String,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EnvConfig {
     account_sk: Option<String>,
-    pke_dk: Option<String>,
-    reconstructor_pk: Option<String>,
+    state_store: Option<String>,
+    endpoint: Option<String>,
     deployment_api_key: Option<String>,
     deployment_gas_key: Option<String>,
     aptos_mainnet_api_key: Option<String>,
@@ -180,12 +266,12 @@ impl RunArgs {
         );
         self.account_sk =
             string_or_env_or_config(self.account_sk, "ACE_ACCOUNT_SK", cfg.account_sk.clone());
-        self.pke_dk = string_or_env_or_config(self.pke_dk, "ACE_PKE_DK", cfg.pke_dk.clone());
-        self.reconstructor_pk = option_or_env_or_config(
-            self.reconstructor_pk,
-            "ACE_RECONSTRUCTOR_PK",
-            cfg.reconstructor_pk.clone(),
+        self.state_store = option_or_env_or_config(
+            self.state_store,
+            "ACE_STATE_STORE",
+            cfg.state_store.clone(),
         );
+        self.endpoint = option_or_env_or_config(self.endpoint, "ACE_ENDPOINT", cfg.endpoint.clone());
         self.aptos_mainnet_apikey = option_or_env_or_config(
             self.aptos_mainnet_apikey,
             "ACE_APTOS_MAINNET_APIKEY",
@@ -254,13 +340,6 @@ fn build_chain_rpc(args: &RunArgs) -> network_node::ChainRpcConfig {
         aptos_shelby_private_beta: args.aptos_shelby_private_beta_api.as_ref().map(|api| {
             AptosRpc::new_with_key(api.clone(), args.aptos_shelby_private_beta_apikey.clone())
         }),
-        solana_mainnet_beta: args.solana_mainnet_beta_rpc.clone(),
-        solana_testnet: args.solana_testnet_rpc.clone(),
-        solana_devnet: args.solana_devnet_rpc.clone(),
-        solana_client: reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("failed to build Solana HTTP client"),
     }
 }
 
@@ -272,7 +351,74 @@ fn build_maintainer_config(args: &RunArgs) -> network_node::MaintainerConfig {
         ace_deployment_addr: require_str("ace-deployment-addr", &args.ace_deployment_addr),
         account_addr: require_str("account-addr", &args.account_addr),
         account_sk_hex: require_str("account-sk", &args.account_sk),
-        pke_dk: require_str("pke-dk", &args.pke_dk),
+        state_store: args.state_store.clone(),
+        endpoint: args.endpoint.clone(),
+    }
+}
+
+fn build_mode(args: &RunArgs) -> network_node::Mode {
+    match args.mode {
+        CliMode::Monolith => network_node::Mode::Monolith {
+            maintainer: build_maintainer_config(args),
+            // No --port: maintenance only.
+            handler: args.port.map(|p| network_node::HandlerLocalConfig {
+                port: p,
+                chain_rpc: build_chain_rpc(args),
+                max_concurrent: args.max_concurrent,
+            }),
+        },
+        CliMode::Maintainer => network_node::Mode::Maintainer {
+            maintainer: build_maintainer_config(args),
+            port: require("port", args.port),
+        },
+        CliMode::Handler => {
+            if args.state_store.is_some() {
+                network_node::wlog!(
+                    "network-node: --state-store / ACE_STATE_STORE is ignored in handler \
+                     mode (only the maintainer opens the state store)"
+                );
+            }
+            network_node::Mode::Handler {
+                maintainer_url: require("maintainer-url", args.maintainer_url.clone()),
+                port: require("port", args.port),
+                chain_rpc: build_chain_rpc(args),
+                max_concurrent: args.max_concurrent,
+            }
+        }
+    }
+}
+
+fn shutdown_on_ctrl_c() -> oneshot::Receiver<()> {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = shutdown_tx.send(());
+    });
+    shutdown_rx
+}
+
+async fn run_recipient_cmd(a: VssRecipientArgs) {
+    let cfg = network_node::pq::recipient::RunConfig {
+        rpc_url: a.ace_deployment_api,
+        rpc_api_key: a.ace_deployment_apikey,
+        rpc_gas_key: None,
+        vss_session: a.vss_session,
+        account_addr: a.account_addr,
+        account_sk_hex: a.account_sk,
+        pke_dk_hex: a.pke_dk,
+        state_store: a.state_store,
+    };
+    if let Err(e) = network_node::pq::recipient::run(cfg, shutdown_on_ctrl_c()).await {
+        eprintln!("vss-recipient: fatal: {:#}", e);
+        std::process::exit(1);
+    }
+}
+
+async fn run_session_cmd(cfg: network_node::SessionConfig, kind: network_node::SessionRun) {
+    let shutdown_rx = shutdown_on_ctrl_c();
+    if let Err(e) = network_node::run_session_command(cfg, kind, shutdown_rx).await {
+        network_node::wlog!("network-node: fatal: {:#}", e);
+        std::process::exit(1);
     }
 }
 
@@ -282,33 +428,7 @@ async fn main() {
     match cli.command {
         Commands::Run(args) => {
             let args = args.apply_env_fallbacks();
-            let mode = match args.mode {
-                CliMode::Monolith => network_node::Mode::Monolith {
-                    maintainer: build_maintainer_config(&args),
-                    // No --port → run chain-touching only (matches pre-split behavior).
-                    handler: args.port.map(|p| network_node::HandlerLocalConfig {
-                        port: p,
-                        chain_rpc: build_chain_rpc(&args),
-                        max_concurrent: args.max_concurrent,
-                        reconstructor_pk: args.reconstructor_pk.clone(),
-                    }),
-                },
-                CliMode::Maintainer => network_node::Mode::Maintainer {
-                    maintainer: build_maintainer_config(&args),
-                    port: require("port", args.port),
-                },
-                CliMode::Handler => network_node::Mode::Handler {
-                    maintainer_url: require("maintainer-url", args.maintainer_url.clone()),
-                    pke_dk: require_str("pke-dk", &args.pke_dk),
-                    port: require("port", args.port),
-                    chain_rpc: build_chain_rpc(&args),
-                    max_concurrent: args.max_concurrent,
-                    reconstructor_pk: args.reconstructor_pk.clone(),
-                    // Optional in handler mode; enable the reconstruction domain check.
-                    ace_addr: args.ace_deployment_addr.clone(),
-                    ace_deployment_api: args.ace_deployment_api.clone(),
-                },
-            };
+            let mode = build_mode(&args);
 
             let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
             tokio::spawn(async move {
@@ -321,5 +441,11 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Commands::PqVssDealer(a) => {
+            run_session_cmd(a.host.config(a.vss_session, None), network_node::SessionRun::VssDealer).await
+        }
+        Commands::PqVssRecipient(a) => run_recipient_cmd(a).await,
+        Commands::PqDkg(a) => run_session_cmd(a.host.config(a.dkg_session, Some(a.pke_dk)), network_node::SessionRun::Dkg).await,
+        Commands::PqDkr(a) => run_session_cmd(a.host.config(a.dkr_session, Some(a.pke_dk)), network_node::SessionRun::Dkr).await,
     }
 }

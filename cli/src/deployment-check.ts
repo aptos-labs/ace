@@ -40,7 +40,6 @@ interface ParsedArgs {
     gaskey?: string;
     accountAddr?: string;
     accountSk?: string;
-    pkeDk?: string;
     port?: string;
     image?: string;
     chainRpc: ChainRpcOverrides;
@@ -57,7 +56,7 @@ interface ParsedArgs {
 }
 
 // CLI flag → TrackedNode.chainRpc key. Matches `chainRpcArgs()` in onboarding.ts
-// and the `--*-api/--*-apikey/--*-rpc` flag set declared in worker-components/network-node/src/main.rs.
+// and the `--*-api/--*-apikey` flag set declared in worker-components/network-node/src/main.rs.
 const CHAIN_RPC_FLAGS: Record<string, keyof ChainRpcOverrides> = {
     'aptos-mainnet-api':       'aptosMainnetApi',
     'aptos-mainnet-apikey':    'aptosMainnetApikey',
@@ -69,9 +68,6 @@ const CHAIN_RPC_FLAGS: Record<string, keyof ChainRpcOverrides> = {
     'aptos-shelbynet-apikey':  'aptosShelbynetApikey',
     'aptos-shelby-private-beta-api':    'aptosShelbyPrivateBetaApi',
     'aptos-shelby-private-beta-apikey': 'aptosShelbyPrivateBetaApikey',
-    'solana-mainnet-beta-rpc': 'solanaMainnetBetaRpc',
-    'solana-testnet-rpc':      'solanaTestnetRpc',
-    'solana-devnet-rpc':       'solanaDevnetRpc',
 };
 
 const CHAIN_RPC_SECRET: Partial<Record<keyof ChainRpcOverrides, boolean>> = {
@@ -102,7 +98,6 @@ function parseNodeArgs(args: string[]): ParsedArgs {
         else if (k === 'ace-deployment-gaskey') p.gaskey = v;
         else if (k === 'account-addr')          p.accountAddr = v;
         else if (k === 'account-sk')            p.accountSk = v;
-        else if (k === 'pke-dk')                p.pkeDk = v;
         else if (k === 'port')                  p.port = v;
         else if (k in CHAIN_RPC_FLAGS)          p.chainRpc[CHAIN_RPC_FLAGS[k]!] = v;
     }
@@ -298,7 +293,6 @@ function computeDiffMono(node: TrackedNode, running: ParsedArgs): DiffRow[] {
     addSecretRow(add, 'gaskey', node.gasStationKey, running.gaskey, running, gcpSecretPrefix, GCP_SECRET_ENV.deploymentGasKey);
     add('account-addr', node.accountAddr, running.accountAddr);
     addSecretRow(add, 'account-sk', node.accountSk, running.accountSk, running, gcpSecretPrefix, GCP_SECRET_ENV.accountSk);
-    addSecretRow(add, 'pke-dk', node.pkeDk, running.pkeDk, running, gcpSecretPrefix, GCP_SECRET_ENV.pkeDk);
     if (node.image     || running.image)         add('image',     node.image,         running.image);
 
     addChainRpcRows(add, node.chainRpc ?? {}, running, gcpSecretPrefix);
@@ -317,8 +311,8 @@ function computeDiffMono(node: TrackedNode, running: ParsedArgs): DiffRow[] {
 /**
  * Microservices diff: the worker config is split across two Cloud Run services.
  *   - Maintainer carries the chain/admin secrets (api/addr/apikey/gaskey/account-addr/account-sk).
- *   - Handler carries pke-dk + per-chain RPC overrides + the always-on `--maintainer-url`.
- *   - Both share the image and pke-dk; we diff both copies so drift on either side surfaces.
+ *   - Handler carries the per-chain RPC overrides + the always-on `--maintainer-url`.
+ *   - Both share the image; we diff both copies so drift on either side surfaces.
  *   - VPC: maintainer follows the same chainRpc rule as monolith; handler is hard-wired
  *     to network=default, subnet=default, egress=all-traffic (see gcpDeployCmdMicroservices).
  */
@@ -336,10 +330,8 @@ function computeDiffMicroservices(
     addSecretRow(addM, 'gaskey', node.gasStationKey, maintainer.gaskey, maintainer, gcpSecretPrefix, GCP_SECRET_ENV.deploymentGasKey);
     addM('account-addr', node.accountAddr, maintainer.accountAddr);
     addSecretRow(addM, 'account-sk', node.accountSk, maintainer.accountSk, maintainer, gcpSecretPrefix, GCP_SECRET_ENV.accountSk);
-    addSecretRow(addM, 'pke-dk', node.pkeDk, maintainer.pkeDk, maintainer, gcpSecretPrefix, GCP_SECRET_ENV.pkeDk);
     if (node.image     || maintainer.image)         addM('image',     node.image,         maintainer.image);
 
-    addSecretRow(addH, 'pke-dk', node.pkeDk, handler.pkeDk, handler, gcpSecretPrefix, GCP_SECRET_ENV.pkeDk);
     if (node.image || handler.image)                addH('image',     node.image,         handler.image);
     addChainRpcRows(addH, node.chainRpc ?? {}, handler, gcpSecretPrefix);
 

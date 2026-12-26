@@ -6,19 +6,28 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
 import { Result } from "../result";
 import * as ElGamalOtpRistretto255 from "./elgamal_otp_ristretto255";
 import * as HpkeX25519ChaCha20Poly1305 from "./hpke_x25519_chacha20poly1305";
+import * as XWing from "./xwing";
+
+/** Scheme-2 module (X-Wing): exposes AD-aware and derandomized APIs (`encryptDerand`, `keygenFromSeed`). */
+export * as xwing from "./xwing";
 
 export const SCHEME_ELGAMAL_OTP_RISTRETTO255 = 0;
 export const SCHEME_HPKE_X25519_HKDF_SHA256_CHACHA20POLY1305 = 1;
+/** X-Wing (ML-KEM-768 + X25519) + HKDF-SHA256 + ChaCha20-Poly1305. See `./xwing`. */
+export const SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305 = 2;
 
 type InnerEk =
     | ElGamalOtpRistretto255.EncryptionKey
-    | HpkeX25519ChaCha20Poly1305.EncryptionKey;
+    | HpkeX25519ChaCha20Poly1305.EncryptionKey
+    | XWing.EncryptionKey;
 type InnerDk =
     | ElGamalOtpRistretto255.DecryptionKey
-    | HpkeX25519ChaCha20Poly1305.DecryptionKey;
+    | HpkeX25519ChaCha20Poly1305.DecryptionKey
+    | XWing.DecryptionKey;
 type InnerCt =
     | ElGamalOtpRistretto255.Ciphertext
-    | HpkeX25519ChaCha20Poly1305.Ciphertext;
+    | HpkeX25519ChaCha20Poly1305.Ciphertext
+    | XWing.Ciphertext;
 
 function hexStringToBytes(hex: string): Uint8Array {
     const h = hex.trim();
@@ -58,6 +67,11 @@ export class EncryptionKey {
                 if (scheme === SCHEME_HPKE_X25519_HKDF_SHA256_CHACHA20POLY1305) {
                     const inner = HpkeX25519ChaCha20Poly1305.EncryptionKey.deserialize(deserializer)
                         .unwrapOrThrow("EncryptionKey.deserialize: HPKE-X25519");
+                    return new EncryptionKey(scheme, inner);
+                }
+                if (scheme === SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305) {
+                    const inner = XWing.EncryptionKey.deserialize(deserializer)
+                        .unwrapOrThrow("EncryptionKey.deserialize: X-Wing");
                     return new EncryptionKey(scheme, inner);
                 }
                 throw new Error(`Unknown PKE scheme: ${scheme}`);
@@ -124,6 +138,11 @@ export class DecryptionKey {
                         .unwrapOrThrow("DecryptionKey.deserialize: HPKE-X25519");
                     return new DecryptionKey(scheme, inner);
                 }
+                if (scheme === SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305) {
+                    const inner = XWing.DecryptionKey.deserialize(deserializer)
+                        .unwrapOrThrow("DecryptionKey.deserialize: X-Wing");
+                    return new DecryptionKey(scheme, inner);
+                }
                 throw new Error(`Unknown PKE scheme: ${scheme}`);
             },
         });
@@ -188,6 +207,11 @@ export class Ciphertext {
                         .unwrapOrThrow("Ciphertext.deserialize: HPKE-X25519");
                     return new Ciphertext(scheme, inner);
                 }
+                if (scheme === SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305) {
+                    const inner = XWing.Ciphertext.deserialize(deserializer)
+                        .unwrapOrThrow("Ciphertext.deserialize: X-Wing");
+                    return new Ciphertext(scheme, inner);
+                }
                 throw new Error(`Unknown PKE scheme: ${scheme}`);
             },
         });
@@ -244,6 +268,10 @@ export async function deriveEncryptionKey(decryptionKey: DecryptionKey): Promise
         );
         return new EncryptionKey(decryptionKey.scheme, ek);
     }
+    if (decryptionKey.scheme === SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305) {
+        const ek = XWing.deriveEncryptionKey(decryptionKey.inner as XWing.DecryptionKey);
+        return new EncryptionKey(decryptionKey.scheme, ek);
+    }
     throw new Error(`deriveEncryptionKey: unknown scheme ${decryptionKey.scheme}`);
 }
 
@@ -270,16 +298,43 @@ export async function keygen(
             encryptionKey: new EncryptionKey(scheme, ekInner),
         };
     }
+    if (scheme === SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305) {
+        const { encryptionKey: ekInner, decryptionKey: dkInner } = await XWing.keygen();
+        return {
+            decryptionKey: new DecryptionKey(scheme, dkInner),
+            encryptionKey: new EncryptionKey(scheme, ekInner),
+        };
+    }
     throw new Error(`keygen: unknown scheme ${scheme}`);
 }
 
+function assertNoAad(scheme: number, aad: Uint8Array | undefined): void {
+    if (aad !== undefined && aad.length > 0) {
+        throw new Error(`associated data is only supported by PKE scheme ${SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305} (got scheme ${scheme})`);
+    }
+}
+
+/** Encrypt under any supported scheme. `aad` (associated data) is honored only by the
+ *  X-Wing scheme; passing non-empty `aad` with a legacy scheme throws, so legacy wire
+ *  behavior is unchanged. */
 export async function encrypt({
     encryptionKey,
     plaintext,
+    aad,
 }: {
     encryptionKey: EncryptionKey;
     plaintext: Uint8Array;
+    aad?: Uint8Array;
 }): Promise<Ciphertext> {
+    if (encryptionKey.scheme === SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305) {
+        const ct = await XWing.encrypt({
+            encryptionKey: encryptionKey.inner as XWing.EncryptionKey,
+            plaintext,
+            aad,
+        });
+        return new Ciphertext(encryptionKey.scheme, ct);
+    }
+    assertNoAad(encryptionKey.scheme, aad);
     if (encryptionKey.scheme === SCHEME_ELGAMAL_OTP_RISTRETTO255) {
         const ct = ElGamalOtpRistretto255.encrypt({
             encryptionKey: encryptionKey.inner as ElGamalOtpRistretto255.EncryptionKey,
@@ -300,9 +355,11 @@ export async function encrypt({
 export async function decrypt({
     decryptionKey,
     ciphertext,
+    aad,
 }: {
     decryptionKey: DecryptionKey;
     ciphertext: Ciphertext;
+    aad?: Uint8Array;
 }): Promise<Result<Uint8Array>> {
     return Result.captureAsync({
         recordsExecutionTimeMs: false,
@@ -314,6 +371,14 @@ export async function decrypt({
                     `decrypt: scheme mismatch (dk=${decryptionKey.scheme}, ct=${ciphertext.scheme})`,
                 );
             }
+            if (decryptionKey.scheme === SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305) {
+                return XWing.decryptSync(
+                    decryptionKey.inner as XWing.DecryptionKey,
+                    ciphertext.inner as XWing.Ciphertext,
+                    aad,
+                ).unwrapOrThrow("X-Wing.decrypt failed");
+            }
+            assertNoAad(decryptionKey.scheme, aad);
             if (decryptionKey.scheme === SCHEME_ELGAMAL_OTP_RISTRETTO255) {
                 return ElGamalOtpRistretto255.decrypt(
                     decryptionKey.inner as ElGamalOtpRistretto255.DecryptionKey,

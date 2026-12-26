@@ -381,4 +381,4 @@ In the pre-signed-access pattern, the private key is a bearer capability. Anyone
 ## Ready-To-Run Examples
 
 - [`examples/presigned-access-aptos`](../../../examples/presigned-access-aptos): pre-signed access grants with origin-bound signatures.
-- [`scenarios/custom-flow-aptos`](../../../scenarios/custom-flow-aptos): small code-based custom-flow scenario.
+- [`scenarios/custom-flow-aptos`](https://github.com/aptos-labs/ace/tree/release-v5/scenarios/custom-flow-aptos) (on the `release-v5` branch): small code-based custom-flow scenario.

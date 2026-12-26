@@ -17,6 +17,9 @@ export * as dkr from "./dkr";
 
 export * as network from "./network";
 
+// Networks run through a core: state view, epoch spec, handoff, and the core → version reads
+export * as networkView from "./network-view";
+
 // Result type for error handling
 export { Result } from "./result";
 
@@ -55,3 +58,9 @@ export * as StreamIBE_Solana from "./ibe-for-solana-stream";
 
 // Threshold VRF (derive deterministic bytes from owner + label)
 export * as VRF_Aptos from "./vrf-for-aptos";
+
+// Post-quantum threshold PRF (derive 32 bytes for an app label, gated by the app's proof; Pilvi dPRF, robust decoding)
+export * as PQPRF_Aptos from "./pq-prf-for-aptos";
+
+// Pilvi dPRF client math (partials, reconstruction, robust decoding, output KDF)
+export * as pilvi from "./pilvi";

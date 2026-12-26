@@ -5,7 +5,7 @@
 name = "network-node"
 version = "0.1.0"
 edition = "2021"
-description = "Network node: URH, HTTP, and network::touch. Epoch-change DKR/DKG runs in epoch-change-cur / epoch-change-nxt."
+description = "ACE network node: post-quantum threshold-PRF secrets (PQ DKG/DKR, state store), the request server, version activation and network::touch."
 
 [[bin]]
 name = "network-node"
@@ -19,15 +19,23 @@ path = "src/bin/bench_request_mem.rs"
 name = "network_node"
 path = "src/lib.rs"
 
+[features]
+default = []
+# Optional `--state-store` backends (`file://` is always available).
+state-store-sqlite = ["ace-state-store/sqlite"]
+state-store-postgres = ["ace-state-store/postgres"]
+state-store-redis = ["ace-state-store/redis"]
+state-store-s3 = ["ace-state-store/s3"]
+state-store-all = ["ace-state-store/all-backends"]
+
 [dependencies]
-ace-anchor-kit = { path = "../../ace-anchor-kit" }
+ace-state-store = { path = "../state-store" }
+pilvi = { path = "../pilvi" }
+async-trait = "0.1"
+rand = "0.8"
 vss-common = { path = "../vss-common" }
-epoch-change-cur = { path = "../epoch-change-cur" }
-epoch-change-nxt = { path = "../epoch-change-nxt" }
-aptos-keyless-common = { path = "../aptos-keyless-common" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-serde_bytes = "0.11"
 bcs = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
 clap = { version = "4", features = ["derive"] }
@@ -35,19 +43,15 @@ serde_json = "1"
 axum = { version = "0.7", features = ["http1"] }
 tower-http = { version = "0.6", features = ["cors"] }
 hex = "0.4"
-ark-bls12-381 = { version = "0.4", default-features = false, features = ["curve"] }
-ark-ec = { version = "0.4", default-features = false }
-ark-ff = { version = "0.4", default-features = false }
-ark-serialize = { version = "0.4", default-features = false }
-sha2 = "0.10"
 sha3 = "0.10"
 ed25519-dalek = "3"
-k256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
-p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 uuid = { version = "1", features = ["v4"] }
 reqwest = { version = "0.12", features = ["json"] }
-base64 = "0.22"
 futures = "0.3"
+zeroize = "1"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+pilvi = { path = "../pilvi", features = ["test-utils"] }
 tower = { version = "0.5", features = ["util"] }
+tempfile = "3"

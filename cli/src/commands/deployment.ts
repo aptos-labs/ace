@@ -23,14 +23,14 @@ export function deploymentListCommand(): void {
         const defTag = isDefault ? `  ${G}(default)${R}` : '';
         console.log(`  ${label}${defTag}`);
         console.log(`    Network    : ${dep.network ?? deriveRpcLabel(dep.rpcUrl)}`);
-        console.log(`    Contract   : ${dep.aceAddr}`);
-        console.log(`    Admin addr : ${dep.adminAddress}`);
+        console.log(`    Core       : ${dep.aceAddr}`);
+        console.log(`    Operator   : ${dep.adminAddress}`);
         if (dep.deployedAtTag) {
             console.log(`    Last deploy: ${dep.deployedAtTag}${dep.deployedAt ? `  (${dep.deployedAt})` : ''}`);
         }
         console.log();
     }
-    console.log(`(Profile data lives in ~/.ace/config.json — admin private keys are stored there. Keep it safe.)`);
+    console.log(`(Profile data lives in ~/.ace/config.json — operator private keys are stored there. Keep it safe.)`);
 }
 
 function findDeployment(
@@ -55,9 +55,9 @@ export async function deploymentDeleteCommand(aliasOrKey: string): Promise<void>
     const ok = await confirm({
         message:
             `Delete the local profile entry for "${label}"?  ` +
-            `(On-chain contracts at ${dep.aceAddr} stay published — this only removes the local ` +
-            `record of the admin key + RPC URL. If the admin key is not backed up elsewhere you ` +
-            `will lose admin control of the deployment.)`,
+            `(The deployment at ${dep.aceAddr} keeps running — this only removes the local ` +
+            `record of the operator key + RPC URL. After genesis the operator key has no on-chain ` +
+            `role, but it is also the account that deployed the first version.)`,
         default: false,
     });
     if (!ok) { console.log('Cancelled.'); return; }

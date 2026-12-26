@@ -46,6 +46,9 @@ struct HostArgs {
     ace_deployment_api: String,
     #[arg(long)]
     ace_deployment_apikey: Option<String>,
+    /// The address the ACE packages are published at.
+    #[arg(long)]
+    ace_deployment_addr: String,
     #[arg(long)]
     account_addr: String,
     /// Ed25519 private key hex (0x prefix optional).
@@ -95,6 +98,8 @@ struct VssRecipientArgs {
     #[arg(long)]
     ace_deployment_apikey: Option<String>,
     #[arg(long)]
+    ace_deployment_addr: String,
+    #[arg(long)]
     vss_session: String,
     #[arg(long)]
     pke_dk: String,
@@ -112,6 +117,7 @@ impl HostArgs {
         network_node::SessionConfig {
             ace_deployment_api: self.ace_deployment_api,
             ace_deployment_apikey: self.ace_deployment_apikey,
+            ace_contract: self.ace_deployment_addr,
             account_addr: self.account_addr,
             account_sk_hex: self.account_sk,
             state_store: self.state_store,
@@ -402,6 +408,7 @@ async fn run_recipient_cmd(a: VssRecipientArgs) {
         rpc_url: a.ace_deployment_api,
         rpc_api_key: a.ace_deployment_apikey,
         rpc_gas_key: None,
+        ace_contract: a.ace_deployment_addr,
         vss_session: a.vss_session,
         account_addr: a.account_addr,
         account_sk_hex: a.account_sk,

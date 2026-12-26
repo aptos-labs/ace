@@ -36,6 +36,8 @@ pub struct RunConfig {
     pub rpc_url: String,
     pub rpc_api_key: Option<String>,
     pub rpc_gas_key: Option<String>,
+    /// The address the ACE packages are published at.
+    pub ace_contract: String,
     pub vss_session: String,
     pub account_addr: String,
     pub account_sk_hex: String,
@@ -50,7 +52,8 @@ pub struct RunConfig {
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
     let rpc = AptosRpc::new_with_gas_key(cfg.rpc_url.clone(), cfg.rpc_api_key.clone(), cfg.rpc_gas_key.clone());
     let sk = parse_ed25519_signing_key_hex(&cfg.account_sk_hex)?;
-    let chain = Arc::new(AptosPqChain::new(rpc, &normalize_account_addr(&cfg.account_addr), sk.clone())?);
+    let ace = parse_addr(&normalize_account_addr(&cfg.ace_contract))?;
+    let chain = Arc::new(AptosPqChain::new(rpc, &normalize_account_addr(&cfg.account_addr), sk.clone())?.pinned_to(ace));
     let store = crate::state_store::open_state_store(Some(&cfg.state_store))
         .await?
         .ok_or_else(|| anyhow!("--state-store is required"))?;

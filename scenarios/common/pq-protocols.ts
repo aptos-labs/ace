@@ -137,6 +137,7 @@ export function spawnProtocol(test: ProtocolTest, command: Command, node: Protoc
     const args = [
         command,
         '--ace-deployment-api', LOCALNET_URL,
+        '--ace-deployment-addr', test.admin.accountAddress.toStringLong(),
         '--account-addr', node.account.accountAddress.toStringLong(),
         '--account-sk', `0x${ed25519PrivateKeyHex(node.account)}`,
         '--state-store', command === 'pq-vss-dealer' ? node.dealerStateStore : node.stateStore,

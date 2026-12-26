@@ -20,12 +20,21 @@ pub struct AptosPqChain {
     me_hex: String,
     sk: ed25519_dalek::SigningKey,
     versions: Versions,
+    /// Every session is of this version (`--ace-deployment-addr` of the per-protocol commands);
+    /// otherwise a session's version is read from the types of the resources at its address.
+    pinned: Option<Addr>,
 }
 
 impl AptosPqChain {
     pub fn new(rpc: AptosRpc, me_hex: &str, sk: ed25519_dalek::SigningKey) -> Result<Self> {
         let me = parse_addr(me_hex)?;
-        Ok(AptosPqChain { rpc, me, me_hex: addr_hex(&me), sk, versions: Versions::default() })
+        Ok(AptosPqChain { rpc, me, me_hex: addr_hex(&me), sk, versions: Versions::default(), pinned: None })
+    }
+
+    /// Take every session to be of the version published at `version`.
+    pub fn pinned_to(mut self, version: Addr) -> Self {
+        self.pinned = Some(version);
+        self
     }
 
     /// The versions read this maintainer iteration ([`Versions::set`]).
@@ -49,6 +58,9 @@ impl AptosPqChain {
 
     /// The version that created the session (or epoch change) at `addr`.
     async fn version_of(&self, addr: &Addr) -> Result<Addr> {
+        if let Some(v) = self.pinned {
+            return Ok(v);
+        }
         let (version, _) = self.locate(addr).await?.ok_or_else(|| anyhow!("no ACE session at {}", addr_hex(addr)))?;
         Ok(version)
     }

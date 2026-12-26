@@ -20,6 +20,8 @@ use vss_common::{normalize_account_addr, parse_ed25519_signing_key_hex, AptosRpc
 pub struct SessionConfig {
     pub ace_deployment_api: String,
     pub ace_deployment_apikey: Option<String>,
+    /// The address the ACE packages are published at.
+    pub ace_contract: String,
     pub account_addr: String,
     pub account_sk_hex: String,
     /// `--state-store <url>`.
@@ -44,7 +46,8 @@ pub async fn run_session_command(cfg: SessionConfig, kind: SessionRun, shutdown_
     );
     let sk = parse_ed25519_signing_key_hex(&cfg.account_sk_hex)?;
     let store = open_state_store(Some(&cfg.state_store)).await?.ok_or_else(|| anyhow!("--state-store is required"))?;
-    let chain = Arc::new(AptosPqChain::new(rpc, &normalize_account_addr(&cfg.account_addr), sk.clone())?);
+    let ace = crate::pq::types::parse_addr(&normalize_account_addr(&cfg.ace_contract))?;
+    let chain = Arc::new(AptosPqChain::new(rpc, &normalize_account_addr(&cfg.account_addr), sk.clone())?.pinned_to(ace));
     let dk_override = match &cfg.pke_dk_hex {
         Some(h) => Some(crate::pq::keys::xwing_dk_from_wire_hex(h)?),
         None => None,

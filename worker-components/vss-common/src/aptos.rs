@@ -968,7 +968,7 @@ mod tests {
             sender,
             sequence_number: ORDERLESS_SEQUENCE_NUMBER,
             payload,
-            max_gas_amount: 1_000_000,
+            max_gas_amount: 200_000,
             gas_unit_price: 100,
             expiration_timestamp_secs: 1_700_000_000,
             chain_id: 4,

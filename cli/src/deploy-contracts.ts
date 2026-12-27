@@ -39,7 +39,6 @@ export const VERSION_PACKAGES: readonly string[] = [
     'pq-recon',
     'pq-dkg',
     'pq-dkr',
-    'epoch-change',
     'voting',
     'network',
 ];

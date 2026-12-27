@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// An epoch change: reshares `secrets_to_reshare` and creates `new_secret_requests` for
-/// `nxt_nodes`. See docs/auditor/protocols.md §4 and §6.5.
+/// `nxt_nodes`, starting from the network's current epoch (`ace::epoch_state`: its committee, and
+/// the epoch change its shares are held under) and applying its own end to it: DONE starts the
+/// new epoch and, if the attempt names another version, hands the network over to it; FAILED rolls
+/// back. See docs/auditor/protocols.md §4 and §6.5.
 ///
 /// Each attempt is one session object; its address is the attempt's epoch-change id, which names
 /// the attempt's registrations, shares and seeds. A retry after FAILED is a new session, so it
@@ -10,9 +13,10 @@
 /// (`pq_vss::committee_size_supported`).
 ///
 /// Registration is per attempt: the session holds, for every node that takes part (`holders`:
-/// the new committee, plus the old committee if a secret is reshared), the X-Wing key and the
-/// endpoint that node registered for exactly this attempt (`regs`). Nothing about a node
-/// outlives the epoch its registration set up. There is no per-worker registry.
+/// the new committee, plus the old committee if a secret is reshared), the X-Wing key that node
+/// registered for exactly this attempt (`regs`); a node's endpoint is a long-term resource of its
+/// own account (`ace_core::worker_config`), not part of the attempt. Nothing a node registers
+/// here outlives the epoch its registration set up.
 ///
 /// State machine (`Session.state_code`):
 /// - AWAIT_KEYS (4): every holder registers (`register`) a fresh X-Wing epoch key and its
@@ -22,14 +26,14 @@
 ///   the deadline: FAILED. `register` aborts once AWAIT_KEYS is over, so the registrations are
 ///   final from then on: every sub-session pins exactly them. A holder without a registration
 ///   is a no-key position in every sub-session: no ciphertext, its share goes through the public
-///   reveal path and counts toward the reveal cap f. If the attempt reaches DONE, `network`
-///   copies the new committee's registrations into the epoch: the key is the worker's
+///   reveal path and counts toward the reveal cap f. If the attempt reaches DONE, the new epoch
+///   takes the new committee's registered keys and endpoints: the key is the worker's
 ///   request-envelope key and the endpoint is where clients and peers reach it.
 /// - START_DKRS (0) / START_DKGS (1): one sub-session per `touch`: a `pq_dkr` per secret to
 ///   reshare (from `cur_nodes`, which hold it under `old_epoch_change`), a `pq_dkg` per new
 ///   secret. Thresholds are derived from the committee sizes.
 /// - AWAIT_SUBSESSION_COMPLETION (2): until every sub-session is DONE.
-/// - DONE (3): `network` applies `results`.
+/// - DONE (3): the attempt has applied `results` to the network.
 /// - FAILED (5): entered if AWAIT_KEYS misses its threshold at its deadline, if any sub-session
 ///   failed, or if the attempt is not DONE within `TRANSITION_DEADLINE_MICROS` of its creation
 ///   (which also covers sub-sessions that stall without failing). Every unfinished sub-session
@@ -46,6 +50,7 @@ module ace::epoch_change {
     use aptos_framework::timestamp;
     use aptos_std::bcs_stream;
     use ace::pke::{Self, EncryptionKey};
+    use ace::epoch_state;
     use ace::pq_dkg;
     use ace_core::worker_config;
     use ace::pq_dkr;
@@ -143,18 +148,23 @@ module ace::epoch_change {
         reason: u8,
     }
 
-    /// Create an epoch-change attempt from `cur_nodes` (holding `secrets_to_reshare` under
-    /// `old_epoch_change`) to `nxt_nodes`; the returned session address is its epoch-change id.
-    /// It starts in AWAIT_KEYS (see module docs).
+    /// Create an epoch-change attempt from the current epoch (its committee, and the secrets it
+    /// holds under the epoch change that set it up) to `nxt_nodes` for `nxt_epoch_duration_micros`,
+    /// resharing `secrets_to_reshare` and creating `new_secret_requests`. `next_version` runs the
+    /// network after it (`@ace`: this version, else the attempt hands over to it when it ends).
+    /// `triggering_proposal_idx`: the proposal slot it answers, if any. The returned session address
+    /// is the attempt's epoch-change id. It starts in AWAIT_KEYS (see module docs), and the network
+    /// records it as the running epoch change.
     public fun new_attempt(
-        caller: &signer,
-        cur_nodes: vector<address>,
+        triggering_proposal_idx: Option<u64>,
+        next_version: address,
         nxt_nodes: vector<address>,
         nxt_epoch_duration_micros: u64,
-        old_epoch_change: address,
         secrets_to_reshare: vector<Secret>,
         new_secret_requests: vector<SecretRequest>,
     ): address {
+        let cur_nodes = epoch_state::cur_nodes();
+        let old_epoch_change = epoch_state::epoch_change();
         assert_committee_size(cur_nodes.length());
         assert_committee_size(nxt_nodes.length());
         new_secret_requests.for_each_ref(|request| secret_usage::validate_request(request));
@@ -164,7 +174,8 @@ module ace::epoch_change {
                 if (!holders.contains(n)) holders.push_back(*n);
             });
         };
-        let caller_addr = address_of(caller);
+        let caller = epoch_state::version_signer();
+        let caller_addr = address_of(&caller);
         let object_ref = object::create_sticky_object(caller_addr);
         let object_signer = object_ref.generate_signer();
         let session_addr = object_ref.address_from_constructor_ref();
@@ -185,6 +196,7 @@ module ace::epoch_change {
             failure: FAILURE__NONE,
         });
         move_to(&object_signer, SignerStore { extend_ref: object_ref.generate_extend_ref() });
+        epoch_state::begin_epoch_change(triggering_proposal_idx, session_addr, next_version);
         session_addr
     }
 
@@ -253,9 +265,12 @@ module ace::epoch_change {
         (enough, !enough)
     }
 
-    /// Advances the attempt by one step (module docs). `network::touch` calls it while the
-    /// attempt runs; anyone may call it while this version is live.
+    /// Advances the attempt by one step (module docs); when it ends, applies its result to the
+    /// network (DONE: the new epoch starts, and the network hands over if the attempt named another
+    /// version; FAILED: the network stays in its epoch and may start a new attempt). `network::touch`
+    /// calls it while the attempt runs; anyone may call it while this version is live.
     public fun touch(session_addr: address) {
+        epoch_state::assert_live();
         if (check_failed(session_addr)) return;
         let state_code = Session[session_addr].state_code;
         if (state_code == STATE__AWAIT_KEYS) {
@@ -317,7 +332,15 @@ module ace::epoch_change {
             fail(session_addr, FAILURE__SUBSESSION);
         } else if (session.dkrs.all(|r| pq_dkr::completed(*r)) && session.dkgs.all(|g| pq_dkg::completed(*g))) {
             Session[session_addr].state_code = STATE__DONE;
+            apply_result(session_addr);
         }
+    }
+
+    /// The attempt is DONE: the network starts the new epoch it set up.
+    fun apply_result(session_addr: address) {
+        let (nodes, secrets, duration) = results(session_addr);
+        let (endpoints, keys) = registrations_of(session_addr, &nodes);
+        epoch_state::finish_epoch_change(session_addr, nodes, endpoints, keys, secrets, duration);
     }
 
     /// Move to FAILED and cancel every unfinished sub-session.
@@ -329,6 +352,7 @@ module ace::epoch_change {
         session.dkgs.for_each_ref(|g| pq_dkg::cancel(&caller, *g));
         session.dkrs.for_each_ref(|r| pq_dkr::cancel(&caller, *r));
         event::emit(EpochChangeFailed { session_addr, reason });
+        epoch_state::roll_back(session_addr);
     }
 
     /// Whether the attempt is FAILED. First applies the overall deadline: an attempt that is

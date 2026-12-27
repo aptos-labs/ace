@@ -8,11 +8,12 @@ module ace::epoch_change_tests {
     use aptos_framework::timestamp;
     use ace::epoch_change::{
         awaiting_keys, check_failed, completed, deadlines_micros, failed, failure_reason, is_session,
-        must_register, new_attempt, registered, results, touch,
+        must_register, registered, results, touch,
     };
     use ace::epoch_change_test_utils::{
-        addrs, create_subsessions, dkg_at, dkr_at, fail_dealer, infos, register, request, setup,
+        addrs, create_subsessions, dkg_at, dkr_at, fail_dealer, infos, new_attempt, register, request, setup,
     };
+    use ace::epoch_state;
     use ace::pq_dkg;
     use ace::pq_dkr;
     use ace::pq_recon;
@@ -79,6 +80,9 @@ module ace::epoch_change_tests {
         pq_dkr::on_new_holder_ack(&ws[0], dkr);
         touch(ec2);
         assert!(completed(ec2), 8);
+        // The attempt applied its own result: the next epoch, set up by this attempt, began.
+        assert!(epoch_state::epoch() == 1 && epoch_state::epoch_change() == ec2 && epoch_state::info().is_none(), 20);
+        assert!(epoch_state::cur_nodes() == all && epoch_state::previous_epoch_change() == ec1, 21);
         let (nodes, secrets2, duration) = results(ec2);
         let s = &secrets2[0];
         assert!(nodes == all && duration == 60_000_000 && secrets2.length() == 1, 9);
@@ -119,6 +123,8 @@ module ace::epoch_change_tests {
         assert!(pq_dkg::failed(g0) && !pq_dkg::failed(g1), 0);
         touch(ec);
         assert!(failed(ec) && failure_reason(ec) == 2, 1);
+        // Rolled back: still epoch 0, no running attempt, so a new one can start.
+        assert!(epoch_state::epoch() == 0 && epoch_state::info().is_none(), 20);
         assert!(pq_dkg::failed(g1) && vss1.all(|v| pq_vss::cancelled(*v)), 2);
     }
 

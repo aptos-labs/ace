@@ -50,7 +50,6 @@ The core is one package. A version is eight packages, published in this order (e
 | `pq-dkg` | `pq_dkg` | Creates a secret (§6.3). |
 | `pq-recon` | `pq_recon` | Reconstructs a sum of sharings among their holders (§6.4). |
 | `pq-dkr` | `pq_dkr` | Reshares a secret by mask-and-open (§6.4). |
-| `epoch-change` | `epoch_change` | One epoch-change attempt (§4), holding the X-Wing key each of its nodes registers with it (§6.5). |
 | `voting` | `voting` | Threshold vote (§5). |
 | `network` | `epoch_spec`, `handoff`, `network_view`, `network` | Committee, epoch, secrets, proposals, activation and handover (§2, §3). Published last. |
 
@@ -243,9 +242,8 @@ struct EpochChangeInfo { triggering_proposal_idx: Option<u64>, session_addr: add
 
 ```
 if epoch_change_info is some:
-    epoch_change::touch(session)              # one step; applies the overall deadline
-    if completed(session): finish_epoch_change
-    elif failed(session):  roll_back
+    epoch_change::touch(session)              # one step; applies the overall deadline; when the
+                                              # attempt ends it applies its own end (below)
 else:
     voting::touch every open proposal
     if some proposal passed (first by slot):
@@ -257,9 +255,9 @@ else:
 
 | Step | Effect |
 |---|---|
-| `start_epoch_change` | `epoch_change::new_attempt(version_signer, cur_nodes, nxt_nodes, duration, State.epoch_change, retained, new)`; record `EpochChangeInfo` |
-| `finish_epoch_change` (DONE) | `epoch += 1`; `epoch_start_time_micros = now`; duration, `cur_nodes` and `secrets` from `epoch_change::results`; proposals reset (one empty slot per new node); `previous_epoch_change = epoch_change`; `epoch_change = session`; `endpoints` / `epoch_keys` from its registrations; clear `epoch_change_info`; then hand over if `next_version ≠ @ace` (§2.3) |
-| `roll_back` (FAILED) | Stay in the epoch (committee, secrets, epoch changes unchanged); drop the triggering proposal (its proposer may propose again); clear `epoch_change_info`; emit `EpochChangeAbandoned { epoch, session_addr, triggering_proposal_idx }` |
+| `epoch_change::new_attempt` | `new_attempt(triggering_proposal_idx, next_version, nxt_nodes, duration, retained, new)`: the session reads the current committee and the epoch change its shares are under from `ace::epoch_state` and records the `EpochChangeInfo` |
+| DONE (applied by the session) | `epoch += 1`; `epoch_start_time_micros = now`; duration, `cur_nodes` and `secrets` from `epoch_change::results`; proposals reset (one empty slot per new node); `previous_epoch_change = epoch_change`; `epoch_change = session`; `endpoints` / `epoch_keys` from its registrations; clear `epoch_change_info`; then hand over if `next_version ≠ @ace` (§2.3) |
+| FAILED (applied by the session) | Stay in the epoch (committee, secrets, epoch changes unchanged); drop the triggering proposal (its proposer may propose again); clear `epoch_change_info`; emit `EpochChangeAbandoned { epoch, session_addr, triggering_proposal_idx }` |
 
 - While `epoch_change_info` is set, new proposals abort (`0x30003`).
 - After a scheduled resharing FAILS, the epoch is still overdue, so the next `touch` starts a new attempt (a new session, a new epoch-change id).
@@ -338,7 +336,7 @@ struct Session has key {
 }
 ```
 
-`new_attempt(caller, cur_nodes, nxt_nodes, duration, old_epoch_change, secrets_to_reshare, new_secret_requests)` aborts if either committee is outside $[4, 20]$ (`0x10004`) or a request is invalid.
+`new_attempt(triggering_proposal_idx, next_version, nxt_nodes, duration, secrets_to_reshare, new_secret_requests)` (the current committee and the epoch change `secrets_to_reshare` are held under come from the network's current epoch, `ace::epoch_state`) aborts if either committee is outside $[4, 20]$ (`0x10004`) or a request is invalid.
 
 ### 4.2 State machine
 

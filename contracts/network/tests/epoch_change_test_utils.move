@@ -10,12 +10,23 @@ module ace::epoch_change_test_utils {
     use aptos_framework::timestamp;
     use ace_core::worker_config;
     use ace::epoch_change;
+    use ace::epoch_state;
     use ace::pq_dkg;
     use ace::pq_vss::{Self, HolderInfo};
     use ace::secret_usage::{Self, Secret, SecretRequest};
 
     public fun setup(framework: &signer) {
         timestamp::set_time_has_started_for_testing(framework);
+    }
+
+    /// An attempt from `cur` (holding `secrets` under `old_epoch_change`) to `nxt`: the version's
+    /// current epoch is set to that first (`caller` is unused: the version creates the attempt).
+    public fun new_attempt(
+        _caller: &signer, cur: vector<address>, nxt: vector<address>, duration_micros: u64,
+        old_epoch_change: address, secrets: vector<Secret>, requests: vector<SecretRequest>,
+    ): address {
+        epoch_state::set_for_testing(cur, old_epoch_change, secrets);
+        epoch_change::new_attempt(std::option::none(), @ace, nxt, duration_micros, secrets, requests)
     }
 
     /// ws[i] registers its endpoint "http://n" and (key tweak i) with attempt `ec`, for each i in `idx`.

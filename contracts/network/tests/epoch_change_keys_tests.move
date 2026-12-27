@@ -11,11 +11,11 @@ module ace::epoch_change_keys_tests {
     use std::vector::range;
     use aptos_framework::timestamp;
     use ace::epoch_change::{
-        awaiting_keys, failed, failure_reason, holders, must_register, new_attempt, register as register_one,
+        awaiting_keys, failed, failure_reason, holders, must_register, register as register_one,
         registered, registrations_of, test_reg_data, touch,
     };
     use ace::epoch_change_test_utils::{
-        addrs, completed_secret, create_subsessions, dkg_at, dkr_at, infos, register, request, setup,
+        addrs, completed_secret, create_subsessions, dkg_at, dkr_at, infos, new_attempt, register, request, setup,
     };
     use ace::pke;
     use ace::pq_dkg;

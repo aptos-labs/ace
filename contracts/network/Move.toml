@@ -32,9 +32,6 @@ local = "../pq-dkg"
 [dependencies.PqDKR]
 local = "../pq-dkr"
 
-[dependencies.EpochChange]
-local = "../epoch-change"
-
 [dependencies.Voting]
 local = "../voting"
 

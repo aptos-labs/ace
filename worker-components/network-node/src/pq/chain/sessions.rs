@@ -123,7 +123,12 @@ pub struct PqDkgSession {
     pub note: String,
     pub state: u8,
     pub vss_sessions: Vec<Addr>,
+    /// Empty until Q is frozen.
     pub qualified: Vec<bool>,
+    /// `workers[i]` persisted its share. Empty until Q is frozen.
+    pub worker_acks: Vec<bool>,
+    /// Exclusive ledger-time deadline for the workers' ACKs; 0 until Q is frozen.
+    pub ack_deadline_micros: u64,
     /// The epoch-change id of the attempt that created the session (the address of its
     /// `epoch_change` session); the output share is stored under it.
     pub epoch_change: Addr,

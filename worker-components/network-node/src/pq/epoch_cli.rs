@@ -25,12 +25,11 @@ struct Epoch {
 }
 
 /// The projection of one admitted network snapshot for this membership.
-/// Pending epochs can already receive shares. Activation keeps the same task
-/// and supplies the sessions a late or restarted member may need to finish.
+/// Pending epochs can already receive shares. Activation keeps the same task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
     Pending,
-    Active { recovery_sessions: Vec<Addr>, outgoing: Option<Outgoing> },
+    Active { outgoing: Option<Outgoing> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +60,6 @@ impl Clients {
                 env,
                 id,
                 Phase::Active {
-                    recovery_sessions: obs.pq_secret_sessions.clone(),
                     outgoing: running.map(|e| Outgoing { session: e.session, register_key: next.is_none() }),
                 },
             );
@@ -97,7 +95,7 @@ impl Clients {
 /// Dropping the sender ends this membership and both of its protocol trees.
 async fn run(id: Epoch, env: Arc<Env>, mut phase: watch::Receiver<Phase>) {
     wlog!("network-node: [pq] starting epoch {} client", id.number);
-    let mut incoming = None;
+    let mut incoming: Option<Client> = None;
     let mut outgoing: Option<Client> = None;
     while phase.has_changed().is_ok() {
         match phase.borrow_and_update().clone() {
@@ -106,15 +104,7 @@ async fn run(id: Epoch, env: Arc<Env>, mut phase: watch::Receiver<Phase>) {
                     incoming.get_or_insert_with(|| Client::start(env.clone(), session, Role::Incoming));
                 }
             }
-            Phase::Active { recovery_sessions, outgoing: change } => {
-                if let Some(session) = id.created_by {
-                    match &incoming {
-                        Some(client) => client.promote(recovery_sessions),
-                        None => {
-                            incoming = Some(Client::start(env.clone(), session, Role::Promoted(recovery_sessions)))
-                        }
-                    }
-                }
+            Phase::Active { outgoing: change } => {
                 if outgoing.as_ref().map(|c| c.session) != change.map(|c| c.session) {
                     outgoing = change
                         .map(|c| Client::start(env.clone(), c.session, Role::Source { register: c.register_key }));

@@ -63,7 +63,6 @@ impl Dkg {
         let (chain, id) = (&self.chain, self.id);
         chain.refresh_versions().await;
         let mut g = chain.pq_dkg(&id).await?;
-        let ec = g.epoch_change;
         let Some(i) = g.workers.iter().position(|w| *w == chain.me()) else { return Ok(true) };
         if g.state == DKG_STATE_FAIL {
             vss.stop().await;
@@ -84,15 +83,33 @@ impl Dkg {
                 }
             }
         }
-        if g.state != DKG_STATE_DONE {
-            return Ok(g.state == DKG_STATE_FAIL);
-        }
-        vss.stop().await;
-        if !has_share_from(&self.store, &addr_hex(&id), &ec, &id).await? && !self.finish(&g, i).await? {
+        if g.state == DKG_STATE_AWAIT_WORKER_ACKS {
+            vss.stop().await;
+            self.derive_share_and_ack(&g, i).await?;
+            if should_touch(Some(i), g.workers.len()) || phase_expired(chain, true, |now| now >= g.ack_deadline_micros).await {
+                chain.touch_pq_dkg(&id).await?;
+            }
             return Ok(false);
         }
-        erase_received(chain, &self.store, &g.vss_sessions, |_, _| true).await;
-        Ok(true)
+        if g.state == DKG_STATE_DONE {
+            vss.stop().await;
+            erase_received(chain, &self.store, &g.vss_sessions, |_, _| true).await;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Q is frozen: sum the shares of Q into this node's share and persist it unless done, then
+    /// ACK unless done.
+    async fn derive_share_and_ack(&self, g: &PqDkgSession, i: usize) -> Result<()> {
+        let id = self.id;
+        if !has_share_from(&self.store, &addr_hex(&id), &g.epoch_change, &id).await? && !self.finish(g, i).await? {
+            return Ok(());
+        }
+        if !g.worker_acks.get(i).copied().unwrap_or(false) {
+            self.chain.dkg_ack(&id).await?;
+        }
+        Ok(())
     }
 
     fn discover(&self, vss: &mut VssClients, g: &PqDkgSession, i: usize) {

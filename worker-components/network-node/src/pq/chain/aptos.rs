@@ -428,6 +428,10 @@ impl PqChain for AptosPqChain {
         self.submit_for(vss, "pq_vss::on_dealer_reveal", &args).await
     }
 
+    async fn dkg_ack(&self, dkg: &Addr) -> Result<()> {
+        self.submit_for(dkg, "pq_dkg::on_worker_ack", &[TxnArg::Address(&addr_hex(dkg))]).await
+    }
+
     async fn dkr_ack(&self, dkr: &Addr) -> Result<()> {
         self.submit_for(dkr, "pq_dkr::on_new_holder_ack", &[TxnArg::Address(&addr_hex(dkr))]).await
     }

@@ -562,9 +562,11 @@ struct PqDkgSession {
     threshold:        u64,
     expected_usage:   u64,
     note:             String,
-    state:            u8,                     // 0 START_VSSS, 1 VSS_IN_PROGRESS, 2 DONE, 3 FAIL
+    state:            u8,                     // 0 START_VSSS, 1 VSS_IN_PROGRESS, 2 DONE, 3 FAIL, 4 AWAIT_WORKER_ACKS
     vss_sessions:     Vec<[u8; 32]>,          // [j] dealt by workers[j]
-    qualified:        Vec<bool>,              // [j]: session j succeeded; empty until DONE (then ≥ n − f true)
+    qualified:        Vec<bool>,              // [j]: session j succeeded; empty until Q is frozen (then ≥ n − f true)
+    worker_acks:      Vec<bool>,              // [i]: workers[i] persisted its share; empty until Q is frozen
+    ack_deadline_micros: u64,                 // exclusive; 0 until Q is frozen, then freeze time + 300,000,000
     epoch_change:     [u8; 32],
     worker_infos:     Vec<Option<HolderInfo>>, // [i] key of workers[i]
     vss_start_micros: u64,

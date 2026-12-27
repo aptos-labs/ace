@@ -32,7 +32,8 @@ module ace::epoch_change_tests {
         let vss = pq_dkg::vss_sessions_for_testing(dkg);
         assert!(pq_vss::threshold(vss[0]) == 2 && pq_vss::holder_infos(vss[0]) == infos(vector[0, 1, 2, 3]), 22);
         range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], ws));
-        pq_dkg::touch(dkg); // every session closed: DONE with Q = all four
+        pq_dkg::touch(dkg); // every session closed: Q = all four
+        pq_dkg::ack_all_for_testing(ws, dkg);
         touch(ec1);
         assert!(completed(ec1) && !failed(ec1) && failure_reason(ec1) == 0, 3);
         let (_, secrets, _) = results(ec1);

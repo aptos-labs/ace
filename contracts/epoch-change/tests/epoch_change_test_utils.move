@@ -50,6 +50,7 @@ module ace::epoch_change_test_utils {
         let vss = pq_dkg::vss_sessions_for_testing(dkg);
         range(0, n).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], ws));
         pq_dkg::touch(dkg);
+        pq_dkg::ack_all_for_testing(ws, dkg);
         pq_dkg::secret_of(dkg)
     }
 

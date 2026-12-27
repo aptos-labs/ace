@@ -127,6 +127,7 @@ module ace::network_test_utils {
             pq_vss::deal_and_ack_for_testing(signer_of(ws, pq_vss::dealer_of(v)), v, ws);
         });
         pq_dkg::touch(dkg);
+        pq_dkg::ack_all_for_testing(ws, dkg);
         assert!(pq_dkg::completed(dkg), 991);
     }
 

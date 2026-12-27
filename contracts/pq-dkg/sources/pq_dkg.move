@@ -12,10 +12,14 @@
 ///   rule `pq_dkr` uses (docs/auditor/protocols.md §6.3). It starts when the last VSS session
 ///   is created (`vss_start_micros`) and lasts at most `pq_vss::dealing_phase_micros()`, f being
 ///   floor((n-1)/3) of the n workers:
-///   - DONE once at least n - f sessions succeeded and none is still open, or at the deadline
-///     with at least n - f successes. Q = every successful session; the sessions still open are
-///     cancelled. Dealers that never deal, never get enough ACKs, or fail a reveal check are
-///     excluded.
+///   - Q is frozen once at least n - f sessions succeeded and none is still open, or at the
+///     deadline with at least n - f successes: Q = every successful session; the sessions still
+///     open are cancelled. Dealers that never deal, never get enough ACKs, or fail a reveal check
+///     are excluded. The session then waits for the workers to derive their shares.
+///   - AWAIT_WORKER_ACKS: every worker sums the shares of the sessions in Q, persists its share and
+///     calls `on_worker_ack`. DONE once all n workers did, or, `WORKER_ACK_WINDOW_MICROS` after
+///     Q froze, if at least n - f did (so that DONE means n - f workers hold a share, which the
+///     PRF's liveness needs); otherwise FAIL.
 ///   - FAIL once fewer than n - f sessions can still succeed, or at the deadline with fewer than
 ///     n - f successes, or when the creator cancels it (`ace::epoch_change` does so when the
 ///     transition attempt goes to FAILED).
@@ -32,8 +36,8 @@
 /// under the attempt's epoch-change id (`epoch_change`).
 ///
 /// Client guide: touch the session; for each `vss_sessions[i]`, worker i is the dealer and
-/// every worker (including worker i) is a recipient. Once DONE, sum the shares of the sessions
-/// flagged in `qualified`.
+/// every worker (including worker i) is a recipient. Once Q is frozen (`qualified` is not empty),
+/// sum the shares of the sessions flagged in it, persist the result and ACK.
 module ace::pq_dkg {
     use std::bcs;
     use std::error;
@@ -50,6 +54,10 @@ module ace::pq_dkg {
     const E_SESSION_NOT_COMPLETED: u64 = 2;
     /// `worker_infos` does not have one entry per worker.
     const E_INVALID_HOLDER_INFOS: u64 = 3;
+    const E_WRONG_STATE: u64 = 4;
+    const E_NOT_A_WORKER: u64 = 5;
+    const E_ALREADY_ACKED: u64 = 6;
+    const E_ACK_WINDOW_CLOSED: u64 = 7;
 
     /// VSS sessions are being created one per touch().
     const STATE__START_VSSS: u8 = 0;
@@ -57,6 +65,11 @@ module ace::pq_dkg {
     const STATE__VSS_IN_PROGRESS: u8 = 1;
     const STATE__DONE: u8 = 2;
     const STATE__FAIL: u8 = 3;
+    /// Q is frozen; the workers derive and persist their shares.
+    const STATE__AWAIT_WORKER_ACKS: u8 = 4;
+
+    /// Five minutes for the workers to sum their shares, persist them and ACK.
+    const WORKER_ACK_WINDOW_MICROS: u64 = 300_000_000;
 
     struct Session has key {
         caller: address,
@@ -67,8 +80,12 @@ module ace::pq_dkg {
         note: String,
         state: u8,
         vss_sessions: vector<address>,
-        /// qualified[i]: vss_sessions[i] is in Q. Empty until DONE.
+        /// qualified[i]: vss_sessions[i] is in Q. Empty until Q is frozen.
         qualified: vector<bool>,
+        /// worker_acks[i]: workers[i] persisted its share. Empty until Q is frozen.
+        worker_acks: vector<bool>,
+        /// Exclusive deadline for the workers' ACKs. 0 until Q is frozen.
+        ack_deadline_micros: u64,
         /// The epoch-change id of the attempt.
         epoch_change: address,
         /// worker_infos[i]: the key and endpoint every VSS session uses for workers[i] (`none`:
@@ -135,6 +152,8 @@ module ace::pq_dkg {
             state: STATE__START_VSSS,
             vss_sessions: vector[],
             qualified: vector[],
+            worker_acks: vector[],
+            ack_deadline_micros: 0,
             epoch_change,
             worker_infos,
             vss_start_micros: 0,
@@ -166,12 +185,46 @@ module ace::pq_dkg {
             session.vss_sessions.for_each_ref(|v| pq_vss::cancel(&caller, *v));
             if (done) {
                 session.qualified = session.vss_sessions.map_ref(|vss| pq_vss::completed(*vss));
-                session.state = STATE__DONE;
-                event::emit(SessionCompleted { session_addr });
+                session.worker_acks = session.workers.map_ref(|_| false);
+                session.ack_deadline_micros = timestamp::now_microseconds() + WORKER_ACK_WINDOW_MICROS;
+                session.state = STATE__AWAIT_WORKER_ACKS;
+            } else {
+                session.state = STATE__FAIL;
+            }
+        } else if (session.state == STATE__AWAIT_WORKER_ACKS
+            && timestamp::now_microseconds() >= session.ack_deadline_micros) {
+            let n = session.workers.length();
+            if (acked_count(session) >= n - pq_vss::derived_fault_bound(n)) {
+                finish(session_addr, session);
             } else {
                 session.state = STATE__FAIL;
             }
         }
+    }
+
+    /// "I summed the shares of Q, persisted my share and erased what it was summed from." One ACK
+    /// per worker, strictly before the deadline. The session is DONE once all workers ACKed; at the
+    /// deadline `touch` decides with the ACKs before it (n - f suffice).
+    public entry fun on_worker_ack(worker: &signer, session_addr: address) acquires Session {
+        let session = &mut Session[session_addr];
+        assert!(session.state == STATE__AWAIT_WORKER_ACKS, error::invalid_state(E_WRONG_STATE));
+        assert!(timestamp::now_microseconds() < session.ack_deadline_micros, error::invalid_state(E_ACK_WINDOW_CLOSED));
+        let (found, i) = session.workers.index_of(&address_of(worker));
+        assert!(found, error::permission_denied(E_NOT_A_WORKER));
+        assert!(!session.worker_acks[i], error::invalid_state(E_ALREADY_ACKED));
+        session.worker_acks[i] = true;
+        if (acked_count(session) == session.workers.length()) finish(session_addr, session);
+    }
+
+    fun acked_count(session: &Session): u64 {
+        let c = 0;
+        session.worker_acks.for_each_ref(|a| if (*a) c += 1);
+        c
+    }
+
+    fun finish(session_addr: address, session: &mut Session) {
+        session.state = STATE__DONE;
+        event::emit(SessionCompleted { session_addr });
     }
 
     entry fun touch_entry(session_addr: address) acquires Session, SignerStore {
@@ -205,11 +258,11 @@ module ace::pq_dkg {
         Session[session_addr].state == STATE__FAIL
     }
 
-    /// (vss_sessions, qualified) of a completed session.
+    /// (vss_sessions, qualified) once Q is frozen.
     #[view]
     public fun vss_sessions_and_qualified(session_addr: address): (vector<address>, vector<bool>) acquires Session {
         let session = &Session[session_addr];
-        assert!(session.state == STATE__DONE, error::invalid_state(E_SESSION_NOT_COMPLETED));
+        assert!(!session.qualified.is_empty(), error::invalid_state(E_SESSION_NOT_COMPLETED));
         (session.vss_sessions, session.qualified)
     }
 
@@ -228,6 +281,27 @@ module ace::pq_dkg {
     #[test_only]
     public fun vss_sessions_for_testing(session_addr: address): vector<address> acquires Session {
         Session[session_addr].vss_sessions
+    }
+
+    #[test_only]
+    /// Every signer that is a worker of the session ACKs.
+    public fun ack_all_for_testing(signers: &vector<signer>, session_addr: address) acquires Session {
+        signers.for_each_ref(|w| {
+            if (Session[session_addr].workers.contains(&address_of(w))) on_worker_ack(w, session_addr);
+        });
+    }
+
+    #[test_only]
+    public fun state_await_worker_acks(): u8 { STATE__AWAIT_WORKER_ACKS }
+
+    #[test_only]
+    public fun state_for_testing(session_addr: address): u8 acquires Session {
+        Session[session_addr].state
+    }
+
+    #[test_only]
+    public fun ack_deadline_for_testing(session_addr: address): u64 acquires Session {
+        Session[session_addr].ack_deadline_micros
     }
 
     #[test_only]

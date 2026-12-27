@@ -17,7 +17,6 @@ use crate::wlog;
 use ace_state_store::PqState;
 use anyhow::Result;
 use std::sync::Arc;
-use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 /// What the maintainer's epoch clients run against.
@@ -35,29 +34,20 @@ pub enum Role {
         register: bool,
     },
     Incoming,
-    /// The epoch is live. Resume missed sessions from the handoff or
-    /// snapshot, including after a restart or a change of version.
-    Promoted(Vec<Addr>),
 }
 
 /// The owning epoch drops this handle on rollback or retirement. Dropping
 /// the task set cancels the client, which in turn owns all its children.
 pub struct Client {
     pub session: Addr,
-    role: watch::Sender<Role>,
     _task: JoinSet<()>,
 }
 
 impl Client {
-    pub fn start(env: Arc<Env>, session: Addr, initial: Role) -> Self {
-        let (role, rx) = watch::channel(initial);
+    pub fn start(env: Arc<Env>, session: Addr, role: Role) -> Self {
         let mut tasks = JoinSet::new();
-        tasks.spawn(run(env, session, rx));
-        Self { session, role, _task: tasks }
-    }
-
-    pub fn promote(&self, sessions: Vec<Addr>) {
-        self.role.send_replace(Role::Promoted(sessions));
+        tasks.spawn(run(env, session, role));
+        Self { session, _task: tasks }
     }
 }
 
@@ -123,58 +113,29 @@ async fn dkr_dst_child(env: Arc<Env>, s: Addr) {
     as_child("dkr dst", s, move |rx| dkr_dst::run(cfg, rx)).await
 }
 
-async fn run(env: Arc<Env>, id: Addr, mut role: watch::Receiver<Role>) {
+async fn run(env: Arc<Env>, id: Addr, role: Role) {
     let mut children = Children::default();
     let mut registration = JoinSet::new();
-    if matches!(*role.borrow(), Role::Incoming | Role::Source { register: true }) {
+    if matches!(role, Role::Incoming | Role::Source { register: true }) {
         registration.spawn(register_if_needed(env.clone(), id));
     }
     loop {
-        let phase = role.borrow_and_update().clone();
-        if let Role::Promoted(sessions) = phase {
-            registration.shutdown().await;
-            for s in sessions {
-                children.start(s, recover(env.clone(), s));
-            }
-            // Leave existing tasks to observe their terminal state.
-            // Only missed DKGs can still assemble a share.
-            children.finish().await;
-            return;
-        }
         match env.chain.epoch_change_subsessions(&id).await {
             Ok((dkrs, dkgs)) => {
                 for s in dkrs {
-                    if matches!(phase, Role::Source { .. }) {
+                    if matches!(role, Role::Source { .. }) {
                         children.start(s, dkr_src_child(env.clone(), s));
                     } else {
                         children.start(s, dkr_dst_child(env.clone(), s));
                     }
                 }
-                if phase == Role::Incoming {
+                if role == Role::Incoming {
                     for s in dkgs {
                         children.start(s, dkg_child(env.clone(), s));
                     }
                 }
             }
             Err(e) => wlog!("pq: [epoch change {}] read subsessions: {e:#}", short(&id)),
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(POLL_INTERVAL) => {}
-            r = role.changed() => if r.is_err() { return; },
-        }
-    }
-}
-
-/// The current-secret list contains addresses without a session kind.
-async fn recover(env: Arc<Env>, s: Addr) {
-    loop {
-        match env.chain.session_kind(&s).await {
-            Ok(SessionKind::PqDkg) => return dkg_child(env.clone(), s).await,
-            // The DKR opening window closed before promotion. Only DKG
-            // can still assemble a share from its stored contributions.
-            Ok(SessionKind::PqDkr) => return,
-            Ok(SessionKind::PqVss | SessionKind::Other) => {}
-            Err(e) => wlog!("pq: [session {}] read kind: {e:#}", short(&s)),
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }

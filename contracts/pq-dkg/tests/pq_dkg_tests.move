@@ -26,6 +26,15 @@ module ace::pq_dkg_tests {
         range(0, times).for_each(|_| pq_dkg::touch(session));
     }
 
+    /// Q is frozen and the workers have not all ACKed yet.
+    fun frozen(session: address): bool {
+        pq_dkg::state_for_testing(session) == pq_dkg::state_await_worker_acks()
+    }
+
+    fun ack(ws: &vector<signer>, session: address, who: vector<u64>) {
+        who.for_each(|i| pq_dkg::on_worker_ack(&ws[i], session));
+    }
+
     /// Sets the chain clock to exactly `micros` (must be later than now).
     fun set_time(micros: u64) {
         timestamp::update_global_time_for_test(micros);
@@ -56,9 +65,10 @@ module ace::pq_dkg_tests {
         assert!(!pq_dkg::completed(session) && !pq_dkg::failed(session), 3); // dealer 3 still open
         pq_vss::deal_and_ack_for_testing(&ws[3], vss[3], &ws);
         pq_dkg::touch(session);
-        assert!(pq_dkg::completed(session), 4);
+        assert!(frozen(session) && !pq_dkg::completed(session), 4);
         let (sessions, qualified) = pq_dkg::vss_sessions_and_qualified(session);
         assert!(sessions == vss && qualified == vector[true, true, true, true], 5);
+        ack(&ws, session, vector[0, 1, 2, 3]);
         let secret = pq_dkg::secret_of(session);
         assert!(secret_usage::secret_keypair_id(&secret) == session && secret_usage::secret_session(&secret) == session, 6);
         assert!(secret_usage::secret_expected_usage(&secret) == 16 && secret_usage::secret_note(&secret) == utf8(b"pq"), 7);
@@ -85,7 +95,7 @@ module ace::pq_dkg_tests {
         assert!(!pq_dkg::completed(session) && !pq_dkg::failed(session), 1);
         set_time(deadline);
         pq_dkg::touch(session);
-        assert!(pq_dkg::completed(session), 2);
+        assert!(frozen(session), 2);
         let (_, qualified) = pq_dkg::vss_sessions_and_qualified(session);
         assert!(qualified == vector[true, true, false, true], 3);
         assert!(pq_vss::cancelled(vss[2]), 4);
@@ -121,7 +131,7 @@ module ace::pq_dkg_tests {
         fail_dealer(&ws[0], vss[0], &ws);
         range(1, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
         pq_dkg::touch(session);
-        assert!(pq_dkg::completed(session), 0);
+        assert!(frozen(session), 0);
         let (_, qualified) = pq_dkg::vss_sessions_and_qualified(session);
         assert!(qualified == vector[false, true, true, true], 1);
     }
@@ -216,5 +226,92 @@ module ace::pq_dkg_tests {
         let bad = range(0, 2).map(|_| ace::pq_rq::test_element(7));
         pq_vss::upload_z_for_testing(dealer, vss, 0, bad);
         assert!(pq_vss::failed(vss), 99);
+    }
+
+    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    /// Once Q is frozen the workers derive their shares: only all four ACKs end the window early.
+    fun test_dkg_done_when_every_worker_acked(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        let ws = vector[a, b, c, d];
+        let (session, vss, _) = started_dkg(&framework, &ws);
+        range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
+        pq_dkg::touch(session);
+        assert!(frozen(session) && !pq_dkg::completed(session), 0);
+        ack(&ws, session, vector[0, 1, 2]);
+        pq_dkg::touch(session);
+        assert!(!pq_dkg::completed(session), 1); // n - f = 3 do not end it early
+        ack(&ws, session, vector[3]);
+        assert!(pq_dkg::completed(session), 2);
+        let secret = pq_dkg::secret_of(session);
+        assert!(secret_usage::secret_session(&secret) == session, 3);
+    }
+
+    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    /// At the ACK deadline n - f = 3 ACKs make DONE; two make FAIL.
+    fun test_dkg_deadline_quorum(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        let ws = vector[a, b, c, d];
+        let (session, vss, _) = started_dkg(&framework, &ws);
+        range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
+        pq_dkg::touch(session);
+        ack(&ws, session, vector[0, 1, 2]);
+        let end = pq_dkg::ack_deadline_for_testing(session);
+        assert!(end == timestamp::now_microseconds() + 300_000_000, 0);
+        set_time(end - 1);
+        pq_dkg::touch(session);
+        assert!(frozen(session), 1);
+        set_time(end);
+        pq_dkg::touch(session);
+        assert!(pq_dkg::completed(session), 2);
+    }
+
+    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    fun test_dkg_fails_below_quorum_at_the_ack_deadline(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        let ws = vector[a, b, c, d];
+        let (session, vss, _) = started_dkg(&framework, &ws);
+        range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
+        pq_dkg::touch(session);
+        ack(&ws, session, vector[0, 1]);
+        set_time(pq_dkg::ack_deadline_for_testing(session));
+        pq_dkg::touch(session);
+        assert!(pq_dkg::failed(session) && !pq_dkg::completed(session), 0);
+    }
+
+    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    #[expected_failure(abort_code = 0x30007, location = ace::pq_dkg)]
+    fun test_no_ack_at_the_deadline(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        let ws = vector[a, b, c, d];
+        let (session, vss, _) = started_dkg(&framework, &ws);
+        range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
+        pq_dkg::touch(session);
+        set_time(pq_dkg::ack_deadline_for_testing(session));
+        ack(&ws, session, vector[0]);
+    }
+
+    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    #[expected_failure(abort_code = 0x30006, location = ace::pq_dkg)]
+    fun test_no_double_ack(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        let ws = vector[a, b, c, d];
+        let (session, vss, _) = started_dkg(&framework, &ws);
+        range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
+        pq_dkg::touch(session);
+        ack(&ws, session, vector[0, 0]);
+    }
+
+    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
+    #[expected_failure(abort_code = 0x30004, location = ace::pq_dkg)]
+    /// Nothing to derive before Q is frozen.
+    fun test_no_ack_before_q_is_frozen(framework: signer, a: signer, b: signer, c: signer, d: signer) {
+        let ws = vector[a, b, c, d];
+        let (session, _, _) = started_dkg(&framework, &ws);
+        ack(&ws, session, vector[0]);
+    }
+
+    #[test(framework = @0x1, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4, e = @0xa5)]
+    #[expected_failure(abort_code = 0x50005, location = ace::pq_dkg)]
+    fun test_only_workers_ack(framework: signer, a: signer, b: signer, c: signer, d: signer, e: signer) {
+        let ws = vector[a, b, c, d];
+        let (session, vss, _) = started_dkg(&framework, &ws);
+        range(0, 4).for_each(|i| pq_vss::deal_and_ack_for_testing(&ws[i], vss[i], &ws));
+        pq_dkg::touch(session);
+        pq_dkg::on_worker_ack(&e, session);
     }
 }

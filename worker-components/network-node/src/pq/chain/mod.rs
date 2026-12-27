@@ -69,6 +69,7 @@ pub const DKG_STATE_START_VSSS: u8 = 0;
 pub const DKG_STATE_VSS_IN_PROGRESS: u8 = 1;
 pub const DKG_STATE_DONE: u8 = 2;
 pub const DKG_STATE_FAIL: u8 = 3;
+pub const DKG_STATE_AWAIT_WORKER_ACKS: u8 = 4;
 
 pub const DKR_STATE_DUAL_GEN_MASK: u8 = 1;
 pub const DKR_STATE_DONE: u8 = 2;
@@ -158,6 +159,8 @@ pub trait PqChain: Send + Sync {
     async fn vss_upload_z(&self, vss: &Addr, element_start: u64, elements: &[Vec<u64>]) -> Result<()>;
     /// `pq_vss::on_dealer_reveal`. `salt` must be empty unless `element_start == 0`.
     async fn vss_reveal(&self, vss: &Addr, position: u64, element_start: u64, salt: &[u8], elements: &[Vec<u64>]) -> Result<()>;
+    /// `pq_dkg::on_worker_ack`.
+    async fn dkg_ack(&self, dkg: &Addr) -> Result<()>;
     /// `pq_dkr::on_new_holder_ack`.
     async fn dkr_ack(&self, dkr: &Addr) -> Result<()>;
     /// `pq_recon::vote`.

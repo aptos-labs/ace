@@ -16,6 +16,7 @@
 //! | share | `v1/ec/<ec>/share/<secret_id>` |
 //! | scratch | `v1/ec/<ec>/x/<name>` |
 //! | ledger version | `v1/ec/<ec>/ledger-version` |
+//! | epoch index | `v1/epoch/<N>` (decimal) |
 //! | pending dealing | `v1/pending/<key>` |
 //!
 //! Queries list the store's `v1/` directory, so several processes can share one store (a node
@@ -33,6 +34,7 @@ use zeroize::Zeroizing;
 const ROOT: &str = "v1";
 const EPOCH_CHANGE_PREFIX: &str = "v1/ec/";
 const PENDING_PREFIX: &str = "v1/pending/";
+const EPOCH_INDEX_DIR: &str = "v1/epoch";
 pub const EPOCH_SEED_LEN: usize = 32;
 const LEDGER_VERSION_LEAF: &str = "ledger-version";
 
@@ -74,6 +76,10 @@ fn scratch_key(ec: &Ec, name: &str) -> Result<String> {
     let k = format!("{EPOCH_CHANGE_PREFIX}{}/x/{name}", epoch_change_hex(ec));
     validate_key(&k).with_context(|| format!("invalid scratch name {name:?}"))?;
     Ok(k)
+}
+
+fn epoch_index_key(epoch: u64) -> String {
+    format!("{EPOCH_INDEX_DIR}/{epoch}")
 }
 
 fn pending_key(key: &str) -> Result<String> {
@@ -230,6 +236,32 @@ impl PqState {
         Ok(Some(u64::from_le_bytes(b)))
     }
 
+    /// The epoch change whose key and shares serve requests for epoch `epoch`. The maintainer
+    /// keeps these entries for the epochs it serves and deletes the others.
+    pub async fn put_epoch_index(&self, epoch: u64, ec: &[u8; 32]) -> Result<()> {
+        self.store.put(&epoch_index_key(epoch), ec).await
+    }
+
+    pub async fn get_epoch_index(&self, epoch: u64) -> Result<Option<[u8; 32]>> {
+        let Some(v) = self.store.get(&epoch_index_key(epoch)).await? else { return Ok(None) };
+        let Ok(ec) = <[u8; 32]>::try_from(v.as_slice()) else {
+            bail!("epoch index of epoch {epoch} has length {}, expected 32", v.len());
+        };
+        Ok(Some(ec))
+    }
+
+    pub async fn delete_epoch_index(&self, epoch: u64) -> Result<()> {
+        self.store.delete(&epoch_index_key(epoch)).await
+    }
+
+    /// The epochs that have an index entry, ascending.
+    pub async fn indexed_epochs(&self) -> Result<Vec<u64>> {
+        let keys = self.store.list(EPOCH_INDEX_DIR).await?;
+        let mut epochs: Vec<u64> = keys.iter().filter_map(|k| k.rsplit('/').next()?.parse().ok()).collect();
+        epochs.sort_unstable();
+        Ok(epochs)
+    }
+
     /// Opaque pending-dealing metadata, not scoped to an epoch change.
     pub async fn put_pending(&self, key: &str, blob: &[u8]) -> Result<()> {
         self.put_tracked(&pending_key(key)?, blob).await
@@ -383,6 +415,20 @@ mod tests {
         let mem = Arc::new(MemoryStore::new());
         let st = PqState::open(mem.clone()).await.unwrap();
         (mem, st)
+    }
+
+    #[tokio::test]
+    async fn epoch_index_round_trips_and_is_not_an_epoch_change() {
+        let (_, st) = fresh().await;
+        assert_eq!(st.get_epoch_index(4).await.unwrap(), None);
+        st.put_epoch_index(4, &ec(7)).await.unwrap();
+        st.put_epoch_index(12, &ec(8)).await.unwrap();
+        assert_eq!(st.get_epoch_index(4).await.unwrap(), Some(ec(7)));
+        assert_eq!(st.indexed_epochs().await.unwrap(), vec![4, 12]);
+        assert!(st.epoch_changes().await.unwrap().is_empty(), "an index entry holds no epoch change's material");
+        assert!(st.gc_where(|_| false).await.unwrap().is_empty(), "gc leaves the index to its owner");
+        st.delete_epoch_index(4).await.unwrap();
+        assert_eq!(st.indexed_epochs().await.unwrap(), vec![12]);
     }
 
     #[test]

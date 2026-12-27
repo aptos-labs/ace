@@ -19,6 +19,7 @@ import * as pilvi from "../src/pilvi";
 
 type Fixture = {
     n: number; t: number; f: number;
+    epoch: number;
     epoch_change_hex: string;
     epoch_key_seed_hex: string;
     epoch_ek_bcs_hex: string;
@@ -159,15 +160,19 @@ describe("PqPrf wire format vs the Rust worker (pq-prf-wire-v1.json)", () => {
             aad: PQ.requestAd(EPOCH_CHANGE),
             eseed: hexToBytes(fx.request_eseed_hex),
         });
-        expect(new pke.Ciphertext(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305, ct).toHex()).toBe(fx.request_body_hex);
+        const epochPrefix = new Serializer();
+        epochPrefix.serializeU64(fx.epoch);
+        expect(bytesToHex(epochPrefix.toUint8Array()) + new pke.Ciphertext(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305, ct).toHex())
+            .toBe(fx.request_body_hex);
     });
 
     it("a randomized TS envelope opens with the worker's epoch key under the epoch change's AD only", async () => {
         const epochEk = pke.EncryptionKey.fromBytes(hexToBytes(fx.epoch_ek_bcs_hex)).unwrapOrThrow("epoch ek");
         const reqBytes = hexToBytes(fx.request_bcs_hex);
-        const body = await PQ.encryptRequest({ workerPqKey: epochEk, epochChange: EPOCH_CHANGE, requestBytes: reqBytes });
-        expect(body.slice(0, 6)).toBe("02e008");
-        const ct = pke.Ciphertext.fromHex(body).unwrapOrThrow("ct");
+        const body = await PQ.encryptRequest({ workerPqKey: epochEk, epoch: fx.epoch, epochChange: EPOCH_CHANGE, requestBytes: reqBytes });
+        expect(body.slice(0, 16)).toBe("0300000000000000"); // the epoch, u64 little endian
+        expect(body.slice(16, 22)).toBe("02e008");
+        const ct = pke.Ciphertext.fromHex(body.slice(16)).unwrapOrThrow("ct");
         const epochDk = new pke.DecryptionKey(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305, epochKeys.decryptionKey);
         const pt = (await pke.decrypt({ decryptionKey: epochDk, ciphertext: ct, aad: PQ.requestAd(EPOCH_CHANGE) }))
             .unwrapOrThrow("decrypt");
@@ -176,7 +181,7 @@ describe("PqPrf wire format vs the Rust worker (pq-prf-wire-v1.json)", () => {
         const wrong = await pke.decrypt({ decryptionKey: epochDk, ciphertext: ct, aad: PQ.requestAd(other) });
         expect(wrong.isOk).toBe(false);
         const hpke = await pke.keygen();
-        await expect(PQ.encryptRequest({ workerPqKey: hpke.encryptionKey, epochChange: EPOCH_CHANGE, requestBytes: reqBytes }))
+        await expect(PQ.encryptRequest({ workerPqKey: hpke.encryptionKey, epoch: fx.epoch, epochChange: EPOCH_CHANGE, requestBytes: reqBytes }))
             .rejects.toThrow(/X-Wing/);
     });
 
@@ -208,7 +213,8 @@ const epochDk = new pke.DecryptionKey(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1
 async function fakeWorker(slot: number, body: string): Promise<Response> {
     const behaviour = fake.behaviour.get(slot) ?? "honest";
     if (behaviour === "offline") throw new TypeError("fetch failed (worker offline)");
-    const ct = pke.Ciphertext.fromHex(body).unwrapOrThrow("envelope");
+    expect(body.slice(0, 16)).toBe("0300000000000000"); // the epoch the fake chain is at
+    const ct = pke.Ciphertext.fromHex(body.slice(16)).unwrapOrThrow("envelope");
     const pt = (await pke.decrypt({ decryptionKey: epochDk, ciphertext: ct, aad: PQ.requestAd(EPOCH_CHANGE) }))
         .unwrapOrThrow("worker decrypt");
     const d = new Deserializer(pt);

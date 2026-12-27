@@ -10,9 +10,9 @@
 //! under it, and erase them when the epoch change is no longer needed (`pq::retention`); a
 //! request is served from whatever is in the store.
 //!
-//! **PQ epoch keys.** Each epoch change this node registered a key for has a seed; its X-Wing
-//! decryption key is derived from it (protocols.md §6.5). A request envelope is opened with one of
-//! them, which names the epoch change the request is for.
+//! **PQ epoch keys.** A request names the epoch it is for. The store's epoch index
+//! (`v1/epoch/<N>`, kept by the maintainer) says which epoch change set that epoch up; that epoch
+//! change's seed gives the node's X-Wing decryption key (protocols.md §6.5).
 //!
 //! **PQ shares.** A share is ≈ 538 KiB and never changes under its `(keypair_id, epoch change)`;
 //! its record carries the usage mask of its secret, which the protocol read from the chain when
@@ -32,14 +32,14 @@ use ace_state_store::PqState;
 use vss_common::pke_xwing;
 
 use crate::pq::keys::share_dk;
-use crate::pq::shares::{held_epoch_changes, load_share};
+use crate::pq::shares::load_share;
 use crate::pq::types::{parse_addr, Addr};
 
 /// How long a read of the store is reused.
 pub const CACHE_TTL: Duration = Duration::from_secs(5);
 
-/// How long the list of epoch changes, and a read that found nothing, is reused: short, so a key
-/// or share written just now serves soon.
+/// How long a read that found nothing is reused: short, so an index entry, key or share written
+/// just now serves soon.
 const MISS_TTL: Duration = Duration::from_secs(1);
 
 /// One PQ share this worker holds, with the on-chain usage mask of its secret.
@@ -83,7 +83,7 @@ fn ttl(found: bool) -> Duration {
 
 #[derive(Default)]
 struct Cache {
-    held: Option<Cached<Arc<Vec<Addr>>>>,
+    epochs: HashMap<u64, Cached<Option<Addr>>>,
     keys: HashMap<Addr, Cached<Option<Arc<pke_xwing::DecryptionKey>>>>,
     shares: HashMap<PqShareKey, Cached<Option<PqShareEntry>>>,
 }
@@ -103,9 +103,8 @@ impl StoreSecrets {
 /// What the request path reads: the node's epoch keys and shares.
 #[async_trait::async_trait]
 pub trait RequestSecrets: Send + Sync {
-    /// The epoch changes the node holds material of, in a fixed order. Some hold no seed (a
-    /// failed attempt's leftovers, a retired epoch's shares): [`RequestSecrets::epoch_dk`] says.
-    async fn epoch_changes(&self) -> Result<Arc<Vec<Addr>>>;
+    /// The epoch change that set up epoch `epoch`, if the node serves that epoch.
+    async fn epoch_change_of(&self, epoch: u64) -> Result<Option<Addr>>;
     /// This worker's X-Wing decryption key for epoch change `ec`; `None` if it holds no seed.
     async fn epoch_dk(&self, ec: &Addr) -> Result<Option<Arc<pke_xwing::DecryptionKey>>>;
     /// This worker's share of `keypair_id` (a normalized `0x…` address) stored under `ec`.
@@ -114,15 +113,17 @@ pub trait RequestSecrets: Send + Sync {
 
 #[async_trait::async_trait]
 impl RequestSecrets for StoreSecrets {
-    async fn epoch_changes(&self) -> Result<Arc<Vec<Addr>>> {
-        if let Some((at, held)) = &self.cache.lock().unwrap().held {
-            if at.elapsed() < MISS_TTL {
-                return Ok(held.clone());
+    async fn epoch_change_of(&self, epoch: u64) -> Result<Option<Addr>> {
+        if let Some((at, ec)) = self.cache.lock().unwrap().epochs.get(&epoch) {
+            if at.elapsed() < ttl(ec.is_some()) {
+                return Ok(*ec);
             }
         }
-        let held = Arc::new(held_epoch_changes(&self.store).await.context("list the epoch changes in the state store")?);
-        self.cache.lock().unwrap().held = Some((Instant::now(), held.clone()));
-        Ok(held)
+        let ec = self.store.get_epoch_index(epoch).await.context("read the epoch index")?;
+        let mut cache = self.cache.lock().unwrap();
+        cache.epochs.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+        cache.epochs.insert(epoch, (Instant::now(), ec));
+        Ok(ec)
     }
 
     async fn epoch_dk(&self, ec: &Addr) -> Result<Option<Arc<pke_xwing::DecryptionKey>>> {
@@ -196,11 +197,13 @@ mod tests {
         let share = poly.eval_old(3).unwrap();
         st.put_share(&addr_hex(&kid), &ec, &encode_share_record(&[7u8; 32], 16, &share)).await.unwrap();
 
+        st.put_epoch_index(3, &ec).await.unwrap();
         let fresh = StoreSecrets::new(st);
         assert!(fresh.epoch_dk(&ec).await.unwrap().is_some());
         let entry = fresh.share(&addr_hex(&kid), &ec).await.unwrap().unwrap();
         assert_eq!((entry.slot(), entry.expected_usage), (share.index(), 16));
-        assert_eq!(fresh.epoch_changes().await.unwrap().as_slice(), &[ec]);
+        assert_eq!(fresh.epoch_change_of(3).await.unwrap(), Some(ec));
+        assert_eq!(fresh.epoch_change_of(4).await.unwrap(), None);
         assert!(fresh.share(&addr_hex(&kid), &[6u8; 32]).await.unwrap().is_none());
     }
 

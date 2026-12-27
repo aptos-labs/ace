@@ -1,9 +1,9 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! `POST /`: the body is a hex-encoded X-Wing envelope to one of this node's epoch keys holding
-//! a BCS `WorkerRequest::PqPrf` (wire-formats §3.1, §3.3). Any other envelope is refused with 400
-//! and a text body saying so.
+//! `POST /`: the body is a hex-encoded `PqEnvelope`: the epoch, and an X-Wing ciphertext to this
+//! node's key for that epoch holding a BCS `WorkerRequest::PqPrf` (wire-formats §3.1, §3.3). Any
+//! other ciphertext is refused with 400 and a text body saying so.
 
 mod body;
 mod metadata;
@@ -36,9 +36,6 @@ async fn handle_request_inner(state: &AppState, body: &[u8], ctx: &mut RequestCo
         Ok(bytes) => bytes,
         Err(outcome) => return outcome,
     };
-    if !parse::is_pq_envelope(&ct_bytes) {
-        return parse::not_a_pq_envelope();
-    }
     handle_pq_envelope(state, &ct_bytes, ctx).await
 }
 

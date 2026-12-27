@@ -23,7 +23,7 @@ mod worker_request;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use vss_common::pke::EncryptionKey;
+use vss_common::pke::{Ciphertext, EncryptionKey};
 
 use crate::ChainRpcConfig;
 
@@ -45,6 +45,16 @@ pub struct PqPrfRequestPayload {
     pub label: Vec<u8>,
     pub response_enc_key: EncryptionKey,
     pub proof: Vec<u8>,
+}
+
+/// The HTTP body of a PQ request, as BCS (hex-encoded on the wire): the epoch the request is for,
+/// in the clear so the node finds that epoch's key at once, and the X-Wing ciphertext of the BCS
+/// [`WorkerRequest`], encrypted to the node's key for that epoch (`docs/auditor/wire-formats.md`
+/// §3.1).
+#[derive(Serialize, Deserialize)]
+pub struct PqEnvelope {
+    pub epoch: u64,
+    pub ct: Ciphertext,
 }
 
 /// Domain prefix of the PQ request envelope's X-Wing associated data (`‖ epoch change (32)`).

@@ -80,11 +80,12 @@ export class DerivationSession {
     async derive(proof: Uint8Array): Promise<Uint8Array> {
         const where = "ACE.PQPRF_Aptos.DerivationSession.derive";
         const { view, epochChange, payload } = await this.buildRequest(proof);
+        const epoch = view.epoch;
         const requestBytes = WorkerRequest.newPqPrf(payload).toBytes();
         const committee = pilvi.thresholdForCommittee(view.nodes.length);
         const collected = await collectAndDecode(
             committee,
-            (slot) => this.queryWorker({ node: view.nodes[slot]!, slot, epochChange, payload, requestBytes }),
+            (slot) => this.queryWorker({ node: view.nodes[slot]!, slot, epoch, epochChange, payload, requestBytes }),
             (slot) => view.nodes[slot]!.addr.toStringLong(),
         );
         if (collected.decoded === undefined) {
@@ -117,16 +118,17 @@ export class DerivationSession {
     private async queryWorker(args: {
         node: networkView.NodeView;
         slot: number;
+        epoch: number;
         epochChange: AccountAddress;
         payload: PqPrfRequestPayload;
         requestBytes: Uint8Array;
     }): Promise<pilvi.Partial> {
-        const { node, slot, epochChange, payload, requestBytes } = args;
+        const { node, slot, epoch, epochChange, payload, requestBytes } = args;
         const nodeAddr = node.addr.toStringLong();
         if (node.epochKey === undefined || node.endpoint === undefined) {
             throw new Error("not registered with the current epoch change");
         }
-        const body = await encryptRequest({ workerPqKey: node.epochKey, epochChange, requestBytes });
+        const body = await encryptRequest({ workerPqKey: node.epochKey, epoch, epochChange, requestBytes });
         const resp = await this.post(node.endpoint, body);
         if (!resp.ok) {
             const detail = (await resp.text().catch(() => "")).trim().slice(0, 200);

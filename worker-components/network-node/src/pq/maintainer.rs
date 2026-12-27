@@ -16,21 +16,34 @@
 //!   epoch), so the epoch changes shown, and with them what is kept, do not change across a
 //!   handover;
 //! * records ledger versions before handing sessions to the epoch clients;
-//! * erases the material of every epoch change nothing else owns any more ([`erase_unneeded`];
-//!   protocols.md §6.5). The request path reads the epoch keys and shares from the state store
-//!   itself (`crate::secrets`).
+//! * erases the material of every epoch change it no longer needs ([`erase_unneeded`];
+//!   protocols.md §6.5), and keeps the store's epoch index (`v1/epoch/<N>`, the epoch change whose
+//!   key serves epoch N) matching what it keeps ([`sync_epoch_index`]). The request path reads
+//!   the index, the epoch keys and the shares from the state store itself (`crate::secrets`).
 
 use super::epoch_cli::Clients;
 use super::chain::{AptosPqChain, PqChain};
 use super::http_server::{self, HttpServer};
 use super::protocols::common::Connect;
 use ace_state_store::PqState;
-use super::retention::{erase_unneeded, ShownEpochChanges, SnapshotGuard};
+use super::retention::{erase_unneeded, sync_epoch_index, ShownEpochChanges, SnapshotGuard};
 use super::http_server::PqServeTarget;
 use super::types::Addr;
 use crate::wlog;
 use anyhow::Result;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long the previous epoch change's material (its seed, decryption key, old shares and
+/// their mask shares `A(β_i)`) is kept after this node first sees the new (current, previous)
+/// pair: the buffer window during which previous-epoch requests are still served.
+pub const BUFFER_WINDOW: Duration = Duration::from_secs(30);
+
+struct Watermark {
+    current: Option<Addr>,
+    previous: Option<Addr>,
+    since: Instant,
+}
 
 /// The running epoch change, as one snapshot shows it.
 #[derive(Clone, Debug)]
@@ -99,6 +112,7 @@ pub struct PqMaintainer {
     http: Arc<HttpServer>,
     connect: Connect,
     clients: Mutex<Clients>,
+    watermark: Mutex<Option<Watermark>>,
     guard: SnapshotGuard,
 }
 
@@ -117,6 +131,7 @@ impl PqMaintainer {
             store,
             http,
             clients: Mutex::default(),
+            watermark: Mutex::new(None),
             guard: SnapshotGuard::default(),
         }))
     }
@@ -139,8 +154,9 @@ impl PqMaintainer {
 
     /// One maintainer iteration on one network snapshot: unless the snapshot is older than one
     /// already used, store its ledger version for the epoch changes it hands to the node, update
-    /// the epoch clients, and erase what nothing needs any more. A snapshot without a ledger
-    /// version is used the same way, except that nothing is recorded or erased.
+    /// the epoch clients, list the served epochs in the store's epoch index (which the request
+    /// path reads), and erase what nothing needs any more. A snapshot without a ledger version is
+    /// used the same way, except that nothing is recorded or erased.
     pub async fn on_state(&self, obs: &NetworkObservation) {
         if let Err(newest) = self.guard.admit(obs.ledger_version) {
             wlog!(
@@ -156,7 +172,24 @@ impl PqMaintainer {
             return;
         }
         self.clients.lock().unwrap().reconcile(&self.connect, self.chain.me(), obs);
-        let erased = erase_unneeded(&self.store, &obs.shown(), obs.ledger_version).await;
+        let shown = obs.shown();
+        let buffer_passed = self.buffer_passed(&shown);
+        if let Err(e) = sync_epoch_index(&self.store, obs.epoch, &shown, buffer_passed, obs.ledger_version.is_some()).await {
+            wlog!("network-node: [pq] epoch index: {:#}", e);
+        }
+        let erased = erase_unneeded(&self.store, &shown, obs.ledger_version, buffer_passed).await;
         self.guard.forget(&erased);
+    }
+
+    /// Whether [`BUFFER_WINDOW`] has passed since this node first saw `net`'s (current, previous).
+    fn buffer_passed(&self, net: &ShownEpochChanges) -> bool {
+        let mut w = self.watermark.lock().unwrap();
+        match w.as_ref() {
+            Some(m) if m.current == net.current && m.previous == net.previous => m.since.elapsed() >= BUFFER_WINDOW,
+            _ => {
+                *w = Some(Watermark { current: net.current, previous: net.previous, since: Instant::now() });
+                false
+            }
+        }
     }
 }

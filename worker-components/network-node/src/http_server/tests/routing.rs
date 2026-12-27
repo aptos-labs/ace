@@ -16,7 +16,8 @@ async fn pq_envelope_opens_with_current_key_and_serves_the_partial() {
     let secrets = secrets_of(1);
     let body = envelope(&epoch_key(&EC).0, WorkerRequest::PqPrf(payload(EC)), &pq_prf_request_ad(&EC));
     let ct = hex::decode(&body).unwrap();
-    assert_eq!(&ct[..3], &[0x02, 0xe0, 0x08], "scheme 2, ULEB(1120)");
+    assert_eq!(&ct[..8], &EPOCH.to_le_bytes(), "the epoch, u64 little endian");
+    assert_eq!(&ct[8..11], &[0x02, 0xe0, 0x08], "scheme 2, ULEB(1120)");
     let mut ctx = Default::default();
     let (req, ec) = crate::http_server::request::test_open_pq(&secrets, &ct, &mut ctx).await.unwrap_or_else(|_| panic!("open"));
     assert_eq!(ec, EC);
@@ -32,7 +33,7 @@ async fn pq_envelope_opens_with_current_key_and_serves_the_partial() {
 #[tokio::test]
 async fn previous_key_opens_but_without_a_share_the_node_sits_out_with_404() {
     let state = app_state_of(secrets_of(0));
-    let body = envelope(&epoch_key(&PREV_EC).0, WorkerRequest::PqPrf(payload(PREV_EC)), &pq_prf_request_ad(&PREV_EC));
+    let body = envelope_at(EPOCH - 1, &epoch_key(&PREV_EC).0, WorkerRequest::PqPrf(payload(PREV_EC)), &pq_prf_request_ad(&PREV_EC));
     let (status, text) = post(state, body).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let prev = format!("epoch change 0x{}", "06".repeat(32));
@@ -47,15 +48,18 @@ async fn epoch_change_mismatch_wrong_ad_and_missing_keys_are_rejected() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(text.is_empty());
 
-    // The AD names another epoch change: no key opens it, 503 with a body naming the epoch
-    // changes held, current first.
+    // The AD names another epoch change than the epoch's: the envelope does not open, 400.
     let body = envelope(&epoch_key(&EC).0, WorkerRequest::PqPrf(payload(EC)), &pq_prf_request_ad(&PREV_EC));
     let (status, text) = post(app_state_of(secrets_of(0)), body.clone()).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    let held = format!("epoch changes held: 0x{}, 0x{}", "07".repeat(32), "06".repeat(32));
-    assert!(text.contains(&held), "{text}");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(text.is_empty());
 
-    // A node without any epoch key (its seed was lost): 503, says it sits out.
+    // An epoch this node does not serve (no index entry), or a node without any epoch key (its
+    // seed was lost): 503, says it sits out.
+    let body = envelope_at(EPOCH + 5, &epoch_key(&EC).0, WorkerRequest::PqPrf(payload(EC)), &pq_prf_request_ad(&EC));
+    let (status, text) = post(app_state_of(secrets_of(0)), body.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(text.contains("holds no post-quantum epoch key for epoch 8"), "{text}");
     let (status, text) = post(app_state_of(FixedSecrets::default()), body).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(text.contains("holds no post-quantum epoch key"), "{text}");
@@ -75,7 +79,9 @@ async fn only_pq_prf_requests_in_pq_envelopes_are_served() {
     let (ek, _) = hpke::keygen();
     let pt = bcs::to_bytes(&WorkerRequest::PqPrf(payload(EC))).unwrap();
     let ct = hpke::encrypt(&ek, &pt, b"").unwrap();
-    let body = hex::encode(bcs::to_bytes(&Ciphertext::HpkeX25519ChaCha20Poly1305(ct)).unwrap());
+    let body = hex::encode(
+        bcs::to_bytes(&PqEnvelope { epoch: EPOCH, ct: Ciphertext::HpkeX25519ChaCha20Poly1305(ct) }).unwrap(),
+    );
     let (status, text) = post(app_state_of(secrets_of(0)), body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(text.contains("post-quantum requests only"), "{text}");

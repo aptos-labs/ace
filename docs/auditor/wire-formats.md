@@ -111,7 +111,16 @@ ACE does not authenticate the requester. The request carries an opaque `proof`; 
 
 ### 3.1 Outer envelope
 
-`POST /` at the node's endpoint. The body is the **hex string** of a BCS `pke::Ciphertext` that must be X-Wing (scheme 2): the request encrypted to the node's epoch key for epoch change $E$ (§5.7), with associated data `ad_req = "ACE-PQPRF-v1/request" ‖ E` (20 + 32 = 52 B). The plaintext is BCS of:
+`POST /` at the node's endpoint. The body is the **hex string** of
+
+```rust
+struct PqEnvelope {
+    epoch: u64,          // the epoch number the request is for, in the clear
+    ct: pke::Ciphertext, // must be X-Wing (scheme 2)
+}
+```
+
+in BCS (`epoch` as 8 bytes little endian, then the ciphertext). `ct` is the request encrypted to the node's epoch key for epoch change $E$, the one that set up epoch `epoch` (§5.7), with associated data `ad_req = "ACE-PQPRF-v1/request" ‖ E` (20 + 32 = 52 B). The epoch number is what a client knows (`StateView.epoch`) and lets the node find its key without trying any: it maps the epoch to $E$ with its state store's epoch index (§5.9). A failed attempt of the same epoch number never serves requests, so one epoch number names one key per node. The plaintext is BCS of:
 
 ```rust
 enum WorkerRequest {
@@ -123,9 +132,10 @@ enum WorkerRequest {
 
 | Body | Node answer |
 |---|---|
-| Not hex, or not a `pke::Ciphertext` | 400 |
+| Not hex, or not a `PqEnvelope` | 400 |
 | Ciphertext of scheme 0 or 1 | 400, body: this node serves post-quantum requests only |
-| X-Wing, no epoch key of the node opens it | 503, body names the epoch changes it holds keys for (or that it holds none) |
+| The node serves no epoch `epoch` (no index entry, or no seed) | 503, body says it holds no epoch key for that epoch |
+| X-Wing, but it does not open with the node's key for `epoch` | 400 |
 | Opens, but the plaintext is variant 0–3 | 400, body names the variant |
 | Opens, variant 4 | §3.5 |
 
@@ -202,7 +212,7 @@ The proof is the app's format; ACE neither parses it nor limits its size beyond 
 
 Source: `worker-components/network-node/src/http_server/` (`request/parse.rs`, `flows/pq_prf.rs`) and `verify/`. Math and the partial format are frozen in `worker-components/pilvi/SPEC.md` §2–§5.
 
-1. **Open.** Decrypt the envelope with the key of epoch change $E'$, for $E'$ in the epoch changes whose keys the node holds (current, and the previous one during its serve window), each with its own `ad_req`. None opens it: 503. The plaintext must be variant 4 and `payload.epoch_change = E'` (else 400).
+1. **Open.** $E'$ = the epoch change the node's epoch index lists for `envelope.epoch`; none, or no seed for it: 503. Decrypt `ct` with the key of $E'$ and `ad_req` of $E'$; it does not open: 400. The plaintext must be variant 4 and `payload.epoch_change = E'` (else 400).
 2. **Preflight.** This node's share of `(keypair_id, E')`; none: 404 (body: the node sits out of this secret until the next resharing; see [`../operators/state-store.md`](../operators/state-store.md#what-happens-on-state-loss)). The secret's usage must allow bit 16, `response_enc_key` must be X-Wing and `contract_id` Aptos (else 400).
 3. **Check.** The app's hook (§3.4) returns `true`. Otherwise 403.
 4. **Evaluate.** `y = H(x)` (SPEC.md §2), `c_i = ParEval(s_i, y)` (SPEC.md §3.1), `P` = the partial's wire bytes (SPEC.md §4: `01 02 i ‖ 3040 B`, 3043 B), `i` = the node's committee slot.
@@ -219,11 +229,11 @@ body    = hex( BCS(pke::Ciphertext::XWing(ct_resp)) )          // 02 e0 08 | 112
 | Status | Meaning |
 |---|---|
 | 200 | `body` above |
-| 400 | malformed, not X-Wing, wrong variant, epoch-change mismatch, wrong key scheme, usage, non-Aptos contract |
+| 400 | malformed, not X-Wing, does not open, wrong variant, epoch-change mismatch, wrong key scheme, usage, non-Aptos contract |
 | 403 | the app's hook did not return `true` (or the call failed) |
 | 404 | no share (text body) |
 | 429 | rate limit |
-| 503 | no epoch key opens the envelope (text body), or the state store cannot be read |
+| 503 | the node holds no key for the epoch (text body), or the state store cannot be read |
 | 500 | local failure |
 
 Fixture: `test-fixtures/pq-prf-wire-v1.json` (a deterministic request and responses, checked by Rust and TS).
@@ -640,10 +650,11 @@ Source: `worker-components/network-node/src/pq/wire.rs` (`aggregate_signing_mess
 
 A node has no secrets endpoint. The protocols write, and the request path (the node's `POST /` handler, in the maintainer's process or a separate handler process) reads, the node's state store ([`../operators/state-store.md`](../operators/state-store.md)):
 
-- **Epoch keys.** `v1/ec/<ec>/seed` holds a 32-byte epoch seed; the node's X-Wing decapsulation key for epoch change `<ec>` is `keygen_from_seed(KDF(seed, "xwing-epoch-dk"))` (`pq/keys.rs`, `share_keypair`). The request path opens an envelope with the keys of the epoch changes it finds in the store, one after another, each with its own `ad_req` (§3.5, step 1). It does not know which epoch change is current, and does not need to: only the right key opens the envelope.
+- **Epoch index.** `v1/epoch/<N>` (`N` in decimal) holds the 32-byte epoch change that set up epoch `N`. The maintainer keeps it: every iteration it lists the current epoch, and the previous one until its serve window has passed, and deletes the other entries (`pq/retention.rs`, `sync_epoch_index`). An epoch with no PQ epoch change has no entry.
+- **Epoch keys.** `v1/ec/<ec>/seed` holds a 32-byte epoch seed; the node's X-Wing decapsulation key for epoch change `<ec>` is `keygen_from_seed(KDF(seed, "xwing-epoch-dk"))` (`pq/keys.rs`, `share_keypair`). The request path takes `<ec>` from the index entry of the envelope's epoch (§3.5, step 1).
 - **Shares.** `v1/ec/<ec>/share/<keypair_id>` holds a share record: `0x02 ‖ producing session (32 B) ‖ expected usage (u64, big endian) ‖ pilvi share wire bytes` (SPEC.md §4, kind `0x01`, 551,235 B). A share never changes under a given `(keypair_id, epoch_change)`. The record's usage is the secret's on-chain usage mask, which the DKG or DKR read from its session when it created the share. A request is served only from a share found under the epoch change of the key that opened it.
-- **Caching.** Reads are reused for 5 s (1 s when nothing was found). A key or share erased from the store can therefore still be served for up to 5 s, and one just written is served after at most 1 s.
-- **Lifetime.** What is in the store is what is served. An epoch's keys and shares are erased [30 s after the epoch stops being current](../auditor/protocols.md) (§6.5), so the serve window is the store's content, not a list somebody publishes.
+- **Caching.** Reads (index entry, key, share) are reused for 5 s (1 s when nothing was found). A key or share erased from the store can therefore still be served for up to 5 s, and one just written is served after at most 1 s.
+- **Lifetime.** What is in the store is what is served. The maintainer erases an epoch's keys and shares, and its index entry, [30 s after the epoch stops being current](../auditor/protocols.md) (§6.5), so the serve window is the store's content.
 
 Source: `worker-components/network-node/src/secrets.rs` (`StoreSecrets`), `pq/shares.rs` (`encode_share_record`).
 

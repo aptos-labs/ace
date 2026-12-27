@@ -12,24 +12,19 @@
 //! 3. **Hand over**, as a node of the current committee: run the epoch change that replaces the
 //!    epoch ([`Role::Source`]). If it fails, back to phase 2.
 //! 4. **Serve a bit more**: the epoch is no longer current, but a client that read an older
-//!    network state may still address it, so the keys and shares stay for [`BUFFER_WINDOW`]. Then
-//!    erase them and end.
+//!    network state may still address it, so the keys and shares stay in the store for
+//!    [`BUFFER_WINDOW`] (the maintainer erases them then). Then the client ends.
 //!
 //! The maintainer only keeps this set of clients matching what each network snapshot shows
 //! ([`Clients::reconcile`]); the clients themselves are the loops above.
 
-use super::maintainer::NetworkObservation;
+use super::maintainer::{NetworkObservation, BUFFER_WINDOW};
 use super::protocols::common::{as_child, Connect};
 use super::protocols::epoch_change::{self, Role};
-use super::shares::erase_attempt;
 use super::types::{addr_hex, Addr};
 use crate::wlog;
 use std::collections::HashMap;
-use std::time::Duration;
 use tokio::sync::watch;
-
-/// How long an epoch's keys and shares are kept after it stops being current (phase 4).
-pub const BUFFER_WINDOW: Duration = Duration::from_secs(30);
 
 /// An attempt can fail and be replaced without advancing the epoch number.
 /// The successful attempt follows its client from candidate to current, even
@@ -75,8 +70,8 @@ pub(super) struct Clients {
 
 impl Clients {
     /// Match the clients to the snapshot: one for the current epoch if this node is in its
-    /// committee, one for the next if it is in the running epoch change's committee, one for the
-    /// previous (which ends its serve window); every other live client is told its epoch is over.
+    /// committee, one for the next if it is in the running epoch change's committee; every other
+    /// live client (the previous epoch's, in its serve window) is told its epoch is over.
     pub(super) fn reconcile(&mut self, connect: &Connect, me: Addr, obs: &NetworkObservation) {
         self.live.retain(|_, tx| !tx.is_closed());
         let running = obs.epoch_change.as_ref().filter(|e| !e.failed);
@@ -90,9 +85,6 @@ impl Clients {
         if let Some(e) = running.filter(|e| e.nxt_nodes.contains(&me)) {
             views.push((Epoch { number: obs.epoch + 1, created_by: Some(e.session) }, View::Next));
         }
-        if obs.pq_previous.is_some() {
-            views.push((self.previous_id(obs), View::Retired));
-        }
         for id in self.live.keys() {
             if !views.iter().any(|(v, _)| v == id) {
                 views.push((*id, View::Retired));
@@ -101,12 +93,6 @@ impl Clients {
         for (id, view) in views {
             self.update(connect, id, view);
         }
-    }
-
-    /// The previous epoch's id: its live client's, else a new one.
-    fn previous_id(&self, obs: &NetworkObservation) -> Epoch {
-        let known = self.live.keys().find(|e| e.created_by == obs.pq_previous);
-        known.copied().unwrap_or(Epoch { number: obs.epoch.saturating_sub(1), created_by: obs.pq_previous })
     }
 
     fn update(&mut self, connect: &Connect, id: Epoch, view: View) {
@@ -135,7 +121,7 @@ async fn run(id: Epoch, connect: Connect, mut view: watch::Receiver<View>) {
     wlog!("network-node: [pq] starting epoch {} client", id.number);
     if set_up(&id, &connect, &mut view).await {
         serve_and_hand_over(&connect, &mut view).await;
-        serve_a_bit_more(&id, &connect).await;
+        serve_a_bit_more().await;
     }
     wlog!("network-node: [pq] stopped epoch {} client", id.number);
 }
@@ -182,19 +168,10 @@ async fn hand_over(connect: &Connect, l: Leaving, mut view: watch::Receiver<View
     }
 }
 
-/// Phase 4: the epoch's keys and shares stay for [`BUFFER_WINDOW`], then are erased.
-async fn serve_a_bit_more(id: &Epoch, connect: &Connect) {
-    let Some(ec) = id.created_by else { return };
+/// Phase 4: the epoch's keys and shares stay in the store for [`BUFFER_WINDOW`]; the maintainer
+/// erases them then (it also owns the epoch index), so this client only lives as long.
+async fn serve_a_bit_more() {
     tokio::time::sleep(BUFFER_WINDOW).await;
-    let erased = match connect.store().await {
-        Ok(store) => erase_attempt(&store, &ec).await,
-        Err(e) => Err(e),
-    };
-    match erased {
-        Ok(0) => {}
-        Ok(n) => wlog!("network-node: [pq] epoch change {} served its window: erased its material ({n} entries)", addr_hex(&ec)),
-        Err(e) => wlog!("network-node: [pq] erase epoch change {}: {:#}", addr_hex(&ec), e),
-    }
 }
 
 /// This node's side of epoch change `session`, until it is over.

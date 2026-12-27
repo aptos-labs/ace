@@ -1,15 +1,21 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-import { AccountAddress } from "@aptos-labs/ts-sdk";
+import { AccountAddress, Serializer } from "@aptos-labs/ts-sdk";
+import { bytesToHex } from "@noble/hashes/utils";
 
 import * as pke from "../pke";
 import * as pilvi from "../pilvi";
 import { PqPrfRequestPayload, requestAd } from "./payload";
 
-/** The HTTP body of a request to one worker: `hex(BCS(Ciphertext::XWing(Enc(ek, req, ad_req))))`. */
+/**
+ * The HTTP body of a request to one worker: `hex(BCS(PqEnvelope { epoch, ct }))` with
+ * `ct = Ciphertext::XWing(Enc(ek, req, ad_req))`. `epoch` is the epoch number in the clear, so the
+ * worker finds its key for that epoch at once; `epochChange` binds the ciphertext (`ad_req`).
+ */
 export async function encryptRequest(args: {
     workerPqKey: pke.EncryptionKey;
+    epoch: number | bigint;
     epochChange: AccountAddress;
     requestBytes: Uint8Array;
 }): Promise<string> {
@@ -21,7 +27,9 @@ export async function encryptRequest(args: {
         plaintext: args.requestBytes,
         aad: requestAd(args.epochChange),
     });
-    return ct.toHex();
+    const prefix = new Serializer();
+    prefix.serializeU64(args.epoch);
+    return bytesToHex(prefix.toUint8Array()) + ct.toHex();
 }
 
 /**

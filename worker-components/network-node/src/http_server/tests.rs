@@ -27,7 +27,7 @@ use super::state::{AppState, PullServerState};
 use super::status::{NodeStatus, PublicNodeConfig};
 use crate::secret_usage;
 use crate::secrets::{PqShareEntry, PqShareKey, RequestSecrets};
-use crate::verify::{AptosContractId, ContractId, PqPrfRequestPayload, WorkerRequest};
+use crate::verify::{AptosContractId, ContractId, PqEnvelope, PqPrfRequestPayload, WorkerRequest};
 use crate::ChainRpcConfig;
 
 fn dummy_rpc(label: &str) -> AptosRpc {
@@ -51,14 +51,15 @@ fn node_status() -> Arc<NodeStatus> {
 /// Secrets held in memory: the epoch keys and shares a test gives a node.
 #[derive(Default)]
 pub(crate) struct FixedSecrets {
+    pub epochs: HashMap<u64, [u8; 32]>,
     pub keys: Vec<([u8; 32], pke_xwing::DecryptionKey)>,
     pub shares: HashMap<PqShareKey, PqShareEntry>,
 }
 
 #[async_trait::async_trait]
 impl RequestSecrets for FixedSecrets {
-    async fn epoch_changes(&self) -> anyhow::Result<Arc<Vec<[u8; 32]>>> {
-        Ok(Arc::new(self.keys.iter().map(|(ec, _)| *ec).collect()))
+    async fn epoch_change_of(&self, epoch: u64) -> anyhow::Result<Option<[u8; 32]>> {
+        Ok(self.epochs.get(&epoch).copied())
     }
 
     async fn epoch_dk(&self, ec: &[u8; 32]) -> anyhow::Result<Option<Arc<pke_xwing::DecryptionKey>>> {
@@ -89,7 +90,8 @@ pub(crate) fn pull_state() -> PullServerState {
     PullServerState { status: node_status() }
 }
 
-/// The current epoch change (the attempt that set up the current epoch).
+/// The current epoch, and the epoch change that set it up.
+const EPOCH: u64 = 3;
 const EC: [u8; 32] = [0x07; 32];
 /// The previous epoch change (its key is still held during its serve window).
 const PREV_EC: [u8; 32] = [0x06; 32];
@@ -136,15 +138,21 @@ fn payload(epoch_change: [u8; 32]) -> PqPrfRequestPayload {
     }
 }
 
-/// `hex(BCS(Ciphertext::XWing(Enc(ek, BCS(WorkerRequest), ad))))`, the HTTP body.
+/// `hex(BCS(PqEnvelope { EPOCH, XWing(Enc(ek, BCS(WorkerRequest), ad)) }))`, the HTTP body.
 fn envelope(ek: &pke_xwing::EncryptionKey, req: WorkerRequest, ad: &[u8]) -> String {
     envelope_of_bytes(ek, &bcs::to_bytes(&req).unwrap(), ad)
 }
 
-/// `hex(BCS(Ciphertext::XWing(Enc(ek, pt, ad))))`.
+/// [`envelope`] for another epoch than `EPOCH`.
+fn envelope_at(epoch: u64, ek: &pke_xwing::EncryptionKey, req: WorkerRequest, ad: &[u8]) -> String {
+    let ct = pke_xwing::encrypt(ek, &bcs::to_bytes(&req).unwrap(), ad).unwrap();
+    hex::encode(bcs::to_bytes(&PqEnvelope { epoch, ct: Ciphertext::XWing(ct) }).unwrap())
+}
+
+/// `hex(BCS(PqEnvelope { EPOCH, XWing(Enc(ek, pt, ad)) }))`.
 fn envelope_of_bytes(ek: &pke_xwing::EncryptionKey, pt: &[u8], ad: &[u8]) -> String {
     let ct = pke_xwing::encrypt(ek, pt, ad).unwrap();
-    hex::encode(bcs::to_bytes(&Ciphertext::XWing(ct)).unwrap())
+    hex::encode(bcs::to_bytes(&PqEnvelope { epoch: EPOCH, ct: Ciphertext::XWing(ct) }).unwrap())
 }
 
 fn entry(share: &pilvi::Share, usage: u64) -> PqShareEntry {
@@ -160,7 +168,11 @@ fn secrets_of(i: usize) -> FixedSecrets {
         (kid_str(), EC),
         entry(&sh[i], secret_usage::USAGE_PILVI_DPRF_13824_Q318),
     );
-    FixedSecrets { keys: vec![(EC, epoch_key(&EC).1), (PREV_EC, epoch_key(&PREV_EC).1)], shares: pq }
+    FixedSecrets {
+        epochs: HashMap::from([(EPOCH, EC), (EPOCH - 1, PREV_EC)]),
+        keys: vec![(EC, epoch_key(&EC).1), (PREV_EC, epoch_key(&PREV_EC).1)],
+        shares: pq,
+    }
 }
 
 /// An `AppState` over `secrets`.

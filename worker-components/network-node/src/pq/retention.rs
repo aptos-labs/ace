@@ -42,22 +42,25 @@ pub struct ShownEpochChanges {
     pub running_failed: bool,
 }
 
-/// Whether this node still needs what it stores for epoch change `ec`, as far as `shown` tells.
+/// Whether this node still needs what it stores for epoch change `ec`, as far as `shown` tells;
+/// `buffer_passed`: the buffer window has passed since this node first saw `shown`'s (current,
+/// previous) pair.
 ///
 /// - current (this epoch's key and shares): needed;
 /// - running: needed unless it FAILED;
-/// - previous: needed; its epoch's client ends the serve window and erases it
-///   ([`super::epoch_cli`]), so this erases it only if no client does, which is after it stops
-///   being previous;
+/// - previous: needed until the buffer window has passed;
 /// - anything else (FAILED and rolled back, older than previous): not needed.
-pub fn needed(ec: &Addr, shown: &ShownEpochChanges) -> bool {
+pub fn needed(ec: &Addr, shown: &ShownEpochChanges, buffer_passed: bool) -> bool {
     if shown.current.as_ref() == Some(ec) {
         return true;
     }
     if shown.running.as_ref() == Some(ec) {
         return !shown.running_failed;
     }
-    shown.previous.as_ref() == Some(ec)
+    if shown.previous.as_ref() == Some(ec) {
+        return !buffer_passed;
+    }
+    false
 }
 
 /// The stale-snapshot guard of one maintainer process (module docs).
@@ -155,6 +158,37 @@ async fn snapshot_covers(store: &PqState, ec: &Addr, ledger_version: u64) -> boo
     }
 }
 
+/// Make the store's epoch index (`v1/epoch/<N>`, read by the request path) list the epochs this
+/// node serves: the current epoch, and the previous one until the buffer window has passed. New
+/// entries are written first; entries of other epochs are deleted only on a snapshot with a
+/// ledger version, like the material itself ([`erase_unneeded`]).
+pub async fn sync_epoch_index(
+    store: &PqState,
+    epoch: u64,
+    shown: &ShownEpochChanges,
+    buffer_passed: bool,
+    may_delete: bool,
+) -> Result<()> {
+    let mut served: Vec<(u64, Addr)> = Vec::new();
+    served.extend(shown.current.map(|ec| (epoch, ec)));
+    if !buffer_passed {
+        served.extend(shown.previous.map(|ec| (epoch.saturating_sub(1), ec)));
+    }
+    for (n, ec) in &served {
+        if store.get_epoch_index(*n).await? != Some(*ec) {
+            store.put_epoch_index(*n, ec).await?;
+        }
+    }
+    if may_delete {
+        for n in store.indexed_epochs().await? {
+            if !served.iter().any(|(m, _)| *m == n) {
+                store.delete_epoch_index(n).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Erase the material of every epoch change `node` holds that is not [`needed`] according to
 /// `shown`, read at `ledger_version`, provided that snapshot is not older than the one from which
 /// the node learned of the epoch change. Nothing on a snapshot without a ledger version. Returns
@@ -163,6 +197,7 @@ pub async fn erase_unneeded(
     store: &PqState,
     shown: &ShownEpochChanges,
     ledger_version: Option<u64>,
+    buffer_passed: bool,
 ) -> Vec<Addr> {
     let Some(ledger_version) = ledger_version else { return Vec::new() };
     let mut erased = Vec::new();
@@ -174,7 +209,7 @@ pub async fn erase_unneeded(
         }
     };
     for ec in held {
-        if needed(&ec, shown) || !snapshot_covers(store, &ec, ledger_version).await {
+        if needed(&ec, shown, buffer_passed) || !snapshot_covers(store, &ec, ledger_version).await {
             continue;
         }
         match shares::erase_attempt(store, &ec).await {
@@ -203,35 +238,36 @@ mod tests {
     #[test]
     fn current_and_running_are_needed() {
         let s = shown(Some(3), Some(1), Some(5), false);
-        assert!(needed(&ec(3), &s), "current");
-        assert!(needed(&ec(5), &s), "running");
+        for buffer_passed in [false, true] {
+            assert!(needed(&ec(3), &s, buffer_passed), "current");
+            assert!(needed(&ec(5), &s, buffer_passed), "running");
+        }
     }
 
     #[test]
     fn failed_running_attempt_is_not_needed() {
         let s = shown(Some(3), Some(1), Some(5), true);
-        assert!(!needed(&ec(5), &s));
-        assert!(needed(&ec(3), &s), "current stays");
+        assert!(!needed(&ec(5), &s, false));
+        assert!(needed(&ec(3), &s, true), "current stays");
     }
 
     #[test]
-    fn previous_is_needed_while_it_is_previous() {
+    fn previous_is_needed_for_the_buffer_window() {
         let s = shown(Some(3), Some(1), None, false);
-        assert!(needed(&ec(1), &s));
+        assert!(needed(&ec(1), &s, false));
+        assert!(!needed(&ec(1), &s, true));
         // An epoch set up without PQ keys (no secret) after a PQ one: no current, the PQ one is
         // previous.
         let s = shown(None, Some(6), None, false);
-        assert!(needed(&ec(6), &s));
-        // Once a later epoch change is current, the one before is not previous any more.
-        let s = shown(Some(7), Some(3), None, false);
-        assert!(!needed(&ec(1), &s));
+        assert!(needed(&ec(6), &s, false));
+        assert!(!needed(&ec(6), &s, true));
     }
 
     #[test]
     fn anything_not_shown_is_not_needed() {
         let s = shown(Some(3), Some(1), Some(5), false);
         for other in [2, 4, 6, 9] {
-            assert!(!needed(&ec(other), &s), "{other}");
+            assert!(!needed(&ec(other), &s, false), "{other}");
         }
     }
 

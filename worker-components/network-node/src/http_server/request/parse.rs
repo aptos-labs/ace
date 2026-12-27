@@ -3,54 +3,35 @@
 
 use std::time::Instant;
 
-use vss_common::pke::{Ciphertext, SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305};
+use vss_common::pke::Ciphertext;
 use vss_common::pke_xwing;
 
 use super::super::outcome::{Outcome, Reason, RequestContext};
 use crate::secrets::{epoch_change_str, RequestSecrets};
-use crate::verify::{pq_prf_request_ad, PqPrfRequestPayload, WorkerRequest};
+use crate::verify::{pq_prf_request_ad, PqEnvelope, PqPrfRequestPayload, WorkerRequest};
 
-/// Whether the request body is a PQ envelope: an X-Wing (scheme 2) `pke::Ciphertext`.
-pub(crate) fn is_pq_envelope(ct_bytes: &[u8]) -> bool {
-    ct_bytes.first() == Some(&SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305)
-}
-
-/// The answer to any other envelope: this node serves post-quantum requests only.
-pub(crate) fn not_a_pq_envelope() -> Outcome {
-    bad_request_with_body(
-        "this node serves post-quantum requests only: the body must be an X-Wing (scheme 2) \
-         ciphertext to one of its epoch keys"
-            .to_string(),
-    )
-}
-
-/// Open a PQ envelope with this node's epoch keys (each with its own `ad_req`) and parse the
-/// `WorkerRequest::PqPrf` inside. Returns the request and the epoch change of the key that
-/// opened it (wire-formats §3.5, step 1).
+/// Open a PQ envelope with this node's key for the epoch it names (wire-formats §3.1) and parse
+/// the `WorkerRequest::PqPrf` inside. Returns the request and the epoch change that set up that
+/// epoch (wire-formats §3.5, step 1).
 pub(crate) async fn decrypt_and_parse_pq_request(
     secrets: &dyn RequestSecrets,
-    ct_bytes: &[u8],
+    body: &[u8],
     ctx: &mut RequestContext,
 ) -> Result<(PqPrfRequestPayload, [u8; 32]), Outcome> {
     let decrypt_start = Instant::now();
-    let ct = match bcs::from_bytes::<Ciphertext>(ct_bytes) {
-        Ok(Ciphertext::XWing(ct)) => ct,
-        Ok(_) => return Err(bad_request("PQ envelope must be an X-Wing ciphertext".to_string())),
+    let PqEnvelope { epoch, ct } = match bcs::from_bytes(body) {
+        Ok(envelope) => envelope,
         Err(e) => return Err(bad_request(format!("bcs decode PQ envelope failed: {}", e))),
     };
-    let mut held = Vec::new();
-    let mut opened = None;
-    for ec in secrets.epoch_changes().await.map_err(store_unavailable)?.iter() {
-        let Some(dk) = secrets.epoch_dk(ec).await.map_err(store_unavailable)? else { continue };
-        held.push(*ec);
-        if let Ok(pt) = pke_xwing::decrypt(&dk, &ct, &pq_prf_request_ad(ec)) {
-            opened = Some((pt, *ec));
-            break;
-        }
-    }
+    let Ciphertext::XWing(ct) = ct else { return Err(not_a_pq_ciphertext()) };
+    let ec = epoch_change_of(secrets, epoch).await?;
+    let Some(dk) = secrets.epoch_dk(&ec).await.map_err(store_unavailable)? else {
+        return Err(no_epoch_key(epoch));
+    };
+    let opened = pke_xwing::decrypt(&dk, &ct, &pq_prf_request_ad(&ec));
     ctx.decrypt_ms = Some(decrypt_start.elapsed().as_millis() as u64);
-    let Some((req_bytes, ec)) = opened else {
-        return Err(no_epoch_key(&held));
+    let Ok(req_bytes) = opened else {
+        return Err(bad_request(format!("the envelope does not open with this node's key for epoch {epoch}")));
     };
     ctx.epoch_change = Some(ec);
     let request = match bcs::from_bytes::<WorkerRequest>(&req_bytes) {
@@ -69,23 +50,27 @@ pub(crate) async fn decrypt_and_parse_pq_request(
     Ok((request, ec))
 }
 
-fn no_epoch_key(held: &[[u8; 32]]) -> Outcome {
-    let body = if held.is_empty() {
-        "this node holds no post-quantum epoch key; it sits out of PQ requests until it \
-         registers a key for a new epoch"
-            .to_string()
-    } else {
-        let held: Vec<String> = held.iter().map(epoch_change_str).collect();
-        format!(
-            "no post-quantum epoch key of this node opens the request (epoch changes held: {})",
-            held.join(", ")
-        )
-    };
-    Outcome::RejectedWithBody {
-        reason: Reason::ServiceUnavailable,
-        detail: Some(body.clone()),
-        body,
+/// The epoch change that set up `epoch`; 503 if this node does not serve that epoch.
+async fn epoch_change_of(secrets: &dyn RequestSecrets, epoch: u64) -> Result<[u8; 32], Outcome> {
+    match secrets.epoch_change_of(epoch).await.map_err(store_unavailable)? {
+        Some(ec) => Ok(ec),
+        None => Err(no_epoch_key(epoch)),
     }
+}
+
+fn no_epoch_key(epoch: u64) -> Outcome {
+    let body = format!(
+        "this node holds no post-quantum epoch key for epoch {epoch}: it sits out of that epoch's \
+         requests, or the epoch is not current any more"
+    );
+    Outcome::RejectedWithBody { reason: Reason::ServiceUnavailable, detail: Some(body.clone()), body }
+}
+
+/// The envelope's ciphertext is not X-Wing.
+fn not_a_pq_ciphertext() -> Outcome {
+    bad_request_with_body(
+        "this node serves post-quantum requests only: the ciphertext must be X-Wing (scheme 2)".to_string(),
+    )
 }
 
 /// The state store could not be read.

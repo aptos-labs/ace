@@ -30,7 +30,7 @@ fn build_fixture() -> Value {
     let req_bytes = bcs::to_bytes(&WorkerRequest::PqPrf(payload(EC))).unwrap();
     let ad_req = pq_prf_request_ad(&EC);
     let ct_req = pke_xwing::encrypt_derand(&epoch_ek, &req_bytes, &ad_req, &eseed(0)).unwrap();
-    let body_req = bcs::to_bytes(&Ciphertext::XWing(ct_req)).unwrap();
+    let body_req = bcs::to_bytes(&PqEnvelope { epoch: EPOCH, ct: Ciphertext::XWing(ct_req) }).unwrap();
     let mut responses = Vec::new();
     let mut parsed = Vec::new();
     for (i, s) in sh.iter().enumerate() {
@@ -59,6 +59,7 @@ fn build_fixture() -> Value {
             X-Wing keys are keygen_from_seed(seed); ciphertexts are encrypt_derand(eseed). \
             Shares are pilvi::deal_from_seed(\"ace-pq-prf-wire-v1\", 4, 2) (test dealer).",
         "n": N, "t": T, "f": F,
+        "epoch": EPOCH,
         "epoch_change_hex": hex::encode(EC),
         "epoch_key_seed_hex": hex::encode(epoch_key_seed(&EC)),
         "epoch_ek_bcs_hex": hex::encode(bcs::to_bytes(&EncryptionKey::XWing(epoch_ek)).unwrap()),
@@ -96,7 +97,11 @@ async fn pq_prf_wire_fixture_matches() {
     .unwrap();
     assert_eq!(on_disk, build_fixture(), "regenerate with `cargo test -p network-node regenerate_pq_prf_wire_fixture -- --ignored`");
     // The worker opens the fixture's request with the epoch key.
-    let secrets = FixedSecrets { keys: vec![(EC, epoch_key(&EC).1)], ..Default::default() };
+    let secrets = FixedSecrets {
+        epochs: HashMap::from([(EPOCH, EC)]),
+        keys: vec![(EC, epoch_key(&EC).1)],
+        ..Default::default()
+    };
     let ct = hex::decode(on_disk["request_body_hex"].as_str().unwrap()).unwrap();
     let mut ctx = Default::default();
     let (req, ec) = crate::http_server::request::test_open_pq(&secrets, &ct, &mut ctx).await.unwrap_or_else(|_| panic!("open"));

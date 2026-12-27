@@ -15,13 +15,15 @@
 
 use super::super::chain::*;
 use super::super::keys;
-use super::super::runtime::{forbidden, gone, internal, not_ready, rejected, Connect, PullHandler, Runtime, ServeResult};
+use super::super::chain::AptosPqChain;
+use super::super::http_server::{self, gone, internal, not_ready, rejected, PullHandler, ServeResult};
 use super::super::shares::{session_scratch, short};
 use super::super::types::{addr_hex, parse_addr, Addr};
 use super::super::vss::{Dealing, PilviVss, VssParams};
 use super::super::wire::{self, DealingMsg, MsgKind, PullRequest, WIRE_VERSION};
-use super::common::{retry, until_shutdown};
+use super::common::{retry, until_shutdown, Connect};
 use crate::wlog;
+use ace_state_store::PqState;
 use anyhow::{anyhow, bail, Context, Result};
 use futures::future::join_all;
 use std::sync::{Arc, Mutex};
@@ -38,21 +40,26 @@ const REVEAL_GRACE_MICROS: u64 = 20_000_000;
 pub struct RunConfig {
     pub connect: Connect,
     pub vss_session: String,
+    /// Port this process serves peer pulls on; the endpoint the dealer registered must reach it.
+    /// `None`: a process that serves already (its HTTP server, or the protocol that started
+    /// this one).
+    pub serve_port: Option<u16>,
 }
 
 /// Run the dealer of `cfg.vss_session` until the session is over, then (in a process with a
 /// serve port) keep serving peers until `shutdown_rx` fires.
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
-    let rt = Runtime::shared(&cfg.connect).await?;
-    rt.start_handling().await?;
+    let (chain, store) = (cfg.connect.chain()?, cfg.connect.store().await?);
+    let server = http_server::init_or_get(cfg.serve_port)?;
+    server.start_handling().await?;
     let session = parse_addr(&normalize_account_addr(&cfg.vss_session))?;
-    if rt.chain().pq_vss(&session).await?.s.dealer != rt.me() {
+    if chain.pq_vss(&session).await?.s.dealer != chain.me() {
         bail!("this node is not the dealer of the VSS session");
     }
-    let dealer = Arc::new(Dealer { rt: rt.clone(), session, cell: Mutex::new(Arc::default()) });
-    rt.register(MsgKind::Dealing, session, dealer.clone());
-    wlog!("pq: [vss {}] dealing as {}", short(&session), addr_hex(&rt.me()));
-    until_shutdown(shutdown_rx, cfg.connect.serve_port.is_some(), dealer.work()).await
+    let dealer = Arc::new(Dealer { chain: chain.clone(), store, session, cell: Mutex::new(Arc::default()) });
+    server.register(MsgKind::Dealing, session, dealer.clone());
+    wlog!("pq: [vss {}] dealing as {}", short(&session), addr_hex(&chain.me()));
+    until_shutdown(shutdown_rx, cfg.serve_port.is_some(), dealer.work()).await
 }
 
 struct CachedDealing {
@@ -63,7 +70,8 @@ struct CachedDealing {
 }
 
 struct Dealer {
-    rt: Arc<Runtime>,
+    chain: Arc<AptosPqChain>,
+    store: Arc<PqState>,
     session: Addr,
     /// The regenerated dealing, computed once however many callers (dealer work, concurrent
     /// serves) ask for it at the same time. A cache only.
@@ -73,7 +81,7 @@ struct Dealer {
 impl Dealer {
     async fn work(&self) -> Result<()> {
         loop {
-            self.rt.refresh_versions().await;
+            self.chain.refresh_versions().await;
             if !retry("vss dealer", &self.session, self.advance().await).await {
                 return Ok(());
             }
@@ -81,12 +89,12 @@ impl Dealer {
     }
 
     async fn advance(&self) -> Result<bool> {
-        let v = self.rt.chain().pq_vss(&self.session).await?;
+        let v = self.chain.pq_vss(&self.session).await?;
         if v.is_terminal() {
             self.finish_dealing().await;
             return Ok(true);
         }
-        if v.s.dealer != self.rt.me() {
+        if v.s.dealer != self.chain.me() {
             bail!("unexpected dealer for VSS session");
         }
         self.deal_or_reveal(&v).await?;
@@ -97,7 +105,7 @@ impl Dealer {
     async fn finish_dealing(&self) {
         *self.cell.lock().unwrap() = Arc::default();
         let (ns, name) = session_scratch(&self.session, keys::DEALING_SEED_ITEM);
-        if let Err(e) = self.rt.store().delete_scratch(&ns, &name).await {
+        if let Err(e) = self.store.delete_scratch(&ns, &name).await {
             wlog!("pq: [vss {}] erase dealing seed: {:#}", short(&self.session), e);
         }
     }
@@ -106,7 +114,7 @@ impl Dealer {
         match v.s.state_code {
             VSS_STATE_DEALER_COMMIT => {
                 let d = self.dealing(v, true).await?;
-                self.rt.chain().vss_commit(&v.addr, &d.dealing.commitments, &d.digests, &d.dealing.z_hash).await?;
+                self.chain.vss_commit(&v.addr, &d.dealing.commitments, &d.digests, &d.dealing.z_hash).await?;
                 wlog!("pq: [vss {}] committed dealing ({} positions, backend {})", short(&v.addr), d.digests.len(), PilviVss.name());
             }
             VSS_STATE_RECIPIENT_ACK => {
@@ -117,7 +125,7 @@ impl Dealer {
                 // Recipients pull their ciphertexts (serve_dealing); nothing to send.
                 let acks = &v.s.share_holder_acks;
                 if acks.iter().any(|a| !a) && v.layout.reveal_allowed(acks) {
-                    let now = self.rt.chain().now_micros().await?;
+                    let now = self.chain.now_micros().await?;
                     let due = v.s.deal_time_micros.saturating_add(ACK_WINDOW_MICROS).saturating_add(REVEAL_GRACE_MICROS);
                     if now > due {
                         self.reveal_path(v, &d).await?;
@@ -159,7 +167,7 @@ impl Dealer {
     /// Reveal path, step 1: z, chunk by chunk from what is already on chain. The first chunk
     /// closes the ACK window.
     async fn upload_z(&self, v: &PqVssSession, d: &CachedDealing) -> Result<()> {
-        let chain = self.rt.chain();
+        let chain = &self.chain;
         let z_len = v.layout.z_len();
         let mut up = if v.s.state_code == VSS_STATE_DEALER_REVEAL {
             chain.vss_num_z_uploaded(&v.addr).await? as usize
@@ -182,7 +190,7 @@ impl Dealer {
     /// Reveal path, step 2 for position `p`: its opening, chunk by chunk from what is already on
     /// chain.
     async fn reveal_opening(&self, v: &PqVssSession, d: &CachedDealing, p: usize) -> Result<()> {
-        let chain = self.rt.chain();
+        let chain = &self.chain;
         let r = PilviVss.reveal(&params(v), &d.dealing, p)?;
         let mut m = chain.vss_reveal_progress(&v.addr, p as u64).await? as usize;
         while m < r.elements.len() {
@@ -207,7 +215,7 @@ impl Dealer {
 
     /// The dealing seed ([`keys::stored_dealing_seed`]).
     async fn seed(&self, create: bool) -> Result<Zeroizing<[u8; 32]>> {
-        keys::stored_dealing_seed(self.rt.store(), &self.session, create)
+        keys::stored_dealing_seed(&self.store, &self.session, create)
             .await?
             .ok_or_else(|| anyhow!("no dealing seed for VSS session {}: cannot regenerate the committed dealing", short(&self.session)))
     }
@@ -246,15 +254,15 @@ fn params(v: &PqVssSession) -> VssParams {
 
 #[async_trait::async_trait]
 impl PullHandler for Dealer {
-    /// `ct_{j,p}` of the session this node deals, to the holder of position `p` only.
-    async fn handle(&self, rt: &Runtime, r: &PullRequest) -> ServeResult {
-        let v = rt.chain().pq_vss(&r.session).await.map_err(|e| not_ready(format!("pq_vss session not readable: {e:#}")))?;
-        if v.s.dealer != rt.me() {
+    /// `ct_{j,p}` of the session this node deals, for position `p`.
+    async fn handle(&self, r: &PullRequest) -> ServeResult {
+        let v = self.chain.pq_vss(&r.session).await.map_err(|e| not_ready(format!("pq_vss session not readable: {e:#}")))?;
+        if v.s.dealer != self.chain.me() {
             return Err(rejected("this node is not the dealer of that session"));
         }
-        let p = usize::try_from(r.requester_pos).map_err(rejected)?;
-        if v.s.share_holders.get(p) != Some(&r.requester) {
-            return Err(forbidden("the requester does not hold that position"));
+        let p = usize::try_from(r.position).map_err(rejected)?;
+        if p >= v.s.share_holders.len() {
+            return Err(rejected("position out of range"));
         }
         match v.s.state_code {
             VSS_STATE_DEALER_COMMIT => return Err(not_ready("dealing not committed yet")),
@@ -268,6 +276,6 @@ impl PullHandler for Dealer {
         if v.commitments32().map_err(rejected)? != d.dealing.commitments {
             return Err(internal(anyhow!("on-chain commitments differ from the regenerated dealing")));
         }
-        Ok(wire::encode(&DealingMsg { version: WIRE_VERSION, vss_session: v.addr, position: r.requester_pos, ct: d.cts[p].clone() }))
+        Ok(wire::encode(&DealingMsg { version: WIRE_VERSION, vss_session: v.addr, position: r.position, ct: d.cts[p].clone() }))
     }
 }

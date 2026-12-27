@@ -61,9 +61,14 @@ struct ConnectArgs {
     account_sk: String,
     #[arg(long)]
     state_store: String,
+}
+
+/// The port of a command that serves peers: the endpoint its account registered must reach it.
+#[derive(Parser)]
+struct ServeArgs {
     /// Port this process serves peer pulls on.
     #[arg(long)]
-    serve_port: Option<u16>,
+    serve_port: u16,
 }
 
 impl ConnectArgs {
@@ -76,7 +81,6 @@ impl ConnectArgs {
             account_addr: self.account_addr,
             account_sk_hex: self.account_sk,
             state_store: self.state_store,
-            serve_port: self.serve_port,
         }
     }
 }
@@ -97,6 +101,8 @@ struct VssRecipientArgs {
 struct VssDealerArgs {
     #[command(flatten)]
     connect: ConnectArgs,
+    #[command(flatten)]
+    serve: ServeArgs,
     #[arg(long)]
     vss_session: String,
 }
@@ -105,6 +111,8 @@ struct VssDealerArgs {
 struct DkgArgs {
     #[command(flatten)]
     connect: ConnectArgs,
+    #[command(flatten)]
+    serve: ServeArgs,
     #[arg(long)]
     dkg_session: String,
     #[arg(long)]
@@ -115,6 +123,8 @@ struct DkgArgs {
 struct DkrSrcArgs {
     #[command(flatten)]
     connect: ConnectArgs,
+    #[command(flatten)]
+    serve: ServeArgs,
     #[arg(long)]
     dkr_session: String,
     /// The `pq_dkg` or `pq_dkr` session whose output the old holders reshare.
@@ -138,6 +148,8 @@ struct DkrDstArgs {
 struct ReconArgs {
     #[command(flatten)]
     connect: ConnectArgs,
+    #[command(flatten)]
+    serve: ServeArgs,
     #[arg(long)]
     recon_session: String,
 }
@@ -451,12 +463,17 @@ async fn main() {
         }
         Commands::PqVssDealer(a) => {
             use network_node::pq::vss_dealer::{run, RunConfig};
-            let cfg = RunConfig { connect: a.connect.connect(), vss_session: a.vss_session };
+            let cfg = RunConfig { connect: a.connect.connect(), vss_session: a.vss_session, serve_port: Some(a.serve.serve_port) };
             finish("vss-dealer", run(cfg, shutdown_on_ctrl_c())).await
         }
         Commands::PqDkg(a) => {
             use network_node::pq::dkg::{run, RunConfig};
-            let cfg = RunConfig { connect: a.connect.connect(), dkg_session: a.dkg_session, pke_dk_hex: Some(a.pke_dk) };
+            let cfg = RunConfig {
+                connect: a.connect.connect(),
+                dkg_session: a.dkg_session,
+                pke_dk_hex: Some(a.pke_dk),
+                serve_port: Some(a.serve.serve_port),
+            };
             finish("pq-dkg", run(cfg, shutdown_on_ctrl_c())).await
         }
         Commands::PqDkrSrc(a) => {
@@ -466,6 +483,7 @@ async fn main() {
                 dkr_session: a.dkr_session,
                 prev_session: a.prev_session,
                 pke_dk_hex: Some(a.pke_dk),
+                serve_port: Some(a.serve.serve_port),
             };
             finish("pq-dkr-src", run(cfg, shutdown_on_ctrl_c())).await
         }
@@ -476,7 +494,7 @@ async fn main() {
         }
         Commands::PqRecon(a) => {
             use network_node::pq::recon::{run, RunConfig};
-            let cfg = RunConfig { connect: a.connect.connect(), recon_session: a.recon_session };
+            let cfg = RunConfig { connect: a.connect.connect(), recon_session: a.recon_session, serve_port: Some(a.serve.serve_port) };
             finish("pq-recon", run(cfg, shutdown_on_ctrl_c())).await
         }
     }

@@ -30,6 +30,22 @@ pub async fn open_state_store(url: Option<&str>) -> Result<Option<Arc<ace_state_
     Ok(Some(Arc::new(state)))
 }
 
+static STORE: std::sync::Mutex<Option<(String, Arc<ace_state_store::PqState>)>> = std::sync::Mutex::new(None);
+static STORE_OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The process's state store; opened from `url` by the first call, which later calls get back. A
+/// later call with another url is an error.
+pub async fn init_or_get(url: &str) -> Result<Arc<ace_state_store::PqState>> {
+    let _opening = STORE_OPENING.lock().await;
+    if let Some((open, store)) = STORE.lock().unwrap().as_ref() {
+        anyhow::ensure!(open == url, "this process already uses the state store {open}, not {url}");
+        return Ok(store.clone());
+    }
+    let store = open_state_store(Some(url)).await?.ok_or_else(|| anyhow!("--state-store is required"))?;
+    *STORE.lock().unwrap() = Some((url.to_string(), store.clone()));
+    Ok(store)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

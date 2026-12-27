@@ -584,14 +584,12 @@ The dealing phase of either module ends at the latest at `vss_start_micros + pq_
 
 ### 5.8 Point-to-point PQ messages (pulled by the recipient)
 
-Recipients pull; nothing is pushed ([`protocols.md`](./protocols.md) §6.6). One route per node: `POST {the endpoint the responder registered in worker_config}/pq/v1/fetch`, request body = BCS `SignedPullRequest`, `application/octet-stream`, ≤ 1 KiB (larger bodies get 413). The response body is the BCS item, ≤ 4 MiB (the requester stops reading beyond that). Handlers forward the route to their maintainer.
+Recipients pull; nothing is pushed ([`protocols.md`](./protocols.md) §6.6). One route per node: `POST {the endpoint the responder registered in worker_config}/pq/v1/fetch`, request body = BCS `PullRequest`, `application/octet-stream`, ≤ 1 KiB (larger bodies get 413). The response body is the BCS item, ≤ 4 MiB (the requester stops reading beyond that). Handlers forward the route to their maintainer.
 
 | Status | Meaning | Requester |
 |---|---|---|
 | 200 | the item (`DealingMsg`, `AggregateMsg` or the raw value) | verify, store, then ACK or vote |
-| 400 | malformed, wrong version or kind, addressed to another responder, or the responder has no such role (not the dealer / not a holder of the reconstruction) | retry with backoff |
-| 403 | bad signature, unknown account, or the requester does not hold `requester_pos` in the session | retry with backoff |
-| 429 | per-requester rate limit | retry with backoff |
+| 400 | malformed, wrong version or kind, position out of range, or the node has no such role (not the dealer) | retry with backoff |
 | 503 | not ready (commit not visible yet, dealing not loaded after a restart, a source share missing, the reconstruction not finished) | retry with backoff |
 | 410 | never: the session is over, the position has no key, the reconstruction is over, or the aggregate share is withheld | stop asking for this item |
 | 500 | local failure | retry with backoff |
@@ -601,26 +599,17 @@ struct PullRequest {
     version: u8,              // 1
     kind: u8,                 // 0 = dealing, 1 = aggregate share, 2 = result
     session: [u8; 32],        // dealing: the pq_vss session; aggregate, result: the pq_recon session
-    requester: [u8; 32],
-    requester_pos: u64,       // dealing: global position in the VSS session (dual: old segment first);
-                              // aggregate: the requester's index among the holders; result: not checked
-    responder: [u8; 32],      // the node asked (the dealer, or a holder); any other node answers 400
+    position: u64,            // dealing: global position in the VSS session (dual: old segment first);
+                              // aggregate, result: not used
 }
-struct SignedPullRequest {
-    request: PullRequest,
-    requester_pk: Vec<u8>,    // 32 B Ed25519
-    sig: Vec<u8>,             // 64 B
-}
-//   sig = Ed25519 by the requester's account key over
-//         "ACE-PQ-PULL-v1" ‖ session ‖ u64 requester_pos ‖ SHA3-256(BCS(request))
-//   served only if SHA3-256(requester_pk ‖ 0x00) is the requester's on-chain authentication key, and
-//     dealing: responder = dealer, share_holders[requester_pos] = requester, state RECIPIENT_ACK or DEALER_REVEAL,
-//              holder_infos[requester_pos] is Some;
-//     aggregate: holders[requester_pos] = requester, the reconstruction is ACTIVE, the responder
-//              has every source share, and ACKed more than f of the listed VSS sessions
-//              (protocols.md §6.4 step 3);
-//     result: the reconstruction is DONE and the responder has the value (any signed requester)
-//   rate-limited per requester (token bucket; default 120 at once, 4 per second)
+//   Unsigned: anyone may ask for anything. Served if
+//     dealing: this node is the dealer, the state is RECIPIENT_ACK or DEALER_REVEAL, and
+//              holder_infos[position] is Some;
+//     aggregate: the reconstruction is ACTIVE, this node has every source share, and ACKed more
+//              than f of the listed VSS sessions (protocols.md §6.4 step 3);
+//     result: the reconstruction is DONE and this node has the value.
+//   What a response holds is encrypted to the holder it is for (a dealing), signed by its sender
+//   and checked by the asker (an aggregate share), or public (the result).
 
 struct DealingMsg { version: u8 /* 1 */, vss_session: [u8; 32], position: u64, ct: Vec<u8> }
 //   ct = BCS(pke::Ciphertext::XWing) to the key the session lists for the position, AD = "ACE-PQVSS-v1/dealing-ct" ‖ vss_session ‖ u64 position,
@@ -643,7 +632,7 @@ struct AggregateMsg {
 // `d` (above) equals the on-chain `result_hash`.
 ```
 
-Source: `worker-components/network-node/src/pq/wire.rs` (`pull_signing_message`, `aggregate_signing_message`), `pq/transport.rs` (route, status codes, limits) and `pq/keys.rs` (`dealing_ad`).
+Source: `worker-components/network-node/src/pq/wire.rs` (`aggregate_signing_message`), `pq/transport.rs` (route, status codes, limits) and `pq/keys.rs` (`dealing_ad`).
 
 ### 5.9 The maintainer's `/secrets` snapshot
 

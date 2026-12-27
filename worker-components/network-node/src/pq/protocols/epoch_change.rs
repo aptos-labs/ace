@@ -8,12 +8,13 @@
 
 use super::super::chain::*;
 use super::super::keys;
-use super::super::runtime::Runtime;
+use super::super::chain::AptosPqChain;
 use super::super::shares::short;
 use super::super::types::{addr_hex, Addr};
-use super::common::{as_child, Children, POLL_INTERVAL};
+use super::common::{as_child, Children, Connect, POLL_INTERVAL};
 use super::{dkg, dkr_dst, dkr_src};
 use crate::wlog;
+use ace_state_store::PqState;
 use anyhow::Result;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -21,7 +22,10 @@ use tokio::task::JoinSet;
 
 /// What the maintainer's epoch clients run against.
 pub struct Env {
-    pub rt: Arc<Runtime>,
+    pub chain: Arc<AptosPqChain>,
+    pub store: Arc<PqState>,
+    /// What the protocols this client starts connect to (the same chain and store).
+    pub connect: Connect,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,7 +63,7 @@ impl Client {
 
 /// The key this node holds for epoch change `ec`, in the wire form; `None` if it lost its seed.
 async fn epoch_dk(env: &Env, ec: &Addr) -> Result<Option<String>> {
-    keys::epoch_dk_wire_hex(env.rt.store(), ec).await
+    keys::epoch_dk_wire_hex(&env.store, ec).await
 }
 
 /// Build a child's configuration from its session, retrying until the chain answers.
@@ -79,11 +83,12 @@ where
 
 async fn dkg_child(env: Arc<Env>, s: Addr) {
     let cfg = with_config("dkg", s, || async {
-        let g = env.rt.chain().pq_dkg(&s).await?;
+        let g = env.chain.pq_dkg(&s).await?;
         Ok(dkg::RunConfig {
-            connect: env.rt.connect().for_child(),
+            connect: env.connect.clone(),
             dkg_session: addr_hex(&s),
             pke_dk_hex: epoch_dk(&env, &g.epoch_change).await?,
+            serve_port: None,
         })
     })
     .await;
@@ -92,12 +97,13 @@ async fn dkg_child(env: Arc<Env>, s: Addr) {
 
 async fn dkr_src_child(env: Arc<Env>, s: Addr) {
     let cfg = with_config("dkr src", s, || async {
-        let d = env.rt.chain().pq_dkr(&s).await?;
+        let d = env.chain.pq_dkr(&s).await?;
         Ok(dkr_src::RunConfig {
-            connect: env.rt.connect().for_child(),
+            connect: env.connect.clone(),
             dkr_session: addr_hex(&s),
             prev_session: addr_hex(&d.previous_session),
             pke_dk_hex: epoch_dk(&env, &d.epoch_change).await?,
+            serve_port: None,
         })
     })
     .await;
@@ -106,9 +112,9 @@ async fn dkr_src_child(env: Arc<Env>, s: Addr) {
 
 async fn dkr_dst_child(env: Arc<Env>, s: Addr) {
     let cfg = with_config("dkr dst", s, || async {
-        let d = env.rt.chain().pq_dkr(&s).await?;
+        let d = env.chain.pq_dkr(&s).await?;
         Ok(dkr_dst::RunConfig {
-            connect: env.rt.connect().for_child(),
+            connect: env.connect.clone(),
             dkr_session: addr_hex(&s),
             pke_dk_hex: epoch_dk(&env, &d.epoch_change).await?,
         })
@@ -118,13 +124,12 @@ async fn dkr_dst_child(env: Arc<Env>, s: Addr) {
 }
 
 async fn run(env: Arc<Env>, id: Addr, mut role: watch::Receiver<Role>) {
-    let rt = &env.rt;
     let mut children = Children::default();
     let mut registration = JoinSet::new();
     if matches!(*role.borrow(), Role::Incoming | Role::Source { register: true }) {
         registration.spawn(register_if_needed(env.clone(), id));
     }
-    while !rt.is_erased(&id) {
+    loop {
         let phase = role.borrow_and_update().clone();
         if let Role::Promoted(sessions) = phase {
             registration.shutdown().await;
@@ -136,7 +141,7 @@ async fn run(env: Arc<Env>, id: Addr, mut role: watch::Receiver<Role>) {
             children.finish().await;
             return;
         }
-        match rt.chain().epoch_change_subsessions(&id).await {
+        match env.chain.epoch_change_subsessions(&id).await {
             Ok((dkrs, dkgs)) => {
                 for s in dkrs {
                     if matches!(phase, Role::Source { .. }) {
@@ -163,7 +168,7 @@ async fn run(env: Arc<Env>, id: Addr, mut role: watch::Receiver<Role>) {
 /// The current-secret list contains addresses without a session kind.
 async fn recover(env: Arc<Env>, s: Addr) {
     loop {
-        match env.rt.chain().session_kind(&s).await {
+        match env.chain.session_kind(&s).await {
             Ok(SessionKind::PqDkg) => return dkg_child(env.clone(), s).await,
             // The DKR opening window closed before promotion. Only DKG
             // can still assemble a share from its stored contributions.
@@ -176,15 +181,14 @@ async fn recover(env: Arc<Env>, s: Addr) {
 }
 
 async fn register_if_needed(env: Arc<Env>, id: Addr) {
-    let rt = &env.rt;
     // Only committee members reach here. On a view error prefer an extra
     // registration to missing the key window.
-    match rt.chain().must_register(&id).await {
+    match env.chain.must_register(&id).await {
         Ok(false) => return,
         Err(e) => wlog!("pq: [epoch change {}] must_register: {e:#}", short(&id)),
         Ok(true) => {}
     }
-    while !rt.is_erased(&id) {
+    loop {
         match register(&env, id).await {
             Ok(()) => return,
             Err(e) => wlog!("pq: [epoch change {}] register: {e:#}", short(&id)),
@@ -194,11 +198,7 @@ async fn register_if_needed(env: Arc<Env>, id: Addr) {
 }
 
 pub async fn register(env: &Env, id: Addr) -> Result<()> {
-    let rt = &env.rt;
-    if rt.is_erased(&id) {
-        return Ok(());
-    }
-    match keys::ensure_attempt_key(rt.chain().as_ref(), rt.store(), &id).await? {
+    match keys::ensure_attempt_key(env.chain.as_ref(), &env.store, &id).await? {
         keys::KeyAction::Registered { fresh_seed, .. } => {
             wlog!("pq: registered X-Wing epoch key for epoch change {} (fresh_seed={})", addr_hex(&id), fresh_seed)
         }

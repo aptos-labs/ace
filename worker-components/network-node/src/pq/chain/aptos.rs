@@ -22,12 +22,73 @@ pub struct AptosPqChain {
     versions: Versions,
     /// The deployment's core (`ace_core::core`, `ace_core::worker_config`).
     core: Addr,
+    versions_read_at: std::sync::Mutex<Option<std::time::Instant>>,
+    endpoints: std::sync::Mutex<std::collections::HashMap<Addr, (String, std::time::Instant)>>,
 }
+
+/// How often the current version is re-read from the core.
+const VERSIONS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a worker's endpoint is cached.
+const ENDPOINT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl AptosPqChain {
     pub fn new(rpc: AptosRpc, me_hex: &str, sk: ed25519_dalek::SigningKey, core: Addr) -> Result<Self> {
         let me = parse_addr(me_hex)?;
-        Ok(AptosPqChain { rpc, me, me_hex: addr_hex(&me), sk, versions: Versions::default(), core })
+        Ok(AptosPqChain {
+            rpc,
+            me,
+            me_hex: addr_hex(&me),
+            sk,
+            versions: Versions::default(),
+            core,
+            versions_read_at: std::sync::Mutex::new(None),
+            endpoints: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    /// This node's signing key (it signs the aggregate shares it serves).
+    pub fn sk(&self) -> &ed25519_dalek::SigningKey {
+        &self.sk
+    }
+
+    /// [`AptosPqChain::follow_core`], at most every ten seconds: protocol loops call it on every
+    /// poll.
+    pub async fn refresh_versions(&self) {
+        {
+            let mut at = self.versions_read_at.lock().unwrap();
+            if at.is_some_and(|t| t.elapsed() < VERSIONS_TTL) {
+                return;
+            }
+            *at = Some(std::time::Instant::now());
+        }
+        if let Err(e) = self.follow_core().await {
+            wlog!("pq: read the current version from the core: {:#}", e);
+        }
+    }
+
+    /// The endpoint `worker` registered (a long-term resource of its account), cached for a
+    /// minute.
+    pub async fn endpoint_of(&self, worker: &Addr) -> Result<String> {
+        if let Some((e, at)) = self.endpoints.lock().unwrap().get(worker) {
+            if at.elapsed() < ENDPOINT_CACHE_TTL {
+                return Ok(e.clone());
+            }
+        }
+        let e = self.endpoint(worker).await.with_context(|| format!("endpoint of {}", addr_hex(worker)))?;
+        self.endpoints.lock().unwrap().insert(*worker, (e.clone(), std::time::Instant::now()));
+        Ok(e)
+    }
+
+    /// Make `endpoint` this node's registered endpoint: nothing if it is, else one transaction.
+    pub async fn ensure_endpoint(&self, endpoint: &str) -> Result<()> {
+        match self.endpoint(&self.me).await {
+            Ok(e) if e == endpoint => Ok(()),
+            _ => {
+                self.register_endpoint(endpoint).await.context("register the endpoint")?;
+                wlog!("pq: registered endpoint {endpoint}");
+                Ok(())
+            }
+        }
     }
 
     /// Read `core::current()` of the deployment this node is on, so that writes to a

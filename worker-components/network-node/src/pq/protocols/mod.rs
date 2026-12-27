@@ -15,10 +15,10 @@
 //!
 //! A protocol that contains others (a DKG contains the VSS dealer and holders of its sessions; a
 //! DKR old holder contains those and a reconstruction) starts each one by building that
-//! protocol's configuration and calling its `run`. Protocols share the process's chain
-//! connection, state store and pull server through [`super::runtime::Runtime`]: the first `run`
-//! of the process opens it from its configuration's [`super::runtime::Connect`], the others find
-//! it open. [`epoch_change`] is the maintainer's per-epoch-change client; it starts DKGs and DKR
+//! protocol's configuration and calling its `run`. The process's chain connection, state store
+//! and pull server are each opened by the first protocol that uses them, and later ones get the
+//! same ([`super::chain::init_or_get`], `crate::state_store::init_or_get`,
+//! [`super::http_server::init_or_get`]); a protocol knows only those it uses. [`epoch_change`] is the maintainer's per-epoch-change client; it starts DKGs and DKR
 //! old and new holders the same way.
 //!
 //! **Holders pull** (protocols.md §6.6; [`super::wire`]). A VSS holder asks the dealer for its
@@ -26,8 +26,8 @@
 //! has it or the session is over. It stores what it fetched before it ACKs, so the on-chain ACK
 //! means "I verified and durably stored my share". Reconstruction holders pull each other's
 //! aggregate shares, and the new holders of a DKR pull the public result. The serving side
-//! ([`super::runtime::Runtime::serve`]) answers only signed requests from the holder of the
-//! position asked about, rate-limited per requester.
+//! ([`super::http_server`]) answers anyone: what a response holds is encrypted to its holder,
+//! signed by its sender and checked by the asker, or public.
 //!
 //! **Nothing authoritative lives in memory.** The in-memory state of an instance is caches
 //! (regenerated dealings, pull backoff, the aggregate share) or "already finished" markers; a

@@ -23,11 +23,14 @@
 //!   pull requests, dealing ciphertexts (authenticated by the on-chain
 //!   `ct_digest`) and DKR masked openings (signed by the sender's account key,
 //!   X-Wing encrypted to the recipient).
-//! * [`transport`] — the pull client (HTTP), pull backoff, the per-requester rate limiter
-//!   and the one HTTP route (`POST /pq/v1/fetch`). Nodes accept no unsolicited large uploads.
-//! * [`runtime`] — the process-level resources every protocol shares: chain connection,
-//!   state store, account key, pull client, pull server and the handlers registered with it,
-//!   and erasure of an epoch change's material. Opened by the first protocol that runs.
+//! * [`pull`] — the pull client (HTTP) and its backoff.
+//! * [`http_server`] — the pull server: the one HTTP route (`POST /pq/v1/fetch`) and the handlers
+//!   protocols register with it. Nodes accept no unsolicited large uploads.
+//!
+//! The process-level resources each have their own module and are opened by the first protocol
+//! that uses them, which later ones get back: the chain connection ([`chain::init_or_get`]), the
+//! state store (`crate::state_store::init_or_get`) and the pull server
+//! ([`http_server::init_or_get`]). A protocol knows only those it uses.
 //! * [`shares`] — what a node keeps of the sessions it takes part in, and where.
 //! * [`protocols`] — the protocols, each a flat `run(cfg, shutdown_rx)` that is also a
 //!   `network-node` command: VSS recipient, VSS dealer, DKG, DKR, and the maintainer's
@@ -44,13 +47,13 @@
 
 pub mod chain;
 mod epoch_cli;
+pub mod http_server;
 pub mod keys;
 pub mod maintainer;
 pub mod protocols;
+pub mod pull;
 pub mod retention;
-pub mod runtime;
 pub mod shares;
-pub mod transport;
 pub mod types;
 pub mod vss;
 pub mod wire;
@@ -58,7 +61,7 @@ pub mod wire;
 pub use chain::{AptosPqChain, PqChain};
 pub use maintainer::{NetworkObservation, PqMaintainer, RunningEpochChange};
 pub use protocols::{dkg, dkr_dst, dkr_src, recon, vss_dealer, vss_recipient};
-pub use runtime::{Connect, Runtime};
-pub use transport::{pq_router, HttpTransport, PqServe, PqServeTarget};
+pub use http_server::{pq_router, PqServe, PqServeTarget};
+pub use protocols::common::Connect;
 pub use types::{Addr, VssLayout};
 pub use vss::PilviVss;

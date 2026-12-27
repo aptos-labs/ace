@@ -3,9 +3,9 @@
 
 //! Maintainer glue for the PQ protocols (monolith and maintainer modes, only with `--state-store`).
 //!
-//! * opens the process's [`Runtime`] (the Aptos chain, the state store, the pull server) and
-//!   manages one epoch client for each committee this node belongs to; the runtime answers
-//!   peers' pulls ([`PqMaintainer::serve_target`]);
+//! * opens the process's chain connection, state store and pull server, and manages one epoch
+//!   client for each committee this node belongs to; the pull server answers peers' pulls
+//!   ([`PqMaintainer::serve_target`]);
 //! * learns the versions of the ACE packages from the maintainer loop every iteration
 //!   ([`PqMaintainer::set_versions`]: the current one, and the one endpoint reads go to), which
 //!   routes the node's chain calls (`chain::versions`);
@@ -24,10 +24,14 @@
 
 use super::epoch_cli::Clients;
 use super::keys::share_keypair;
+use super::shares;
 use super::protocols::epoch_change::Env;
-use super::runtime::{Connect, Runtime};
+use super::chain::{AptosPqChain, PqChain};
+use super::http_server::{self, HttpServer};
+use super::protocols::common::Connect;
+use ace_state_store::PqState;
 use super::retention::{erase_unneeded, ShownEpochChanges, SnapshotGuard};
-use super::transport::PqServeTarget;
+use super::http_server::PqServeTarget;
 use super::types::{addr_hex, parse_addr, Addr};
 use crate::secrets::{LocalSecrets, PqEpochKeys, PqShareEntry, PqShareKey};
 use crate::wlog;
@@ -110,7 +114,9 @@ impl NetworkObservation {
 }
 
 pub struct PqMaintainer {
-    rt: Arc<Runtime>,
+    chain: Arc<AptosPqChain>,
+    store: Arc<PqState>,
+    http: Arc<HttpServer>,
     env: Arc<Env>,
     clients: Mutex<Clients>,
     watermark: Mutex<Option<Watermark>>,
@@ -118,15 +124,19 @@ pub struct PqMaintainer {
 }
 
 impl PqMaintainer {
-    /// Open the runtime. The first network snapshot starts the epoch clients. `endpoint` is what
+    /// Open the chain connection, state store and pull server. The first network snapshot starts the epoch clients. `endpoint` is what
     /// the node registers as its own, if it is not registered yet.
     pub async fn start(connect: Connect, endpoint: String) -> Result<Arc<Self>> {
-        let rt = Runtime::shared(&connect).await?;
-        rt.ensure_endpoint(&endpoint).await?;
+        let (chain, store) = (connect.chain()?, connect.store().await?);
+        chain.ensure_endpoint(&endpoint).await?;
+        // The maintainer's own HTTP server mounts the pull route: nothing to listen on here.
+        let http = http_server::init_or_get(None)?;
         wlog!("network-node: [pq] node started (backend {})", "pilvi::vss");
         Ok(Arc::new(PqMaintainer {
-            env: Arc::new(Env { rt: rt.clone() }),
-            rt,
+            env: Arc::new(Env { chain: chain.clone(), store: store.clone(), connect }),
+            chain,
+            store,
+            http,
             clients: Mutex::default(),
             watermark: Mutex::new(None),
             guard: SnapshotGuard::default(),
@@ -136,12 +146,12 @@ impl PqMaintainer {
     /// Once per maintainer iteration: `current` is `core::current()`, `read` the version
     /// endpoint reads go to (`None`: the current one).
     pub fn set_versions(&self, current: Addr, read: Option<Addr>) {
-        self.rt.chain().set_versions(current, read);
+        self.chain.set_versions(current, read);
     }
 
     /// Who answers this process's PQ pull route (in-process).
     pub fn serve_target(&self) -> PqServeTarget {
-        PqServeTarget::Local(self.rt.clone())
+        PqServeTarget::Local(self.http.clone())
     }
 
     /// One maintainer iteration on one network snapshot: unless the snapshot is older than one
@@ -158,8 +168,8 @@ impl PqMaintainer {
             );
             return;
         }
-        let handed = obs.handed_epoch_changes(&self.rt.me());
-        if let Err(e) = self.guard.record_all(self.rt.store(), &handed, obs.ledger_version).await {
+        let handed = obs.handed_epoch_changes(&self.chain.me());
+        if let Err(e) = self.guard.record_all(&self.store, &handed, obs.ledger_version).await {
             wlog!("network-node: [pq] {:#}", e);
             return;
         }
@@ -167,7 +177,7 @@ impl PqMaintainer {
 
         let shown = obs.shown();
         let buffer_passed = self.buffer_passed(&shown);
-        let erased = erase_unneeded(&self.rt, &shown, obs.ledger_version, buffer_passed).await;
+        let erased = erase_unneeded(&self.store, &shown, obs.ledger_version, buffer_passed).await;
         self.guard.forget(&erased);
         self.publish_epoch_keys(&shown, &local.pq_epoch_keys).await;
         self.publish_shares(&shown, &obs.pq_secrets, &local.pq_shares).await;
@@ -193,7 +203,7 @@ impl PqMaintainer {
             if keys.iter().any(|(e, _)| *e == ec) {
                 continue;
             }
-            match self.rt.store().get_epoch_seed(&ec).await {
+            match self.store.get_epoch_seed(&ec).await {
                 Ok(Some(seed)) => keys.push((ec, share_keypair(&seed).1)),
                 Ok(None) => {}
                 Err(e) => wlog!("network-node: [pq] read epoch seed {}: {:#}", addr_hex(&ec), e),
@@ -215,7 +225,7 @@ impl PqMaintainer {
         let published = out.read().await.clone();
         let mut next = HashMap::new();
         for ec in [net.current, net.previous].into_iter().flatten() {
-            let kids = match self.rt.store().share_ids(&ec).await {
+            let kids = match self.store.share_ids(&ec).await {
                 Ok(k) => k,
                 Err(e) => {
                     wlog!("network-node: [pq] list shares of epoch change {}: {:#}", addr_hex(&ec), e);
@@ -240,7 +250,7 @@ impl PqMaintainer {
 
     async fn load_entry(&self, kid: &str, ec: &Addr, expected_usage: u64) -> Option<PqShareEntry> {
         let addr = parse_addr(kid).ok()?;
-        match self.rt.load_share(&addr, ec).await {
+        match shares::load_share(&self.store, &addr, ec).await {
             Ok(Some((_, share))) => {
                 let e = PqShareEntry::new(share, expected_usage);
                 wlog!("network-node: [pq] serving share of {} (epoch change {}, slot {})", kid, addr_hex(ec), e.slot());

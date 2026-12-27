@@ -25,6 +25,39 @@ use super::vss::Reveal;
 use anyhow::Result;
 use vss_common::pke_xwing;
 
+/// What the chain connection of a process is made from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainConfig {
+    pub rpc_url: String,
+    pub rpc_api_key: Option<String>,
+    pub rpc_gas_key: Option<String>,
+    /// The deployment's core address (`ace_core::core`): the version it names runs the network;
+    /// each session call goes to the version that created the session.
+    pub ace_core: String,
+    pub worker_addr: String,
+    /// Ed25519 private key hex (0x prefix optional).
+    pub worker_sk_hex: String,
+}
+
+static CHAIN: std::sync::Mutex<Option<(ChainConfig, std::sync::Arc<AptosPqChain>)>> = std::sync::Mutex::new(None);
+
+/// The process's chain connection; opened from `cfg` by the first call. A later call with a
+/// different configuration is an error.
+pub fn init_or_get(cfg: &ChainConfig) -> Result<std::sync::Arc<AptosPqChain>> {
+    use vss_common::{normalize_account_addr, parse_ed25519_signing_key_hex, AptosRpc};
+    let mut slot = CHAIN.lock().unwrap();
+    if let Some((open, chain)) = slot.as_ref() {
+        anyhow::ensure!(open == cfg, "this process is already connected as {:?}, not {:?}", open.worker_addr, cfg.worker_addr);
+        return Ok(chain.clone());
+    }
+    let rpc = AptosRpc::new_with_gas_key(cfg.rpc_url.clone(), cfg.rpc_api_key.clone(), cfg.rpc_gas_key.clone());
+    let sk = parse_ed25519_signing_key_hex(&cfg.worker_sk_hex)?;
+    let core = super::types::parse_addr(&normalize_account_addr(&cfg.ace_core))?;
+    let chain = std::sync::Arc::new(AptosPqChain::new(rpc, &normalize_account_addr(&cfg.worker_addr), sk, core)?);
+    *slot = Some((cfg.clone(), chain.clone()));
+    Ok(chain)
+}
+
 pub const VSS_STATE_DEALER_COMMIT: u8 = 0;
 pub const VSS_STATE_RECIPIENT_ACK: u8 = 2;
 pub const VSS_STATE_DEALER_REVEAL: u8 = 3;

@@ -20,7 +20,7 @@
 //! A response without a usable ledger version cannot be ordered: the node still uses the
 //! snapshot, but erases nothing on it and records no version from it ([`SnapshotGuard::admit`]).
 
-use super::runtime::Runtime;
+use super::shares;
 use super::types::{addr_hex, Addr};
 use crate::wlog;
 use ace_state_store::PqState;
@@ -163,14 +163,14 @@ async fn snapshot_covers(store: &PqState, ec: &Addr, ledger_version: u64) -> boo
 /// the node learned of the epoch change. Nothing on a snapshot without a ledger version. Returns
 /// the epoch changes erased.
 pub async fn erase_unneeded(
-    rt: &Runtime,
+    store: &PqState,
     shown: &ShownEpochChanges,
     ledger_version: Option<u64>,
     buffer_passed: bool,
 ) -> Vec<Addr> {
     let Some(ledger_version) = ledger_version else { return Vec::new() };
     let mut erased = Vec::new();
-    let held = match rt.held_epoch_changes().await {
+    let held = match shares::held_epoch_changes(store).await {
         Ok(h) => h,
         Err(e) => {
             wlog!("network-node: [pq] list the epoch changes this node holds: {:#}", e);
@@ -178,10 +178,10 @@ pub async fn erase_unneeded(
         }
     };
     for ec in held {
-        if needed(&ec, shown, buffer_passed) || !snapshot_covers(rt.store(), &ec, ledger_version).await {
+        if needed(&ec, shown, buffer_passed) || !snapshot_covers(store, &ec, ledger_version).await {
             continue;
         }
-        match rt.erase_attempt(&ec).await {
+        match shares::erase_attempt(store, &ec).await {
             Ok(n) => {
                 wlog!("network-node: [pq] epoch change {} no longer needed: erased its material ({} entries)", addr_hex(&ec), n);
                 erased.push(ec);

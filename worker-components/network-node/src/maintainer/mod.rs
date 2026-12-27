@@ -89,8 +89,6 @@ async fn start_pq(config: &MaintainerConfig, node: &NodeIdentity) -> Result<Opti
         account_addr: node.account_addr.clone(),
         account_sk_hex: config.account_sk_hex.clone(),
         state_store: state_store.to_string(),
-        // The maintainer serves the pull route on its own HTTP server.
-        serve_port: None,
     };
     Ok(Some(pq::PqMaintainer::start(connect, endpoint).await?))
 }

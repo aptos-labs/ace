@@ -19,11 +19,11 @@
 //! Positions with no key (no key listed in the session) have no ciphertext and no scratch: their
 //! share is recomputed from the public reveal when needed.
 
-use super::chain::{PqChain, PqVssSession, VSS_STATE_SUCCESS};
-use super::runtime::Runtime;
-use super::types::Addr;
+use super::chain::{AptosPqChain, PqChain, PqVssSession, VSS_STATE_SUCCESS};
+use super::types::{addr_hex, Addr};
 use super::vss::{CommitView, PilviVss, VssParams};
 use crate::wlog;
+use ace_state_store::PqState;
 use anyhow::{anyhow, Result};
 use futures::future::try_join_all;
 use zeroize::Zeroizing;
@@ -88,13 +88,36 @@ pub fn vss_slot(v: &PqVssSession, position: usize) -> Result<Option<(Addr, Strin
 }
 
 /// Whether the share of `keypair_id` stored under `ec` was produced by `session`.
-pub async fn has_share_from(rt: &Runtime, keypair_id: &str, ec: &Addr, session: &Addr) -> Result<bool> {
-    Ok(rt
-        .store()
+pub async fn has_share_from(store: &PqState, keypair_id: &str, ec: &Addr, session: &Addr) -> Result<bool> {
+    Ok(store
         .get_share(keypair_id, ec)
         .await?
         .and_then(|raw| share_record_session(&raw))
         .is_some_and(|s| s == *session))
+}
+
+/// The share of `keypair_id` stored under epoch change `ec`, with the session that produced it.
+pub async fn load_share(store: &PqState, keypair_id: &Addr, ec: &Addr) -> Result<Option<(Addr, pilvi::Share)>> {
+    match store.get_share(&addr_hex(keypair_id), ec).await? {
+        None => Ok(None),
+        Some(raw) => decode_share_record(&raw).map(Some),
+    }
+}
+
+/// Epoch changes this node holds material of: every epoch change with a seed, share or scratch
+/// stored under it (not the namespace of sessions).
+pub async fn held_epoch_changes(store: &PqState) -> Result<Vec<Addr>> {
+    let mut held: Vec<Addr> = store.epoch_changes().await?;
+    held.retain(|ns| *ns != SESSIONS_NS);
+    held.sort();
+    Ok(held)
+}
+
+/// Erase everything stored under epoch change `ec` (epoch seed, any share assembled in it, its
+/// scratch). Returns the number of store entries deleted.
+pub async fn erase_attempt(store: &PqState, ec: &Addr) -> Result<usize> {
+    let r = store.gc_where(|e| e != ec).await?;
+    Ok(r.seeds_deleted.len() + r.shares_deleted.len() + r.scratch_deleted.len() + r.ledger_versions_deleted.len())
 }
 
 /// The share of position `p` of `v` that the dealer's public reveal gives (a revealed opening is
@@ -110,21 +133,18 @@ pub async fn revealed_share(chain: &dyn PqChain, v: &PqVssSession, p: usize) -> 
 
 /// The verified share this node holds at `position` of `v`: from the state store, or, if the
 /// dealer revealed it publicly, from chain (then stored, unless the position has no key).
-pub async fn received_share(rt: &Runtime, v: &PqVssSession, position: usize) -> Result<Option<pilvi::Share>> {
+pub async fn received_share(chain: &AptosPqChain, store: &PqState, v: &PqVssSession, position: usize) -> Result<Option<pilvi::Share>> {
     let slot = vss_slot(v, position)?;
     if let Some((ns, name)) = &slot {
-        if let Some(b) = rt.store().get_scratch(ns, name).await? {
+        if let Some(b) = store.get_scratch(ns, name).await? {
             return Ok(Some(pilvi::deserialize_share(&b).map_err(|e| anyhow!("stored VSS share: pilvi: {e}"))?));
         }
     }
     if v.s.state_code == VSS_STATE_SUCCESS && v.s.reveal_verified.get(position).copied().unwrap_or(false) {
-        let share = revealed_share(rt.chain().as_ref(), v, position).await?;
+        let share = revealed_share(chain, v, position).await?;
         if let Some((ns, name)) = &slot {
-            rt.store().put_scratch(ns, name, &pilvi::serialize_share(&share)).await?;
+            store.put_scratch(ns, name, &pilvi::serialize_share(&share)).await?;
         }
-        rt.warn_once(format!("revealed/{}/{}", hex::encode(v.addr), position), || {
-            format!("pq: [vss {}] position {} recovered from the public reveal", short(&v.addr), position)
-        });
         return Ok(Some(share));
     }
     Ok(None)
@@ -133,13 +153,14 @@ pub async fn received_share(rt: &Runtime, v: &PqVssSession, position: usize) -> 
 /// This node's verified share at `position` of each of `sessions`, read concurrently, in order,
 /// with the session state it was read from (`None` where neither stored nor revealed).
 pub async fn received_shares(
-    rt: &Runtime,
+    chain: &AptosPqChain,
+    store: &PqState,
     sessions: &[Addr],
     position: usize,
 ) -> Result<Vec<(PqVssSession, Option<pilvi::Share>)>> {
     try_join_all(sessions.iter().map(|a| async move {
-        let v = rt.chain().pq_vss(a).await?;
-        let s = received_share(rt, &v, position).await?;
+        let v = chain.pq_vss(a).await?;
+        let s = received_share(chain, store, &v, position).await?;
         Ok::<_, anyhow::Error>((v, s))
     }))
     .await
@@ -147,18 +168,18 @@ pub async fn received_shares(
 
 /// Delete this node's stored shares in `sessions` at the positions it holds that satisfy `keep`
 /// (best effort, logged).
-pub async fn erase_received(rt: &Runtime, sessions: &[Addr], keep: impl Fn(&PqVssSession, usize) -> bool) {
+pub async fn erase_received(chain: &AptosPqChain, store: &PqState, sessions: &[Addr], keep: impl Fn(&PqVssSession, usize) -> bool) {
     for v_addr in sessions {
-        let v = match rt.chain().pq_vss(v_addr).await {
+        let v = match chain.pq_vss(v_addr).await {
             Ok(v) => v,
             Err(e) => {
                 wlog!("pq: [vss {}] read for cleanup: {:#}", short(v_addr), e);
                 continue;
             }
         };
-        for p in v.positions_of(&rt.me()).into_iter().filter(|&p| keep(&v, p)) {
+        for p in v.positions_of(&chain.me()).into_iter().filter(|&p| keep(&v, p)) {
             if let Ok(Some((ns, name))) = vss_slot(&v, p) {
-                if let Err(e) = rt.store().delete_scratch(&ns, &name).await {
+                if let Err(e) = store.delete_scratch(&ns, &name).await {
                     wlog!("pq: [vss {}] erase share {p}: {:#}", short(v_addr), e);
                 }
             }

@@ -5,17 +5,10 @@
 //! pull**: the dealer (or DKR old holder) serves, the party that is missing something asks and
 //! retries. Nodes accept no unsolicited large uploads.
 //!
-//! **Request** ([`SignedPullRequest`], BCS, `POST {responder endpoint}`[`PULL_PATH`], ≤
-//! [`MAX_REQUEST_BYTES`]). Signed with the requester's account key over
-//!
-//! ```text
-//! "ACE-PQ-PULL-v1" ‖ session (32) ‖ u64 requester_pos ‖ SHA3-256(BCS(PullRequest))
-//! ```
-//!
-//! The responder checks the signature against the requester's on-chain authentication key, that
-//! the request names it as `responder`, and that the requester holds `requester_pos` in the
-//! session. Responses are useless to anyone else (encrypted, and checked against on-chain
-//! digests or signed), so the signature only limits who can make a node spend bandwidth.
+//! **Request** ([`PullRequest`], BCS, `POST {responder endpoint}`[`PULL_PATH`], ≤
+//! [`MAX_REQUEST_BYTES`]): which item (kind, session, position). Unsigned: anyone may ask for
+//! anything. A response is useless to anyone else: it is encrypted to the holder it is for, signed
+//! by its sender and checked by the asker, or public.
 //!
 //! **Dealing** (response to a [`MsgKind::Dealing`] pull; `pq_vss` dealer → share holder).
 //! Authenticated by the chain: the recipient accepts it only if `SHA3-256(ct) ==
@@ -54,11 +47,9 @@ use sha3::{Digest, Sha3_256};
 pub const WIRE_VERSION: u8 = 1;
 /// Signature domain of an aggregate share.
 pub const AGGREGATE_SIG_DST: &[u8] = b"ACE-PQ-RECON-AGGREGATE-v1";
-/// Signature domain of a pull request.
-pub const PULL_SIG_DST: &[u8] = b"ACE-PQ-PULL-v1";
-/// The one PQ route: `POST` a [`SignedPullRequest`], get the item (BCS) back.
+/// The one PQ route: `POST` a [`PullRequest`], get the item back.
 pub const PULL_PATH: &str = "/pq/v1/fetch";
-/// Largest accepted request body (a signed request is ≈ 210 bytes).
+/// Largest accepted request body (a request is 42 bytes).
 pub const MAX_REQUEST_BYTES: usize = 1024;
 /// Largest accepted response body. A dealing is ≈ 0.56 MB of opening plus z (≈ 70–133 KB at
 /// t = 7), at most ≈ 0.7 MB of ciphertext; a masked opening ≈ 0.55 MB.
@@ -68,7 +59,7 @@ pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MsgKind {
     /// `ct_{j,k}` (with z inside) of one VSS position, from its dealer. `session` is the
-    /// `pq_vss` session, `requester_pos` the requester's global position in it.
+    /// `pq_vss` session, `position` the holder's global position in it.
     Dealing,
     /// The aggregate share of the responder (a holder of the `pq_recon` session `session`).
     Aggregate,
@@ -95,7 +86,7 @@ impl MsgKind {
     }
 }
 
-/// The signed part of a pull.
+/// A pull: which item.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequest {
     pub version: u8,
@@ -103,21 +94,15 @@ pub struct PullRequest {
     pub kind: u8,
     /// Dealing: the `pq_vss` session; aggregate and result: the `pq_recon` session.
     pub session: Addr,
-    pub requester: Addr,
-    /// Dealing: the requester's global position in the VSS session (dual: old segment first);
-    /// aggregate: its index among the holders; result: not checked.
-    pub requester_pos: u64,
-    /// The node asked (the dealer, or a holder). Another node rejects the request.
-    pub responder: Addr,
+    /// Dealing: the global position in the VSS session (dual: old segment first); aggregate and
+    /// result: not used.
+    pub position: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignedPullRequest {
-    pub request: PullRequest,
-    /// Requester's Ed25519 public key (32 bytes).
-    pub requester_pk: Vec<u8>,
-    /// Ed25519 signature over [`pull_signing_message`] (64 bytes).
-    pub sig: Vec<u8>,
+impl PullRequest {
+    pub fn new(kind: MsgKind, session: Addr, position: u64) -> Self {
+        PullRequest { version: WIRE_VERSION, kind: kind.code(), session, position }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,14 +145,12 @@ pub fn aggregate_signing_message(recon_session: &Addr, sender_pos: u64, share: &
     m
 }
 
-/// The bytes a pull requester signs.
-pub fn pull_signing_message(r: &PullRequest) -> Vec<u8> {
-    let mut m = Vec::with_capacity(PULL_SIG_DST.len() + 32 + 8 + 32);
-    m.extend_from_slice(PULL_SIG_DST);
-    m.extend_from_slice(&r.session);
-    m.extend_from_slice(&r.requester_pos.to_le_bytes());
-    m.extend_from_slice(&sha3(&encode(r)));
-    m
+/// Aptos single-key Ed25519 authentication key: SHA3-256(pk ‖ 0x00).
+pub fn ed25519_auth_key(pk: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(pk);
+    h.update([0u8]);
+    h.finalize().into()
 }
 
 /// Check an Ed25519 signature by `pk` over `msg`, and that `pk` is the key behind
@@ -181,36 +164,6 @@ fn verify_ed25519(pk: &[u8], sig: &[u8], msg: &[u8], expected_auth_key: &[u8; 32
     let sig: [u8; 64] = sig.try_into().map_err(|_| anyhow!("{what}: signature must be 64 bytes"))?;
     vk.verify(msg, &ed25519_dalek::Signature::from_bytes(&sig))
         .map_err(|_| anyhow!("{what}: bad signature"))
-}
-
-impl SignedPullRequest {
-    /// Build and sign `PullRequest { version: WIRE_VERSION, .. }`.
-    pub fn signed(
-        sk: &ed25519_dalek::SigningKey,
-        kind: MsgKind,
-        session: Addr,
-        requester: Addr,
-        requester_pos: u64,
-        responder: Addr,
-    ) -> Self {
-        let request = PullRequest { version: WIRE_VERSION, kind: kind.code(), session, requester, requester_pos, responder };
-        let sig = sk.sign(&pull_signing_message(&request));
-        SignedPullRequest { request, requester_pk: sk.verifying_key().to_bytes().to_vec(), sig: sig.to_bytes().to_vec() }
-    }
-
-    /// Check the signature against the requester's on-chain authentication key. Does not check
-    /// the requester's position in the session.
-    pub fn verify_signature(&self, expected_auth_key: &[u8; 32]) -> Result<()> {
-        verify_ed25519(&self.requester_pk, &self.sig, &pull_signing_message(&self.request), expected_auth_key, "pull request")
-    }
-}
-
-/// Aptos single-key Ed25519 authentication key: SHA3-256(pk ‖ 0x00).
-pub fn ed25519_auth_key(pk: &[u8; 32]) -> [u8; 32] {
-    let mut h = Sha3_256::new();
-    h.update(pk);
-    h.update([0u8]);
-    h.finalize().into()
 }
 
 impl AggregateMsg {
@@ -250,15 +203,15 @@ pub fn decode_dealing(b: &[u8]) -> Result<DealingMsg> {
 }
 
 /// Decode a pull request: version and kind checked, strict BCS, at most [`MAX_REQUEST_BYTES`].
-pub fn decode_pull_request(b: &[u8]) -> Result<(MsgKind, SignedPullRequest)> {
+pub fn decode_pull_request(b: &[u8]) -> Result<(MsgKind, PullRequest)> {
     if b.len() > MAX_REQUEST_BYTES {
         return Err(anyhow!("pull request larger than {MAX_REQUEST_BYTES} bytes"));
     }
-    let m: SignedPullRequest = bcs::from_bytes(b).map_err(|e| anyhow!("pull request BCS decode: {e}"))?;
-    if m.request.version != WIRE_VERSION {
-        return Err(anyhow!("unsupported pull request version {}", m.request.version));
+    let m: PullRequest = bcs::from_bytes(b).map_err(|e| anyhow!("pull request BCS decode: {e}"))?;
+    if m.version != WIRE_VERSION {
+        return Err(anyhow!("unsupported pull request version {}", m.version));
     }
-    let kind = MsgKind::from_code(m.request.kind).ok_or_else(|| anyhow!("unknown pull kind {}", m.request.kind))?;
+    let kind = MsgKind::from_code(m.kind).ok_or_else(|| anyhow!("unknown pull kind {}", m.kind))?;
     Ok((kind, m))
 }
 
@@ -320,33 +273,16 @@ mod tests {
     }
 
     #[test]
-    fn signed_pull_request_round_trip_and_tamper() {
-        let k = sk(4);
-        let auth = ed25519_auth_key(&k.verifying_key().to_bytes());
-        let m = SignedPullRequest::signed(&k, MsgKind::Aggregate, [9; 32], [4; 32], 3, [1; 32]);
+    fn pull_request_round_trip_and_checks() {
+        let m = PullRequest::new(MsgKind::Aggregate, [9; 32], 3);
         let (kind, m2) = decode_pull_request(&encode(&m)).unwrap();
         assert_eq!((kind, &m2), (MsgKind::Aggregate, &m));
-        m2.verify_signature(&auth).unwrap();
         assert!(encode(&m).len() < MAX_REQUEST_BYTES);
-
-        let other = ed25519_auth_key(&sk(5).verifying_key().to_bytes());
-        assert!(m2.verify_signature(&other).is_err(), "someone else's key");
-        let tampered: Vec<SignedPullRequest> = vec![
-            { let mut t = m2.clone(); t.request.requester_pos = 4; t },
-            { let mut t = m2.clone(); t.request.session = [8; 32]; t },
-            { let mut t = m2.clone(); t.request.responder = [2; 32]; t },
-            { let mut t = m2.clone(); t.request.kind = MsgKind::Dealing.code(); t },
-            { let mut t = m2.clone(); t.sig = vec![]; t },
-            { let mut t = m2.clone(); t.sig = vec![0; 64]; t },
-        ];
-        for t in tampered {
-            assert!(t.verify_signature(&auth).is_err(), "{t:?}");
-        }
         let mut bad = m.clone();
-        bad.request.kind = 7;
+        bad.kind = 7;
         assert!(decode_pull_request(&encode(&bad)).is_err());
         let mut bad = m.clone();
-        bad.request.version = 2;
+        bad.version = 2;
         assert!(decode_pull_request(&encode(&bad)).is_err());
         let mut trailing = encode(&m);
         trailing.push(0);

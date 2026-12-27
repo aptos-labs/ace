@@ -108,7 +108,7 @@ Out of scope: stake-based admission, per-request fees or rewards, slashing. A pe
 
 ### 4.5 Denial of service
 
-`POST /` has a concurrency limit (`--max-concurrent`, 429 beyond it) and a 1 MiB body cap; the PQ pull route has a per-requester token bucket and a serving limit ([`protocols.md`](./protocols.md) §6.6). There is no per-source limit on `POST /`, no proof of work and no IP filtering; mitigations are operational (gateway rate limits, autoscaling).
+`POST /` has a concurrency limit (`--max-concurrent`, 429 beyond it) and a 1 MiB body cap; the PQ pull route has only a request size cap and answers anyone ([`protocols.md`](./protocols.md) §6.6). There is no per-source limit on `POST /`, no proof of work and no IP filtering; mitigations are operational (gateway rate limits, autoscaling).
 
 ### 4.6 Implementation faults
 

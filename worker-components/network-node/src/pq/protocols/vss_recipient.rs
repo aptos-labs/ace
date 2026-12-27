@@ -14,14 +14,15 @@
 
 use super::super::chain::{PqChain, PqVssSession, VSS_STATE_DEALER_COMMIT, VSS_STATE_RECIPIENT_ACK, VSS_STATE_SUCCESS};
 use super::super::keys;
-use super::super::runtime::{Connect, Runtime};
+use super::super::chain::AptosPqChain;
+use super::super::pull::{self, Backoff};
 use super::super::shares::{revealed_share, short, vss_slot};
-use super::super::transport::Backoff;
 use super::super::types::{addr_hex, parse_addr, Addr, VssLayout};
 use super::super::vss::{CommitView, PilviVss, VssParams};
 use super::super::wire::{self, MsgKind};
-use super::common::{until_shutdown, POLL_INTERVAL};
+use super::common::{until_shutdown, Connect, POLL_INTERVAL};
 use crate::wlog;
+use ace_state_store::PqState;
 use anyhow::{anyhow, bail, Context, Result};
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -38,16 +39,17 @@ pub struct RunConfig {
 /// Run the holder of `cfg.vss_session` until every position this account holds is ACKed (or the
 /// session is over), or until `shutdown_rx` fires.
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
-    let rt = Runtime::shared(&cfg.connect).await?;
+    let (chain, store) = (cfg.connect.chain()?, cfg.connect.store().await?);
     let session = parse_addr(&normalize_account_addr(&cfg.vss_session))?;
     let dk = keys::xwing_dk_from_wire_hex(&cfg.pke_dk_hex)?;
     wlog!("vss-recipient: starting (account={} session={})", cfg.connect.account_addr, addr_hex(&session));
-    let holder = Holder { rt, session, dk, backoff: Backoff::default() };
+    let holder = Holder { chain, store, session, dk, backoff: Backoff::default() };
     until_shutdown(shutdown_rx, false, holder.poll()).await
 }
 
 struct Holder {
-    rt: Arc<Runtime>,
+    chain: Arc<AptosPqChain>,
+    store: Arc<PqState>,
     session: Addr,
     /// The decryption key of the key the session lists for this node.
     dk: pke_xwing::DecryptionKey,
@@ -58,7 +60,7 @@ impl Holder {
     /// Poll the session until this node's positions are done.
     async fn poll(&self) -> Result<()> {
         loop {
-            self.rt.refresh_versions().await;
+            self.chain.refresh_versions().await;
             match self.advance().await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
@@ -70,8 +72,8 @@ impl Holder {
 
     /// One step. `true`: nothing is left to do.
     async fn advance(&self) -> Result<bool> {
-        let v = self.rt.chain().pq_vss(&self.session).await?;
-        let mine = v.positions_of(&self.rt.me());
+        let v = self.chain.pq_vss(&self.session).await?;
+        let mine = v.positions_of(&self.chain.me());
         if mine.is_empty() {
             bail!("this node holds no position of the VSS session");
         }
@@ -102,14 +104,12 @@ impl Holder {
                 continue;
             }
             let Some((bucket, name)) = vss_slot(v, p)? else { continue };
-            if self.rt.store().get_scratch(&bucket, &name).await?.is_some() {
+            if self.store.get_scratch(&bucket, &name).await?.is_some() {
                 continue;
             }
-            let share = revealed_share(self.rt.chain().as_ref(), v, p).await?;
-            self.rt.store().put_scratch(&bucket, &name, &pilvi::serialize_share(&share)).await?;
-            self.rt.warn_once(format!("revealed/{}/{p}", hex::encode(v.addr)), || {
-                format!("pq: [vss {}] position {p} recovered from the public reveal", short(&v.addr))
-            });
+            let share = revealed_share(self.chain.as_ref(), v, p).await?;
+            self.store.put_scratch(&bucket, &name, &pilvi::serialize_share(&share)).await?;
+            wlog!("pq: [vss {}] position {p} recovered from the public reveal", short(&v.addr));
         }
         Ok(true)
     }
@@ -123,7 +123,7 @@ impl Holder {
         // A real read, not the manifest: an ACK must mean "stored". A position without a key
         // gets no ciphertext and never ACKs.
         let Some((bucket, name)) = vss_slot(v, p)? else { return Ok(true) };
-        let stored = self.rt.store().get_scratch(&bucket, &name).await?.is_some() || self.pull_dealing(v, p, &bucket, &name).await?;
+        let stored = self.store.get_scratch(&bucket, &name).await?.is_some() || self.pull_dealing(v, p, &bucket, &name).await?;
         if !stored {
             return Ok(false);
         }
@@ -131,20 +131,18 @@ impl Holder {
             VssLayout::Single { .. } => None,
             VssLayout::Dual { .. } => Some(p as u64),
         };
-        self.rt.chain().vss_ack(&v.addr, position).await.context("ACK")?;
+        self.chain.vss_ack(&v.addr, position).await.context("ACK")?;
         Ok(true)
     }
 
     /// One pull of position `p`'s ciphertext unless it is backing off; `true` = stored now.
     async fn pull_dealing(&self, v: &PqVssSession, p: usize, bucket: &Addr, name: &str) -> Result<bool> {
-        let endpoint = self.rt.endpoint_of(&v.s.dealer).await?;
-        let (rt, slot) = (&self.rt, p as u64);
-        Ok(rt
-            .pull(&self.backoff, &v.s.dealer, &endpoint, MsgKind::Dealing, &v.addr, slot, slot, |body| async move {
-                let share = self.verify_dealing(v, p, &body)?;
-                rt.store().put_scratch(bucket, name, &pilvi::serialize_share(&share)).await
-            })
-            .await)
+        let endpoint = self.chain.endpoint_of(&v.s.dealer).await?;
+        Ok(pull::pull(&self.backoff, &endpoint, MsgKind::Dealing, &v.addr, p as u64, |body| async move {
+            let share = self.verify_dealing(v, p, &body)?;
+            self.store.put_scratch(bucket, name, &pilvi::serialize_share(&share)).await
+        })
+        .await)
     }
 
     /// Check a pulled dealing for position `p` of `v` and decrypt and verify it: digest against

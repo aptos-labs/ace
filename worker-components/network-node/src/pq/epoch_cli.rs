@@ -7,6 +7,7 @@
 //! same pull protocol, including the local fast path for pulls from ourselves.
 
 use super::maintainer::NetworkObservation;
+use super::chain::PqChain;
 use super::protocols::epoch_change::{Client, Env, Role};
 use super::types::Addr;
 use crate::wlog;
@@ -47,7 +48,7 @@ pub(super) struct Clients {
 
 impl Clients {
     pub(super) fn reconcile(&mut self, env: &Arc<Env>, obs: &NetworkObservation) {
-        let me = env.rt.me();
+        let me = env.chain.me();
         let running = obs.epoch_change.as_ref().filter(|e| !e.failed);
         let current = obs.cur_nodes.contains(&me).then_some(Epoch { number: obs.epoch, created_by: obs.pq_current });
         let next = running

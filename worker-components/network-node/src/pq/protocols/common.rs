@@ -4,17 +4,53 @@
 //! What the protocol instances have in common: polling, ownership of child instances, the
 //! touch policy and the shutdown convention of `run(cfg, shutdown_rx)`.
 
-use super::super::runtime::{Connect, Runtime};
+use super::super::chain::{self, AptosPqChain, ChainConfig, PqChain};
 use super::super::types::{addr_hex, Addr};
 use super::{vss_dealer as dealer, vss_recipient as holder};
 use crate::wlog;
+use ace_state_store::PqState;
 use anyhow::Result;
 use std::collections::HashSet;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use vss_common::should_submit_rotating_touch;
+
+/// What a protocol connects to: the chain, the account and the state store. Each protocol
+/// opens what it uses ([`Connect::chain`], [`Connect::store`]): the first use in a process opens
+/// it, later ones get the same.
+#[derive(Debug, Clone)]
+pub struct Connect {
+    pub rpc_url: String,
+    pub rpc_api_key: Option<String>,
+    pub rpc_gas_key: Option<String>,
+    /// The deployment's core address (`ace_core::core`).
+    pub ace_core: String,
+    pub account_addr: String,
+    /// Ed25519 private key hex (0x prefix optional).
+    pub account_sk_hex: String,
+    /// `file://…`, `sqlite://…`, … ([`ace_state_store`]).
+    pub state_store: String,
+}
+
+impl Connect {
+    pub fn chain(&self) -> Result<Arc<AptosPqChain>> {
+        chain::init_or_get(&ChainConfig {
+            rpc_url: self.rpc_url.clone(),
+            rpc_api_key: self.rpc_api_key.clone(),
+            rpc_gas_key: self.rpc_gas_key.clone(),
+            ace_core: self.ace_core.clone(),
+            worker_addr: self.account_addr.clone(),
+            worker_sk_hex: self.account_sk_hex.clone(),
+        })
+    }
+
+    pub async fn store(&self) -> Result<Arc<PqState>> {
+        crate::state_store::init_or_get(&self.state_store).await
+    }
+}
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -71,8 +107,8 @@ where
     }
 }
 
-/// Run `work` until it ends or `shutdown_rx` fires. A protocol that serves peers on a port of its
-/// own (`serving`) then keeps serving until `shutdown_rx` fires.
+/// Run `work` until it ends or `shutdown_rx` fires. A protocol that serves peers on a port
+/// (`serving`) then keeps serving until `shutdown_rx` fires.
 pub async fn until_shutdown(
     mut shutdown_rx: oneshot::Receiver<()>,
     serving: bool,
@@ -98,12 +134,11 @@ pub fn should_touch(idx: Option<usize>, n: usize) -> bool {
 /// Whether a running phase (`in_progress`) has passed its deadline (`expired(now)`): then every
 /// participant touches, whatever its rotating slot, so the phase closes promptly (the chain
 /// closes it only on a `touch`).
-pub async fn phase_expired(rt: &Runtime, in_progress: bool, expired: impl FnOnce(u64) -> bool) -> bool {
-    use super::super::chain::PqChain;
+pub async fn phase_expired(chain: &AptosPqChain, in_progress: bool, expired: impl FnOnce(u64) -> bool) -> bool {
     if !in_progress {
         return false;
     }
-    match rt.chain().now_micros().await {
+    match chain.now_micros().await {
         Ok(now) => expired(now),
         Err(e) => {
             wlog!("pq: read ledger time: {:#}", e);
@@ -132,12 +167,12 @@ impl VssClients {
         }
         if let Some(dk) = pke_dk_hex {
             for &s in sessions {
-                let cfg = holder::RunConfig { connect: connect.for_child(), vss_session: addr_hex(&s), pke_dk_hex: dk.clone() };
+                let cfg = holder::RunConfig { connect: connect.clone(), vss_session: addr_hex(&s), pke_dk_hex: dk.clone() };
                 self.holders.start(s, as_child("vss holder", s, move |rx| holder::run(cfg, rx)));
             }
         }
         if let Some(s) = dealer {
-            let cfg = dealer::RunConfig { connect: connect.for_child(), vss_session: addr_hex(&s) };
+            let cfg = dealer::RunConfig { connect: connect.clone(), vss_session: addr_hex(&s), serve_port: None };
             self.dealers.start(s, as_child("vss dealer", s, move |rx| dealer::run(cfg, rx)));
         }
     }

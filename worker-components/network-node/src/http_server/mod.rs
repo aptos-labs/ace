@@ -24,10 +24,6 @@ mod status;
 #[cfg(test)]
 mod tests;
 
-/// The worker's PQ PRF partial for a payload (for the PQ node tests, `pq::tests`).
-#[cfg(test)]
-pub(crate) use self::flows::pq_prf::partial_bytes as pq_prf_partial_bytes;
-
 pub use self::serve::{
     run_secrets_admin_server, run_secrets_server, run_user_admin_server, run_user_server,
 };

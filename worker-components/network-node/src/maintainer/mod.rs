@@ -10,7 +10,6 @@ mod servers;
 
 use crate::config::{HandlerLocalConfig, MaintainerConfig};
 use crate::secrets::LocalSecrets;
-use crate::state_store::open_state_store;
 use crate::{pq, wlog};
 use anyhow::Result;
 use std::sync::Arc;
@@ -49,7 +48,7 @@ pub(crate) async fn run_with_maintainer(
     };
     wlog!("network-node: starting (account={} core={})", node.account_addr, node.core);
 
-    let pq = start_pq(&config, &node, &sk).await?;
+    let pq = start_pq(&config, &node).await?;
     let pq_routes = || pq.as_ref().map(|m| pq::pq_router(m.serve_target()));
     let local = LocalSecrets::new();
     if let Some(h) = handler_local {
@@ -74,21 +73,24 @@ pub(crate) async fn run_with_maintainer(
 }
 
 /// The PQ node, if a state store is configured.
-async fn start_pq(
-    config: &MaintainerConfig,
-    node: &NodeIdentity,
-    sk: &ed25519_dalek::SigningKey,
-) -> Result<Option<Arc<pq::PqMaintainer>>> {
-    match open_state_store(config.state_store.as_deref()).await? {
-        Some(store) => {
-            let endpoint = config.endpoint.clone().filter(|e| !e.is_empty()).ok_or_else(|| {
-                anyhow::anyhow!("--endpoint (ACE_ENDPOINT / ACE_CONFIG_JSON.endpoint) is required with a state store")
-            })?;
-            Ok(Some(pq::PqMaintainer::start(node.rpc.clone(), &node.account_addr, sk.clone(), store, endpoint)?))
-        }
-        None => {
-            wlog!("network-node: no state store: maintaining the network only (no PQ secrets)");
-            Ok(None)
-        }
-    }
+async fn start_pq(config: &MaintainerConfig, node: &NodeIdentity) -> Result<Option<Arc<pq::PqMaintainer>>> {
+    let Some(state_store) = config.state_store.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        wlog!("network-node: no state store: maintaining the network only (no PQ secrets)");
+        return Ok(None);
+    };
+    let endpoint = config.endpoint.clone().filter(|e| !e.is_empty()).ok_or_else(|| {
+        anyhow::anyhow!("--endpoint (ACE_ENDPOINT / ACE_CONFIG_JSON.endpoint) is required with a state store")
+    })?;
+    let connect = pq::Connect {
+        rpc_url: config.ace_deployment_api.clone(),
+        rpc_api_key: config.ace_deployment_apikey.clone(),
+        rpc_gas_key: config.ace_deployment_gaskey.clone(),
+        // The maintainer follows version handoffs: each call goes to the version that created
+        // the session it is about.
+        ace_contract: None,
+        account_addr: node.account_addr.clone(),
+        account_sk_hex: config.account_sk_hex.clone(),
+        state_store: state_store.to_string(),
+    };
+    Ok(Some(pq::PqMaintainer::start(connect, endpoint).await?))
 }

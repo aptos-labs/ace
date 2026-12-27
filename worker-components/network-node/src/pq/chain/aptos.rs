@@ -65,8 +65,6 @@ impl AptosPqChain {
         Ok(version)
     }
 
-    /// The version other reads go to.
-
     /// Submit `<version>::<module_fn>`. A write to a version that is not the current one is
     /// skipped and reported as done: nothing reads that version's sessions any more.
     async fn submit(&self, version: &Addr, module_fn: &str, args: &[TxnArg<'_>]) -> Result<()> {

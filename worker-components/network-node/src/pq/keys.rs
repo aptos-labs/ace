@@ -44,7 +44,7 @@
 //! **Erasure.** A seed is deleted with everything else stored under its epoch change once the
 //! network snapshot no longer shows that epoch change as current, previous (during the buffer
 //! window) or running, and at once when it shows the attempt FAILED (`retention::needed`,
-//! `NodeContext::erase_attempt`).
+//! `Runtime::erase_attempt`).
 
 use super::chain::{PqChain, Registration};
 use super::types::Addr;
@@ -181,6 +181,34 @@ async fn register(chain: &dyn PqChain, store: &PqState, ec: &Addr, endpoint: &st
     Ok(KeyAction::Registered { epoch_change: *ec, fresh_seed })
 }
 
+/// The X-Wing decryption key of the wire form `pke.DecryptionKey.toBytes()` (`02 ‖ ULEB(32) ‖
+/// seed`), as hex.
+pub fn xwing_dk_from_wire_hex(hex_str: &str) -> Result<pke_xwing::DecryptionKey> {
+    let b = hex::decode(hex_str.trim_start_matches("0x")).context("decryption key is not hex")?;
+    match b.split_first() {
+        Some((2, rest)) => pke_xwing::DecryptionKey::from_bytes(rest),
+        _ => anyhow::bail!("not an X-Wing decryption key (scheme byte 02 expected)"),
+    }
+}
+
+/// Error unless `info` (what a session lists for a holder) is the key `dk` belongs to.
+pub fn check_listed_key(dk: &pke_xwing::DecryptionKey, info: &super::chain::HolderInfo) -> Result<()> {
+    if pke_xwing::derive_encryption_key(dk)? != info.xwing_key()? {
+        anyhow::bail!("the key this session lists for this node is not the one its seed derives");
+    }
+    Ok(())
+}
+
+/// The decryption key a protocol instance decrypts with: the one it was given (`pke_dk_hex`, the
+/// wire form), or else the one the epoch seed stored under `ec` derives. `None`: neither exists
+/// (a node that lost its store), so the node cannot receive anything in `ec`.
+pub async fn resolve_dk(store: &PqState, ec: &Addr, pke_dk_hex: Option<&str>) -> Result<Option<pke_xwing::DecryptionKey>> {
+    match pke_dk_hex {
+        Some(h) => xwing_dk_from_wire_hex(h).map(Some),
+        None => share_dk(store, ec).await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,22 +241,4 @@ mod tests {
         assert_eq!(pke_xwing::decrypt(&dk, &c1, &ad).unwrap(), b"opening");
         assert!(pke_xwing::decrypt(&dk, &c1, &dealing_ad(&[6u8; 32], 3)).is_err());
     }
-}
-
-/// The X-Wing decryption key of the wire form `pke.DecryptionKey.toBytes()` (`02 ‖ ULEB(32) ‖
-/// seed`), as hex.
-pub fn xwing_dk_from_wire_hex(hex_str: &str) -> Result<pke_xwing::DecryptionKey> {
-    let b = hex::decode(hex_str.trim_start_matches("0x")).context("decryption key is not hex")?;
-    match b.split_first() {
-        Some((2, rest)) => pke_xwing::DecryptionKey::from_bytes(rest),
-        _ => anyhow::bail!("not an X-Wing decryption key (scheme byte 02 expected)"),
-    }
-}
-
-/// Error unless `info` (what a session lists for a holder) is the key `dk` belongs to.
-pub fn check_listed_key(dk: &pke_xwing::DecryptionKey, info: &super::chain::HolderInfo) -> Result<()> {
-    if pke_xwing::derive_encryption_key(dk)? != info.xwing_key()? {
-        anyhow::bail!("the key this session lists for this node is not the one its seed derives");
-    }
-    Ok(())
 }

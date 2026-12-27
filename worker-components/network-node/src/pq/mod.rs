@@ -18,25 +18,22 @@
 //!   [`AptosPqChain`], the implementation over the Aptos REST API, which routes
 //!   each call to the version of the ACE packages that created the session it
 //!   is about.
-//! * [`vss`] — the [`VssBackend`] trait (Π_LA dealing / verification / reveal
-//!   encoding) and [`PilviVss`], its implementation over `pilvi::vss`.
+//! * [`vss`] — [`PilviVss`]: Π_LA dealing / verification / reveal encoding over `pilvi::vss`.
 //! * [`wire`] — point-to-point messages, **pulled by the recipient**: signed
 //!   pull requests, dealing ciphertexts (authenticated by the on-chain
 //!   `ct_digest`) and DKR masked openings (signed by the sender's account key,
 //!   X-Wing encrypted to the recipient).
-//! * [`transport`] — the pull client ([`PqTransport`], HTTP implementation),
-//!   pull backoff, the per-requester rate limiter and the one HTTP route
-//!   (`POST /pq/v1/fetch`). Nodes accept no unsolicited large uploads.
-//! * [`recipient`] — the VSS recipient client: a session, an account, a key and a state store
-//!   are all it needs (`network-node pq-vss-recipient`); the DKG and DKR clients start it with
-//!   their own handles.
+//! * [`transport`] — the pull client (HTTP), pull backoff, the per-requester rate limiter
+//!   and the one HTTP route (`POST /pq/v1/fetch`). Nodes accept no unsolicited large uploads.
+//! * [`runtime`] — the process-level resources every protocol shares: chain connection,
+//!   state store, account key, pull client, pull server and the handlers registered with it,
+//!   and erasure of an epoch change's material. Opened by the first protocol that runs.
+//! * [`shares`] — what a node keeps of the sessions it takes part in, and where.
+//! * [`protocols`] — the protocols, each a flat `run(cfg, shutdown_rx)` that is also a
+//!   `network-node` command: VSS recipient, VSS dealer, DKG, DKR, and the maintainer's
+//!   epoch-change client, which starts the others.
 //! * `epoch_cli` — one async client per committee membership, including
 //!   both sides of an epoch change for a returning worker.
-//! * [`node`] — epoch change, DKG, DKR and VSS clients. A parent
-//!   launches each immediate child once. [`NodeContext`] shares the store,
-//!   chain and pull server, which serves peers while old shares are retained.
-//! * [`limits`] — [`ChainLimits`]: caps on one node's chain reads and
-//!   transactions in flight.
 //! * [`retention`] — which epoch changes' material a node keeps, decided
 //!   locally from one network snapshot, and the guard against stale
 //!   snapshots (ledger versions).
@@ -48,25 +45,20 @@
 pub mod chain;
 mod epoch_cli;
 pub mod keys;
-pub mod limits;
 pub mod maintainer;
-pub mod node;
-pub mod recipient;
+pub mod protocols;
 pub mod retention;
+pub mod runtime;
+pub mod shares;
 pub mod transport;
 pub mod types;
 pub mod vss;
 pub mod wire;
 
-#[cfg(test)]
-mod fake_chain;
-#[cfg(test)]
-mod tests;
-
 pub use chain::{AptosPqChain, PqChain};
-pub use limits::ChainLimits;
 pub use maintainer::{NetworkObservation, PqMaintainer, RunningEpochChange};
-pub use node::{run_session, NodeContext, PqConfig, SessionRun, TouchPolicy};
-pub use transport::{pq_router, HttpTransport, PqServe, PqServeTarget, PqTransport};
+pub use protocols::{dkg, dkr, vss_dealer, vss_recipient};
+pub use runtime::{Connect, Runtime};
+pub use transport::{pq_router, HttpTransport, PqServe, PqServeTarget};
 pub use types::{Addr, VssLayout};
-pub use vss::{PilviVss, VssBackend};
+pub use vss::PilviVss;

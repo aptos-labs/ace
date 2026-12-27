@@ -3,7 +3,7 @@
 
 //! Point-to-point transport for PQ messages: **recipients pull** (protocols.md §6.6).
 //!
-//! **Client.** [`PqTransport::fetch`] makes one attempt: it POSTs a signed pull request
+//! **Client.** [`HttpTransport::fetch`] makes one attempt: it POSTs a signed pull request
 //! ([`super::wire::SignedPullRequest`]) to the endpoint the responder registered with the
 //! epoch-change attempt the item belongs to (`epoch_change::registrations_bcs`) and returns the
 //! response body (at most [`MAX_RESPONSE_BYTES`]). The node verifies the item
@@ -52,13 +52,6 @@ impl std::fmt::Display for FetchError {
             FetchError::Retry(m) => write!(f, "{m}"),
         }
     }
-}
-
-#[async_trait::async_trait]
-pub trait PqTransport: Send + Sync {
-    /// One pull attempt: send the BCS `SignedPullRequest` to `from`, which serves at `endpoint`
-    /// (the one the session lists for it), and return the response body.
-    async fn fetch(&self, from: &Addr, endpoint: &str, request: Vec<u8>) -> Result<Vec<u8>, FetchError>;
 }
 
 /// Why a pull was not served (server side).
@@ -112,7 +105,7 @@ impl ServeError {
     }
 }
 
-/// Answers pull requests. Implemented by `NodeContext`.
+/// Answers pull requests. Implemented by [`super::runtime::Runtime`].
 #[async_trait::async_trait]
 pub trait PqServe: Send + Sync {
     /// `request`: the BCS `SignedPullRequest`. Returns the BCS item.
@@ -158,9 +151,10 @@ impl HttpTransport {
     }
 }
 
-#[async_trait::async_trait]
-impl PqTransport for HttpTransport {
-    async fn fetch(&self, _from: &Addr, endpoint: &str, request: Vec<u8>) -> Result<Vec<u8>, FetchError> {
+impl HttpTransport {
+    /// One pull attempt: send the BCS `SignedPullRequest` to `from`, which serves at `endpoint`
+    /// (the one the session lists for it), and return the response body.
+    pub async fn fetch(&self, _from: &Addr, endpoint: &str, request: Vec<u8>) -> Result<Vec<u8>, FetchError> {
         let url = format!("{}{}", endpoint.trim_end_matches('/'), PULL_PATH);
         let resp = self
             .client

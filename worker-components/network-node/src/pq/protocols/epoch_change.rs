@@ -3,15 +3,31 @@
 
 //! One committee's side of a single epoch-change attempt. The network
 //! still owns network::touch and reports promotion, rollback or retirement.
-//! This client discovers its own protocol children from epoch_change::Session.
+//! This client discovers its own protocol children from epoch_change::Session and starts them
+//! like any parent protocol: by building each child's flat configuration and calling its `run`.
 
-use super::client::POLL_INTERVAL;
-use super::*;
+use super::super::chain::*;
+use super::super::keys;
+use super::super::runtime::Runtime;
+use super::super::shares::short;
+use super::super::types::{addr_hex, Addr};
+use super::common::{as_child, Children, POLL_INTERVAL};
+use super::{dkg, dkr};
+use crate::wlog;
+use anyhow::Result;
+use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+/// What the maintainer's epoch clients run against.
+pub struct Env {
+    pub rt: Arc<Runtime>,
+    /// This node's public endpoint, registered with every attempt it takes part in.
+    pub endpoint: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::pq) enum Role {
+pub enum Role {
     /// A returning member registers through its incoming client only.
     Source {
         register: bool,
@@ -24,55 +40,69 @@ pub(in crate::pq) enum Role {
 
 /// The owning epoch drops this handle on rollback or retirement. Dropping
 /// the task set cancels the client, which in turn owns all its children.
-pub(in crate::pq) struct Client {
-    pub(in crate::pq) session: Addr,
+pub struct Client {
+    pub session: Addr,
     role: watch::Sender<Role>,
     _task: JoinSet<()>,
 }
 
 impl Client {
-    pub(in crate::pq) fn start(node: Arc<NodeContext>, session: Addr, initial: Role) -> Self {
+    pub fn start(env: Arc<Env>, session: Addr, initial: Role) -> Self {
         let (role, rx) = watch::channel(initial);
         let mut tasks = JoinSet::new();
-        tasks.spawn(run(node, session, rx));
+        tasks.spawn(run(env, session, rx));
         Self { session, role, _task: tasks }
     }
 
-    pub(in crate::pq) fn promote(&self, sessions: Vec<Addr>) {
+    pub fn promote(&self, sessions: Vec<Addr>) {
         self.role.send_replace(Role::Promoted(sessions));
     }
 }
 
-async fn run(node: Arc<NodeContext>, id: Addr, mut role: watch::Receiver<Role>) {
+fn dkg_child(env: &Env, s: Addr) -> impl std::future::Future<Output = ()> {
+    let cfg = dkg::RunConfig { connect: env.rt.connect().clone(), dkg_session: addr_hex(&s), pke_dk_hex: None, serve_port: None };
+    as_child("dkg", s, move |rx| dkg::run(cfg, rx))
+}
+
+fn dkr_child(env: &Env, s: Addr, side: dkr::Side) -> impl std::future::Future<Output = ()> {
+    let cfg = dkr::RunConfig {
+        connect: env.rt.connect().clone(),
+        dkr_session: addr_hex(&s),
+        pke_dk_hex: None,
+        serve_port: None,
+        side: Some(side),
+    };
+    as_child("dkr", s, move |rx| dkr::run(cfg, rx))
+}
+
+async fn run(env: Arc<Env>, id: Addr, mut role: watch::Receiver<Role>) {
+    let rt = &env.rt;
     let mut children = Children::default();
     let mut registration = JoinSet::new();
     if matches!(*role.borrow(), Role::Incoming | Role::Source { register: true }) {
-        registration.spawn(register_if_needed(node.clone(), id));
+        registration.spawn(register_if_needed(env.clone(), id));
     }
-    while !node.is_erased(&id) {
+    while !rt.is_erased(&id) {
         let phase = role.borrow_and_update().clone();
         if let Role::Promoted(sessions) = phase {
             registration.shutdown().await;
             for s in sessions {
-                children.start(s, recover(node.clone(), s));
+                children.start(s, recover(env.clone(), s));
             }
             // Leave existing tasks to observe their terminal state.
             // Only missed DKGs can still assemble a share.
             children.finish().await;
             return;
         }
-        match node.chain.epoch_change_subsessions(&id).await {
+        match rt.chain().epoch_change_subsessions(&id).await {
             Ok((dkrs, dkgs)) => {
                 for s in dkrs {
-                    if matches!(phase, Role::Source { .. }) {
-                        children.start(s, dkr::source::run(node.clone(), s));
-                    } else {
-                        children.start(s, dkr::destination::run(node.clone(), s));
-                    }
+                    let side = if matches!(phase, Role::Source { .. }) { dkr::Side::Old } else { dkr::Side::New };
+                    children.start(s, dkr_child(&env, s, side));
                 }
                 if phase == Role::Incoming {
                     for s in dkgs {
-                        children.start(s, dkg::run(node.clone(), s));
+                        children.start(s, dkg_child(&env, s));
                     }
                 }
             }
@@ -86,10 +116,10 @@ async fn run(node: Arc<NodeContext>, id: Addr, mut role: watch::Receiver<Role>) 
 }
 
 /// The current-secret list contains addresses without a session kind.
-async fn recover(node: Arc<NodeContext>, s: Addr) {
+async fn recover(env: Arc<Env>, s: Addr) {
     loop {
-        match node.chain.session_kind(&s).await {
-            Ok(SessionKind::PqDkg) => return dkg::run(node, s).await,
+        match env.rt.chain().session_kind(&s).await {
+            Ok(SessionKind::PqDkg) => return dkg_child(&env, s).await,
             // The DKR opening window closed before promotion. Only DKG
             // can still assemble a share from its stored contributions.
             Ok(SessionKind::PqDkr) => return,
@@ -100,16 +130,17 @@ async fn recover(node: Arc<NodeContext>, s: Addr) {
     }
 }
 
-async fn register_if_needed(node: Arc<NodeContext>, id: Addr) {
+async fn register_if_needed(env: Arc<Env>, id: Addr) {
+    let rt = &env.rt;
     // Only committee members reach here. On a view error prefer an extra
     // registration to missing the key window.
-    match node.chain.must_register(&id).await {
+    match rt.chain().must_register(&id).await {
         Ok(false) => return,
         Err(e) => wlog!("pq: [epoch change {}] must_register: {e:#}", short(&id)),
         Ok(true) => {}
     }
-    while !node.is_erased(&id) {
-        match register(&node, id).await {
+    while !rt.is_erased(&id) {
+        match register(&env, id).await {
             Ok(()) => return,
             Err(e) => wlog!("pq: [epoch change {}] register: {e:#}", short(&id)),
         }
@@ -117,11 +148,12 @@ async fn register_if_needed(node: Arc<NodeContext>, id: Addr) {
     }
 }
 
-pub(super) async fn register(node: &NodeContext, id: Addr) -> Result<()> {
-    if node.is_erased(&id) {
+pub async fn register(env: &Env, id: Addr) -> Result<()> {
+    let rt = &env.rt;
+    if rt.is_erased(&id) {
         return Ok(());
     }
-    match keys::ensure_attempt_key(node.chain.as_ref(), &node.store, &id, node.endpoint()).await? {
+    match keys::ensure_attempt_key(rt.chain().as_ref(), rt.store(), &id, &env.endpoint).await? {
         keys::KeyAction::Registered { fresh_seed, .. } => {
             wlog!("pq: registered X-Wing epoch key and endpoint for epoch change {} (fresh_seed={})", addr_hex(&id), fresh_seed)
         }

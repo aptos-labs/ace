@@ -7,8 +7,7 @@
 //! same pull protocol, including the local fast path for pulls from ourselves.
 
 use super::maintainer::NetworkObservation;
-use super::node::epoch_change::{Client, Role};
-use super::node::NodeContext;
+use super::protocols::epoch_change::{Client, Env, Role};
 use super::types::Addr;
 use crate::wlog;
 use std::collections::HashMap;
@@ -47,13 +46,8 @@ pub(super) struct Clients {
 }
 
 impl Clients {
-    #[cfg(test)]
-    pub(super) fn observe(&self, number: u64) -> Option<watch::Receiver<Phase>> {
-        self.live.iter().find(|(id, _)| id.number == number).map(|(_, tx)| tx.subscribe())
-    }
-
-    pub(super) fn reconcile(&mut self, node: &Arc<NodeContext>, obs: &NetworkObservation) {
-        let me = node.me();
+    pub(super) fn reconcile(&mut self, env: &Arc<Env>, obs: &NetworkObservation) {
+        let me = env.rt.me();
         let running = obs.epoch_change.as_ref().filter(|e| !e.failed);
         let current = obs.cur_nodes.contains(&me).then_some(Epoch { number: obs.epoch, created_by: obs.pq_current });
         let next = running
@@ -63,7 +57,7 @@ impl Clients {
         self.live.retain(|id, tx| (Some(*id) == current || Some(*id) == next) && !tx.is_closed());
         if let Some(id) = current {
             self.update(
-                node,
+                env,
                 id,
                 Phase::Active {
                     recovery_sessions: obs.pq_secret_sessions.clone(),
@@ -72,16 +66,16 @@ impl Clients {
             );
         }
         if let Some(id) = next {
-            self.update(node, id, Phase::Pending);
+            self.update(env, id, Phase::Pending);
         }
     }
 
-    fn update(&mut self, node: &Arc<NodeContext>, id: Epoch, phase: Phase) {
+    fn update(&mut self, env: &Arc<Env>, id: Epoch, phase: Phase) {
         use std::collections::hash_map::Entry;
         match self.live.entry(id) {
             Entry::Vacant(entry) => {
                 let (tx, rx) = watch::channel(phase);
-                tokio::spawn(run(id, node.clone(), rx));
+                tokio::spawn(run(id, env.clone(), rx));
                 entry.insert(tx);
             }
             Entry::Occupied(entry) => {
@@ -100,7 +94,7 @@ impl Clients {
 /// The maintainer owns network polling, ledger ordering and retirement.
 /// Session calls resolve their own package, even across a version handoff.
 /// Dropping the sender ends this membership and both of its protocol trees.
-async fn run(id: Epoch, node: Arc<NodeContext>, mut phase: watch::Receiver<Phase>) {
+async fn run(id: Epoch, env: Arc<Env>, mut phase: watch::Receiver<Phase>) {
     wlog!("network-node: [pq] starting epoch {} client", id.number);
     let mut incoming = None;
     let mut outgoing: Option<Client> = None;
@@ -108,7 +102,7 @@ async fn run(id: Epoch, node: Arc<NodeContext>, mut phase: watch::Receiver<Phase
         match phase.borrow_and_update().clone() {
             Phase::Pending => {
                 if let Some(session) = id.created_by {
-                    incoming.get_or_insert_with(|| Client::start(node.clone(), session, Role::Incoming));
+                    incoming.get_or_insert_with(|| Client::start(env.clone(), session, Role::Incoming));
                 }
             }
             Phase::Active { recovery_sessions, outgoing: change } => {
@@ -116,13 +110,13 @@ async fn run(id: Epoch, node: Arc<NodeContext>, mut phase: watch::Receiver<Phase
                     match &incoming {
                         Some(client) => client.promote(recovery_sessions),
                         None => {
-                            incoming = Some(Client::start(node.clone(), session, Role::Promoted(recovery_sessions)))
+                            incoming = Some(Client::start(env.clone(), session, Role::Promoted(recovery_sessions)))
                         }
                     }
                 }
                 if outgoing.as_ref().map(|c| c.session) != change.map(|c| c.session) {
                     outgoing = change
-                        .map(|c| Client::start(node.clone(), c.session, Role::Source { register: c.register_key }));
+                        .map(|c| Client::start(env.clone(), c.session, Role::Source { register: c.register_key }));
                 }
             }
         }

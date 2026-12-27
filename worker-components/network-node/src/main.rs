@@ -38,10 +38,9 @@ enum Commands {
     PqDkr(DkrArgs),
 }
 
-/// Flags of the commands that serve peers (they host a dealer): the chain, the account, the
-/// state store and the port peers pull from.
+/// What every per-protocol command connects to: the chain, the account and the state store.
 #[derive(Parser)]
-struct HostArgs {
+struct ConnectArgs {
     #[arg(long, default_value = "http://localhost:8080/v1")]
     ace_deployment_api: String,
     #[arg(long)]
@@ -56,76 +55,68 @@ struct HostArgs {
     account_sk: String,
     #[arg(long)]
     state_store: String,
+}
+
+impl ConnectArgs {
+    fn connect(self) -> network_node::pq::Connect {
+        network_node::pq::Connect {
+            rpc_url: self.ace_deployment_api,
+            rpc_api_key: self.ace_deployment_apikey,
+            rpc_gas_key: None,
+            ace_contract: Some(self.ace_deployment_addr),
+            account_addr: self.account_addr,
+            account_sk_hex: self.account_sk,
+            state_store: self.state_store,
+        }
+    }
+}
+
+/// As `vss-recipient run` of the v5 stack, plus the state store the shares are kept in.
+#[derive(Parser)]
+struct VssRecipientArgs {
+    #[command(flatten)]
+    connect: ConnectArgs,
+    #[arg(long)]
+    vss_session: String,
+    /// The decryption key (`pke.DecryptionKey.toBytes()`, hex) of the key the session lists.
+    #[arg(long)]
+    pke_dk: String,
+}
+
+#[derive(Parser)]
+struct VssDealerArgs {
+    #[command(flatten)]
+    connect: ConnectArgs,
+    #[arg(long)]
+    vss_session: String,
     /// Port this node serves peer pulls on; the session must list an endpoint that reaches it.
     #[arg(long)]
     serve_port: u16,
 }
 
 #[derive(Parser)]
-struct VssDealerArgs {
-    #[arg(long)]
-    vss_session: String,
-    #[command(flatten)]
-    host: HostArgs,
-}
-
-#[derive(Parser)]
 struct DkgArgs {
+    #[command(flatten)]
+    connect: ConnectArgs,
     #[arg(long)]
     dkg_session: String,
     /// The decryption key (`pke.DecryptionKey.toBytes()`, hex) of the key the session lists.
     #[arg(long)]
     pke_dk: String,
-    #[command(flatten)]
-    host: HostArgs,
+    #[arg(long)]
+    serve_port: u16,
 }
 
 #[derive(Parser)]
 struct DkrArgs {
+    #[command(flatten)]
+    connect: ConnectArgs,
     #[arg(long)]
     dkr_session: String,
     #[arg(long)]
     pke_dk: String,
-    #[command(flatten)]
-    host: HostArgs,
-}
-
-/// As `vss-recipient run` of the v5 stack, plus the state store the shares are kept in.
-#[derive(Parser)]
-struct VssRecipientArgs {
-    #[arg(long, default_value = "http://localhost:8080/v1")]
-    ace_deployment_api: String,
     #[arg(long)]
-    ace_deployment_apikey: Option<String>,
-    #[arg(long)]
-    ace_deployment_addr: String,
-    #[arg(long)]
-    vss_session: String,
-    #[arg(long)]
-    pke_dk: String,
-    #[arg(long)]
-    account_addr: String,
-    /// Ed25519 private key hex (0x prefix optional).
-    #[arg(long)]
-    account_sk: String,
-    #[arg(long)]
-    state_store: String,
-}
-
-impl HostArgs {
-    fn config(self, session: String, pke_dk: Option<String>) -> network_node::SessionConfig {
-        network_node::SessionConfig {
-            ace_deployment_api: self.ace_deployment_api,
-            ace_deployment_apikey: self.ace_deployment_apikey,
-            ace_contract: self.ace_deployment_addr,
-            account_addr: self.account_addr,
-            account_sk_hex: self.account_sk,
-            state_store: self.state_store,
-            session,
-            serve_port: self.serve_port,
-            pke_dk_hex: pke_dk,
-        }
-    }
+    serve_port: u16,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -403,28 +394,10 @@ fn shutdown_on_ctrl_c() -> oneshot::Receiver<()> {
     shutdown_rx
 }
 
-async fn run_recipient_cmd(a: VssRecipientArgs) {
-    let cfg = network_node::pq::recipient::RunConfig {
-        rpc_url: a.ace_deployment_api,
-        rpc_api_key: a.ace_deployment_apikey,
-        rpc_gas_key: None,
-        ace_contract: a.ace_deployment_addr,
-        vss_session: a.vss_session,
-        account_addr: a.account_addr,
-        account_sk_hex: a.account_sk,
-        pke_dk_hex: a.pke_dk,
-        state_store: a.state_store,
-    };
-    if let Err(e) = network_node::pq::recipient::run(cfg, shutdown_on_ctrl_c()).await {
-        eprintln!("vss-recipient: fatal: {:#}", e);
-        std::process::exit(1);
-    }
-}
-
-async fn run_session_cmd(cfg: network_node::SessionConfig, kind: network_node::SessionRun) {
-    let shutdown_rx = shutdown_on_ctrl_c();
-    if let Err(e) = network_node::run_session_command(cfg, kind, shutdown_rx).await {
-        network_node::wlog!("network-node: fatal: {:#}", e);
+/// Run a protocol command to its end; a failure ends the process.
+async fn finish(name: &str, run: impl std::future::Future<Output = anyhow::Result<()>>) {
+    if let Err(e) = run.await {
+        network_node::wlog!("{name}: fatal: {:#}", e);
         std::process::exit(1);
     }
 }
@@ -448,11 +421,42 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        Commands::PqVssDealer(a) => {
-            run_session_cmd(a.host.config(a.vss_session, None), network_node::SessionRun::VssDealer).await
+        Commands::PqVssRecipient(a) => {
+            use network_node::pq::vss_recipient::{run, RunConfig};
+            let cfg = RunConfig {
+                connect: a.connect.connect(),
+                vss_session: a.vss_session,
+                pke_dk_hex: Some(a.pke_dk),
+                scope: None,
+                segment: None,
+            };
+            finish("vss-recipient", run(cfg, shutdown_on_ctrl_c())).await
         }
-        Commands::PqVssRecipient(a) => run_recipient_cmd(a).await,
-        Commands::PqDkg(a) => run_session_cmd(a.host.config(a.dkg_session, Some(a.pke_dk)), network_node::SessionRun::Dkg).await,
-        Commands::PqDkr(a) => run_session_cmd(a.host.config(a.dkr_session, Some(a.pke_dk)), network_node::SessionRun::Dkr).await,
+        Commands::PqVssDealer(a) => {
+            use network_node::pq::vss_dealer::{run, RunConfig};
+            let cfg = RunConfig { connect: a.connect.connect(), vss_session: a.vss_session, serve_port: Some(a.serve_port), scope: None };
+            finish("vss-dealer", run(cfg, shutdown_on_ctrl_c())).await
+        }
+        Commands::PqDkg(a) => {
+            use network_node::pq::dkg::{run, RunConfig};
+            let cfg = RunConfig {
+                connect: a.connect.connect(),
+                dkg_session: a.dkg_session,
+                pke_dk_hex: Some(a.pke_dk),
+                serve_port: Some(a.serve_port),
+            };
+            finish("pq-dkg", run(cfg, shutdown_on_ctrl_c())).await
+        }
+        Commands::PqDkr(a) => {
+            use network_node::pq::dkr::{run, RunConfig};
+            let cfg = RunConfig {
+                connect: a.connect.connect(),
+                dkr_session: a.dkr_session,
+                pke_dk_hex: Some(a.pke_dk),
+                serve_port: Some(a.serve_port),
+                side: None,
+            };
+            finish("pq-dkr", run(cfg, shutdown_on_ctrl_c())).await
+        }
     }
 }

@@ -1,25 +1,24 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! The Π_LA VSS backend seen by the node plumbing.
+//! Π_LA dealing, verification and reveal encoding as the node plumbing uses them.
 //!
 //! The flows (who deals what, encryption, transport, ACK, reveal path, share assembly) only need
-//! the operations of [`VssBackend`]. [`PilviVss`] implements it with `pilvi::vss` (pilvi
-//! SPEC.md §11), which reproduces `ace::pq_vss` / `ace::pq_rq` bit for bit (Move is normative).
-//! The trait stays as a seam so the node does not depend on pilvi's types beyond `Share`.
+//! the operations of [`PilviVss`], which wraps `pilvi::vss` (pilvi SPEC.md §11) and reproduces
+//! `ace::pq_vss` / `ace::pq_rq` bit for bit (Move is normative).
 //!
 //! Conventions (wire-formats §5, pilvi SPEC.md §11):
 //! - `params.session` is the `pq_vss` session address; positions are global (dual: old holder
 //!   `i` is position `i`, new holder `k` is position `n + k`) and [`VssLayout::locate`] gives the
 //!   committee-local evaluation index.
-//! - [`VssBackend::deal`] is a deterministic function of `(params, dealing_seed)`, including
+//! - [`PilviVss::deal`] is a deterministic function of `(params, dealing_seed)`, including
 //!   the per-position X-Wing `eseed`, so a restarted dealer reproduces its ciphertexts.
 //! - `Dealing::commitments[p]` is `c_p` exactly as the chain recomputes it on reveal, and
 //!   `Dealing::z_hash` is the value posted in `on_dealer_commit`.
-//! - [`VssBackend::verify`] and [`VssBackend::share_from_reveal`] return the secret vector at
+//! - [`PilviVss::verify`] and [`PilviVss::share_from_reveal`] return the secret vector at
 //!   the position's point as a `pilvi::Share` whose index is the committee-local index (ready for
 //!   `pilvi::aggregate`, `masked_opening`, `assemble_new_share`).
-//! - `Dealing::z` and [`VssBackend::reveal`] are `pq_rq` coefficient-form elements (1280 limbs
+//! - `Dealing::z` and [`PilviVss::reveal`] are `pq_rq` coefficient-form elements (1280 limbs
 //!   each) for `on_dealer_upload_z` / `on_dealer_reveal`.
 
 use super::types::{Addr, VssLayout};
@@ -66,34 +65,6 @@ pub struct Reveal {
     pub elements: Vec<Vec<u64>>,
 }
 
-/// Π_LA dealing / verification / reveal encoding. See module docs for the conventions.
-pub trait VssBackend: Send + Sync + 'static {
-    /// Short name for logs.
-    fn name(&self) -> &'static str;
-
-    /// Sample the sharing polynomial(s) from `dealing_seed`, commit and prove.
-    fn deal(&self, params: &VssParams, dealing_seed: &[u8; 32]) -> Result<Dealing>;
-
-    /// Recipient check of one decrypted plaintext against the on-chain commit data (z against
-    /// `z_hash`, the opening against `c_p`, the relation at the position's point). Returns the
-    /// share at the position's evaluation point; its index is the committee-local index.
-    fn verify(&self, params: &VssParams, position: usize, plaintext: &[u8], chain: &CommitView<'_>) -> Result<pilvi::Share>;
-
-    /// The opening of `position` in reveal form for `on_dealer_reveal`.
-    fn reveal(&self, params: &VssParams, dealing: &Dealing, position: usize) -> Result<Reveal>;
-
-    /// A recipient's share from an opening the chain revealed and verified
-    /// (`reveal_verified[p]`), with z as uploaded on chain.
-    fn share_from_reveal(
-        &self,
-        params: &VssParams,
-        position: usize,
-        reveal: &Reveal,
-        z: &[Vec<u64>],
-        chain: &CommitView<'_>,
-    ) -> Result<pilvi::Share>;
-}
-
 /// `pilvi::vss`, the Π_LA hash-commitment VSS of `ace::pq_vss`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PilviVss;
@@ -111,12 +82,13 @@ fn perr(e: pilvi::Error) -> anyhow::Error {
     anyhow!("pilvi::vss: {e}")
 }
 
-impl VssBackend for PilviVss {
-    fn name(&self) -> &'static str {
+/// Π_LA dealing / verification / reveal encoding. See module docs for the conventions.
+impl PilviVss {
+    pub fn name(&self) -> &'static str {
         "pilvi::vss"
     }
 
-    fn deal(&self, params: &VssParams, dealing_seed: &[u8; 32]) -> Result<Dealing> {
+    pub fn deal(&self, params: &VssParams, dealing_seed: &[u8; 32]) -> Result<Dealing> {
         let d = pilvi::vss::Dealing::deal(dealing_seed, &params.session, pilvi_params(&params.layout), None)
             .map_err(perr)?;
         let n = d.params().num_positions();
@@ -131,7 +103,7 @@ impl VssBackend for PilviVss {
         })
     }
 
-    fn verify(&self, params: &VssParams, position: usize, plaintext: &[u8], chain: &CommitView<'_>) -> Result<pilvi::Share> {
+    pub fn verify(&self, params: &VssParams, position: usize, plaintext: &[u8], chain: &CommitView<'_>) -> Result<pilvi::Share> {
         pilvi::vss::verify_plaintext(
             &params.session,
             &pilvi_params(&params.layout),
@@ -144,7 +116,7 @@ impl VssBackend for PilviVss {
         .map_err(perr)
     }
 
-    fn reveal(&self, _params: &VssParams, dealing: &Dealing, position: usize) -> Result<Reveal> {
+    pub fn reveal(&self, _params: &VssParams, dealing: &Dealing, position: usize) -> Result<Reveal> {
         let pt = dealing
             .plaintexts
             .get(position)
@@ -153,7 +125,7 @@ impl VssBackend for PilviVss {
         Ok(Reveal { salt: decoded.opening.salt, elements: decoded.opening.elements.clone() })
     }
 
-    fn share_from_reveal(
+    pub fn share_from_reveal(
         &self,
         params: &VssParams,
         position: usize,

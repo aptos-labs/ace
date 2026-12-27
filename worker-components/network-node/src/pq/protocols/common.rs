@@ -161,7 +161,14 @@ impl VssClients {
     /// Start what is not running yet. `dealer`: the session this node deals. `pke_dk_hex`: the
     /// key the holders decrypt with; `None`: this node holds no key in these sessions, so it
     /// receives nothing (it can still deal).
-    pub fn discover(&mut self, connect: &Connect, pke_dk_hex: &Option<String>, sessions: &[Addr], dealer: Option<Addr>) {
+    pub fn discover(
+        &mut self,
+        connect: &Connect,
+        serve_port: Option<u16>,
+        pke_dk_hex: &Option<String>,
+        sessions: &[Addr],
+        dealer: Option<Addr>,
+    ) {
         if self.stopped {
             return;
         }
@@ -172,7 +179,7 @@ impl VssClients {
             }
         }
         if let Some(s) = dealer {
-            let cfg = dealer::RunConfig { connect: connect.clone(), vss_session: addr_hex(&s), serve_port: None };
+            let cfg = dealer::RunConfig { connect: connect.clone(), vss_session: addr_hex(&s), serve_port };
             self.dealers.start(s, as_child("vss dealer", s, move |rx| dealer::run(cfg, rx)));
         }
     }

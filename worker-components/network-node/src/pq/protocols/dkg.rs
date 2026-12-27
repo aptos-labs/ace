@@ -8,7 +8,6 @@
 //! [`RunConfig`] is the flat configuration of `network-node pq-dkg`.
 
 use super::super::chain::*;
-use super::super::http_server;
 use super::super::shares::{encode_share_record, erase_received, has_share_from, received_shares, short};
 use super::super::types::{addr_hex, parse_addr, Addr};
 use super::common::{phase_expired, retry, should_touch, until_shutdown, Connect, VssClients};
@@ -35,9 +34,8 @@ pub struct RunConfig {
 /// process with a serve port) keep serving peers until `shutdown_rx` fires.
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
     let (chain, store) = (cfg.connect.chain()?, cfg.connect.store().await?);
-    http_server::init_or_get(cfg.serve_port)?.start_handling().await?;
     let id = parse_addr(&normalize_account_addr(&cfg.dkg_session))?;
-    let dkg = Dkg { chain, store, id, connect: cfg.connect.clone(), pke_dk_hex: cfg.pke_dk_hex };
+    let dkg = Dkg { chain, store, id, connect: cfg.connect.clone(), serve_port: cfg.serve_port, pke_dk_hex: cfg.pke_dk_hex };
     let work = async {
         let mut vss = VssClients::default();
         while retry("dkg", &id, dkg.advance(&mut vss).await).await {}
@@ -55,6 +53,8 @@ struct Dkg {
     store: Arc<PqState>,
     id: Addr,
     connect: Connect,
+    /// The port the dealer of this node's VSS session serves on.
+    serve_port: Option<u16>,
     pke_dk_hex: Option<String>,
 }
 
@@ -96,7 +96,7 @@ impl Dkg {
     }
 
     fn discover(&self, vss: &mut VssClients, g: &PqDkgSession, i: usize) {
-        vss.discover(&self.connect, &self.pke_dk_hex, &g.vss_sessions, g.vss_sessions.get(i).copied());
+        vss.discover(&self.connect, self.serve_port, &self.pke_dk_hex, &g.vss_sessions, g.vss_sessions.get(i).copied());
     }
 
     /// DKG DONE: sum the contributions of every qualified dealer into this node's share and

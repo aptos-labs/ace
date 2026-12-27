@@ -84,7 +84,7 @@ impl Dst {
             return Ok(true);
         }
         if d.state_code == DKR_STATE_DUAL_GEN_MASK {
-            vss.discover(&self.connect, &self.pke_dk_hex, &d.vss_sessions, None);
+            vss.discover(&self.connect, None, &self.pke_dk_hex, &d.vss_sessions, None);
         } else if vss.stop().await {
             erase_unused(chain, &self.store, &d, |p| p >= n_old).await;
         }

@@ -15,7 +15,6 @@
 
 use super::super::chain::*;
 use super::super::chain::AptosPqChain;
-use super::super::http_server;
 use super::super::shares::{erase_received, has_share_from, short};
 use super::super::types::{addr_hex, parse_addr, Addr};
 use super::common::{as_child, phase_expired, retry, should_touch, until_shutdown, Children, Connect, VssClients};
@@ -45,10 +44,9 @@ pub struct RunConfig {
 /// with a serve port) keep serving peers until `shutdown_rx` fires.
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
     let (chain, store) = (cfg.connect.chain()?, cfg.connect.store().await?);
-    http_server::init_or_get(cfg.serve_port)?.start_handling().await?;
     let id = parse_addr(&normalize_account_addr(&cfg.dkr_session))?;
     let prev = parse_addr(&normalize_account_addr(&cfg.prev_session))?;
-    let src = Src { chain, store, id, prev, connect: cfg.connect.clone(), pke_dk_hex: cfg.pke_dk_hex };
+    let src = Src { chain, store, id, prev, connect: cfg.connect.clone(), serve_port: cfg.serve_port, pke_dk_hex: cfg.pke_dk_hex };
     let work = async {
         let mut state = State::default();
         while retry("dkr src", &id, src.advance(&mut state).await).await {}
@@ -69,6 +67,8 @@ struct Src {
     id: Addr,
     prev: Addr,
     connect: Connect,
+    /// The port the dealer and the reconstruction of this node serve on.
+    serve_port: Option<u16>,
     pke_dk_hex: Option<String>,
 }
 
@@ -106,13 +106,13 @@ impl Src {
         let kid = addr_hex(&d.original_session);
         let can_deal = has_share_from(&self.store, &kid, &d.old_epoch_change, &self.prev).await?;
         let dealer = if can_deal { d.vss_sessions.get(i).copied() } else { None };
-        st.vss.discover(&self.connect, &self.pke_dk_hex, &d.vss_sessions, dealer);
+        st.vss.discover(&self.connect, self.serve_port, &self.pke_dk_hex, &d.vss_sessions, dealer);
         Ok(())
     }
 
     /// Take part in the reconstruction of the masked secret.
     fn reconstruct(&self, st: &mut State, d: &PqDkrSession) {
-        let cfg = recon::RunConfig { connect: self.connect.clone(), recon_session: addr_hex(&d.recon_session), serve_port: None };
+        let cfg = recon::RunConfig { connect: self.connect.clone(), recon_session: addr_hex(&d.recon_session), serve_port: self.serve_port };
         st.recon.start(d.recon_session, as_child("recon", d.recon_session, move |rx| recon::run(cfg, rx)));
     }
 

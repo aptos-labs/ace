@@ -49,6 +49,7 @@ dependencies = [
  "ace-state-store",
  "anyhow",
  "async-trait",
+ "futures",
  "object_store",
  "rand 0.8.6",
  "redis",

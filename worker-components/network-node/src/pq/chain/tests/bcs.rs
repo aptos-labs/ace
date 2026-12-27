@@ -12,12 +12,11 @@ use vss_common::pke;
 #[derive(serde::Serialize, Clone)]
 struct InfoMirror {
     pk: pke::EncryptionKey,
-    endpoint: String,
 }
 
 fn info() -> InfoMirror {
     let (ek, _) = vss_common::pke_xwing::keygen_from_seed(&[1u8; vss_common::pke_xwing::DECAPSULATION_KEY_BYTES]);
-    InfoMirror { pk: pke::EncryptionKey::XWing(ek), endpoint: "http://n".into() }
+    InfoMirror { pk: pke::EncryptionKey::XWing(ek) }
 }
 
 fn keyed(pattern: &[bool]) -> Vec<Option<InfoMirror>> {
@@ -72,7 +71,6 @@ fn pq_vss_single_session_bcs_and_layout() {
     let s: PqVssSessionBcs = bcs::from_bytes(&bcs::to_bytes(&m).unwrap()).unwrap();
     assert_eq!(has_key(&s.holder_infos), vec![true, false, true, true]);
     let first = s.holder_infos[0].as_ref().unwrap();
-    assert_eq!(first.endpoint, "http://n");
     assert_eq!(first.xwing_key().unwrap(), xwing_from_pke(info().pk).unwrap());
     assert_eq!(s.deal_time_micros, 77);
     assert_eq!(s.share_holder_acks, vec![true, false, false, false]);
@@ -179,8 +177,6 @@ fn pq_dkr_session_bcs_layout() {
     assert_eq!(back.epoch_change, [5; 32]);
     assert_eq!(has_key(&back.old_infos), vec![true, false, true, true]);
     assert_eq!(has_key(&back.new_infos), vec![true; 4]);
-    assert_eq!(back.old_endpoint(0).unwrap(), "http://n");
-    assert!(back.old_endpoint(1).is_err());
     assert_eq!(back.vss_start_micros, 77);
     assert_eq!(back.ack_deadline_micros, 300_000_100);
     assert_eq!((back.recon_session, back.new_holder_acks.clone()), ([6; 32], vec![false, true, false, false]));

@@ -46,11 +46,11 @@
 /// ## Holder info
 ///
 /// A session carries what everyone needs to talk to its holders (`holder_infos`, one entry per
-/// position, fixed at creation): `some(HolderInfo { pk, endpoint })` is the X-Wing key the
-/// dealer encrypts the position's ciphertext to and the endpoint where the holder serves peer
-/// pulls, `none` means the holder has no key. The session refers to nothing else on chain:
-/// whoever creates it passes the infos in (`pq_dkg` and `pq_dkr` pass the registrations the
-/// epoch-change attempt collected). A `none` position gets no ciphertext (its ct digest is
+/// position, fixed at creation): `some(HolderInfo { pk })` is the X-Wing key the
+/// dealer encrypts the position's ciphertext to, `none` means the holder has no key. Where the
+/// holder serves peer pulls is its endpoint, a long-term resource of its account
+/// (`ace_core::worker_config`). Whoever creates the session passes the infos in (`pq_dkg` and
+/// `pq_dkr` pass the registrations the epoch-change attempt collected). A `none` position gets no ciphertext (its ct digest is
 /// ignored) and cannot ACK, so its opening goes through the reveal path and counts toward the
 /// reveal cap f (per segment).
 ///
@@ -209,25 +209,22 @@ module ace::pq_vss {
 
     // ── On-chain session state ───────────────────────────────────────────────
 
-    /// What a holder is reachable by: the X-Wing key its ciphertexts are encrypted to and the
-    /// endpoint where it serves peer pulls (docs/auditor/wire-formats.md §5.7).
+    /// What a holder is reached by: the X-Wing key its ciphertexts are encrypted to
+    /// (docs/auditor/wire-formats.md §5.7). Where it serves peer pulls is its endpoint, a
+    /// long-term resource of its account (`ace_core::worker_config`).
     struct HolderInfo has copy, drop, store {
         pk: EncryptionKey,
-        endpoint: String,
     }
 
-    public fun new_holder_info(pk: EncryptionKey, endpoint: String): HolderInfo {
-        HolderInfo { pk, endpoint }
+    public fun new_holder_info(pk: EncryptionKey): HolderInfo {
+        HolderInfo { pk }
     }
 
     public fun holder_info_key(info: &HolderInfo): EncryptionKey { info.pk }
 
-    public fun holder_info_endpoint(info: &HolderInfo): String { info.endpoint }
-
-    /// Decode one `HolderInfo` (BCS `{ pk: pke::EncryptionKey, endpoint: String }`).
+    /// Decode one `HolderInfo` (BCS `{ pk: pke::EncryptionKey }`).
     public fun deserialize_holder_info(stream: &mut BCSStream): HolderInfo {
-        let pk = pke::deserialize_enc_key(stream);
-        HolderInfo { pk, endpoint: bcs_stream::deserialize_string(stream) }
+        HolderInfo { pk: pke::deserialize_enc_key(stream) }
     }
 
     /// Decode BCS `vector<Option<HolderInfo>>` (the form entry functions take it in).
@@ -248,8 +245,7 @@ module ace::pq_vss {
         share_holders: vector<address>,
         /// Derived: floor((n-1)/3) + 1.
         threshold: u64,
-        /// holder_infos[k]: the key the dealer encrypts ct_k to and the endpoint of
-        /// share_holders[k]. `none`: no key, no ciphertext, no ACK (see "Holder info").
+        /// holder_infos[k]: the key the dealer encrypts ct_k to for share_holders[k]. `none`: no key, no ciphertext, no ACK (see "Holder info").
         holder_infos: vector<Option<HolderInfo>>,
         state_code: u8,
         /// When the dealer committed (ACK window start).
@@ -994,9 +990,9 @@ module ace::pq_vss {
     }
 
     #[test_only]
-    /// A `HolderInfo` with a dummy X-Wing key tweaked by `tweak` and the endpoint `http://n`.
+    /// A `HolderInfo` with a dummy X-Wing key tweaked by `tweak`.
     public fun test_holder_info(tweak: u8): HolderInfo {
-        HolderInfo { pk: pke::enc_key_from_bytes(pke::test_xwing_ek_bytes(tweak)), endpoint: std::string::utf8(b"http://n") }
+        HolderInfo { pk: pke::enc_key_from_bytes(pke::test_xwing_ek_bytes(tweak)) }
     }
 
     #[test_only]

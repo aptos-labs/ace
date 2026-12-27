@@ -12,19 +12,14 @@
 //!
 //! | Item | Key |
 //! |---|---|
-//! | manifest | `v1/manifest` |
 //! | seed | `v1/ec/<ec>/seed` |
 //! | share | `v1/ec/<ec>/share/<secret_id>` |
 //! | scratch | `v1/ec/<ec>/x/<name>` |
 //! | ledger version | `v1/ec/<ec>/ledger-version` |
 //! | pending dealing | `v1/pending/<key>` |
 //!
-//! The raw interface has no `list`, so this layer keeps a **manifest** of the
-//! keys it has written. Ordering keeps the manifest a superset of what exists:
-//! on `put` the manifest is updated *before* the value; on `delete` the value
-//! is removed *before* the manifest entry. A crash can leave a dangling
-//! manifest entry (harmless: `get` returns `None`, GC deletes it again) but
-//! never an unlisted value.
+//! Queries list the store's `v1/` directory, so several processes can share one store (a node
+//! that runs its protocols as separate commands). The layer keeps no state of its own.
 //!
 //! **Ordering rule for callers.** Write the new epoch change's seed and shares
 //! first, then delete old ones ([`PqState::gc_where`] or the explicit deletes).
@@ -33,10 +28,9 @@ use crate::{validate_key, StateStore};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-const MANIFEST_KEY: &str = "v1/manifest";
+const ROOT: &str = "v1";
 const EPOCH_CHANGE_PREFIX: &str = "v1/ec/";
 const PENDING_PREFIX: &str = "v1/pending/";
 pub const EPOCH_SEED_LEN: usize = 32;
@@ -158,58 +152,33 @@ impl GcReport {
     }
 }
 
-/// Typed PQ state. Assumes it is the **only writer** of the underlying store.
+/// Typed PQ state over a raw store. Holds no state of its own: every query reads the store.
 pub struct PqState {
     store: Arc<dyn StateStore>,
-    /// In-memory copy of the persisted manifest. The mutex also serializes
-    /// all writes from this process.
-    manifest: Mutex<BTreeSet<String>>,
 }
 
 impl PqState {
-    /// Load the typed state from a raw store.
+    /// Typed state over a raw store.
     pub async fn open(store: Arc<dyn StateStore>) -> Result<Self> {
-        let manifest = match store.get(MANIFEST_KEY).await.context("read state manifest")? {
-            Some(bytes) => serde_json::from_slice::<BTreeSet<String>>(&bytes)
-                .context("decode state manifest")?,
-            None => BTreeSet::new(),
-        };
-        Ok(PqState { store, manifest: Mutex::new(manifest) })
+        Ok(PqState { store })
     }
 
-    async fn persist_manifest(&self, m: &BTreeSet<String>) -> Result<()> {
-        let bytes = serde_json::to_vec(m)?;
-        self.store.put(MANIFEST_KEY, &bytes).await.context("write state manifest")
+    /// Every key of this layer in the store, ascending.
+    async fn keys(&self) -> Result<Vec<String>> {
+        self.store.list(ROOT).await
     }
 
     async fn put_tracked(&self, key: &str, value: &[u8]) -> Result<()> {
-        let mut m = self.manifest.lock().await;
-        if !m.contains(key) {
-            let mut next = m.clone();
-            next.insert(key.to_string());
-            self.persist_manifest(&next).await?;
-            *m = next;
-        }
         self.store.put(key, value).await
     }
 
     async fn delete_tracked(&self, key: &str) -> Result<()> {
-        let mut m = self.manifest.lock().await;
-        self.delete_locked(&mut m, std::slice::from_ref(&key.to_string())).await
+        self.store.delete(key).await
     }
 
-    async fn delete_locked(&self, m: &mut BTreeSet<String>, keys: &[String]) -> Result<()> {
+    async fn delete_many(&self, keys: &[String]) -> Result<()> {
         for k in keys {
             self.store.delete(k).await?;
-        }
-        let mut next = m.clone();
-        let mut changed = false;
-        for k in keys {
-            changed |= next.remove(k);
-        }
-        if changed {
-            self.persist_manifest(&next).await?;
-            *m = next;
         }
         Ok(())
     }
@@ -290,44 +259,47 @@ impl PqState {
         self.delete_tracked(&scratch_key(ec, name)?).await
     }
 
-    /// Delete several scratch entries with one manifest update.
+    /// Delete several scratch entries .
     pub async fn delete_scratch_many(&self, ec: &[u8; 32], names: &[String]) -> Result<()> {
         let keys = names
             .iter()
             .map(|n| scratch_key(ec, n))
             .collect::<Result<Vec<_>>>()?;
-        let mut m = self.manifest.lock().await;
-        self.delete_locked(&mut m, &keys).await
+        self.delete_many(&keys).await
     }
 
     /// Scratch names under `ec` starting with `prefix`, ascending.
-    pub async fn scratch_names(&self, ec: &[u8; 32], prefix: &str) -> Vec<String> {
-        let m = self.manifest.lock().await;
-        m.iter()
+    pub async fn scratch_names(&self, ec: &[u8; 32], prefix: &str) -> Result<Vec<String>> {
+        Ok(self
+            .keys()
+            .await?
+            .iter()
             .filter_map(|k| match parse_key(k) {
                 Parsed::Scratch { ec: e, name } if e == *ec && name.starts_with(prefix) => {
                     Some(name.to_string())
                 }
                 _ => None,
             })
-            .collect()
+            .collect())
     }
 
     /// `(epoch change, name)` of every scratch entry, under any epoch change,
     /// whose name starts with `prefix`, ascending. For items scoped to
     /// something other than the id they are stored under (e.g. one epoch-change
     /// attempt's material kept under the epoch change it reshares from).
-    pub async fn scratch_entries(&self, prefix: &str) -> Vec<([u8; 32], String)> {
-        let m = self.manifest.lock().await;
-        m.iter()
+    pub async fn scratch_entries(&self, prefix: &str) -> Result<Vec<([u8; 32], String)>> {
+        Ok(self
+            .keys()
+            .await?
+            .iter()
             .filter_map(|k| match parse_key(k) {
                 Parsed::Scratch { ec, name } if name.starts_with(prefix) => Some((ec, name.to_string())),
                 _ => None,
             })
-            .collect()
+            .collect())
     }
 
-    /// Delete the given `(epoch change, name)` scratch entries with one manifest update.
+    /// Delete the given `(epoch change, name)` scratch entries .
     pub async fn delete_scratch_entries(&self, entries: &[([u8; 32], String)]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
@@ -336,47 +308,48 @@ impl PqState {
             .iter()
             .map(|(e, n)| scratch_key(e, n))
             .collect::<Result<Vec<_>>>()?;
-        let mut m = self.manifest.lock().await;
-        self.delete_locked(&mut m, &keys).await
+        self.delete_many(&keys).await
     }
 
     /// Epoch changes that have a seed, a share, a scratch entry or a ledger version recorded,
     /// ascending by id.
-    pub async fn epoch_changes(&self) -> Vec<[u8; 32]> {
-        let m = self.manifest.lock().await;
-        let set: BTreeSet<Ec> = m.iter().filter_map(|k| parse_key(k).epoch_change()).collect();
-        set.into_iter().collect()
+    pub async fn epoch_changes(&self) -> Result<Vec<[u8; 32]>> {
+        let set: BTreeSet<Ec> = self.keys().await?.iter().filter_map(|k| parse_key(k).epoch_change()).collect();
+        Ok(set.into_iter().collect())
     }
 
     /// Secret ids with a share recorded for `ec`, ascending.
-    pub async fn share_ids(&self, ec: &[u8; 32]) -> Vec<String> {
-        let m = self.manifest.lock().await;
-        m.iter()
+    pub async fn share_ids(&self, ec: &[u8; 32]) -> Result<Vec<String>> {
+        Ok(self
+            .keys()
+            .await?
+            .iter()
             .filter_map(|k| match parse_key(k) {
                 Parsed::Share { ec: e, secret_id } if e == *ec => Some(secret_id.to_string()),
                 _ => None,
             })
-            .collect()
+            .collect())
     }
 
     /// Pending-dealing keys, ascending.
-    pub async fn pending_keys(&self) -> Vec<String> {
-        let m = self.manifest.lock().await;
-        m.iter()
+    pub async fn pending_keys(&self) -> Result<Vec<String>> {
+        Ok(self
+            .keys()
+            .await?
+            .iter()
             .filter_map(|k| match parse_key(k) {
                 Parsed::Pending { key } => Some(key.to_string()),
                 _ => None,
             })
-            .collect()
+            .collect())
     }
 
     /// Delete every seed, share, scratch entry and ledger version whose epoch
     /// change fails `keep`. Pending-dealing blobs are left alone.
     pub async fn gc_where(&self, keep: impl Fn(&[u8; 32]) -> bool) -> Result<GcReport> {
-        let mut m = self.manifest.lock().await;
         let mut report = GcReport::default();
         let mut doomed = Vec::new();
-        for k in m.iter() {
+        for k in self.keys().await?.iter() {
             match parse_key(k) {
                 Parsed::Seed { ec } if !keep(&ec) => report.seeds_deleted.push(ec),
                 Parsed::Share { ec, secret_id } if !keep(&ec) => {
@@ -391,7 +364,7 @@ impl PqState {
             doomed.push(k.clone());
         }
         if !doomed.is_empty() {
-            self.delete_locked(&mut m, &doomed).await?;
+            self.delete_many(&doomed).await?;
         }
         Ok(report)
     }
@@ -427,7 +400,7 @@ mod tests {
         assert!(scratch_key(&ec(3), "a//b").is_err());
         assert_eq!(ledger_version_key(&ec(7)), format!("v1/ec/{h7}/ledger-version"));
         assert_eq!(parse_key(&ledger_version_key(&ec(7))), Parsed::LedgerVersion { ec: ec(7) });
-        assert_eq!(parse_key(MANIFEST_KEY), Parsed::Unknown);
+        assert_eq!(parse_key("v1/manifest"), Parsed::Unknown);
         assert_eq!(parse_key(&format!("v1/ec/{}/seed", "AB".repeat(32))), Parsed::Unknown);
         assert_eq!(parse_key("v1/ec/07/seed"), Parsed::Unknown);
         assert!(share_key("a/b", &ec(1)).is_err());
@@ -462,9 +435,9 @@ mod tests {
         st.put_pending("dkr/0xsession", b"meta").await.unwrap();
         assert_eq!(st.get_pending("dkr/0xsession").await.unwrap().as_deref(), Some(&b"meta"[..]));
 
-        assert_eq!(st.epoch_changes().await, vec![ec(5)]);
-        assert_eq!(st.share_ids(&ec(5)).await, vec!["0xs1".to_string()]);
-        assert_eq!(st.pending_keys().await, vec!["dkr/0xsession".to_string()]);
+        assert_eq!(st.epoch_changes().await.unwrap(), vec![ec(5)]);
+        assert_eq!(st.share_ids(&ec(5)).await.unwrap(), vec!["0xs1".to_string()]);
+        assert_eq!(st.pending_keys().await.unwrap(), vec!["dkr/0xsession".to_string()]);
 
         st.delete_share("0xs1", &ec(5)).await.unwrap();
         st.delete_epoch_seed(&ec(5)).await.unwrap();
@@ -472,21 +445,34 @@ mod tests {
         assert!(st.get_share("0xs1", &ec(5)).await.unwrap().is_none());
         assert!(st.get_epoch_seed(&ec(5)).await.unwrap().is_none());
         assert!(st.get_pending("dkr/0xsession").await.unwrap().is_none());
-        assert!(st.epoch_changes().await.is_empty());
-        assert!(st.pending_keys().await.is_empty());
+        assert!(st.epoch_changes().await.unwrap().is_empty());
+        assert!(st.pending_keys().await.unwrap().is_empty());
         // Idempotent deletes.
         st.delete_share("0xs1", &ec(5)).await.unwrap();
     }
 
     #[tokio::test]
-    async fn manifest_survives_reopen() {
+    async fn state_survives_reopen() {
         let (mem, st) = fresh().await;
         st.put_epoch_seed(&ec(1), &[1u8; 32]).await.unwrap();
         st.put_share("0xa", &ec(1), b"s").await.unwrap();
         drop(st);
         let st = PqState::open(mem.clone()).await.unwrap();
-        assert_eq!(st.epoch_changes().await, vec![ec(1)]);
-        assert_eq!(st.share_ids(&ec(1)).await, vec!["0xa".to_string()]);
+        assert_eq!(st.epoch_changes().await.unwrap(), vec![ec(1)]);
+        assert_eq!(st.share_ids(&ec(1)).await.unwrap(), vec!["0xa".to_string()]);
+    }
+
+    /// Two `PqState`s over one store (two processes of a node) see each other's writes at once.
+    #[tokio::test]
+    async fn two_states_share_one_store() {
+        let mem = Arc::new(MemoryStore::new());
+        let (a, b) = (PqState::open(mem.clone()).await.unwrap(), PqState::open(mem).await.unwrap());
+        a.put_epoch_seed(&ec(1), &[1u8; 32]).await.unwrap();
+        b.put_scratch(&ec(2), "x/1", b"x").await.unwrap();
+        assert_eq!(a.epoch_changes().await.unwrap(), vec![ec(1), ec(2)]);
+        assert_eq!(b.epoch_changes().await.unwrap(), vec![ec(1), ec(2)]);
+        a.delete_scratch(&ec(2), "x/1").await.unwrap();
+        assert_eq!(b.epoch_changes().await.unwrap(), vec![ec(1)]);
     }
 
     #[tokio::test]
@@ -503,15 +489,15 @@ mod tests {
         assert_eq!(r.seeds_deleted, vec![ec(0), ec(3)]);
         assert_eq!(r.shares_deleted, vec![("0xa".to_string(), ec(3))]);
         assert_eq!(r.scratch_deleted, vec![(ec(0), "x/1".to_string()), (ec(3), "x/1".to_string())]);
-        assert_eq!(st.epoch_changes().await, vec![ec(7), ec(9)]);
+        assert_eq!(st.epoch_changes().await.unwrap(), vec![ec(7), ec(9)]);
         assert!(st.get_pending("p").await.unwrap().is_some());
-        // Values are physically gone from the backend, not just the manifest.
+        // Values are physically gone from the backend.
         assert!(!mem.keys().iter().any(|k| k.contains(&"03".repeat(32))));
-        // Idempotent, and survives reopen (manifest persisted).
+        // Idempotent, and survives reopen.
         assert!(st.gc_where(|e| *e == ec(7) || e[0] > 8).await.unwrap().is_empty());
         drop(st);
         let st = PqState::open(mem).await.unwrap();
-        assert_eq!(st.epoch_changes().await, vec![ec(7), ec(9)]);
+        assert_eq!(st.epoch_changes().await.unwrap(), vec![ec(7), ec(9)]);
     }
 
     /// A ledger version is part of its epoch change: listed by `epoch_changes`, kept across
@@ -523,14 +509,14 @@ mod tests {
         st.put_ledger_version(&ec(4), 1_234_567_890_123).await.unwrap();
         st.put_epoch_seed(&ec(5), &[5u8; 32]).await.unwrap();
         st.put_ledger_version(&ec(5), 7).await.unwrap();
-        assert_eq!(st.epoch_changes().await, vec![ec(4), ec(5)]);
+        assert_eq!(st.epoch_changes().await.unwrap(), vec![ec(4), ec(5)]);
         drop(st);
         let st = PqState::open(mem).await.unwrap();
         assert_eq!(st.get_ledger_version(&ec(4)).await.unwrap(), Some(1_234_567_890_123));
         let r = st.gc_where(|e| *e != ec(5)).await.unwrap();
         assert_eq!((r.seeds_deleted, r.ledger_versions_deleted), (vec![ec(5)], vec![ec(5)]));
         assert_eq!(st.get_ledger_version(&ec(5)).await.unwrap(), None);
-        assert_eq!(st.epoch_changes().await, vec![ec(4)]);
+        assert_eq!(st.epoch_changes().await.unwrap(), vec![ec(4)]);
     }
 
     #[tokio::test]
@@ -542,19 +528,19 @@ mod tests {
         st.put_scratch(&ec(6), "vss/0xc/0", b"six").await.unwrap();
         assert_eq!(&**st.get_scratch(&ec(5), "vss/0xa/2").await.unwrap().unwrap(), b"two");
         assert_eq!(
-            st.scratch_names(&ec(5), "vss/").await,
+            st.scratch_names(&ec(5), "vss/").await.unwrap(),
             vec!["vss/0xa/1".to_string(), "vss/0xa/2".to_string()]
         );
-        assert_eq!(st.scratch_names(&ec(5), "").await.len(), 3);
-        assert_eq!(st.epoch_changes().await, vec![ec(5), ec(6)]);
+        assert_eq!(st.scratch_names(&ec(5), "").await.unwrap().len(), 3);
+        assert_eq!(st.epoch_changes().await.unwrap(), vec![ec(5), ec(6)]);
         st.delete_scratch_many(&ec(5), &["vss/0xa/1".into(), "vss/0xa/2".into()]).await.unwrap();
         assert!(st.get_scratch(&ec(5), "vss/0xa/1").await.unwrap().is_none());
-        assert_eq!(st.scratch_names(&ec(5), "").await, vec!["dkr/0xb/y".to_string()]);
+        assert_eq!(st.scratch_names(&ec(5), "").await.unwrap(), vec!["dkr/0xb/y".to_string()]);
         let r = st.gc_where(|e| *e != ec(5)).await.unwrap();
         assert_eq!(r.scratch_deleted, vec![(ec(5), "dkr/0xb/y".to_string())]);
         assert!(st.get_scratch(&ec(6), "vss/0xc/0").await.unwrap().is_some());
         st.delete_scratch(&ec(6), "vss/0xc/0").await.unwrap();
-        assert!(st.epoch_changes().await.is_empty());
+        assert!(st.epoch_changes().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -566,24 +552,12 @@ mod tests {
         st.put_scratch(&ec(7), &format!("{a7}dkr-seed"), b"b").await.unwrap();
         st.put_scratch(&ec(7), "vss/cd/1", b"c").await.unwrap();
         st.put_scratch(&ec(3), &format!("{a8}dkr-seed"), b"d").await.unwrap();
-        let e = st.scratch_entries(&a7).await;
+        let e = st.scratch_entries(&a7).await.unwrap();
         assert_eq!(e, vec![(ec(3), format!("{a7}vss/ab/0")), (ec(7), format!("{a7}dkr-seed"))]);
         st.delete_scratch_entries(&e).await.unwrap();
-        assert!(st.scratch_entries(&a7).await.is_empty());
+        assert!(st.scratch_entries(&a7).await.unwrap().is_empty());
         assert!(st.get_scratch(&ec(3), &format!("{a7}vss/ab/0")).await.unwrap().is_none());
         assert!(st.get_scratch(&ec(7), "vss/cd/1").await.unwrap().is_some());
-        assert_eq!(st.scratch_entries("att/").await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn dangling_manifest_entry_is_harmless() {
-        // Simulate a crash after the manifest write but before the value write.
-        let (mem, st) = fresh().await;
-        st.put_epoch_seed(&ec(1), &[1u8; 32]).await.unwrap();
-        mem.delete(&seed_key(&ec(1))).await.unwrap();
-        assert!(st.get_epoch_seed(&ec(1)).await.unwrap().is_none());
-        assert_eq!(st.epoch_changes().await, vec![ec(1)]);
-        assert_eq!(st.gc_where(|_| false).await.unwrap().seeds_deleted, vec![ec(1)]);
-        assert!(st.epoch_changes().await.is_empty());
+        assert_eq!(st.scratch_entries("att/").await.unwrap().len(), 1);
     }
 }

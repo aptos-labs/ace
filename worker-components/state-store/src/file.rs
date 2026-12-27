@@ -125,6 +125,42 @@ impl StateStore for FileStore {
         .await?
         .with_context(|| format!("delete {}", p.display()))
     }
+
+    async fn list(&self, dir: &str) -> Result<Vec<String>> {
+        let root = self.path_for(dir)?;
+        let dir = dir.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            walk(&root, &dir, &mut out)?;
+            out.sort();
+            Ok(out)
+        })
+        .await?
+    }
+}
+
+/// Collect the keys of the files under `path` (the directory of key prefix `prefix`), skipping
+/// temp files. A missing directory is empty.
+fn walk(path: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("list {}", path.display())),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let key = format!("{prefix}/{name}");
+        if entry.file_type()?.is_dir() {
+            walk(&entry.path(), &key, out)?;
+        } else {
+            out.push(key);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

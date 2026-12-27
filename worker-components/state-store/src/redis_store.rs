@@ -54,4 +54,19 @@ impl StateStore for RedisStore {
         let _: i64 = c.del(&k).await.context("redis DEL")?;
         Ok(())
     }
+
+    async fn list(&self, dir: &str) -> Result<Vec<String>> {
+        validate_key(dir)?;
+        // Keys hold only [A-Za-z0-9._-/], none of which is a glob character.
+        let pattern = format!("{PREFIX}{dir}/*");
+        let mut c = self.conn.clone();
+        let mut iter = c.scan_match::<_, String>(&pattern).await.context("redis SCAN")?;
+        let mut out = Vec::new();
+        while let Some(k) = iter.next_item().await {
+            let k = k.context("redis SCAN")?;
+            out.push(k[PREFIX.len()..].to_string());
+        }
+        out.sort();
+        Ok(out)
+    }
 }

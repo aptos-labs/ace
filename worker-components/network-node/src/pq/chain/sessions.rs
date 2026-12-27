@@ -15,11 +15,10 @@ use serde::Deserialize;
 use vss_common::{pke, pke_xwing};
 
 /// BCS of `pq_vss::HolderInfo`: what a session knows about one holder (wire-formats §5.7): the
-/// key its ciphertexts are encrypted to and the endpoint where it serves peer pulls.
+/// key its ciphertexts are encrypted to.
 #[derive(Clone, Debug, Deserialize)]
 pub struct HolderInfo {
     pub pk: pke::EncryptionKey,
-    pub endpoint: String,
 }
 
 impl HolderInfo {
@@ -36,9 +35,8 @@ pub struct PqVssSessionBcs {
     pub share_holders: Vec<Addr>,
     /// t (dual sessions: t of the old segment).
     pub threshold: u64,
-    /// Per position, the key `share_holders[p]`'s ciphertext is encrypted to and the endpoint it
-    /// serves pulls at; `None`: the holder has no key (no ciphertext, no ACK; served by the
-    /// reveal path).
+    /// Per position, the key `share_holders[p]`'s ciphertext is encrypted to; `None`: the holder
+    /// has no key (no ciphertext, no ACK; served by the reveal path).
     pub holder_infos: Vec<Option<HolderInfo>>,
     pub state_code: u8,
     pub deal_time_micros: u64,
@@ -102,16 +100,6 @@ impl PqVssSession {
             .collect()
     }
 
-    /// The endpoint `holder` serves pulls at: its info at the first position it holds (in a
-    /// dual session the old segment comes first, where dealers are).
-    pub fn endpoint_of(&self, holder: &Addr) -> Result<String> {
-        let p = self.s.share_holders.iter().position(|a| a == holder).ok_or_else(|| anyhow!("not a holder of this session"))?;
-        match self.s.holder_infos.get(p) {
-            Some(Some(info)) => Ok(info.endpoint.clone()),
-            _ => Err(anyhow!("holder at position {p} has no endpoint in this session")),
-        }
-    }
-
     pub fn commitments32(&self) -> Result<Vec<[u8; 32]>> {
         self.s
             .commitments
@@ -139,7 +127,7 @@ pub struct PqDkgSession {
     /// The epoch-change id of the attempt that created the session (the address of its
     /// `epoch_change` session); the output share is stored under it.
     pub epoch_change: Addr,
-    /// `worker_infos[i]`: the key and endpoint every VSS session carries for `workers[i]`, or
+    /// `worker_infos[i]`: the key every VSS session carries for `workers[i]`, or
     /// `None` if the worker has no key.
     pub worker_infos: Vec<Option<HolderInfo>>,
     /// Start of the dealing phase (the move to VSS_IN_PROGRESS); 0 before.
@@ -207,14 +195,6 @@ pub struct PqReconSession {
 }
 
 impl PqReconSession {
-    /// The endpoint holder `i` serves its aggregate share at.
-    pub fn endpoint(&self, i: usize) -> Result<String> {
-        match self.infos.get(i) {
-            Some(Some(info)) => Ok(info.endpoint.clone()),
-            _ => Err(anyhow!("holder {i} has no endpoint in this session")),
-        }
-    }
-
     /// f of the holders: tolerated faults, and the number of equal votes that complete the
     /// session is f + 1.
     pub fn fault_bound(&self) -> usize {
@@ -223,14 +203,6 @@ impl PqReconSession {
 }
 
 impl PqDkrSession {
-    /// The endpoint old holder `i` serves the masked secret at.
-    pub fn old_endpoint(&self, i: usize) -> Result<String> {
-        match self.old_infos.get(i) {
-            Some(Some(info)) => Ok(info.endpoint.clone()),
-            _ => Err(anyhow!("old holder {i} has no endpoint in this session")),
-        }
-    }
-
     /// As [`PqDkgSession::dealing_phase_expired`].
     pub fn dealing_phase_expired(&self, now: u64) -> bool {
         self.state_code == DKR_STATE_DUAL_GEN_MASK

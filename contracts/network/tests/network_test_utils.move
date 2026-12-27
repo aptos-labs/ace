@@ -21,6 +21,7 @@ module ace::network_test_utils {
     use ace::secret_usage::{Self, Secret, SecretRequest};
     use ace::voting;
     use ace_core::core;
+    use ace_core::worker_config;
 
     public fun addrs(ws: &vector<signer>): vector<address> {
         ws.map_ref(|w| address_of(w))
@@ -104,10 +105,8 @@ module ace::network_test_utils {
         range(0, ws.length()).for_each(|i| {
             let w = &ws[i];
             if (epoch_change::must_register(ec, address_of(w))) {
-                let bytes = std::bcs::to_bytes(&endpoint(i));
-                let reg = pke::test_xwing_ek_bytes((i as u8));
-                reg.append(bytes);
-                epoch_change::register(w, ec, reg);
+                worker_config::register_endpoint(w, endpoint(i));
+                epoch_change::register(w, ec, pke::test_xwing_ek_bytes((i as u8)));
             }
         });
         let i = 0;

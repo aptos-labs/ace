@@ -170,7 +170,14 @@ pub async fn erase_unneeded(
 ) -> Vec<Addr> {
     let Some(ledger_version) = ledger_version else { return Vec::new() };
     let mut erased = Vec::new();
-    for ec in rt.held_epoch_changes().await {
+    let held = match rt.held_epoch_changes().await {
+        Ok(h) => h,
+        Err(e) => {
+            wlog!("network-node: [pq] list the epoch changes this node holds: {:#}", e);
+            return erased;
+        }
+    };
+    for ec in held {
         if needed(&ec, shown, buffer_passed) || !snapshot_covers(rt.store(), &ec, ledger_version).await {
             continue;
         }

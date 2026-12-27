@@ -3,7 +3,7 @@
 
 /**
  * Helpers for the per-protocol scenarios (`test-pq-vss-protocol`, `-dkg-`, `-dkr-`): a session
- * of one protocol is created by a transaction that lists every holder's key and endpoint, and
+ * of one protocol is created by a transaction that lists every holder's key, and
  * each node runs its part with its own command (`network-node pq-vss-dealer | pq-vss-recipient |
  * pq-dkg | pq-dkr-src | pq-dkr-dst`). There is no network, epoch change or registration around
  * it, only a core that names the admin account as the version.
@@ -18,7 +18,7 @@ import * as os from 'os';
 import * as path from 'path';
 
 import { initializeCore, publishCore, publishMovePackage } from './ace/deploy';
-import { accountFromSeed, ed25519PrivateKeyHex, fundAccount, view, type MoveFunction, type TxnOutcome } from './chain';
+import { accountFromSeed, ed25519PrivateKeyHex, fundAccount, submitOk, view, type MoveFunction, type TxnOutcome } from './chain';
 import { CONTRACTS_DIR, LOCALNET_URL, WORKER_BASE_PORT } from './config';
 import { assert, log, waitFor } from './helpers';
 import { startLocalnet } from './localnet';
@@ -29,7 +29,7 @@ export interface ProtocolNode {
     account: Account;
     /** Port of the node's pull route. */
     port: number;
-    /** What the sessions list as its endpoint. */
+    /** What the node registers as its endpoint. */
     endpoint: string;
     /** The wire form of its decryption key, hex (`--pke-dk`). */
     dkHex: string;
@@ -37,9 +37,6 @@ export interface ProtocolNode {
     /** State store URL (`file://…`, a directory of its own). */
     stateStore: string;
     stateDir: string;
-    /** A second store, for a dealer that runs next to this node's recipient: one process per
-     *  store. */
-    dealerStateStore: string;
 }
 
 export interface ProtocolTest {
@@ -57,7 +54,6 @@ function newNode(i: number): ProtocolNode {
     const { encryptionKey, decryptionKey } = ACE.pke.xwing.keygenFromSeed(seed);
     const scheme = ACE.pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305;
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), `ace-protocol-node${i}-`));
-    const dealerDir = fs.mkdtempSync(path.join(os.tmpdir(), `ace-protocol-dealer${i}-`));
     const port = WORKER_BASE_PORT + i;
     return {
         account: accountFromSeed(100 + i),
@@ -67,7 +63,6 @@ function newNode(i: number): ProtocolNode {
         pk: new ACE.pke.EncryptionKey(scheme, encryptionKey),
         stateStore: `file://${stateDir}`,
         stateDir,
-        dealerStateStore: `file://${dealerDir}`,
     };
 }
 
@@ -90,11 +85,15 @@ export async function setupProtocolTest(packages: string[], numNodes: number): P
     // only version.
     await publishCore(admin);
     await initializeCore(admin, admin.accountAddress, new Uint8Array());
+    // Where each node serves is its own long-term resource, not part of a session.
+    for (const n of nodes) {
+        await submitOk(n.account, `${admin.accountAddress.toStringLong()}::worker_config::register_endpoint`, [n.endpoint]);
+    }
     return { localnet, admin, nodes, processes: [] };
 }
 
-/** BCS `vector<Option<pq_vss::HolderInfo>>`: each holder's key and endpoint, `undefined` for a
- *  holder without a key. */
+/** BCS `vector<Option<pq_vss::HolderInfo>>`: each holder's key, `undefined` for a holder without
+ *  one. */
 export function holderInfos(holders: (ProtocolNode | undefined)[]): Uint8Array {
     const s = new Serializer();
     s.serializeU32AsUleb128(holders.length);
@@ -105,7 +104,6 @@ export function holderInfos(holders: (ProtocolNode | undefined)[]): Uint8Array {
         }
         s.serializeU8(1);
         s.serializeFixedBytes(h.pk.toBytes());
-        s.serializeStr(h.endpoint);
     }
     return s.toUint8Array();
 }
@@ -148,7 +146,7 @@ export function spawnProtocol(
         '--ace-deployment-addr', test.admin.accountAddress.toStringLong(),
         '--account-addr', node.account.accountAddress.toStringLong(),
         '--account-sk', `0x${ed25519PrivateKeyHex(node.account)}`,
-        '--state-store', command === 'pq-vss-dealer' ? node.dealerStateStore : node.stateStore,
+        '--state-store', node.stateStore,
         c.session, session.toStringLong(),
         ...(c.serves ? ['--serve-port', String(node.port)] : []),
         ...(c.decrypts ? ['--pke-dk', `0x${node.dkHex}`] : []),
@@ -233,7 +231,6 @@ export async function readVssSession(test: ProtocolTest, session: AccountAddress
         if (some) {
             d.deserializeUleb128AsU32(); // pke scheme
             d.deserializeBytes(); // key
-            d.deserializeStr(); // endpoint
         }
         withKey.push(some);
     }

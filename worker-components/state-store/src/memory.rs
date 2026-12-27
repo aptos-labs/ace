@@ -52,6 +52,12 @@ impl StateStore for MemoryStore {
         self.map.lock().unwrap().remove(key);
         Ok(())
     }
+
+    async fn list(&self, dir: &str) -> Result<Vec<String>> {
+        validate_key(dir)?;
+        let under = format!("{dir}/");
+        Ok(self.map.lock().unwrap().keys().filter(|k| k.starts_with(&under)).cloned().collect())
+    }
 }
 
 #[cfg(test)]

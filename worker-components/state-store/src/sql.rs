@@ -89,6 +89,18 @@ mod sqlite_impl {
                 .context("sqlite delete")?;
             Ok(())
         }
+
+        async fn list(&self, dir: &str) -> Result<Vec<String>> {
+            validate_key(dir)?;
+            let under = format!("{dir}/");
+            let rows = sqlx::query("SELECT k FROM ace_state WHERE substr(k, 1, ?1) = ?2 ORDER BY k")
+                .bind(under.chars().count() as i64)
+                .bind(&under)
+                .fetch_all(&self.pool)
+                .await
+                .context("sqlite list")?;
+            Ok(rows.into_iter().map(|r| r.get::<String, _>(0)).collect())
+        }
     }
 
     #[cfg(test)]
@@ -129,6 +141,7 @@ mod sqlite_impl {
             assert_eq!(*st.get_epoch_seed(&[10u8; 32]).await.unwrap().unwrap(), [2u8; 32]);
             assert_eq!(st.get_share("0xs", &[10u8; 32]).await.unwrap().unwrap().len(), 500_000);
             assert_eq!(st.gc_where(|_| false).await.unwrap().seeds_deleted, vec![[10u8; 32]]);
+            assert!(st.epoch_changes().await.unwrap().is_empty());
         }
     }
 }
@@ -195,6 +208,18 @@ mod postgres_impl {
                 .await
                 .context("postgres delete")?;
             Ok(())
+        }
+
+        async fn list(&self, dir: &str) -> Result<Vec<String>> {
+            validate_key(dir)?;
+            let under = format!("{dir}/");
+            let rows = sqlx::query("SELECT k FROM ace_state WHERE left(k, $1) = $2 ORDER BY k COLLATE \"C\"")
+                .bind(under.chars().count() as i32)
+                .bind(&under)
+                .fetch_all(&self.pool)
+                .await
+                .context("postgres list")?;
+            Ok(rows.into_iter().map(|r| r.get::<String, _>(0)).collect())
         }
     }
 }

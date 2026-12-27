@@ -11,7 +11,7 @@ In the commands below, `ace` stands for `pnpm dev` run from `cli/` (see the root
 | Deployment operator | Publishes the core at its account $C$, deploys the first version, runs genesis | Nothing over the network: the core accepts changes only from the current version |
 | Version deployer | Anyone: deploys a version $X$ | Nothing: $X$'s key is zeroed when its last package is published |
 | Committee | Proposes and votes on epoch specs, including which version runs next | The network: every change, including a version switch, needs $n - f$ votes |
-| Node operator | Runs `network-node` for a committee member; the node registers its endpoint and epoch key with every epoch change it takes part in | Its node's account key and state store |
+| Node operator | Runs `network-node` for a committee member; the node registers its endpoint once, at startup, and its epoch key with every epoch change it takes part in | Its node's account key and state store |
 
 ## Before you start
 
@@ -141,7 +141,7 @@ Nothing to do: no restart, no configuration change. The node reads through the c
 
 Requests are served throughout: envelopes and shares are named by epoch change, not by version, and the handoff carries the current and previous epoch change and the epoch keys.
 
-**Endpoints.** The handoff carries the endpoints the new committee registered with the current epoch change. Nothing is registered per version or per node beforehand: every node registers its endpoint (the node's `--endpoint` / `ACE_ENDPOINT`) together with its epoch key with each epoch-change attempt it takes part in, so a node outside the committee needs nothing on chain before it is proposed.
+**Endpoints.** A node's endpoint is a long-term resource under its own account (`ace_core::worker_config`, in the core, so it does not depend on the version): the node registers its `--endpoint` / `ACE_ENDPOINT` at startup if that is not what is registered, and a change is a restart with the new one. The handoff carries the endpoints the new committee had registered when the epoch was set up. The epoch key is registered with each epoch-change attempt, so a node outside the committee needs nothing on chain but its endpoint before it is proposed.
 
 ## 6. Node flags
 
@@ -164,7 +164,7 @@ The launch commands that `ace node new` prints do not set a state store; add `--
 
 ### Running one protocol session by itself
 
-A PQ session lists the key and endpoint of every holder, so one protocol can run without a network around it. This is how the per-protocol scenarios (`test-pq-vss-protocol`, `test-pq-dkg-protocol`, `test-pq-dkr-protocol`) work, and how to debug a single session. Each protocol has its own command, named like its v5 predecessor:
+A PQ session lists the key of every holder, and each holder's endpoint is a resource of its account, so one protocol can run without a network around it (the core, and the holders' endpoints, must exist). This is how the per-protocol scenarios (`test-pq-vss-protocol`, `test-pq-dkg-protocol`, `test-pq-dkr-protocol`) work, and how to debug a single session. Each protocol has its own command, named like its v5 predecessor:
 
 | Command | This node's part | Flags (besides the common ones) |
 |---|---|---|

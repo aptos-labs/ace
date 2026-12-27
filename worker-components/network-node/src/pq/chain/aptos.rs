@@ -20,19 +20,21 @@ pub struct AptosPqChain {
     me_hex: String,
     sk: ed25519_dalek::SigningKey,
     versions: Versions,
+    /// The deployment's core (`ace_core::core`, `ace_core::worker_config`).
+    core: Addr,
 }
 
 impl AptosPqChain {
-    pub fn new(rpc: AptosRpc, me_hex: &str, sk: ed25519_dalek::SigningKey) -> Result<Self> {
+    pub fn new(rpc: AptosRpc, me_hex: &str, sk: ed25519_dalek::SigningKey, core: Addr) -> Result<Self> {
         let me = parse_addr(me_hex)?;
-        Ok(AptosPqChain { rpc, me, me_hex: addr_hex(&me), sk, versions: Versions::default() })
+        Ok(AptosPqChain { rpc, me, me_hex: addr_hex(&me), sk, versions: Versions::default(), core })
     }
 
-    /// Read `core::current()` of the deployment whose core is at `core`, so that writes to a
+    /// Read `core::current()` of the deployment this node is on, so that writes to a
     /// version that no longer runs the network are skipped. (The maintainer sets the versions
     /// itself every iteration, [`AptosPqChain::set_versions`].)
-    pub async fn follow_core(&self, core: &Addr) -> Result<()> {
-        let r = self.rpc.call_view(&format!("{}::core::current", addr_hex(core)), &[]).await?;
+    pub async fn follow_core(&self) -> Result<()> {
+        let r = self.rpc.call_view(&format!("{}::core::current", addr_hex(&self.core)), &[]).await?;
         let current = r.first().and_then(|v| v.as_str()).ok_or_else(|| anyhow!("core::current: expected an address"))?;
         self.versions.set_current(parse_addr(current)?);
         Ok(())
@@ -170,7 +172,6 @@ pub(super) fn xwing_from_pke(ek: pke::EncryptionKey) -> Result<pke_xwing::Encryp
 #[derive(Deserialize, Serialize)]
 struct RegDataWire {
     pk: pke::EncryptionKey,
-    endpoint: String,
 }
 
 /// `epoch_change::Registrations` (the bytes of `registrations_bcs`).
@@ -215,7 +216,7 @@ impl PqChain for AptosPqChain {
             .map(|(holder, reg)| {
                 let reg = match reg {
                     None => None,
-                    Some(r) => Some(Registration { pk: xwing_from_pke(r.pk)?, endpoint: r.endpoint }),
+                    Some(r) => Some(Registration { pk: xwing_from_pke(r.pk)? }),
                 };
                 Ok((holder, reg))
             })
@@ -228,11 +229,23 @@ impl PqChain for AptosPqChain {
     }
 
     async fn register(&self, epoch_change: &Addr, reg: &Registration) -> Result<()> {
-        let wire = RegDataWire { pk: pke::EncryptionKey::XWing(reg.pk.clone()), endpoint: reg.endpoint.clone() };
+        let wire = RegDataWire { pk: pke::EncryptionKey::XWing(reg.pk.clone()) };
         let bytes = bcs::to_bytes(&wire)?;
         let ec = addr_hex(epoch_change);
         self.submit_for(epoch_change, "epoch_change::register", &[TxnArg::Address(&ec), TxnArg::Bytes(&bytes)])
             .await
+    }
+
+    async fn endpoint(&self, worker: &Addr) -> Result<String> {
+        let r = self.view(&self.core, "worker_config::get_endpoint", &[a(worker)]).await?;
+        r.first().and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| anyhow!("worker_config::get_endpoint: expected a string"))
+    }
+
+    async fn register_endpoint(&self, endpoint: &str) -> Result<()> {
+        let vk = self.sk.verifying_key();
+        let function = format!("{}::worker_config::register_endpoint", addr_hex(&self.core));
+        self.rpc.submit_txn(&self.sk, &vk, &self.me_hex, &function, &[], &[TxnArg::Str(endpoint)]).await?;
+        Ok(())
     }
 
     async fn session_kind(&self, addr: &Addr) -> Result<SessionKind> {

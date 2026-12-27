@@ -137,7 +137,7 @@ impl Holder {
 
     /// One pull of position `p`'s ciphertext unless it is backing off; `true` = stored now.
     async fn pull_dealing(&self, v: &PqVssSession, p: usize, bucket: &Addr, name: &str) -> Result<bool> {
-        let endpoint = v.endpoint_of(&v.s.dealer)?;
+        let endpoint = self.rt.endpoint_of(&v.s.dealer).await?;
         let (rt, slot) = (&self.rt, p as u64);
         Ok(rt
             .pull(&self.backoff, &v.s.dealer, &endpoint, MsgKind::Dealing, &v.addr, slot, slot, |body| async move {

@@ -47,6 +47,7 @@ module ace::epoch_change {
     use aptos_std::bcs_stream;
     use ace::pke::{Self, EncryptionKey};
     use ace::pq_dkg;
+    use ace_core::worker_config;
     use ace::pq_dkr;
     use ace::pq_vss::{Self, HolderInfo};
     use ace::secret_usage::{Self, Secret, SecretRequest};
@@ -64,8 +65,6 @@ module ace::epoch_change {
     const E_MALFORMED_REG_DATA: u64 = 6;
     /// The key is not an X-Wing (PKE scheme 2) key.
     const E_REQUIRES_XWING: u64 = 7;
-    /// An endpoint longer than `MAX_ENDPOINT_BYTES`, or empty.
-    const E_BAD_ENDPOINT: u64 = 8;
 
     const STATE__START_DKRS: u8 = 0;
     const STATE__START_DKGS: u8 = 1;
@@ -85,7 +84,6 @@ module ace::epoch_change {
     /// Not DONE within `TRANSITION_DEADLINE_MICROS`.
     const FAILURE__DEADLINE: u8 = 3;
 
-    const MAX_ENDPOINT_BYTES: u64 = 256;
 
     /// How long AWAIT_KEYS waits for every holder's registration before it settles for n - f of
     /// each required committee (or fails). A node registers with one transaction as soon as it
@@ -194,9 +192,10 @@ module ace::epoch_change {
         assert!(pq_vss::committee_size_supported(n), error::invalid_argument(E_COMMITTEE_SIZE_UNSUPPORTED));
     }
 
-    /// A holder registers its X-Wing key and endpoint for the attempt `session_addr`, while it
-    /// is in AWAIT_KEYS. `reg_data` = BCS `HolderInfo { pk: pke::EncryptionKey, endpoint: String }`
-    /// (X-Wing only). Once per holder per attempt. Aborts unless this version is live.
+    /// A holder registers its X-Wing key for the attempt `session_addr`, while it is in
+    /// AWAIT_KEYS. `reg_data` = BCS `HolderInfo { pk: pke::EncryptionKey }` (X-Wing only). Its
+    /// endpoint is not part of it: that is a long-term resource of its account
+    /// (`ace_core::worker_config`). Once per holder per attempt. Aborts unless this version is live.
     public entry fun register(worker: &signer, session_addr: address, reg_data: vector<u8>) {
         let session = &mut Session[session_addr];
         assert!(session.state_code == STATE__AWAIT_KEYS, error::invalid_state(E_NOT_AWAITING_KEYS));
@@ -212,8 +211,6 @@ module ace::epoch_change {
         assert!(!bcs_stream::has_remaining(&mut s), error::invalid_argument(E_MALFORMED_REG_DATA));
         let pk = pq_vss::holder_info_key(&info);
         assert!(pke::get_enc_key_scheme(&pk) == pke::scheme_xwing(), error::invalid_argument(E_REQUIRES_XWING));
-        let len = string::length(&pq_vss::holder_info_endpoint(&info));
-        assert!(len > 0 && len <= MAX_ENDPOINT_BYTES, error::invalid_argument(E_BAD_ENDPOINT));
         info
     }
 
@@ -404,13 +401,13 @@ module ace::epoch_change {
         bcs::to_bytes(&Registrations { holders: session.holders, regs: session.regs })
     }
 
-    /// (endpoint, key) registered by each of `nodes`, none where a node did not register.
+    /// (endpoint, key) of each of `nodes`: the endpoint is the one the node registered in
+    /// `ace_core::worker_config` (`none` if it registered none), the key the one it registered
+    /// with this attempt (`none` where it did not).
     public fun registrations_of(session_addr: address, nodes: &vector<address>): (vector<Option<String>>, vector<Option<EncryptionKey>>) {
         let session = &Session[session_addr];
         let regs = infos(session, nodes);
-        let endpoints = regs.map_ref(|r: &Option<HolderInfo>| {
-            if (r.is_some()) option::some(pq_vss::holder_info_endpoint(r.borrow())) else option::none()
-        });
+        let endpoints = nodes.map_ref(|n| worker_config::endpoint_of(*n));
         let keys = regs.map_ref(|r: &Option<HolderInfo>| {
             if (r.is_some()) option::some(pq_vss::holder_info_key(r.borrow())) else option::none()
         });
@@ -440,11 +437,10 @@ module ace::epoch_change {
     }
 
     #[test_only]
-    /// BCS registration data for tests: a dummy X-Wing key tweaked by `tweak`, endpoint
-    /// `endpoint`.
-    public fun test_reg_data(tweak: u8, endpoint: vector<u8>): vector<u8> {
+    /// BCS registration data for tests: a dummy X-Wing key tweaked by `tweak`.
+    public fun test_reg_data(tweak: u8): vector<u8> {
         let pk = pke::enc_key_from_bytes(pke::test_xwing_ek_bytes(tweak));
-        bcs::to_bytes(&pq_vss::new_holder_info(pk, string::utf8(endpoint)))
+        bcs::to_bytes(&pq_vss::new_holder_info(pk))
     }
 
     #[test_only]

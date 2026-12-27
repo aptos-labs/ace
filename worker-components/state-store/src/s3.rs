@@ -14,7 +14,8 @@ use crate::{validate_key, StateStore, StoreUrl};
 use anyhow::{bail, Context, Result};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
-use object_store::{ObjectStoreExt, PutPayload};
+use futures::TryStreamExt;
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 pub struct S3Store {
     inner: AmazonS3,
@@ -98,5 +99,15 @@ impl StateStore for S3Store {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e).context("s3 DELETE"),
         }
+    }
+
+    async fn list(&self, dir: &str) -> Result<Vec<String>> {
+        let p = self.path(dir)?;
+        let strip = if self.prefix.is_empty() { String::new() } else { format!("{}/", self.prefix) };
+        let metas: Vec<_> = self.inner.list(Some(&p)).try_collect().await.context("s3 LIST")?;
+        let mut out: Vec<String> =
+            metas.into_iter().filter_map(|m| m.location.as_ref().strip_prefix(&strip).map(str::to_string)).collect();
+        out.sort();
+        Ok(out)
     }
 }

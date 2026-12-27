@@ -68,6 +68,8 @@ impl Connect {
 /// How long a requester's on-chain authentication key is cached by the serving side.
 const AUTH_KEY_CACHE_TTL: Duration = Duration::from_secs(60);
 const AUTH_KEY_CACHE_MAX: usize = 4096;
+/// How long a worker's endpoint is cached.
+const ENDPOINT_CACHE_TTL: Duration = Duration::from_secs(60);
 /// How often the current version is re-read from the core.
 const VERSIONS_TTL: Duration = Duration::from_secs(10);
 
@@ -92,6 +94,7 @@ pub struct Runtime {
     warned: Mutex<HashSet<String>>,
     listening: OnceCell<()>,
     versions_read_at: Mutex<Option<Instant>>,
+    endpoints: Mutex<HashMap<Addr, (String, Instant)>>,
 }
 
 static SHARED: OnceCell<Arc<Runtime>> = OnceCell::const_new();
@@ -109,7 +112,8 @@ impl Runtime {
     async fn open(connect: &Connect) -> Result<Runtime> {
         let rpc = AptosRpc::new_with_gas_key(connect.rpc_url.clone(), connect.rpc_api_key.clone(), connect.rpc_gas_key.clone());
         let sk = parse_ed25519_signing_key_hex(&connect.account_sk_hex)?;
-        let chain = AptosPqChain::new(rpc, &normalize_account_addr(&connect.account_addr), sk.clone())?;
+        let core = parse_addr(&normalize_account_addr(&connect.ace_core))?;
+        let chain = AptosPqChain::new(rpc, &normalize_account_addr(&connect.account_addr), sk.clone(), core)?;
         let store = crate::state_store::open_state_store(Some(&connect.state_store))
             .await?
             .ok_or_else(|| anyhow!("--state-store is required"))?;
@@ -126,6 +130,7 @@ impl Runtime {
             warned: Mutex::new(HashSet::new()),
             listening: OnceCell::new(),
             versions_read_at: Mutex::new(None),
+            endpoints: Mutex::new(HashMap::new()),
         })
     }
 
@@ -188,8 +193,7 @@ impl Runtime {
             }
             *at = Some(Instant::now());
         }
-        let core = parse_addr(&normalize_account_addr(&self.connect.ace_core));
-        if let Err(e) = async { self.chain.follow_core(&core?).await }.await {
+        if let Err(e) = self.chain.follow_core().await {
             wlog!("pq: read the current version from the core: {:#}", e);
         }
     }
@@ -206,11 +210,11 @@ impl Runtime {
 
     /// Epoch changes this node holds material of: every epoch change with a seed, share or
     /// scratch stored under it.
-    pub async fn held_epoch_changes(&self) -> Vec<Addr> {
-        let mut held: Vec<Addr> = self.store.epoch_changes().await;
+    pub async fn held_epoch_changes(&self) -> Result<Vec<Addr>> {
+        let mut held: Vec<Addr> = self.store.epoch_changes().await?;
         held.retain(|ns| *ns != SESSIONS_NS);
         held.sort();
-        held
+        Ok(held)
     }
 
     /// Erase everything stored under epoch change `ec` (epoch seed, any share assembled in it,
@@ -226,6 +230,33 @@ impl Runtime {
 
     pub fn is_erased(&self, ec: &Addr) -> bool {
         self.erased.lock().unwrap().contains(ec)
+    }
+
+    // ── Endpoints ────────────────────────────────────────────────────────────
+
+    /// The endpoint `worker` registered (a long-term resource of its account), cached for
+    /// [`ENDPOINT_CACHE_TTL`].
+    pub async fn endpoint_of(&self, worker: &Addr) -> Result<String> {
+        if let Some((e, at)) = self.endpoints.lock().unwrap().get(worker) {
+            if at.elapsed() < ENDPOINT_CACHE_TTL {
+                return Ok(e.clone());
+            }
+        }
+        let e = self.chain.endpoint(worker).await.with_context(|| format!("endpoint of {}", addr_hex(worker)))?;
+        self.endpoints.lock().unwrap().insert(*worker, (e.clone(), Instant::now()));
+        Ok(e)
+    }
+
+    /// Make `endpoint` this node's registered endpoint: nothing if it is, else one transaction.
+    pub async fn ensure_endpoint(&self, endpoint: &str) -> Result<()> {
+        match self.chain.endpoint(&self.me()).await {
+            Ok(e) if e == endpoint => Ok(()),
+            _ => {
+                self.chain.register_endpoint(endpoint).await.context("register the endpoint")?;
+                wlog!("pq: registered endpoint {endpoint}");
+                Ok(())
+            }
+        }
     }
 
     // ── Pull client ──────────────────────────────────────────────────────────

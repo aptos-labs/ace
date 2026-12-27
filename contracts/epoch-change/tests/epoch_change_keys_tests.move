@@ -251,19 +251,8 @@ module ace::epoch_change_keys_tests {
         let ws = vector[a, b, c, d];
         let four = addrs(&ws, 0, 4);
         let ec = new_attempt(&caller, four, four, 60_000_000, @0x0, vector[], vector[request()]);
-        let bytes = test_reg_data(1, b"http://n");
+        let bytes = test_reg_data(1);
         bytes.push_back(0);
         register_one(&ws[0], ec, bytes);
-    }
-
-    #[test(framework = @0x1, caller = @0xcafe, a = @0xa1, b = @0xa2, c = @0xa3, d = @0xa4)]
-    #[expected_failure(abort_code = 0x10008, location = ace::epoch_change)]
-    /// An empty endpoint is rejected.
-    fun test_register_rejects_empty_endpoint(framework: signer, caller: signer, a: signer, b: signer, c: signer, d: signer) {
-        setup(&framework);
-        let ws = vector[a, b, c, d];
-        let four = addrs(&ws, 0, 4);
-        let ec = new_attempt(&caller, four, four, 60_000_000, @0x0, vector[], vector[request()]);
-        register_one(&ws[0], ec, test_reg_data(1, b""));
     }
 }

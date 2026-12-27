@@ -119,12 +119,13 @@ pub struct PqMaintainer {
 
 impl PqMaintainer {
     /// Open the runtime. The first network snapshot starts the epoch clients. `endpoint` is what
-    /// the node registers with every attempt it takes part in.
+    /// the node registers as its own, if it is not registered yet.
     pub async fn start(connect: Connect, endpoint: String) -> Result<Arc<Self>> {
         let rt = Runtime::shared(&connect).await?;
+        rt.ensure_endpoint(&endpoint).await?;
         wlog!("network-node: [pq] node started (backend {})", "pilvi::vss");
         Ok(Arc::new(PqMaintainer {
-            env: Arc::new(Env { rt: rt.clone(), endpoint }),
+            env: Arc::new(Env { rt: rt.clone() }),
             rt,
             clients: Mutex::default(),
             watermark: Mutex::new(None),
@@ -214,7 +215,14 @@ impl PqMaintainer {
         let published = out.read().await.clone();
         let mut next = HashMap::new();
         for ec in [net.current, net.previous].into_iter().flatten() {
-            for kid in self.rt.store().share_ids(&ec).await {
+            let kids = match self.rt.store().share_ids(&ec).await {
+                Ok(k) => k,
+                Err(e) => {
+                    wlog!("network-node: [pq] list shares of epoch change {}: {:#}", addr_hex(&ec), e);
+                    continue;
+                }
+            };
+            for kid in kids {
                 let key = (kid.clone(), ec);
                 if let Some(e) = published.get(&key) {
                     next.insert(key, e.clone());

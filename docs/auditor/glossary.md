@@ -66,9 +66,9 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **Partial** ($c_i$) — `ParEval(s_i, H(x))`, what node $i$ returns for a permitted request (3043 bytes with its header).
 
-- **Epoch key** — The X-Wing key a node registered with one epoch-change attempt (`epoch_change::register`, together with its endpoint). It receives that transition's dealings and masked openings; after DONE it is the node's request-envelope key for the epoch.
+- **Epoch key** — The X-Wing key a node registered with one epoch-change attempt (`epoch_change::register`). It receives that transition's dealings and masked openings; after DONE it is the node's request-envelope key for the epoch.
 
-- **Holder info** — A holder's X-Wing key and endpoint (`pq_vss::HolderInfo`). A registration is one; every PQ session carries one per position, so it can be read and checked on its own.
+- **Holder info** — A holder's X-Wing key (`pq_vss::HolderInfo`). A registration is one; every PQ session carries one per position, so it can be read and checked on its own.
 
 - **$R_q$** — $\mathbb{Z}_q[X]/(X^{256}+1)$ with the ACE-PQPRF-v1 prime $q$ ($\log_2 q \approx 318.24$).
 

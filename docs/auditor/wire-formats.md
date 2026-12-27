@@ -378,7 +378,7 @@ EpochChangeView  (00 | 01 ‖ 8B idx) ‖ 32B session_addr ‖ ULEB(n') ‖ n' �
                  ‖ 32B next_version ‖ bool failed
 ```
 
-`NodeView.endpoint` and `NodeView.epoch_key` are what the node registered with `epoch_change` (§5.7), none if it did not register or `epoch_change = 0x0` (at genesis the endpoints come from the handoff). While $X$ is not activated, readers build the same view from the handoff (§4.4): `version = X`, `successor = 0x0`, `nodes[i] = (nodes[i], endpoints[i], epoch_keys[i])`, no proposals, no epoch change running.
+`NodeView.endpoint` is what the node registered in `worker_config` and `NodeView.epoch_key` what it registered with `epoch_change` (§5.7), none if it did not register or `epoch_change = 0x0` (at genesis the endpoints come from the handoff). While $X$ is not activated, readers build the same view from the handoff (§4.4): `version = X`, `successor = 0x0`, `nodes[i] = (nodes[i], endpoints[i], epoch_keys[i])`, no proposals, no epoch change running.
 
 ### 4.6 Request path: which reads feed which fields
 
@@ -478,7 +478,7 @@ struct PqVssSession {
     dealer:               [u8; 32],
     share_holders:        Vec<[u8; 32]>,   // dual: old ++ new (n + n')
     threshold:            u64,             // t (dual: of the old segment)
-    holder_infos:         Vec<Option<HolderInfo>>, // per position: key and endpoint of the holder, or None (§5.7)
+    holder_infos:         Vec<Option<HolderInfo>>, // per position: key of the holder, or None (§5.7)
     state_code:           u8,              // 0 COMMIT, 2 ACK, 3 REVEAL, 4 SUCCESS, 5 FAILED, 6 CANCELLED (1 unused)
     deal_time_micros:     u64,             // commit time = ACK window start
     commitments:          Vec<Vec<u8>>,    // c_p, 32 B each
@@ -531,7 +531,7 @@ struct PqDkrSession {
     recon_session:      [u8; 32],      // the old holders' pq_recon; all zero until Q_rho is frozen
     new_holder_acks:    Vec<bool>,     // empty until x is public, then n' entries
     epoch_change:       [u8; 32],      // the attempt's epoch-change id (§5.7)
-    old_infos:          Vec<Option<HolderInfo>>, // [j] key and endpoint of current_nodes[j]
+    old_infos:          Vec<Option<HolderInfo>>, // [j] key of current_nodes[j]
     new_infos:          Vec<Option<HolderInfo>>, // [k] the same for new_nodes[k]
     vss_start_micros:   u64,           // start of the dealing phase (the last dual session created); 0 before
     ack_deadline_micros: u64,          // exclusive, 0 until x is public, then that time + 300,000,000
@@ -545,7 +545,7 @@ struct PqReconSession {
     caller:          [u8; 32],
     holders:         Vec<[u8; 32]>,    // n holders, threshold f + 1
     sources:         Vec<[u8; 32]>,    // the sharings whose shares each holder sums
-    infos:           Vec<Option<HolderInfo>>, // [i] key and endpoint of holders[i]
+    infos:           Vec<Option<HolderInfo>>, // [i] key of holders[i]
     votes:           Vec<Vec<u8>>,     // [i] the 32 B hash holders[i] voted for (empty = not yet)
     state_code:      u8,               // 0 ACTIVE, 1 DONE, 2 FAIL
     result_hash:     Vec<u8>,          // 32 B once DONE
@@ -566,7 +566,7 @@ struct PqDkgSession {
     vss_sessions:     Vec<[u8; 32]>,          // [j] dealt by workers[j]
     qualified:        Vec<bool>,              // [j]: session j succeeded; empty until DONE (then ≥ n − f true)
     epoch_change:     [u8; 32],
-    worker_infos:     Vec<Option<HolderInfo>>, // [i] key and endpoint of workers[i]
+    worker_infos:     Vec<Option<HolderInfo>>, // [i] key of workers[i]
     vss_start_micros: u64,
 }
 ```
@@ -577,13 +577,14 @@ The dealing phase of either module ends at the latest at `vss_start_micros + pq_
 
 - **Epoch-change id.** The address of the attempt's `epoch_change` session (32 B). Every attempt is a session of its own, so a retried transition has a new id; it is not the epoch number. `0x0` means "none". Epoch-change views: `must_register(session, node)` (in `nxt_nodes`, or in `cur_nodes` and a secret is reshared), `registered(session, node)`, `holders(session)`, `registrations_bcs(session)` (below), `awaiting_keys(session)`, `failed(session)`, `failure_reason(session)` (0 none, 1 keys, 2 sub-session, 3 deadline), `deadlines_micros(session) → (AWAIT_KEYS deadline, overall deadline)`. `state_code`: 0 START_DKRS, 1 START_DKGS, 2 AWAIT_SUBSESSION_COMPLETION, 3 DONE, 4 AWAIT_KEYS, 5 FAILED.
 - **Epoch changes in effect.** `StateView.epoch_change` (current) and `previous_epoch_change` (§4.5). Clients look up each node's endpoint and key for `epoch_change` (`NodeView`), not anything newer, which may already belong to the next transition. A FAILED attempt is rolled back by `network::touch` (event `EpochChangeAbandoned { epoch, session_addr, triggering_proposal_idx }`) and never recorded.
-- **Registration** (`contracts/epoch-change/sources/epoch_change.move`). `register(worker, session, reg_data)` with `reg_data` = BCS `RegData { pk: pke::EncryptionKey, endpoint: String }` = `02 | c0 09 | 1216 B | ULEB ‖ UTF-8`: X-Wing only (`0x10007`), endpoint of 1 to 256 bytes (`0x10008`), nothing after it (`0x10006`). Only a holder of the attempt (`0x50003`), once (`0x10005`), while the attempt is in AWAIT_KEYS (`0x30002`). `registrations_bcs(session)` = BCS `Registrations { holders: vector<address>, regs: vector<Option<RegData>> }` = `ULEB(h) ‖ h × 32B ‖ ULEB(h) ‖ h × (00 | 01 ‖ RegData)`; `regs[i]` is `holders[i]`'s registration. Final once the attempt left AWAIT_KEYS. At DONE `network` copies the new committee's registrations into the epoch (`NodeView`, §4.5); at activation it takes them from the handoff (§4.4). There is no per-worker registry and nothing is retained across attempts.
-- **Holder info.** `HolderInfo { pk: pke::EncryptionKey, endpoint: String }` is the same BCS as a registration (`RegData` above); a registration is a `HolderInfo`. A VSS session's `holder_infos` (§5.5) hold one `Option<HolderInfo>` per position, as BCS `00` / `01 ‖ HolderInfo`: `epoch_change` passes its registrations (`None` for a holder that did not register) to `pq_dkg::new_session` / `pq_dkr::new_session`, which pass them to `pq_vss::new_session` / `new_dual_session`. The session keeps them; nobody looks a key or an endpoint up anywhere else. A `None` position gets no ciphertext (the dealer commits an all-zero `ct_digest`, which the chain ignores) and cannot ACK (`E_NO_KEY`, `0x30012`); it is served by the reveal path. It has no endpoint either, so its own dealing cannot be pulled. Wrong info count: `E_INVALID_HOLDER_INFOS` (`0x10013` in `pq_vss`, `0x10003` in `pq_dkg`, `0x1000a` in `pq_dkr`); trailing bytes in an entry function's BCS: `E_MALFORMED_HOLDER_INFOS` (`0x10014`, `pq_vss`).
+- **Registration** (`contracts/epoch-change/sources/epoch_change.move`). `register(worker, session, reg_data)` with `reg_data` = BCS `HolderInfo { pk: pke::EncryptionKey }` = `02 | c0 09 | 1216 B`: X-Wing only (`0x10007`), nothing after it (`0x10006`). Only a holder of the attempt (`0x50003`), once (`0x10005`), while the attempt is in AWAIT_KEYS (`0x30002`). `registrations_bcs(session)` = BCS `Registrations { holders: vector<address>, regs: vector<Option<HolderInfo>> }` = `ULEB(h) ‖ h × 32B ‖ ULEB(h) ‖ h × (00 | 01 ‖ HolderInfo)`; `regs[i]` is `holders[i]`'s registration. Final once the attempt left AWAIT_KEYS. At DONE `network` copies the new committee's keys, and the endpoints they registered in `worker_config`, into the epoch (`NodeView`, §4.5); at activation it takes them from the handoff (§4.4). There is no per-worker registry and nothing is retained across attempts.
+- **Endpoint.** `ace_core::worker_config` (in the core package): `register_endpoint(worker, endpoint: String)` registers or replaces the endpoint of the signer's account (1 to 256 bytes, else `0x10001`); views `get_endpoint(address)` (aborts `0x60002` if none) and `has_endpoint(address)`; the resource `Endpoint { endpoint: String }` lives under the worker's account.
+- **Holder info.** `HolderInfo { pk: pke::EncryptionKey }` is the BCS of a registration; a registration is a `HolderInfo`. A VSS session's `holder_infos` (§5.5) hold one `Option<HolderInfo>` per position, as BCS `00` / `01 ‖ HolderInfo`: `epoch_change` passes its registrations (`None` for a holder that did not register) to `pq_dkg::new_session` / `pq_dkr::new_session`, which pass them to `pq_vss::new_session` / `new_dual_session`. The session keeps them; nobody looks a key up anywhere else. A `None` position gets no ciphertext (the dealer commits an all-zero `ct_digest`, which the chain ignores) and cannot ACK (`E_NO_KEY`, `0x30012`); it is served by the reveal path. Wrong info count: `E_INVALID_HOLDER_INFOS` (`0x10013` in `pq_vss`, `0x10003` in `pq_dkg`, `0x1000a` in `pq_dkr`); trailing bytes in an entry function's BCS: `E_MALFORMED_HOLDER_INFOS` (`0x10014`, `pq_vss`).
 - **Key derivation** (off chain, [`protocols.md`](./protocols.md) §6.5): `epoch_seed` is 32 random bytes persisted in the state store under the epoch change its key is registered with; the X-Wing key pair is `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))`. The dealing seed of VSS session `s` (32 raw address bytes) is `KDF(seed_s, s)`, where `seed_s` is 32 random bytes the dealer samples and persists before it commits (and erases when the session is over). `KDF` is `vss_common::crypto::kdf`.
 
 ### 5.8 Point-to-point PQ messages (pulled by the recipient)
 
-Recipients pull; nothing is pushed ([`protocols.md`](./protocols.md) §6.6). One route per node: `POST {the endpoint the responder registered with the attempt}/pq/v1/fetch`, request body = BCS `SignedPullRequest`, `application/octet-stream`, ≤ 1 KiB (larger bodies get 413). The response body is the BCS item, ≤ 4 MiB (the requester stops reading beyond that). Handlers forward the route to their maintainer.
+Recipients pull; nothing is pushed ([`protocols.md`](./protocols.md) §6.6). One route per node: `POST {the endpoint the responder registered in worker_config}/pq/v1/fetch`, request body = BCS `SignedPullRequest`, `application/octet-stream`, ≤ 1 KiB (larger bodies get 413). The response body is the BCS item, ≤ 4 MiB (the requester stops reading beyond that). Handlers forward the route to their maintainer.
 
 | Status | Meaning | Requester |
 |---|---|---|
@@ -681,7 +682,7 @@ Source: `worker-components/network-node/src/pq/wire.rs` (`pull_signing_message`,
 | `pke_xwing::tests::{draft_kem_test_vectors,cross_impl_fixtures,bcs_layout_and_validation}` (Rust) | `worker-components/vss-common/src/pke_xwing.rs` | X-Wing draft-11 KATs; Rust and TS derandomized ciphertexts byte-identical; cross-decrypt; scheme-2 layout |
 | `pke_xwing.test.ts`, `pke.test.ts` (TS) | `ts-sdk/tests/` | Same KATs and fixtures from the TS side; outer `02` dispatch |
 | Move `pke_xwing::test_*`, `pke::test_xwing_*` | `contracts/pke/sources/` | Scheme-2 decoder on fixture goldens |
-| Move `epoch_change_keys_tests` | `contracts/epoch-change/tests/` | §5.7: `register` (holders only, once, AWAIT_KEYS only, X-Wing only, endpoint bounds, trailing bytes), the deadline rule |
+| Move `epoch_change_keys_tests` | `contracts/epoch-change/tests/` | §5.7: `register` (holders only, once, AWAIT_KEYS only, X-Wing only, key checks, trailing bytes), the deadline rule |
 | Move `epoch_spec_tests`, `handoff_tests` | `contracts/network/tests/` | §4.3, §4.4: round trip; unknown variant and trailing bytes abort; usage checks |
 | `network-view-spec.test.ts` (TS) | `ts-sdk/tests/` | §4.3, §4.4 against literal hex |
 | `network-view-state.test.ts` (TS) | `ts-sdk/tests/` | §4.5 parsed from bytes laid out field by field |

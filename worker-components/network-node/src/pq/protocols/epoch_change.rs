@@ -22,8 +22,6 @@ use tokio::task::JoinSet;
 /// What the maintainer's epoch clients run against.
 pub struct Env {
     pub rt: Arc<Runtime>,
-    /// This node's public endpoint, registered with every attempt it takes part in.
-    pub endpoint: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,9 +198,9 @@ pub async fn register(env: &Env, id: Addr) -> Result<()> {
     if rt.is_erased(&id) {
         return Ok(());
     }
-    match keys::ensure_attempt_key(rt.chain().as_ref(), rt.store(), &id, &env.endpoint).await? {
+    match keys::ensure_attempt_key(rt.chain().as_ref(), rt.store(), &id).await? {
         keys::KeyAction::Registered { fresh_seed, .. } => {
-            wlog!("pq: registered X-Wing epoch key and endpoint for epoch change {} (fresh_seed={})", addr_hex(&id), fresh_seed)
+            wlog!("pq: registered X-Wing epoch key for epoch change {} (fresh_seed={})", addr_hex(&id), fresh_seed)
         }
         keys::KeyAction::Unusable { .. } => {
             wlog!("pq: WARNING: no epoch seed for registered key {}, cannot receive shares", addr_hex(&id))

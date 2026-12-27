@@ -7,7 +7,7 @@
 //! (`epoch_change` state AWAIT_KEYS), the maintainer of every holder of the attempt
 //! (`epoch_change::must_register`: the new committee, plus the old committee if a secret is
 //! reshared) samples a fresh 32-byte `epoch_seed`, persists it in the state store, and registers
-//! the X-Wing key derived from it, together with its endpoint, with
+//! the X-Wing key derived from it, with
 //! `ace::epoch_change::register` (a transaction signed by the account key) on the attempt's
 //! session: the attempt's epoch-change id. If it registered before AWAIT_KEYS ended, the key
 //! receives every share dealt in the epoch change and the DKR masked openings; if the attempt
@@ -133,15 +133,15 @@ pub enum KeyAction {
 }
 
 /// Make sure this node is registered with exactly `ec` (the running attempt; the sub-sessions
-/// pin nothing else), with a key backed by a persisted seed and with `endpoint`.
+/// pin nothing else) and with a key backed by a persisted seed.
 ///
 /// Order is "store before chain": the seed is persisted before the registration transaction, so
 /// a crash in between registers the same seed on restart instead of losing it.
-pub async fn ensure_attempt_key(chain: &dyn PqChain, store: &PqState, ec: &Addr, endpoint: &str) -> Result<KeyAction> {
+pub async fn ensure_attempt_key(chain: &dyn PqChain, store: &PqState, ec: &Addr) -> Result<KeyAction> {
     let me = chain.me();
     let mine = chain.registrations(ec).await.context("read registrations")?.into_iter().find(|(h, _)| *h == me);
     let Some((_, Some(reg))) = mine else {
-        return register(chain, store, ec, endpoint).await;
+        return register(chain, store, ec).await;
     };
     if let Some(seed) = store.get_epoch_seed(ec).await? {
         if share_keypair(&seed).0 == reg.pk {
@@ -166,10 +166,10 @@ pub async fn ensure_epoch_seed(store: &PqState, ec: &Addr) -> Result<(Zeroizing<
     }
 }
 
-async fn register(chain: &dyn PqChain, store: &PqState, ec: &Addr, endpoint: &str) -> Result<KeyAction> {
+async fn register(chain: &dyn PqChain, store: &PqState, ec: &Addr) -> Result<KeyAction> {
     let (seed, fresh_seed) = ensure_epoch_seed(store, ec).await?;
     let (pk, _) = share_keypair(&seed);
-    chain.register(ec, &Registration { pk, endpoint: endpoint.to_string() }).await?;
+    chain.register(ec, &Registration { pk }).await?;
     Ok(KeyAction::Registered { epoch_change: *ec, fresh_seed })
 }
 

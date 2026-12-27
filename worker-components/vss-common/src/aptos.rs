@@ -36,6 +36,8 @@ pub enum TxnArg<'a> {
     Bytes(&'a [u8]),
     /// A Move `u64`.
     U64(u64),
+    /// A Move `String`.
+    Str(&'a str),
     /// A Move `vector<vector<u8>>`.
     VecBytes(&'a [Vec<u8>]),
     /// A Move `vector<vector<u64>>` (e.g. `pq_rq` ring elements).
@@ -49,6 +51,7 @@ impl<'a> TxnArg<'a> {
             TxnArg::Bytes(b) => Value::String(format!("0x{}", hex::encode(b))),
             // The REST JSON encoding carries u64 as a decimal string.
             TxnArg::U64(v) => Value::String(v.to_string()),
+            TxnArg::Str(s) => json!(s),
             TxnArg::VecBytes(vs) => Value::Array(
                 vs.iter().map(|b| Value::String(format!("0x{}", hex::encode(b)))).collect(),
             ),
@@ -66,6 +69,7 @@ impl<'a> TxnArg<'a> {
             TxnArg::Address(s) => Ok(parse_addr(s)?.to_vec()),
             TxnArg::Bytes(b) => bcs::to_bytes(b).map_err(|e| anyhow!("bcs Bytes arg: {}", e)),
             TxnArg::U64(v) => bcs::to_bytes(v).map_err(|e| anyhow!("bcs U64 arg: {}", e)),
+            TxnArg::Str(s) => bcs::to_bytes(s).map_err(|e| anyhow!("bcs Str arg: {}", e)),
             TxnArg::VecBytes(vs) => bcs::to_bytes(vs).map_err(|e| anyhow!("bcs VecBytes arg: {}", e)),
             TxnArg::VecVecU64(vs) => {
                 bcs::to_bytes(vs).map_err(|e| anyhow!("bcs VecVecU64 arg: {}", e))

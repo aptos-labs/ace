@@ -20,7 +20,7 @@ pub async fn open_state_store(url: Option<&str>) -> Result<Option<Arc<ace_state_
     let state = ace_state_store::PqState::open(raw)
         .await
         .map_err(|e| anyhow!("load state store {}: {:#}", spec.redacted(), e))?;
-    let held: Vec<String> = state.epoch_changes().await.iter().map(ace_state_store::epoch_change_hex).collect();
+    let held: Vec<String> = state.epoch_changes().await?.iter().map(ace_state_store::epoch_change_hex).collect();
     wlog!(
         "network-node: state store opened (backend={} url={} epoch_changes={:?})",
         spec.backend.name(),

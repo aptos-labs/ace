@@ -8,6 +8,7 @@ module ace::epoch_change_test_utils {
     use std::string::utf8;
     use std::vector::range;
     use aptos_framework::timestamp;
+    use ace_core::worker_config;
     use ace::epoch_change;
     use ace::pq_dkg;
     use ace::pq_vss::{Self, HolderInfo};
@@ -17,9 +18,12 @@ module ace::epoch_change_test_utils {
         timestamp::set_time_has_started_for_testing(framework);
     }
 
-    /// ws[i] registers (key tweak i, endpoint "http://n") with attempt `ec`, for each i in `idx`.
+    /// ws[i] registers its endpoint "http://n" and (key tweak i) with attempt `ec`, for each i in `idx`.
     public fun register(ws: &vector<signer>, idx: vector<u64>, ec: address) {
-        idx.for_each(|i| epoch_change::register(&ws[i], ec, epoch_change::test_reg_data((i as u8), b"http://n")));
+        idx.for_each(|i| {
+            worker_config::register_endpoint(&ws[i], std::string::utf8(b"http://n"));
+            epoch_change::register(&ws[i], ec, epoch_change::test_reg_data((i as u8)));
+        });
     }
 
     public fun addrs(ws: &vector<signer>, from: u64, to: u64): vector<address> {

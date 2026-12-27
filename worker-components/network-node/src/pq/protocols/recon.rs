@@ -87,7 +87,7 @@ pub async fn fetch_result(rt: &Runtime, backoff: &Backoff, id: &Addr, r: &PqReco
     }
     let (ns, name) = session_scratch(id, RECON_RESULT_ITEM);
     for (j, holder) in r.holders.iter().enumerate().filter(|(_, h)| **h != rt.me()) {
-        let Ok(endpoint) = r.endpoint(j) else { continue };
+        let Ok(endpoint) = rt.endpoint_of(holder).await else { continue };
         let (ns, name) = (&ns, &name);
         let stored = rt
             .pull(backoff, holder, &endpoint, MsgKind::Result, id, j as u64, me, |body| async move {
@@ -182,7 +182,7 @@ impl Recon {
     async fn pull_aggregates(&self, r: &PqReconSession) {
         let missing: Vec<usize> = (0..r.holders.len()).filter(|j| !self.received.lock().unwrap().contains_key(j)).collect();
         let pulls = missing.into_iter().map(|j| async move {
-            let Ok(endpoint) = r.endpoint(j) else { return };
+            let Ok(endpoint) = self.rt.endpoint_of(&r.holders[j]).await else { return };
             self.rt
                 .pull(&self.backoff, &r.holders[j], &endpoint, MsgKind::Aggregate, &self.id, j as u64, self.pos as u64, |body| async move {
                     let y = self.verify_aggregate(r, j, &body).await?;

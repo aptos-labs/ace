@@ -56,11 +56,16 @@ pub use sql::SqliteStore;
 ///   either the old or the new value, never a mix.
 /// * `put` is durable once it returns `Ok`.
 /// * `delete` of a missing key is `Ok(())`.
+/// * `list` returns every key under a directory, as of the time of the call, so several
+///   processes can use one store.
 #[async_trait::async_trait]
 pub trait StateStore: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
     async fn put(&self, key: &str, value: &[u8]) -> Result<()>;
     async fn delete(&self, key: &str) -> Result<()>;
+    /// Every key that starts with `dir` followed by `/` (`dir` is a valid key itself: its
+    /// segments are the leading segments of the keys returned), ascending.
+    async fn list(&self, dir: &str) -> Result<Vec<String>>;
 }
 
 /// Maximum key length in bytes. Comfortably below every backend's limit
@@ -188,6 +193,19 @@ pub mod conformance {
         store.delete(&k2).await.unwrap();
         assert_eq!(store.get(&k2).await.unwrap(), None);
 
+        // Listing is by directory, ascending, and sees puts and deletes at once.
+        let k3 = format!("{prefix}x/c");
+        store.put(&k1, b"1").await.unwrap();
+        store.put(&k2, b"2").await.unwrap();
+        store.put(&k3, b"3").await.unwrap();
+        assert_eq!(store.list(prefix).await.unwrap(), vec![k1.clone(), k2.clone()]);
+        store.delete(&k1).await.unwrap();
+        assert_eq!(store.list(prefix).await.unwrap(), vec![k2.clone()]);
+        store.delete(&k2).await.unwrap();
+        store.delete(&k3).await.unwrap();
+        assert!(store.list(prefix).await.unwrap().is_empty());
+        assert!(store.list("no/such/dir").await.unwrap().is_empty());
+
         // Invalid keys are rejected before reaching the backend.
         assert!(store.put("../escape", b"x").await.is_err());
         assert!(store.put("/abs", b"x").await.is_err());
@@ -202,7 +220,7 @@ mod tests {
 
     #[test]
     fn key_validation() {
-        for ok in ["a", "v1/manifest", "v1/ec/0a1b/share/0xabc", "a.b_c-d"] {
+        for ok in ["a", "v1/ec/0a1b/seed", "v1/ec/0a1b/share/0xabc", "a.b_c-d"] {
             validate_key(ok).unwrap();
         }
         for bad in ["", "/a", "a/", "a//b", "a/../b", ".", "..", "a b", "a\\b", "é", "a:b", "a/.hidden"] {

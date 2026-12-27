@@ -65,11 +65,10 @@ pub enum SessionKind {
 }
 
 /// What a holder registers with an epoch-change attempt (BCS `pq_vss::HolderInfo`,
-/// wire-formats §5.7): its X-Wing key and its endpoint for the epoch the attempt sets up.
+/// wire-formats §5.7): its X-Wing key for the epoch the attempt sets up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registration {
     pub pk: pke_xwing::EncryptionKey,
-    pub endpoint: String,
 }
 
 /// Views and transactions the PQ flows need. Transactions are signed by [`PqChain::me`].
@@ -89,8 +88,13 @@ pub trait PqChain: Send + Sync {
     /// `epoch_change::must_register(epoch_change, me)`: this node is a holder of the attempt (it
     /// is in `nxt_nodes`, or in `cur_nodes` and a secret is reshared).
     async fn must_register(&self, epoch_change: &Addr) -> Result<bool>;
-    /// `epoch_change::register(epoch_change, bcs(RegData))`.
+    /// `epoch_change::register(epoch_change, bcs(HolderInfo))`.
     async fn register(&self, epoch_change: &Addr, reg: &Registration) -> Result<()>;
+    /// The endpoint `worker` registered in `ace_core::worker_config` (a long-term resource of its
+    /// account).
+    async fn endpoint(&self, worker: &Addr) -> Result<String>;
+    /// `ace_core::worker_config::register_endpoint`: this node's endpoint, replacing the old one.
+    async fn register_endpoint(&self, endpoint: &str) -> Result<()>;
 
     /// Whether `addr` is a `pq_dkg` / `pq_dkr` session.
     async fn session_kind(&self, addr: &Addr) -> Result<SessionKind>;

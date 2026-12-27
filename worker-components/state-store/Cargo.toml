@@ -18,7 +18,7 @@ default = []
 sqlite = ["dep:sqlx", "sqlx/sqlite"]
 postgres = ["dep:sqlx", "sqlx/postgres"]
 redis = ["dep:redis"]
-s3 = ["dep:object_store"]
+s3 = ["dep:object_store", "dep:futures"]
 all-backends = ["sqlite", "postgres", "redis", "s3"]
 
 [dependencies]
@@ -34,6 +34,7 @@ tokio = { version = "1", features = ["fs", "sync", "rt", "io-util"] }
 sqlx = { version = "0.8", optional = true, default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki"] }
 redis = { version = "1", optional = true, default-features = false, features = ["aio", "tokio-comp", "connection-manager", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
 object_store = { version = "0.14", optional = true, default-features = false, features = ["aws"] }
+futures = { version = "0.3", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

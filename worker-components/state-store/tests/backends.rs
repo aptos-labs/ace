@@ -35,6 +35,8 @@ fn unique_prefix() -> String {
 async fn exercise(url: &str) {
     let raw = open(url).await.expect("open backend");
     ace_state_store::conformance::run(raw.as_ref(), &unique_prefix()).await;
+    let second = open(url).await.expect("open second handle");
+    ace_state_store::conformance::shared(raw.as_ref(), second.as_ref(), &unique_prefix()).await;
 
     // Typed layer end to end, including reopen and GC.
     // The typed layer's keys are not namespaced per run, so start by GC'ing everything a

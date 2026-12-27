@@ -23,10 +23,10 @@ use vss_common::AptosRpc;
 
 use super::outcome::Outcome;
 use super::request::handle_request;
-use super::state::{AppState, SecretsServerState};
+use super::state::{AppState, PullServerState};
 use super::status::{NodeStatus, PublicNodeConfig};
 use crate::secret_usage;
-use crate::secrets::{LocalSecrets, PqShareEntry, SecretsProvider, Snapshot};
+use crate::secrets::{PqShareEntry, PqShareKey, RequestSecrets};
 use crate::verify::{AptosContractId, ContractId, PqPrfRequestPayload, WorkerRequest};
 use crate::ChainRpcConfig;
 
@@ -48,28 +48,50 @@ fn node_status() -> Arc<NodeStatus> {
     Arc::new(NodeStatus::new(PublicNodeConfig::new("test"), Vec::new()))
 }
 
-/// An `AppState` over `local` (dummy chain RPCs that are never reached).
-fn app_state_over(local: LocalSecrets) -> AppState {
+/// Secrets held in memory: the epoch keys and shares a test gives a node.
+#[derive(Default)]
+pub(crate) struct FixedSecrets {
+    pub keys: Vec<([u8; 32], pke_xwing::DecryptionKey)>,
+    pub shares: HashMap<PqShareKey, PqShareEntry>,
+}
+
+#[async_trait::async_trait]
+impl RequestSecrets for FixedSecrets {
+    async fn epoch_changes(&self) -> anyhow::Result<Arc<Vec<[u8; 32]>>> {
+        Ok(Arc::new(self.keys.iter().map(|(ec, _)| *ec).collect()))
+    }
+
+    async fn epoch_dk(&self, ec: &[u8; 32]) -> anyhow::Result<Option<Arc<pke_xwing::DecryptionKey>>> {
+        Ok(self.keys.iter().find(|(e, _)| e == ec).map(|(_, dk)| Arc::new(dk.clone())))
+    }
+
+    async fn share(&self, keypair_id: &str, ec: &[u8; 32]) -> anyhow::Result<Option<PqShareEntry>> {
+        Ok(self.shares.get(&(keypair_id.to_string(), *ec)).cloned())
+    }
+}
+
+/// An `AppState` over `secrets` (dummy chain RPCs that are never reached).
+fn app_state_over(secrets: Option<Arc<dyn RequestSecrets>>) -> AppState {
     AppState {
-        provider: Arc::new(SecretsProvider::Local(local)),
+        secrets,
         chain_rpc: Arc::new(dummy_chain_rpc()),
         concurrency: Arc::new(Semaphore::new(1)),
         status: node_status(),
     }
 }
 
-/// An `AppState` over empty local secrets.
+/// An `AppState` over no secrets.
 pub(crate) fn app_state() -> AppState {
-    app_state_over(LocalSecrets::new())
+    app_state_over(Some(Arc::new(FixedSecrets::default())))
 }
 
-pub(crate) fn secrets_state() -> SecretsServerState {
-    SecretsServerState { local: LocalSecrets::new(), status: node_status() }
+pub(crate) fn pull_state() -> PullServerState {
+    PullServerState { status: node_status() }
 }
 
 /// The current epoch change (the attempt that set up the current epoch).
 const EC: [u8; 32] = [0x07; 32];
-/// The previous epoch change (its key is still held during the buffer window).
+/// The previous epoch change (its key is still held during its serve window).
 const PREV_EC: [u8; 32] = [0x06; 32];
 const N: usize = 4;
 const T: usize = 2;
@@ -130,28 +152,20 @@ fn entry(share: &pilvi::Share, usage: u64) -> PqShareEntry {
     PqShareEntry::new(pilvi::deserialize_share(&bytes).unwrap(), usage)
 }
 
-/// Snapshot of node `i`: epoch keys of `EC` (current) and `PREV_EC`, its share under `EC`.
-fn snapshot_of(i: usize) -> Snapshot {
+/// The secrets of node `i`: epoch keys of `EC` (current) and `PREV_EC`, its share under `EC`.
+fn secrets_of(i: usize) -> FixedSecrets {
     let (_, sh) = shares();
-    let keys = vec![(EC, epoch_key(&EC).1), (PREV_EC, epoch_key(&PREV_EC).1)];
     let mut pq = HashMap::new();
     pq.insert(
         (kid_str(), EC),
         entry(&sh[i], secret_usage::USAGE_PILVI_DPRF_13824_Q318),
     );
-    Snapshot {
-        pq_epoch_keys: Arc::new(keys),
-        pq_shares: Arc::new(pq),
-        ..Default::default()
-    }
+    FixedSecrets { keys: vec![(EC, epoch_key(&EC).1), (PREV_EC, epoch_key(&PREV_EC).1)], shares: pq }
 }
 
-/// An `AppState` whose local secrets are `snap`'s.
-async fn app_state_of(snap: &Snapshot) -> AppState {
-    let local = LocalSecrets::new();
-    *local.pq_epoch_keys.write().await = (*snap.pq_epoch_keys).clone();
-    *local.pq_shares.write().await = (*snap.pq_shares).clone();
-    app_state_over(local)
+/// An `AppState` over `secrets`.
+fn app_state_of(secrets: FixedSecrets) -> AppState {
+    app_state_over(Some(Arc::new(secrets)))
 }
 
 async fn post(state: AppState, body: String) -> (StatusCode, String) {

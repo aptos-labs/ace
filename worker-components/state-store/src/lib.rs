@@ -15,9 +15,12 @@
 //! * [`PqState`] — typed accessors (seed, share, scratch, pending dealing),
 //!   each scoped to an epoch change, plus garbage collection.
 //!
-//! **Single writer.** Only the maintainer process opens the store. Request
-//! handlers never touch it; they keep pulling snapshots from the maintainer's
-//! `GET /secrets`.
+//! **Many processes, one URL.** The maintainer, the protocol processes and the request
+//! handlers open the same URL, possibly from different machines (`redis://`, `postgres://`,
+//! `s3://`; `file://` and `sqlite://` only on one host). A store is a set of independent keys:
+//! one key is read and written atomically, nothing spans two keys, and there is no
+//! compare-and-swap. Whatever a process writes under a key, no other process writes a
+//! different value under it, so no coordination is needed.
 
 mod file;
 mod memory;
@@ -161,6 +164,35 @@ fn not_compiled(name: &str) -> Result<Arc<dyn StateStore>> {
 #[doc(hidden)]
 pub mod conformance {
     use super::StateStore;
+
+    /// Two handles on one URL (two processes, in effect) see each other at once, and
+    /// concurrent overwrites of one key leave exactly one of the written values.
+    pub async fn shared(a: &dyn StateStore, b: &dyn StateStore, prefix: &str) {
+        let k = format!("{prefix}/shared");
+        a.put(&k, b"from a").await.unwrap();
+        assert_eq!(b.get(&k).await.unwrap().as_deref(), Some(&b"from a"[..]));
+        assert_eq!(b.list(prefix).await.unwrap(), vec![k.clone()]);
+        b.delete(&k).await.unwrap();
+        assert_eq!(a.get(&k).await.unwrap(), None);
+
+        let (va, vb) = (vec![0xaa; 200_000], vec![0xbb; 200_000]);
+        let writes = async {
+            for _ in 0..20 {
+                tokio::join!(
+                    async { a.put(&k, &va).await.unwrap() },
+                    async { b.put(&k, &vb).await.unwrap() },
+                    async {
+                        let seen = a.get(&k).await.unwrap();
+                        assert!(seen.is_none() || seen.as_deref() == Some(&va[..]) || seen.as_deref() == Some(&vb[..]));
+                    }
+                );
+            }
+        };
+        writes.await;
+        let last = a.get(&k).await.unwrap().unwrap();
+        assert!(last == va || last == vb);
+        a.delete(&k).await.unwrap();
+    }
 
     pub async fn run(store: &dyn StateStore, prefix: &str) {
         let k1 = format!("{prefix}/a");

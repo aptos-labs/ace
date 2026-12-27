@@ -9,7 +9,7 @@ mod network;
 mod servers;
 
 use crate::config::{HandlerLocalConfig, MaintainerConfig};
-use crate::secrets::LocalSecrets;
+use crate::secrets::{RequestSecrets, StoreSecrets};
 use crate::{pq, wlog};
 use anyhow::Result;
 use std::sync::Arc;
@@ -28,11 +28,11 @@ pub(crate) struct NodeIdentity {
 }
 
 /// Run the maintainer until `shutdown_rx` fires: with `handler_local`, also the user-request
-/// server (monolith); with `secrets_server_port`, the `/secrets` server (maintainer mode).
+/// server (monolith); with `pull_server_port`, the pull server (maintainer mode).
 pub(crate) async fn run_with_maintainer(
     config: MaintainerConfig,
     handler_local: Option<HandlerLocalConfig>,
-    secrets_server_port: Option<u16>,
+    pull_server_port: Option<u16>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
     let rpc = AptosRpc::new_with_gas_key(
@@ -50,15 +50,15 @@ pub(crate) async fn run_with_maintainer(
 
     let pq = start_pq(&config, &node).await?;
     let pq_routes = || pq.as_ref().map(|m| pq::pq_router(m.serve_target()));
-    let local = LocalSecrets::new();
     if let Some(h) = handler_local {
-        servers::spawn_user_server(h, &node, &local, pq_routes());
+        let secrets = pq.as_ref().map(|m| Arc::new(StoreSecrets::new(m.store())) as Arc<dyn RequestSecrets>);
+        servers::spawn_user_server(h, &node, secrets, pq_routes());
     }
-    if let Some(port) = secrets_server_port {
-        servers::spawn_secrets_server(port, &node, &local, pq_routes());
+    if let Some(port) = pull_server_port {
+        servers::spawn_pull_server(port, &node, pq_routes());
     }
 
-    let mut network = network::NetworkLoop::new(node, sk, pq, local)?;
+    let mut network = network::NetworkLoop::new(node, sk, pq)?;
     let mut interval = tokio::time::interval(ITERATION_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {

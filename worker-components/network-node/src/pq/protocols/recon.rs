@@ -252,11 +252,11 @@ impl Recon {
     /// The share of keypair `keypair_id` stored under `ec`, if `producer` produced it.
     async fn output_share(&self, keypair_id: &Addr, producer: &Addr, ec: &Addr) -> Result<Option<pilvi::Share>> {
         let Some(raw) = self.store.get_share(&addr_hex(keypair_id), ec).await? else { return Ok(None) };
-        let (from, share) = decode_share_record(&raw)?;
-        if from != *producer {
-            bail!("stored share of {} was produced by {}, but the reconstruction lists {}", addr_hex(keypair_id), addr_hex(&from), addr_hex(producer));
+        let record = decode_share_record(&raw)?;
+        if record.session != *producer {
+            bail!("stored share of {} was produced by {}, but the reconstruction lists {}", addr_hex(keypair_id), addr_hex(&record.session), addr_hex(producer));
         }
-        Ok(Some(share))
+        Ok(Some(record.share))
     }
 }
 

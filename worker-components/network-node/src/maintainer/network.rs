@@ -19,7 +19,6 @@ use super::{NodeIdentity, ITERATION_INTERVAL};
 use crate::pq::chain::versions::is_already_active_abort;
 use crate::pq::types::{addr_hex, parse_addr, Addr};
 use crate::pq::PqMaintainer;
-use crate::secrets::LocalSecrets;
 use crate::state_view::{Reading, Snapshot, StateViewReader};
 use crate::wlog;
 use anyhow::Result;
@@ -32,7 +31,6 @@ pub(super) struct NetworkLoop {
     sk: ed25519_dalek::SigningKey,
     reader: StateViewReader,
     pq: Option<Arc<PqMaintainer>>,
-    local: LocalSecrets,
     /// The (version, activated) last logged.
     shown: Option<(Addr, bool)>,
 }
@@ -46,11 +44,10 @@ impl NetworkLoop {
         node: NodeIdentity,
         sk: ed25519_dalek::SigningKey,
         pq: Option<Arc<PqMaintainer>>,
-        local: LocalSecrets,
     ) -> Result<Self> {
         let me = parse_addr(&node.account_addr)?;
         let reader = StateViewReader::new(&node.core);
-        Ok(NetworkLoop { node, me, sk, reader, pq, local, shown: None })
+        Ok(NetworkLoop { node, me, sk, reader, pq, shown: None })
     }
 
     pub async fn iterate(&mut self) {
@@ -65,7 +62,7 @@ impl NetworkLoop {
         let snapshot = &reading.snapshot;
         if let Some(pq) = &self.pq {
             pq.set_versions(snapshot.version(), reading.read_version);
-            pq.on_state(&snapshot.pq_observation(), &self.local).await;
+            pq.on_state(&snapshot.pq_observation()).await;
         }
         if !reading.active {
             if snapshot.cur_nodes().contains(&self.me) {

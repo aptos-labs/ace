@@ -9,6 +9,8 @@ mod body;
 mod metadata;
 mod parse;
 
+pub(crate) use self::parse::store_unavailable;
+
 use std::time::Instant;
 
 use axum::{body::Bytes, extract::State, response::Response};
@@ -41,25 +43,22 @@ async fn handle_request_inner(state: &AppState, body: &[u8], ctx: &mut RequestCo
 }
 
 #[cfg(test)]
-pub(crate) fn test_open_pq(
-    snapshot: &crate::secrets::Snapshot,
+pub(crate) async fn test_open_pq(
+    secrets: &dyn crate::secrets::RequestSecrets,
     ct_bytes: &[u8],
     ctx: &mut RequestContext,
 ) -> Result<(crate::verify::PqPrfRequestPayload, [u8; 32]), Outcome> {
-    parse::decrypt_and_parse_pq_request(snapshot, ct_bytes, ctx)
+    parse::decrypt_and_parse_pq_request(secrets, ct_bytes, ctx).await
 }
 
 /// PQ envelope (wire-formats §3.1, §3.3): a scheme-2 ciphertext to this node's per-epoch X-Wing
-/// key. The epoch keys live in the secrets snapshot, so it is fetched before decryption.
+/// key, read from the state store.
 async fn handle_pq_envelope(state: &AppState, ct_bytes: &[u8], ctx: &mut RequestContext) -> Outcome {
-    let snapshot = match parse::fetch_snapshot(state).await {
-        Ok(snapshot) => snapshot,
-        Err(outcome) => return outcome,
-    };
-    let (payload, epoch_change) = match parse::decrypt_and_parse_pq_request(&snapshot, ct_bytes, ctx) {
+    let Some(secrets) = state.secrets.as_deref() else { return parse::no_state_store() };
+    let (payload, epoch_change) = match parse::decrypt_and_parse_pq_request(secrets, ct_bytes, ctx).await {
         Ok(r) => r,
         Err(outcome) => return outcome,
     };
     metadata::record_pq_prf(ctx, &payload);
-    flows::handle_pq_prf(state, &snapshot, &payload, &epoch_change, ctx).await
+    flows::handle_pq_prf(state, secrets, &payload, &epoch_change, ctx).await
 }

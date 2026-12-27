@@ -67,7 +67,8 @@ function chainArgs(opts: NodeSpawnInput): string[] {
 
 /**
  * Spawn one node: a monolith on `port`, or (with `maintainerPort`) a maintainer that touches the
- * chain and serves `GET /secrets` plus a handler on `port` that pulls from it. Returns the
+ * chain and serves the PQ pull route, plus a handler on `port` that reads the same state store
+ * and forwards pulls to it. Returns the
  * processes spawned.
  */
 export function spawnNetworkNode(opts: NodeSpawnInput): ChildProcess[] {
@@ -80,7 +81,7 @@ export function spawnNetworkNode(opts: NodeSpawnInput): ChildProcess[] {
         `${label}-maintainer`,
     );
     const handler = spawnWithLog(
-        ['run', '--mode', 'handler', '--maintainer-url', `http://127.0.0.1:${opts.maintainerPort}/secrets`, '--port', String(opts.port)],
+        ['run', '--mode', 'handler', '--state-store', opts.stateStore, '--maintainer-url', `http://127.0.0.1:${opts.maintainerPort}`, '--port', String(opts.port)],
         `${label}-handler`,
     );
     return [maintainer, handler];

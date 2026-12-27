@@ -29,7 +29,7 @@ pub struct PublicNodeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_server: Option<PublicServerConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub secrets_server: Option<PublicServerConfig>,
+    pub pull_server: Option<PublicServerConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_requests: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,7 +180,7 @@ impl PublicNodeConfig {
             account_addr: None,
             ace_deployment_addr: None,
             user_server: None,
-            secrets_server: None,
+            pull_server: None,
             max_concurrent_requests: None,
             maintainer_url: None,
             dependencies: Vec::new(),

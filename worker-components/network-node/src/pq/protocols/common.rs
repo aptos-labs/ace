@@ -81,6 +81,16 @@ impl Children {
         }
     }
 
+    /// Whether every child has ended (the ones that ended are collected).
+    pub fn is_idle(&mut self) -> bool {
+        while let Some(result) = self.tasks.try_join_next() {
+            if let Err(e) = result {
+                wlog!("pq: child client failed: {e}");
+            }
+        }
+        self.tasks.is_empty()
+    }
+
     pub async fn finish(&mut self) {
         while let Some(result) = self.tasks.join_next().await {
             if let Err(e) = result {

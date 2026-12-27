@@ -29,26 +29,38 @@ use futures::future::try_join_all;
 use zeroize::Zeroizing;
 
 /// Version byte of a stored share record.
-pub const SHARE_RECORD_VERSION: u8 = 1;
+pub const SHARE_RECORD_VERSION: u8 = 2;
 
-/// `0x01 ‖ producing session (32) ‖ pilvi share wire bytes` (kind 0x01).
-pub fn encode_share_record(session: &Addr, share: &pilvi::Share) -> Zeroizing<Vec<u8>> {
+/// A stored share: the session that produced it, the usage mask of its secret (what a request
+/// may use it for; fixed when the secret is created), and the share itself.
+pub struct ShareRecord {
+    pub session: Addr,
+    pub expected_usage: u64,
+    pub share: pilvi::Share,
+}
+
+const SHARE_RECORD_HEADER: usize = 1 + 32 + 8;
+
+/// `0x02 ‖ producing session (32) ‖ expected usage (u64 BE) ‖ pilvi share wire bytes`.
+pub fn encode_share_record(session: &Addr, expected_usage: u64, share: &pilvi::Share) -> Zeroizing<Vec<u8>> {
     let body = pilvi::serialize_share(share);
-    let mut out = Zeroizing::new(Vec::with_capacity(33 + body.len()));
+    let mut out = Zeroizing::new(Vec::with_capacity(SHARE_RECORD_HEADER + body.len()));
     out.push(SHARE_RECORD_VERSION);
     out.extend_from_slice(session);
+    out.extend_from_slice(&expected_usage.to_be_bytes());
     out.extend_from_slice(&body);
     out
 }
 
-pub fn decode_share_record(b: &[u8]) -> Result<(Addr, pilvi::Share)> {
+pub fn decode_share_record(b: &[u8]) -> Result<ShareRecord> {
     let session = share_record_session(b).ok_or_else(|| anyhow!("malformed share record"))?;
-    let share = pilvi::deserialize_share(&b[33..]).map_err(|e| anyhow!("share record: pilvi: {e}"))?;
-    Ok((session, share))
+    let expected_usage = u64::from_be_bytes(b[33..SHARE_RECORD_HEADER].try_into().expect("8 bytes"));
+    let share = pilvi::deserialize_share(&b[SHARE_RECORD_HEADER..]).map_err(|e| anyhow!("share record: pilvi: {e}"))?;
+    Ok(ShareRecord { session, expected_usage, share })
 }
 
 fn share_record_session(b: &[u8]) -> Option<Addr> {
-    if b.len() < 33 || b[0] != SHARE_RECORD_VERSION {
+    if b.len() < SHARE_RECORD_HEADER || b[0] != SHARE_RECORD_VERSION {
         return None;
     }
     b[1..33].try_into().ok()
@@ -96,8 +108,8 @@ pub async fn has_share_from(store: &PqState, keypair_id: &str, ec: &Addr, sessio
         .is_some_and(|s| s == *session))
 }
 
-/// The share of `keypair_id` stored under epoch change `ec`, with the session that produced it.
-pub async fn load_share(store: &PqState, keypair_id: &Addr, ec: &Addr) -> Result<Option<(Addr, pilvi::Share)>> {
+/// The share of `keypair_id` stored under epoch change `ec`, with its producing session and usage.
+pub async fn load_share(store: &PqState, keypair_id: &Addr, ec: &Addr) -> Result<Option<ShareRecord>> {
     match store.get_share(&addr_hex(keypair_id), ec).await? {
         None => Ok(None),
         Some(raw) => decode_share_record(&raw).map(Some),
@@ -197,11 +209,12 @@ mod tests {
     fn share_record_round_trip() {
         let poly = pilvi::DualPolynomial::from_seed(&[1u8; 32], 2, 1).unwrap();
         let s = poly.eval_old(3).unwrap();
-        let rec = encode_share_record(&[7u8; 32], &s);
+        let rec = encode_share_record(&[7u8; 32], 0x1234, &s);
         assert_eq!(share_record_session(&rec), Some([7u8; 32]));
-        let (sess, back) = decode_share_record(&rec).unwrap();
-        assert_eq!(sess, [7u8; 32]);
-        assert!(back.ct_eq(&s));
+        let back = decode_share_record(&rec).unwrap();
+        assert_eq!(back.session, [7u8; 32]);
+        assert_eq!(back.expected_usage, 0x1234);
+        assert!(back.share.ct_eq(&s));
         assert!(decode_share_record(&rec[..20]).is_err());
         let mut bad = rec.to_vec();
         bad[0] = 9;

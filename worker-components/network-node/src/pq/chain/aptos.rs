@@ -313,6 +313,16 @@ impl PqChain for AptosPqChain {
         Ok(self.locate(addr).await?.map_or(SessionKind::Other, |(_, m)| m.kind()))
     }
 
+    async fn epoch_change_over(&self, epoch_change: &Addr) -> Result<bool> {
+        for view in ["epoch_change::completed", "epoch_change::failed"] {
+            let r = self.session_view(epoch_change, view, &[a(epoch_change)]).await?;
+            if value_bool(r.first(), view)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn epoch_change_subsessions(&self, epoch_change: &Addr) -> Result<(Vec<Addr>, Vec<Addr>)> {
         let version = self.version_of(epoch_change).await?;
         let ty = format!("{}::epoch_change::Session", addr_hex(&version));

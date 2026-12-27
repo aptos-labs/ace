@@ -14,17 +14,17 @@ use super::super::outcome::{Outcome, Reason, RequestContext};
 use super::super::state::AppState;
 use super::forbidden;
 use crate::secret_usage;
-use crate::secrets::{epoch_change_str, PqShareEntry, Snapshot};
+use crate::secrets::{epoch_change_str, PqShareEntry, RequestSecrets};
 use crate::verify::{self, ContractId, PqPrfRequestPayload};
 
 pub(crate) async fn handle_pq_prf(
     state: &AppState,
-    snapshot: &Snapshot,
+    secrets: &dyn RequestSecrets,
     payload: &PqPrfRequestPayload,
     epoch_change: &[u8; 32],
     ctx: &mut RequestContext,
 ) -> Outcome {
-    let entry = match preflight(snapshot, payload, epoch_change) {
+    let entry = match preflight(secrets, payload, epoch_change).await {
         Ok(entry) => entry,
         Err(outcome) => return outcome,
     };
@@ -41,13 +41,14 @@ pub(crate) async fn handle_pq_prf(
 }
 
 /// Step 2: this node's share of `(keypair_id, epoch_change)`, and the request's static checks.
-pub(crate) fn preflight(
-    snapshot: &Snapshot,
+pub(crate) async fn preflight(
+    secrets: &dyn RequestSecrets,
     payload: &PqPrfRequestPayload,
     epoch_change: &[u8; 32],
 ) -> Result<PqShareEntry, Outcome> {
     let keypair_id = keypair_id_str(&payload.keypair_id);
-    let Some(entry) = snapshot.pq_share(&keypair_id, epoch_change) else {
+    let held = secrets.share(&keypair_id, epoch_change).await.map_err(super::super::request::store_unavailable)?;
+    let Some(entry) = held else {
         let body = format!(
             "this node holds no share of {} under epoch change {}; it sits out of this secret \
              until the next resharing",
@@ -79,7 +80,7 @@ pub(crate) fn preflight(
             "PQ PRF requests require an Aptos contract".to_string(),
         ));
     }
-    Ok(entry.clone())
+    Ok(entry)
 }
 
 /// The keypair id as the secrets snapshot keys it: a normalized `0x…` address.

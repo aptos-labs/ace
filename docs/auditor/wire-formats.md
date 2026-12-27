@@ -202,7 +202,7 @@ The proof is the app's format; ACE neither parses it nor limits its size beyond 
 
 Source: `worker-components/network-node/src/http_server/` (`request/parse.rs`, `flows/pq_prf.rs`) and `verify/`. Math and the partial format are frozen in `worker-components/pilvi/SPEC.md` §2–§5.
 
-1. **Open.** Decrypt the envelope with the key of epoch change $E'$, for $E'$ in (current, then previous while in the buffer window), each with its own `ad_req`. None opens it: 503. The plaintext must be variant 4 and `payload.epoch_change = E'` (else 400).
+1. **Open.** Decrypt the envelope with the key of epoch change $E'$, for $E'$ in the epoch changes whose keys the node holds (current, and the previous one during its serve window), each with its own `ad_req`. None opens it: 503. The plaintext must be variant 4 and `payload.epoch_change = E'` (else 400).
 2. **Preflight.** This node's share of `(keypair_id, E')`; none: 404 (body: the node sits out of this secret until the next resharing; see [`../operators/state-store.md`](../operators/state-store.md#what-happens-on-state-loss)). The secret's usage must allow bit 16, `response_enc_key` must be X-Wing and `contract_id` Aptos (else 400).
 3. **Check.** The app's hook (§3.4) returns `true`. Otherwise 403.
 4. **Evaluate.** `y = H(x)` (SPEC.md §2), `c_i = ParEval(s_i, y)` (SPEC.md §3.1), `P` = the partial's wire bytes (SPEC.md §4: `01 02 i ‖ 3040 B`, 3043 B), `i` = the node's committee slot.
@@ -223,7 +223,7 @@ body    = hex( BCS(pke::Ciphertext::XWing(ct_resp)) )          // 02 e0 08 | 112
 | 403 | the app's hook did not return `true` (or the call failed) |
 | 404 | no share (text body) |
 | 429 | rate limit |
-| 503 | no epoch key opens the envelope (text body), or the maintainer's `/secrets` is unavailable |
+| 503 | no epoch key opens the envelope (text body), or the state store cannot be read |
 | 500 | local failure |
 
 Fixture: `test-fixtures/pq-prf-wire-v1.json` (a deterministic request and responses, checked by Rust and TS).
@@ -636,21 +636,16 @@ struct AggregateMsg {
 
 Source: `worker-components/network-node/src/pq/wire.rs` (`aggregate_signing_message`), `pq/transport.rs` (route, status codes, limits) and `pq/keys.rs` (`dealing_ad`).
 
-### 5.9 The maintainer's `/secrets` snapshot
+### 5.9 What the request path reads from the state store
 
-`GET /secrets` (maintainer → handler, private channel) returns JSON:
+A node has no secrets endpoint. The protocols write, and the request path (the node's `POST /` handler, in the maintainer's process or a separate handler process) reads, the node's state store ([`../operators/state-store.md`](../operators/state-store.md)):
 
-```json
-{
-  "schema": "v1",
-  "pq_epoch_keys": [ { "epoch_change": "0x<64 hex>", "xwing_dk_hex": "0x<64 hex>" } ],
-  "pq_shares": [ { "keypair_id": "0x<64 hex>", "epoch_change": "0x<64 hex>", "slot": 0,
-                   "expected_usage": 16, "sha3_256": "0x<64 hex>" } ]
-}
-```
+- **Epoch keys.** `v1/ec/<ec>/seed` holds a 32-byte epoch seed; the node's X-Wing decapsulation key for epoch change `<ec>` is `keygen_from_seed(KDF(seed, "xwing-epoch-dk"))` (`pq/keys.rs`, `share_keypair`). The request path opens an envelope with the keys of the epoch changes it finds in the store, one after another, each with its own `ad_req` (§3.5, step 1). It does not know which epoch change is current, and does not need to: only the right key opens the envelope.
+- **Shares.** `v1/ec/<ec>/share/<keypair_id>` holds a share record: `0x02 ‖ producing session (32 B) ‖ expected usage (u64, big endian) ‖ pilvi share wire bytes` (SPEC.md §4, kind `0x01`, 551,235 B). A share never changes under a given `(keypair_id, epoch_change)`. The record's usage is the secret's on-chain usage mask, which the DKG or DKR read from its session when it created the share. A request is served only from a share found under the epoch change of the key that opened it.
+- **Caching.** Reads are reused for 5 s (1 s when nothing was found). A key or share erased from the store can therefore still be served for up to 5 s, and one just written is served after at most 1 s.
+- **Lifetime.** What is in the store is what is served. An epoch's keys and shares are erased [30 s after the epoch stops being current](../auditor/protocols.md) (§6.5), so the serve window is the store's content, not a list somebody publishes.
 
-- **`pq_epoch_keys`**: the 32-byte X-Wing decapsulation key of this node's key for `epoch_change` of the state view, then the one for `previous_epoch_change` while the previous epoch change is still retained (buffer window). The order is meaningful: the request path tries the keys in it, current first. Omitted when empty; a handler reads an absent field as "no keys". Handler-side accessors: `Snapshot::pq_epoch_dk(epoch_change)` and `Snapshot::pq_epoch_changes()` (`worker-components/network-node/src/secrets.rs`).
-- **`pq_shares`**: the shares the node holds under those two epoch changes (omitted when empty). A share is ≈ 538 KiB and never changes under a given `(keypair_id, epoch_change)`, so the snapshot carries only its digest. The handler fetches the body once per `(keypair_id, epoch_change, sha3_256)` from `GET {maintainer_url}/pq-share/<keypair_id>/<epoch_change>` (both `0x` + 64 hex, e.g. `/secrets/pq-share/0x…/0x…`): `200` with the pilvi share wire bytes (SPEC.md §4, kind `0x01`, 551,235 B, `application/octet-stream`), or `404` (also for an id that is not 64 hex digits). The handler rejects a body whose SHA3-256 or header slot does not match the listing, and caches parsed shares until they leave the listing. `slot` is the share's committee slot (0-based); `expected_usage` is the secret's on-chain usage mask.
+Source: `worker-components/network-node/src/secrets.rs` (`StoreSecrets`), `pq/shares.rs` (`encode_share_record`).
 
 ---
 

@@ -342,7 +342,7 @@ export function gcpDeployCmd(
  * Step order:
  *   1. Deploy the Maintainer (internal-only, min=max=1, no auth required).
  *   2. Capture the Maintainer URL.
- *   3. Deploy the Handler with VPC egress + `--maintainer-url=$MAINT_URL/secrets`.
+ *   3. Deploy the Handler with VPC egress + `--maintainer-url=$MAINT_URL`.
  */
 export function gcpDeployCmdMicroservices(
     cfg: {
@@ -425,7 +425,7 @@ export function gcpDeployCmdMicroservices(
         `  --concurrency=${DEFAULT_CONTAINER_CONCURRENCY}`,
         ...cloudRunSecretFlags(secretBindings),
         ...handlerVpcLines,
-        `  --args "${handlerArgsBeforeUrl.join(',')},--maintainer-url=\${MAINT_URL}/secrets,${handlerArgsAfterUrl.join(',')}"`,
+        `  --args "${handlerArgsBeforeUrl.join(',')},--maintainer-url=\${MAINT_URL},${handlerArgsAfterUrl.join(',')}"`,
     ].join(' \\\n');
 
     const script = [

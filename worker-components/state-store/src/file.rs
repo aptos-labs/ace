@@ -175,6 +175,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_handles_share_one_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = FileStore::open_dir(dir.path().join("state")).await.unwrap();
+        let b = FileStore::open_dir(dir.path().join("state")).await.unwrap();
+        crate::conformance::shared(&a, &b, "t").await;
+    }
+
+    #[tokio::test]
     async fn open_via_url_and_persist_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let url = url::Url::from_directory_path(dir.path().join("s")).unwrap().to_string();

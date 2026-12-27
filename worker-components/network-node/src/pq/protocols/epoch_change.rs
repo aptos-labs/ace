@@ -1,54 +1,64 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! One committee's side of a single epoch-change attempt. The network
-//! still owns network::touch and reports promotion, rollback or retirement.
-//! This client discovers its own protocol children from epoch_change::Session and starts them
-//! like any parent protocol: by building each child's flat configuration and calling its `run`.
+//! One committee's side of a single epoch-change attempt (protocols §6): it registers this node's
+//! epoch key, then starts, for each sub-session the attempt creates, the protocol that takes part
+//! in it: a DKG, and a DKR old holder (`Role::Source`) or new holder (`Role::Incoming`). It ends
+//! when the attempt is over (DONE or FAILED) and everything it started has ended.
+//!
+//! [`RunConfig`] is the flat configuration of `network-node pq-epoch-change`. The network
+//! still owns `network::touch`; the maintainer's per-epoch clients ([`super::super::epoch_cli`])
+//! start this for the epochs the node belongs to.
 
 use super::super::chain::*;
 use super::super::keys;
 use super::super::chain::AptosPqChain;
 use super::super::shares::short;
-use super::super::types::{addr_hex, Addr};
-use super::common::{as_child, Children, Connect, POLL_INTERVAL};
+use super::super::types::{addr_hex, parse_addr, Addr};
+use super::common::{as_child, until_shutdown, Children, Connect, POLL_INTERVAL};
 use super::{dkg, dkr_dst, dkr_src};
 use crate::wlog;
 use ace_state_store::PqState;
 use anyhow::Result;
 use std::sync::Arc;
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
+use vss_common::normalize_account_addr;
 
-/// What the maintainer's epoch clients run against.
-pub struct Env {
-    pub chain: Arc<AptosPqChain>,
-    pub store: Arc<PqState>,
-    /// What the protocols this client starts connect to (the same chain and store).
+#[derive(Debug, Clone)]
+pub struct RunConfig {
     pub connect: Connect,
+    /// The attempt's `epoch_change` session.
+    pub epoch_change_session: String,
+    pub role: Role,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// A returning member registers through its incoming client only.
-    Source {
-        register: bool,
-    },
+    /// A member of the outgoing committee: takes part in the DKRs as an old holder. `register`:
+    /// it registers its key through this role, because it is not in the incoming committee (which
+    /// registers through [`Role::Incoming`]).
+    Source { register: bool },
+    /// A member of the incoming committee: takes part in the DKRs as a new holder, and in the DKGs.
     Incoming,
 }
 
-/// The owning epoch drops this handle on rollback or retirement. Dropping
-/// the task set cancels the client, which in turn owns all its children.
-pub struct Client {
-    pub session: Addr,
-    _task: JoinSet<()>,
+/// What the protocol connects to.
+struct Env {
+    chain: Arc<AptosPqChain>,
+    store: Arc<PqState>,
+    connect: Connect,
 }
 
-impl Client {
-    pub fn start(env: Arc<Env>, session: Addr, role: Role) -> Self {
-        let mut tasks = JoinSet::new();
-        tasks.spawn(run(env, session, role));
-        Self { session, _task: tasks }
-    }
+/// Run this node's side of the attempt until it is over.
+pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
+    let env = Arc::new(Env { chain: cfg.connect.chain()?, store: cfg.connect.store().await?, connect: cfg.connect.clone() });
+    let id = parse_addr(&normalize_account_addr(&cfg.epoch_change_session))?;
+    until_shutdown(shutdown_rx, false, async {
+        follow(env, id, cfg.role).await;
+        Ok(())
+    })
+    .await
 }
 
 /// The key this node holds for epoch change `ec`, in the wire form; `None` if it lost its seed.
@@ -113,31 +123,46 @@ async fn dkr_dst_child(env: Arc<Env>, s: Addr) {
     as_child("dkr dst", s, move |rx| dkr_dst::run(cfg, rx)).await
 }
 
-async fn run(env: Arc<Env>, id: Addr, role: Role) {
+async fn follow(env: Arc<Env>, id: Addr, role: Role) {
     let mut children = Children::default();
     let mut registration = JoinSet::new();
     if matches!(role, Role::Incoming | Role::Source { register: true }) {
         registration.spawn(register_if_needed(env.clone(), id));
     }
     loop {
-        match env.chain.epoch_change_subsessions(&id).await {
-            Ok((dkrs, dkgs)) => {
-                for s in dkrs {
-                    if matches!(role, Role::Source { .. }) {
-                        children.start(s, dkr_src_child(env.clone(), s));
-                    } else {
-                        children.start(s, dkr_dst_child(env.clone(), s));
-                    }
-                }
-                if role == Role::Incoming {
-                    for s in dkgs {
-                        children.start(s, dkg_child(env.clone(), s));
-                    }
-                }
+        // The sub-sessions are read after the attempt is found over, so none is missed.
+        let over = env.chain.epoch_change_over(&id).await;
+        start_children(&env, &id, role, &mut children).await;
+        if matches!(over, Ok(true)) {
+            registration.shutdown().await;
+            if children.is_idle() {
+                return;
             }
-            Err(e) => wlog!("pq: [epoch change {}] read subsessions: {e:#}", short(&id)),
+        }
+        if let Err(e) = over {
+            wlog!("pq: [epoch change {}] read the attempt: {e:#}", short(&id));
         }
         tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn start_children(env: &Arc<Env>, id: &Addr, role: Role, children: &mut Children) {
+    match env.chain.epoch_change_subsessions(id).await {
+        Ok((dkrs, dkgs)) => {
+            for s in dkrs {
+                if matches!(role, Role::Source { .. }) {
+                    children.start(s, dkr_src_child(env.clone(), s));
+                } else {
+                    children.start(s, dkr_dst_child(env.clone(), s));
+                }
+            }
+            if role == Role::Incoming {
+                for s in dkgs {
+                    children.start(s, dkg_child(env.clone(), s));
+                }
+            }
+        }
+        Err(e) => wlog!("pq: [epoch change {}] read subsessions: {e:#}", short(id)),
     }
 }
 
@@ -158,7 +183,7 @@ async fn register_if_needed(env: Arc<Env>, id: Addr) {
     }
 }
 
-pub async fn register(env: &Env, id: Addr) -> Result<()> {
+async fn register(env: &Env, id: Addr) -> Result<()> {
     match keys::ensure_attempt_key(env.chain.as_ref(), &env.store, &id).await? {
         keys::KeyAction::Registered { fresh_seed, .. } => {
             wlog!("pq: registered X-Wing epoch key for epoch change {} (fresh_seed={})", addr_hex(&id), fresh_seed)

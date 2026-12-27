@@ -33,9 +33,12 @@ mod sqlite_impl {
                 .filename(path)
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
+                // Several processes on one host share the file (WAL lets readers run beside the
+                // one writer); a writer that finds it locked waits instead of failing.
+                .busy_timeout(std::time::Duration::from_secs(30))
                 // FULL: a committed `put` survives power loss.
                 .synchronous(SqliteSynchronous::Full);
-            // One connection: single writer, and avoids SQLITE_BUSY between pool members.
+            // One connection per process, so pool members never contend with each other.
             let pool = SqlitePoolOptions::new()
                 .max_connections(1)
                 .connect_with(opts)
@@ -112,6 +115,14 @@ mod sqlite_impl {
             let dir = tempfile::tempdir().unwrap();
             let store = SqliteStore::open_path(dir.path().join("ace.db")).await.unwrap();
             crate::conformance::run(&store, "t").await;
+        }
+
+        #[tokio::test]
+        async fn two_handles_share_one_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let a = SqliteStore::open_path(dir.path().join("ace.db")).await.unwrap();
+            let b = SqliteStore::open_path(dir.path().join("ace.db")).await.unwrap();
+            crate::conformance::shared(&a, &b, "t").await;
         }
 
         #[tokio::test]

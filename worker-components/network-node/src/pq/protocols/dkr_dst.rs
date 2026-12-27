@@ -139,7 +139,7 @@ impl Dst {
             bail!("assembled share has index {} but this node is new holder {}", s_new.index(), k);
         }
         store
-            .put_share(&addr_hex(&d.original_session), &d.epoch_change, &encode_share_record(id, &s_new))
+            .put_share(&addr_hex(&d.original_session), &d.epoch_change, &encode_share_record(id, d.expected_usage, &s_new))
             .await
             .context("persist new share")?;
         wlog!("pq: [dkr {}] new share persisted (epoch change {}, Q_rho {:?})", short(id), short(&d.epoch_change), d.q_rho);

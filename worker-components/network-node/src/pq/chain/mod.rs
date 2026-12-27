@@ -132,6 +132,8 @@ pub trait PqChain: Send + Sync {
 
     /// Whether `addr` is a `pq_dkg` / `pq_dkr` session.
     async fn session_kind(&self, addr: &Addr) -> Result<SessionKind>;
+    /// The attempt is over: `epoch_change::completed` or `epoch_change::failed`.
+    async fn epoch_change_over(&self, epoch_change: &Addr) -> Result<bool>;
     /// `epoch_change::Session` → `(dkrs, dkgs)`.
     async fn epoch_change_subsessions(&self, epoch_change: &Addr) -> Result<(Vec<Addr>, Vec<Addr>)>;
     async fn pq_dkg(&self, addr: &Addr) -> Result<PqDkgSession>;

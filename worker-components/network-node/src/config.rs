@@ -42,10 +42,11 @@ pub enum Mode {
         maintainer: MaintainerConfig,
         handler: Option<HandlerLocalConfig>,
     },
-    /// Maintenance only; serves `GET /secrets` on `port`.
+    /// Maintenance only; serves the PQ pull route on `port`.
     Maintainer { maintainer: MaintainerConfig, port: u16 },
-    /// Request handling only; pulls secrets from a peer maintainer.
+    /// Request handling only; reads its secrets from the state store the maintainer writes.
     Handler {
+        state_store: String,
         maintainer_url: String,
         port: u16,
         chain_rpc: ChainRpcConfig,

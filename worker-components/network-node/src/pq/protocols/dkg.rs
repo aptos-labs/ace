@@ -137,7 +137,7 @@ impl Dkg {
         if share.index() as usize != my_idx {
             bail!("aggregated share has index {} but this node is worker {}", share.index(), my_idx);
         }
-        self.store.put_share(&kid, &ec, &encode_share_record(g_addr, &share)).await.context("persist DKG share")?;
+        self.store.put_share(&kid, &ec, &encode_share_record(g_addr, g.expected_usage, &share)).await.context("persist DKG share")?;
         wlog!("pq: [dkg {}] share persisted (epoch change {}, {} qualified dealers)", short(g_addr), short(&ec), qualified.len());
         Ok(true)
     }

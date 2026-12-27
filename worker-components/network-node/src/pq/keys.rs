@@ -12,8 +12,8 @@
 //! session: the attempt's epoch-change id. If it registered before AWAIT_KEYS ended, the key
 //! receives every share dealt in the epoch change and the DKR masked openings; if the attempt
 //! reaches DONE it is the worker's request-envelope key for the whole epoch (the `epoch_change`
-//! field of `network::state_view_bcs` names the attempt, and the handlers get its decryption key
-//! through the `/secrets` snapshot). Everything else is derived on demand and never stored:
+//! field of `network::state_view_bcs` names the attempt, and the request path derives its
+//! decryption key from the seed in the state store). Everything else is derived on demand and never stored:
 //!
 //! | Derived | KDF |
 //! |---|---|

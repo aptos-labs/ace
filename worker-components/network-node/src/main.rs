@@ -6,9 +6,10 @@
 //! Modes:
 //! * `monolith` (default): one process maintains the network and its secrets and
 //!   serves user requests.
-//! * `maintainer`: maintenance only. Serves `GET /secrets` on `--port`. The
+//! * `maintainer`: maintenance only. Serves the PQ pull route on `--port`. The
 //!   per-chain Aptos RPC flags are not needed.
-//! * `handler`: user request handling only. Pulls from a peer maintainer given by
+//! * `handler`: user request handling only. Reads the epoch keys and shares from the
+//!   `--state-store` the maintainer writes, and forwards PQ pulls to the peer maintainer given by
 //!   `--maintainer-url`. The account and `--ace-deployment-*` flags are not needed.
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -40,6 +41,9 @@ enum Commands {
     PqDkrDst(DkrDstArgs),
     /// A holder of one PQ reconstruction session.
     PqRecon(ReconArgs),
+    /// One committee's side of one epoch-change attempt: registers the epoch key, then runs the
+    /// DKGs and DKRs the attempt creates, until the attempt is over.
+    PqEpochChange(EpochChangeArgs),
 }
 
 /// What every per-protocol command connects to: the chain, the account and the state store; and
@@ -134,6 +138,28 @@ struct DkrSrcArgs {
     pke_dk: String,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum EpochChangeRole {
+    /// A member of the outgoing committee: an old holder of every DKR.
+    Source,
+    /// A member of the incoming committee: a new holder of every DKR, and a worker of every DKG.
+    Incoming,
+}
+
+#[derive(Parser)]
+struct EpochChangeArgs {
+    #[command(flatten)]
+    connect: ConnectArgs,
+    #[arg(long)]
+    epoch_change_session: String,
+    #[arg(long, value_enum)]
+    role: EpochChangeRole,
+    /// With `--role source`: this node is not in the incoming committee, so it registers its
+    /// epoch key here.
+    #[arg(long)]
+    register: bool,
+}
+
 #[derive(Parser)]
 struct DkrDstArgs {
     #[command(flatten)]
@@ -158,9 +184,9 @@ struct ReconArgs {
 enum CliMode {
     /// Default — secrets + user requests in one process.
     Monolith,
-    /// Secrets only — serves `GET /secrets` for handler peers to pull from.
+    /// Maintenance only — serves the PQ pull route for peers and handlers.
     Maintainer,
-    /// User requests only — pulls secrets from a peer maintainer.
+    /// User requests only — answered from the state store the maintainer writes.
     Handler,
 }
 
@@ -188,10 +214,11 @@ struct RunArgs {
     /// Ed25519 private key hex (0x prefix optional).
     #[arg(long, default_value = "")]
     account_sk: String,
-    /// Optional persistent state store for post-quantum secret material
-    /// (maintainer / monolith only). One of `file:///dir`, `sqlite:///path.db`,
-    /// `redis://host:6379/0`, `postgres://user@host/db`,
-    /// `s3://bucket/prefix?endpoint=…&region=…`. Unset = no state store.
+    /// Persistent state store for post-quantum secret material, shared by every process of the
+    /// node: the maintainer writes it, the handler reads it (required in handler mode). One of
+    /// `file:///dir`, `sqlite:///path.db` (one host), `redis://host:6379/0`,
+    /// `postgres://user@host/db`, `s3://bucket/prefix?endpoint=…&region=…`. Unset in a
+    /// maintainer or monolith = no state store, no PQ work.
     /// Falls back to `ACE_STATE_STORE` / `ACE_CONFIG_JSON.stateStore`.
     #[arg(long)]
     state_store: Option<String>,
@@ -203,7 +230,7 @@ struct RunArgs {
     endpoint: Option<String>,
 
     /// TCP port (all modes). In monolith and handler modes serves `POST /` (user requests);
-    /// in maintainer mode serves `GET /secrets` for peer handlers to pull from.
+    /// in maintainer mode serves the PQ pull route that peers and handlers pull from.
     /// Optional in monolith mode (omitting it runs maintenance only).
     #[arg(long)]
     port: Option<u16>,
@@ -211,7 +238,8 @@ struct RunArgs {
     #[arg(long)]
     max_concurrent: Option<usize>,
 
-    /// URL of the peer maintainer's `/secrets` endpoint. Required in handler mode.
+    /// Base URL of the peer maintainer. The handler forwards the PQ pulls it receives there.
+    /// Required in handler mode.
     #[arg(long)]
     maintainer_url: Option<String>,
 
@@ -404,13 +432,8 @@ fn build_mode(args: &RunArgs) -> network_node::Mode {
             port: require("port", args.port),
         },
         CliMode::Handler => {
-            if args.state_store.is_some() {
-                network_node::wlog!(
-                    "network-node: --state-store / ACE_STATE_STORE is ignored in handler \
-                     mode (only the maintainer opens the state store)"
-                );
-            }
             network_node::Mode::Handler {
+                state_store: require("state-store", args.state_store.clone()),
                 maintainer_url: require("maintainer-url", args.maintainer_url.clone()),
                 port: require("port", args.port),
                 chain_rpc: build_chain_rpc(args),
@@ -491,6 +514,15 @@ async fn main() {
             use network_node::pq::dkr_dst::{run, RunConfig};
             let cfg = RunConfig { connect: a.connect.connect(), dkr_session: a.dkr_session, pke_dk_hex: Some(a.pke_dk) };
             finish("pq-dkr-dst", run(cfg, shutdown_on_ctrl_c())).await
+        }
+        Commands::PqEpochChange(a) => {
+            use network_node::pq::epoch_change::{run, Role, RunConfig};
+            let role = match a.role {
+                EpochChangeRole::Source => Role::Source { register: a.register },
+                EpochChangeRole::Incoming => Role::Incoming,
+            };
+            let cfg = RunConfig { connect: a.connect.connect(), epoch_change_session: a.epoch_change_session, role };
+            finish("pq-epoch-change", run(cfg, shutdown_on_ctrl_c())).await
         }
         Commands::PqRecon(a) => {
             use network_node::pq::recon::{run, RunConfig};

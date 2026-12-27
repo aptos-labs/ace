@@ -184,12 +184,10 @@ pub enum PqServeTarget {
 }
 
 impl PqServeTarget {
-    /// Handler mode: derive the maintainer base URL from its `/secrets` URL.
-    pub fn proxy_from_secrets_url(maintainer_url: &str) -> Self {
-        let trimmed = maintainer_url.trim_end_matches('/');
-        let base = trimmed.strip_suffix("/secrets").unwrap_or(trimmed).to_string();
+    /// Handler mode: forward pulls to the maintainer at `maintainer_url`.
+    pub fn proxy_to(maintainer_url: &str) -> Self {
         PqServeTarget::Proxy {
-            base,
+            base: maintainer_url.trim_end_matches('/').to_string(),
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()
@@ -282,17 +280,12 @@ mod tests {
     }
 
     #[test]
-    fn proxy_base_from_secrets_url() {
-        for (u, want) in [
-            ("http://m:9000/secrets", "http://m:9000"),
-            ("http://m:9000/secrets/", "http://m:9000"),
-            ("http://m:9000", "http://m:9000"),
-        ] {
-            match PqServeTarget::proxy_from_secrets_url(u) {
+    fn proxy_base_drops_trailing_slash() {
+        for (u, want) in [("http://m:9000/", "http://m:9000"), ("http://m:9000", "http://m:9000")] {
+            match PqServeTarget::proxy_to(u) {
                 PqServeTarget::Proxy { base, .. } => assert_eq!(base, want),
                 _ => unreachable!(),
             }
         }
     }
-
 }

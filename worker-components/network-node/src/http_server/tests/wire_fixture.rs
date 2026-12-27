@@ -88,18 +88,18 @@ fn build_fixture() -> Value {
     })
 }
 
-#[test]
-fn pq_prf_wire_fixture_matches() {
+#[tokio::test]
+async fn pq_prf_wire_fixture_matches() {
     let on_disk: Value = serde_json::from_str(
         &std::fs::read_to_string(FIXTURE_PATH).expect("test-fixtures/pq-prf-wire-v1.json"),
     )
     .unwrap();
     assert_eq!(on_disk, build_fixture(), "regenerate with `cargo test -p network-node regenerate_pq_prf_wire_fixture -- --ignored`");
     // The worker opens the fixture's request with the epoch key.
-    let snap = Snapshot { pq_epoch_keys: Arc::new(vec![(EC, epoch_key(&EC).1)]), ..Default::default() };
+    let secrets = FixedSecrets { keys: vec![(EC, epoch_key(&EC).1)], ..Default::default() };
     let ct = hex::decode(on_disk["request_body_hex"].as_str().unwrap()).unwrap();
     let mut ctx = Default::default();
-    let (req, ec) = crate::http_server::request::test_open_pq(&snap, &ct, &mut ctx).unwrap_or_else(|_| panic!("open"));
+    let (req, ec) = crate::http_server::request::test_open_pq(&secrets, &ct, &mut ctx).await.unwrap_or_else(|_| panic!("open"));
     assert_eq!(ec, EC);
     assert_eq!(hex::encode(bcs::to_bytes(&req).unwrap()), on_disk["payload_bcs_hex"].as_str().unwrap());
 }

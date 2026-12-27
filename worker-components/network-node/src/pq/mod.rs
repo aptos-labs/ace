@@ -33,17 +33,16 @@
 //! ([`http_server::init_or_get`]). A protocol knows only those it uses.
 //! * [`shares`] — what a node keeps of the sessions it takes part in, and where.
 //! * [`protocols`] — the protocols, each a flat `run(cfg, shutdown_rx)` that is also a
-//!   `network-node` command: VSS recipient, VSS dealer, DKG, DKR, and the maintainer's
-//!   epoch-change client, which starts the others.
-//! * `epoch_cli` — one async client per committee membership, including
-//!   both sides of an epoch change for a returning worker.
+//!   `network-node` command: VSS recipient, VSS dealer, DKG, DKR, reconstruction and the
+//!   epoch change, which starts the others.
+//! * `epoch_cli` — one async client per epoch, walking it through its four phases: set up,
+//!   serve, hand over, serve a bit more.
 //! * [`retention`] — which epoch changes' material a node keeps, decided
 //!   locally from one network snapshot, and the guard against stale
 //!   snapshots (ledger versions).
 //! * [`maintainer`] — [`PqMaintainer`]: wires the node into the maintainer
 //!   loop (epoch clients from the network snapshot, erasure of the epoch
-//!   changes no longer needed, epoch decryption keys for the `/secrets`
-//!   snapshot).
+//!   changes no longer needed).
 
 pub mod chain;
 mod epoch_cli;
@@ -60,7 +59,7 @@ pub mod wire;
 
 pub use chain::{AptosPqChain, PqChain};
 pub use maintainer::{NetworkObservation, PqMaintainer, RunningEpochChange};
-pub use protocols::{dkg, dkr_dst, dkr_src, recon, vss_dealer, vss_recipient};
+pub use protocols::{dkg, dkr_dst, dkr_src, epoch_change, recon, vss_dealer, vss_recipient};
 pub use http_server::{pq_router, PqServe, PqServeTarget};
 pub use protocols::common::Connect;
 pub use types::{Addr, VssLayout};

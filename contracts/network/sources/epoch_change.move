@@ -374,6 +374,8 @@ module ace::epoch_change {
         exists<Session>(addr)
     }
 
+    #[view]
+    /// True iff the attempt is DONE.
     public fun completed(session_addr: address): bool {
         Session[session_addr].state_code == STATE__DONE
     }

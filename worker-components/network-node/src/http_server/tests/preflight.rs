@@ -10,24 +10,24 @@ use super::*;
 use crate::http_server::flows::pq_prf::preflight;
 use crate::http_server::outcome::Reason;
 
-#[test]
-fn preflight_rejects_wrong_usage_key_scheme_and_contract() {
+#[tokio::test]
+async fn preflight_rejects_wrong_usage_key_scheme_and_contract() {
     // A share whose secret's usage (4) does not allow the PQ PRF.
     let (_, sh) = shares();
-    let mut snap = snapshot_of(0);
+    let mut secrets = secrets_of(0);
     let mut pq = HashMap::new();
     pq.insert((kid_str(), EC), entry(&sh[0], 4));
-    snap.pq_shares = Arc::new(pq);
+    secrets.shares = pq;
     assert!(matches!(
-        preflight(&snap, &payload(EC), &EC),
+        preflight(&secrets, &payload(EC), &EC).await,
         Err(Outcome::Rejected { reason: Reason::BadRequest, .. })
     ));
 
-    let snap = snapshot_of(0);
+    let secrets = secrets_of(0);
     let mut p = payload(EC);
     p.response_enc_key = EncryptionKey::HpkeX25519ChaCha20Poly1305(hpke::EncryptionKey { pk: vec![0; 32] });
     assert!(matches!(
-        preflight(&snap, &p, &EC),
+        preflight(&secrets, &p, &EC).await,
         Err(Outcome::Rejected { reason: Reason::BadRequest, .. })
     ));
 
@@ -40,12 +40,12 @@ fn preflight_rejects_wrong_usage_key_scheme_and_contract() {
     p.contract_id = bcs::from_bytes(&solana).unwrap();
     assert!(matches!(p.contract_id, ContractId::Solana(_)));
     assert!(matches!(
-        preflight(&snap, &p, &EC),
+        preflight(&secrets, &p, &EC).await,
         Err(Outcome::Rejected { reason: Reason::BadRequest, .. })
     ));
 
     assert!(matches!(
-        preflight(&snap, &payload(EC), &PREV_EC),
+        preflight(&secrets, &payload(EC), &PREV_EC).await,
         Err(Outcome::RejectedWithBody { reason: Reason::NotFound, .. })
     ));
 }

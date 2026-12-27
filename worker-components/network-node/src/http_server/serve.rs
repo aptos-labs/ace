@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use axum::{
-    extract::{Path, State},
-    http::{header, StatusCode},
-    response::{IntoResponse, Response},
+    extract::State,
+    http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
@@ -12,8 +11,7 @@ use tower_http::cors::CorsLayer;
 
 use super::request::handle_request;
 use super::status::{DebugStatusResponse, PublicStatusResponse};
-use super::state::{AppState, SecretsServerState};
-use crate::secrets::SecretsSnapshotWire;
+use super::state::{AppState, PullServerState};
 use crate::wlog;
 
 /// Spawn the user-request server. Runs until the process exits. `pq`: the PQ inbound routes
@@ -34,17 +32,12 @@ pub async fn run_user_admin_server(port: u16, state: AppState) {
 }
 
 /// `pq`: the PQ inbound routes, handled in this (maintainer) process; handlers forward theirs here.
-pub async fn run_secrets_server(port: u16, state: SecretsServerState, pq: Option<Router>) {
-    serve(port, with_extra(secrets_router(state), pq), "http-server (secrets)").await;
+pub async fn run_pull_server(port: u16, state: PullServerState, pq: Option<Router>) {
+    serve(port, with_extra(pull_router(state), pq), "http-server (pull)").await;
 }
 
-pub async fn run_secrets_admin_server(port: u16, state: SecretsServerState) {
-    serve_loopback(
-        port,
-        secrets_admin_router(state),
-        "http-server (secrets-admin)",
-    )
-    .await;
+pub async fn run_pull_admin_server(port: u16, state: PullServerState) {
+    serve_loopback(port, pull_admin_router(state), "http-server (pull-admin)").await;
 }
 
 fn user_router(state: AppState) -> Router {
@@ -62,18 +55,16 @@ fn user_admin_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-fn secrets_router(state: SecretsServerState) -> Router {
+fn pull_router(state: PullServerState) -> Router {
     Router::new()
-        .route("/secrets", get(handle_get_secrets))
-        .route("/secrets/pq-share/:kid/:epoch_change", get(handle_get_pq_share))
-        .route("/healthz", get(handle_secrets_healthz))
-        .route("/status", get(handle_secrets_status))
+        .route("/healthz", get(handle_healthz))
+        .route("/status", get(handle_pull_status))
         .with_state(state)
 }
 
-fn secrets_admin_router(state: SecretsServerState) -> Router {
+fn pull_admin_router(state: PullServerState) -> Router {
     Router::new()
-        .route("/debug/status", get(handle_secrets_debug_status))
+        .route("/debug/status", get(handle_pull_debug_status))
         .with_state(state)
 }
 
@@ -89,41 +80,11 @@ async fn handle_user_debug_status(State(state): State<AppState>) -> Json<DebugSt
     Json(state.status.debug_response().await)
 }
 
-async fn handle_get_secrets(State(state): State<SecretsServerState>) -> Json<SecretsSnapshotWire> {
-    Json(state.local.snapshot_wire().await)
-}
-
-/// One PQ share's pilvi wire bytes, listed in `/secrets` by digest (wire-formats §5.9).
-async fn handle_get_pq_share(
-    State(state): State<SecretsServerState>,
-    Path((kid, epoch_change)): Path<(String, String)>,
-) -> Response {
-    let Ok(ec) = crate::secrets::parse_epoch_change(&epoch_change) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    match state.local.pq_share_body(&kid, &ec).await {
-        Some(body) => (
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            body.to_vec(),
-        )
-            .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
-async fn handle_secrets_healthz() -> StatusCode {
-    StatusCode::OK
-}
-
-async fn handle_secrets_status(
-    State(state): State<SecretsServerState>,
-) -> Json<PublicStatusResponse> {
+async fn handle_pull_status(State(state): State<PullServerState>) -> Json<PublicStatusResponse> {
     Json(state.status.public_response())
 }
 
-async fn handle_secrets_debug_status(
-    State(state): State<SecretsServerState>,
-) -> Json<DebugStatusResponse> {
+async fn handle_pull_debug_status(State(state): State<PullServerState>) -> Json<DebugStatusResponse> {
     Json(state.status.debug_response().await)
 }
 
@@ -154,7 +115,7 @@ mod tests {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
 
-    use super::super::tests::{app_state, secrets_state};
+    use super::super::tests::{app_state, pull_state};
     use super::*;
 
     async fn get_status(app: Router, path: &str) -> StatusCode {
@@ -178,9 +139,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_secrets_router_does_not_expose_debug_status() {
+    async fn public_pull_router_does_not_expose_debug_status() {
         assert_eq!(
-            get_status(secrets_router(secrets_state()), "/debug/status").await,
+            get_status(pull_router(pull_state()), "/debug/status").await,
             StatusCode::NOT_FOUND
         );
     }
@@ -194,67 +155,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secrets_admin_router_exposes_debug_status() {
+    async fn pull_admin_router_exposes_debug_status() {
         assert_eq!(
-            get_status(secrets_admin_router(secrets_state()), "/debug/status").await,
+            get_status(pull_admin_router(pull_state()), "/debug/status").await,
             StatusCode::OK
         );
-    }
-
-    /// `/secrets` lists a PQ share by digest; `/secrets/pq-share/<kid>/<epoch_change>` serves its
-    /// bytes, which the handler side checks against the listing (wire-formats §5.9).
-    #[tokio::test]
-    async fn pq_share_listing_and_body_route() {
-        use crate::secrets::{pq_share_entry_from_body, pq_share_url, PqShareEntry};
-
-        let (_, shares) = pilvi::deal_from_seed(b"serve-test", 4, 2).unwrap();
-        let share = pilvi::deserialize_share(&pilvi::serialize_share(&shares[2])).unwrap();
-        let state = secrets_state();
-        let kid = format!("0x{}", "ab".repeat(32));
-        state
-            .local
-            .pq_shares
-            .write()
-            .await
-            .insert((kid.clone(), [5u8; 32]), PqShareEntry::new(share, 16));
-        let app = secrets_router(state);
-
-        let resp = app
-            .clone()
-            .oneshot(Request::builder().uri("/secrets").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let wire: SecretsSnapshotWire = serde_json::from_slice(&body).unwrap();
-        let SecretsSnapshotWire::V1 { pq_shares, .. } = wire;
-        assert_eq!(pq_shares.len(), 1);
-        let listed = &pq_shares[0];
-        assert_eq!((listed.epoch_change, listed.slot, listed.expected_usage), ([5u8; 32], 2, 16));
-
-        let url = pq_share_url("http://maintainer/secrets", &kid, &[5u8; 32]);
-        assert!(url.ends_with(&format!("/0x{}", "05".repeat(32))), "{url}");
-        let path = url.strip_prefix("http://maintainer").unwrap();
-        let resp = app
-            .clone()
-            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(body.len(), pilvi::SHARE_LEN);
-        let digest: [u8; 32] = hex::decode(listed.sha3_256.trim_start_matches("0x"))
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let entry = pq_share_entry_from_body(&body, listed, &digest).unwrap();
-        assert_eq!(entry.slot(), 2);
-        let mut tampered = body.to_vec();
-        tampered[100] ^= 1;
-        assert!(pq_share_entry_from_body(&tampered, listed, &digest).is_err());
-
-        let missing = path.replace(&"05".repeat(32), &"06".repeat(32));
-        assert_eq!(get_status(app.clone(), &missing).await, StatusCode::NOT_FOUND);
-        let malformed = path.replace(&format!("0x{}", "05".repeat(32)), "5");
-        assert_eq!(get_status(app, &malformed).await, StatusCode::NOT_FOUND);
     }
 }

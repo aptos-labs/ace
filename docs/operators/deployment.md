@@ -154,10 +154,10 @@ Requests are served throughout: envelopes and shares are named by epoch change, 
 | `--ace-deployment-gaskey` | `ACE_DEPLOYMENT_GASKEY` / `deploymentGasKey` | Gas-station key for sponsored transactions |
 | `--account-addr` | | The node's account |
 | `--account-sk` | `ACE_ACCOUNT_SK` / `accountSk` | Its Ed25519 key. Prefer the env or JSON form |
-| `--state-store` | `ACE_STATE_STORE` / `stateStore` | Required for a committee member to hold secrets ([`state-store.md`](./state-store.md)) |
-| `--port` | | `POST /` (monolith, handler) or `GET /secrets` (maintainer) |
+| `--state-store` | `ACE_STATE_STORE` / `stateStore` | Required for a committee member to hold secrets, and in handler mode: the maintainer writes it, the handler reads it ([`state-store.md`](./state-store.md)) |
+| `--port` | | `POST /` (monolith, handler) or the PQ pull route (maintainer) |
 | `--max-concurrent` | | Concurrent request limit; beyond it `429` |
-| `--maintainer-url` | | Handler mode: the maintainer's `/secrets` |
+| `--maintainer-url` | | Handler mode: the maintainer's base URL; the handler forwards the PQ pulls it receives there |
 | `--aptos-<chain>-api`, `--aptos-<chain>-apikey` | `ACE_APTOS_<CHAIN>_APIKEY` | Fullnodes the request verifier queries (`mainnet`, `testnet`, `localnet`, `shelbynet`, `shelby-private-beta`) |
 
 The launch commands that `ace node new` prints do not set a state store; add `--state-store` (or `ACE_STATE_STORE`) before the node joins a committee.
@@ -174,6 +174,7 @@ A PQ session lists the key of every holder, and each holder's endpoint is a reso
 | `network-node pq-dkr-src` | An old holder of a `pq_dkr` session: deal, hold, take part in the reconstruction | `--dkr-session`, `--prev-session`, `--pke-dk` |
 | `network-node pq-dkr-dst` | A new holder of a `pq_dkr` session: hold, fetch the public masked secret, derive and ACK | `--dkr-session`, `--pke-dk` |
 | `network-node pq-recon` | A holder of a `pq_recon` session: aggregate, reconstruct, vote, serve the result | `--recon-session` |
+| `network-node pq-epoch-change` | One committee's side of an epoch-change attempt: register the epoch key, run the DKGs and DKRs it creates, until it is over | `--epoch-change-session`, `--role source\|incoming` (`--register` with `source`) |
 
 The common flags are `--ace-deployment-api`, `--ace-deployment-apikey`, `--ace-deployment-addr` (the deployment's core address; the node reads which version runs the network from it), `--account-addr`, `--account-sk`, `--state-store` and `--serve-port`. `--pke-dk` is the decryption key of the key the session lists for the node (`pke.DecryptionKey.toBytes()`, hex). `--serve-port` is the port peers pull from, for the commands that serve (the dealer, `pq-dkg`, `pq-dkr-src`, `pq-recon`); the endpoint the session lists for the node must reach it. Everything else (a holder's positions, the dealer and its endpoint, the commitments, the sources of a reconstruction) the commands read from the session. A protocol that contains others runs them in its own process, the same way the commands above do: `pq-dkg` runs the dealer and holders of its VSS sessions, `pq-dkr-src` runs those and `pq-recon`. Run one process per account and state store: the protocols of a process share its chain connection, state store and port. A command that serves keeps serving peers until it is stopped. The sessions are created by `pq_vss::new_session_entry` / `new_dual_session_entry`, `pq_dkg::new_session_entry` and `pq_dkr::new_session_entry`, which take the holders' keys and endpoints as BCS `vector<Option<HolderInfo>>`; a DKR creates its dual VSS sessions and, when the dealing phase is over, its `pq_recon` session itself.
 

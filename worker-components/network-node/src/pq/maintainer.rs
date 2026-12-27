@@ -3,9 +3,9 @@
 
 //! Maintainer glue for the PQ protocols (monolith and maintainer modes, only with `--state-store`).
 //!
-//! * opens the process's chain connection, state store and pull server, and manages one epoch
-//!   client for each committee this node belongs to; the pull server answers peers' pulls
-//!   ([`PqMaintainer::serve_target`]);
+//! * opens the process's chain connection, state store and pull server, and keeps one epoch
+//!   client for each epoch this node has material of ([`super::epoch_cli`]); the pull server
+//!   answers peers' pulls ([`PqMaintainer::serve_target`]);
 //! * learns the versions of the ACE packages from the maintainer loop every iteration
 //!   ([`PqMaintainer::set_versions`]: the current one, and the one endpoint reads go to), which
 //!   routes the node's chain calls (`chain::versions`);
@@ -16,41 +16,21 @@
 //!   epoch), so the epoch changes shown, and with them what is kept, do not change across a
 //!   handover;
 //! * records ledger versions before handing sessions to the epoch clients;
-//! * erases the material of every epoch change it no longer needs ([`erase_unneeded`];
-//!   protocols.md §6.5);
-//! * publishes this node's epoch decryption keys and PQ shares (current epoch change, and the
-//!   previous one while it is retained) to the `/secrets` snapshot, for the request path
-//!   (`http_server::flows::pq_prf`).
+//! * erases the material of every epoch change nothing else owns any more ([`erase_unneeded`];
+//!   protocols.md §6.5). The request path reads the epoch keys and shares from the state store
+//!   itself (`crate::secrets`).
 
 use super::epoch_cli::Clients;
-use super::keys::share_keypair;
-use super::shares;
-use super::protocols::epoch_change::Env;
 use super::chain::{AptosPqChain, PqChain};
 use super::http_server::{self, HttpServer};
 use super::protocols::common::Connect;
 use ace_state_store::PqState;
 use super::retention::{erase_unneeded, ShownEpochChanges, SnapshotGuard};
 use super::http_server::PqServeTarget;
-use super::types::{addr_hex, parse_addr, Addr};
-use crate::secrets::{LocalSecrets, PqEpochKeys, PqShareEntry, PqShareKey};
+use super::types::Addr;
 use crate::wlog;
 use anyhow::Result;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
-
-/// How long the previous epoch change's material (its seed, decryption key, old shares and
-/// their mask shares `A(β_i)`) is kept after this node first sees the new (current, previous)
-/// pair: the buffer window during which previous-epoch shares are still served.
-pub const BUFFER_WINDOW: Duration = Duration::from_secs(30);
-
-struct Watermark {
-    current: Option<Addr>,
-    previous: Option<Addr>,
-    since: Instant,
-}
 
 /// The running epoch change, as one snapshot shows it.
 #[derive(Clone, Debug)]
@@ -117,9 +97,8 @@ pub struct PqMaintainer {
     chain: Arc<AptosPqChain>,
     store: Arc<PqState>,
     http: Arc<HttpServer>,
-    env: Arc<Env>,
+    connect: Connect,
     clients: Mutex<Clients>,
-    watermark: Mutex<Option<Watermark>>,
     guard: SnapshotGuard,
 }
 
@@ -133,12 +112,11 @@ impl PqMaintainer {
         let http = http_server::init_or_get(None)?;
         wlog!("network-node: [pq] node started (backend {})", "pilvi::vss");
         Ok(Arc::new(PqMaintainer {
-            env: Arc::new(Env { chain: chain.clone(), store: store.clone(), connect }),
+            connect,
             chain,
             store,
             http,
             clients: Mutex::default(),
-            watermark: Mutex::new(None),
             guard: SnapshotGuard::default(),
         }))
     }
@@ -154,12 +132,16 @@ impl PqMaintainer {
         PqServeTarget::Local(self.http.clone())
     }
 
+    /// The state store the node's protocols write and its request path reads.
+    pub fn store(&self) -> Arc<PqState> {
+        self.store.clone()
+    }
+
     /// One maintainer iteration on one network snapshot: unless the snapshot is older than one
     /// already used, store its ledger version for the epoch changes it hands to the node, update
-    /// epoch clients, erase what is no longer needed, publish the epoch decryption keys and PQ
-    /// shares into `local` (the `/secrets` snapshot). A snapshot without a ledger version is
-    /// used the same way, except that nothing is recorded or erased.
-    pub async fn on_state(&self, obs: &NetworkObservation, local: &LocalSecrets) {
+    /// the epoch clients, and erase what nothing needs any more. A snapshot without a ledger
+    /// version is used the same way, except that nothing is recorded or erased.
+    pub async fn on_state(&self, obs: &NetworkObservation) {
         if let Err(newest) = self.guard.admit(obs.ledger_version) {
             wlog!(
                 "network-node: [pq] snapshot at ledger version {} is older than one already used ({}): skipped",
@@ -173,94 +155,8 @@ impl PqMaintainer {
             wlog!("network-node: [pq] {:#}", e);
             return;
         }
-        self.clients.lock().unwrap().reconcile(&self.env, obs);
-
-        let shown = obs.shown();
-        let buffer_passed = self.buffer_passed(&shown);
-        let erased = erase_unneeded(&self.store, &shown, obs.ledger_version, buffer_passed).await;
+        self.clients.lock().unwrap().reconcile(&self.connect, self.chain.me(), obs);
+        let erased = erase_unneeded(&self.store, &obs.shown(), obs.ledger_version).await;
         self.guard.forget(&erased);
-        self.publish_epoch_keys(&shown, &local.pq_epoch_keys).await;
-        self.publish_shares(&shown, &obs.pq_secrets, &local.pq_shares).await;
-    }
-
-    /// Whether [`BUFFER_WINDOW`] has passed since this node first saw `net`'s (current, previous).
-    fn buffer_passed(&self, net: &ShownEpochChanges) -> bool {
-        let mut w = self.watermark.lock().unwrap();
-        match w.as_ref() {
-            Some(m) if m.current == net.current && m.previous == net.previous => m.since.elapsed() >= BUFFER_WINDOW,
-            _ => {
-                *w = Some(Watermark { current: net.current, previous: net.previous, since: Instant::now() });
-                false
-            }
-        }
-    }
-
-    /// Publish the decryption keys of the current and previous epoch changes (current first: the
-    /// request path tries them in this order) whose seeds this node still holds.
-    async fn publish_epoch_keys(&self, net: &ShownEpochChanges, out: &RwLock<PqEpochKeys>) {
-        let mut keys: PqEpochKeys = Vec::new();
-        for ec in [net.current, net.previous].into_iter().flatten() {
-            if keys.iter().any(|(e, _)| *e == ec) {
-                continue;
-            }
-            match self.store.get_epoch_seed(&ec).await {
-                Ok(Some(seed)) => keys.push((ec, share_keypair(&seed).1)),
-                Ok(None) => {}
-                Err(e) => wlog!("network-node: [pq] read epoch seed {}: {:#}", addr_hex(&ec), e),
-            }
-        }
-        *out.write().await = keys;
-    }
-
-    /// Publish this node's PQ shares under the current and previous epoch changes (the request
-    /// path serves them). A share never changes under its `(keypair_id, epoch change)`, so shares
-    /// already published are kept as they are; only new ones are read from the store.
-    async fn publish_shares(
-        &self,
-        net: &ShownEpochChanges,
-        secrets: &[(Addr, u64)],
-        out: &RwLock<HashMap<PqShareKey, PqShareEntry>>,
-    ) {
-        let usage: HashMap<String, u64> = secrets.iter().map(|(k, u)| (addr_hex(k), *u)).collect();
-        let published = out.read().await.clone();
-        let mut next = HashMap::new();
-        for ec in [net.current, net.previous].into_iter().flatten() {
-            let kids = match self.store.share_ids(&ec).await {
-                Ok(k) => k,
-                Err(e) => {
-                    wlog!("network-node: [pq] list shares of epoch change {}: {:#}", addr_hex(&ec), e);
-                    continue;
-                }
-            };
-            for kid in kids {
-                let key = (kid.clone(), ec);
-                if let Some(e) = published.get(&key) {
-                    next.insert(key, e.clone());
-                    continue;
-                }
-                // Serve only secrets the chain lists as PQ secrets, under their on-chain usage.
-                let Some(expected_usage) = usage.get(&kid).copied() else { continue };
-                if let Some(e) = self.load_entry(&kid, &ec, expected_usage).await {
-                    next.insert(key, e);
-                }
-            }
-        }
-        *out.write().await = next;
-    }
-
-    async fn load_entry(&self, kid: &str, ec: &Addr, expected_usage: u64) -> Option<PqShareEntry> {
-        let addr = parse_addr(kid).ok()?;
-        match shares::load_share(&self.store, &addr, ec).await {
-            Ok(Some((_, share))) => {
-                let e = PqShareEntry::new(share, expected_usage);
-                wlog!("network-node: [pq] serving share of {} (epoch change {}, slot {})", kid, addr_hex(ec), e.slot());
-                Some(e)
-            }
-            Ok(None) => None,
-            Err(e) => {
-                wlog!("network-node: [pq] load share {} epoch change {}: {:#}", kid, addr_hex(ec), e);
-                None
-            }
-        }
     }
 }

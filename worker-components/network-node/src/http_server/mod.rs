@@ -25,9 +25,9 @@ mod status;
 mod tests;
 
 pub use self::serve::{
-    run_secrets_admin_server, run_secrets_server, run_user_admin_server, run_user_server,
+    run_pull_admin_server, run_pull_server, run_user_admin_server, run_user_server,
 };
-pub use self::state::{AppState, SecretsServerState};
+pub use self::state::{AppState, PullServerState};
 pub use self::status::{
     chain_rpc_dependency_targets, DependencyTarget, NodeStatus, PublicNodeConfig,
     PublicServerConfig,

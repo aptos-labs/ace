@@ -1,15 +1,13 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use vss_common::pke::{Ciphertext, SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305};
 use vss_common::pke_xwing;
 
 use super::super::outcome::{Outcome, Reason, RequestContext};
-use super::super::state::AppState;
-use crate::secrets::{epoch_change_str, Snapshot};
+use crate::secrets::{epoch_change_str, RequestSecrets};
 use crate::verify::{pq_prf_request_ad, PqPrfRequestPayload, WorkerRequest};
 
 /// Whether the request body is a PQ envelope: an X-Wing (scheme 2) `pke::Ciphertext`.
@@ -26,11 +24,11 @@ pub(crate) fn not_a_pq_envelope() -> Outcome {
     )
 }
 
-/// Open a PQ envelope with this node's epoch keys (the current epoch change's first, each with
-/// its own `ad_req`) and parse the `WorkerRequest::PqPrf` inside. Returns the request and the
-/// epoch change of the key that opened it (wire-formats §3.5, step 1).
-pub(crate) fn decrypt_and_parse_pq_request(
-    snapshot: &Snapshot,
+/// Open a PQ envelope with this node's epoch keys (each with its own `ad_req`) and parse the
+/// `WorkerRequest::PqPrf` inside. Returns the request and the epoch change of the key that
+/// opened it (wire-formats §3.5, step 1).
+pub(crate) async fn decrypt_and_parse_pq_request(
+    secrets: &dyn RequestSecrets,
     ct_bytes: &[u8],
     ctx: &mut RequestContext,
 ) -> Result<(PqPrfRequestPayload, [u8; 32]), Outcome> {
@@ -40,11 +38,16 @@ pub(crate) fn decrypt_and_parse_pq_request(
         Ok(_) => return Err(bad_request("PQ envelope must be an X-Wing ciphertext".to_string())),
         Err(e) => return Err(bad_request(format!("bcs decode PQ envelope failed: {}", e))),
     };
-    let held = snapshot.pq_epoch_changes();
-    let opened = held.iter().find_map(|ec| {
-        let dk = snapshot.pq_epoch_dk(ec)?;
-        pke_xwing::decrypt(dk, &ct, &pq_prf_request_ad(ec)).ok().map(|pt| (pt, *ec))
-    });
+    let mut held = Vec::new();
+    let mut opened = None;
+    for ec in secrets.epoch_changes().await.map_err(store_unavailable)?.iter() {
+        let Some(dk) = secrets.epoch_dk(ec).await.map_err(store_unavailable)? else { continue };
+        held.push(*ec);
+        if let Ok(pt) = pke_xwing::decrypt(&dk, &ct, &pq_prf_request_ad(ec)) {
+            opened = Some((pt, *ec));
+            break;
+        }
+    }
     ctx.decrypt_ms = Some(decrypt_start.elapsed().as_millis() as u64);
     let Some((req_bytes, ec)) = opened else {
         return Err(no_epoch_key(&held));
@@ -85,15 +88,15 @@ fn no_epoch_key(held: &[[u8; 32]]) -> Outcome {
     }
 }
 
-pub(crate) async fn fetch_snapshot(state: &AppState) -> Result<Arc<Snapshot>, Outcome> {
-    state
-        .provider
-        .snapshot()
-        .await
-        .map_err(|e| Outcome::Rejected {
-            reason: Reason::ServiceUnavailable,
-            detail: Some(format!("secrets fetch failed: {:#}", e)),
-        })
+/// The state store could not be read.
+pub(crate) fn store_unavailable(e: anyhow::Error) -> Outcome {
+    Outcome::Rejected { reason: Reason::ServiceUnavailable, detail: Some(format!("state store read failed: {:#}", e)) }
+}
+
+/// A node started without a state store holds no secrets.
+pub(crate) fn no_state_store() -> Outcome {
+    let body = "this node has no state store, so it holds no post-quantum secrets".to_string();
+    Outcome::RejectedWithBody { reason: Reason::ServiceUnavailable, detail: Some(body.clone()), body }
 }
 
 fn bad_request(detail: String) -> Outcome {

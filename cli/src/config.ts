@@ -15,7 +15,7 @@ export type Platform = 'gcp' | 'docker' | 'local';
  *   * `monolith`      — one Cloud Run service does everything.
  *   * `microservices` — Maintainer (internal, min=max=1) + Handler (public,
  *                       scales) pair, talking to each other via the Handler's
- *                       service account + Maintainer's `/secrets`.
+ *                       service account + the Maintainer's URL (PQ pulls are forwarded there).
  *   * `metadata-management-only` — runtime is externally managed. The CLI
  *                       persists credentials/on-chain metadata only and does
  *                       not emit or run deployment commands.

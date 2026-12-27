@@ -5,7 +5,7 @@
 //! wire-formats §5.5–§5.6). Field order must match the Move structs.
 
 use super::{
-    DEALING_PHASE_MICROS, DKG_STATE_VSS_IN_PROGRESS, DKR_STATE_VSS_IN_PROGRESS, VSS_STATE_CANCELLED,
+    DEALING_PHASE_MICROS, DKG_STATE_VSS_IN_PROGRESS, DKR_STATE_DUAL_GEN_MASK, VSS_STATE_CANCELLED,
     VSS_STATE_FAILED, VSS_STATE_SUCCESS,
 };
 use super::aptos::xwing_from_pke;
@@ -173,22 +173,57 @@ pub struct PqDkrSession {
     pub state_code: u8,
     pub vss_sessions: Vec<Addr>,
     pub q_rho: Vec<u64>,
-    pub new_holder_digests: Vec<Vec<u8>>,
-    pub agreed_digest: Vec<u8>,
+    /// The `pq_recon` session of the old holders. All zero until Q_ρ is frozen.
+    pub recon_session: Addr,
+    /// `new_nodes[k]` ACKed. Empty until the masked secret is public.
+    pub new_holder_acks: Vec<bool>,
     /// The attempt's epoch-change id (as for [`PqDkgSession::epoch_change`]).
     pub epoch_change: Addr,
     /// Infos of `current_nodes` / `new_nodes` in every dual session (as for
     /// [`PqDkgSession::worker_infos`]).
     pub old_infos: Vec<Option<HolderInfo>>,
     pub new_infos: Vec<Option<HolderInfo>>,
-    /// Start of the dealing phase (the move to VSS_IN_PROGRESS); 0 before.
+    /// Start of the dealing phase (the creation of the last dual session); 0 before.
     pub vss_start_micros: u64,
-    /// Exclusive ledger-time deadline, set on the transition to AWAIT_DIGESTS.
-    pub opening_deadline_micros: u64,
+    /// Exclusive ledger-time deadline for the new holders' ACKs; 0 until the masked secret is
+    /// public.
+    pub ack_deadline_micros: u64,
+}
+
+/// BCS of `pq_recon::Session`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PqReconSession {
+    pub caller: Addr,
+    pub holders: Vec<Addr>,
+    /// The sharings whose shares each holder sums.
+    pub sources: Vec<Addr>,
+    pub infos: Vec<Option<HolderInfo>>,
+    /// The hash each holder voted for; empty if it has not.
+    pub votes: Vec<Vec<u8>>,
+    pub state_code: u8,
+    /// Empty until DONE.
+    pub result_hash: Vec<u8>,
+    pub deadline_micros: u64,
+}
+
+impl PqReconSession {
+    /// The endpoint holder `i` serves its aggregate share at.
+    pub fn endpoint(&self, i: usize) -> Result<String> {
+        match self.infos.get(i) {
+            Some(Some(info)) => Ok(info.endpoint.clone()),
+            _ => Err(anyhow!("holder {i} has no endpoint in this session")),
+        }
+    }
+
+    /// f of the holders: tolerated faults, and the number of equal votes that complete the
+    /// session is f + 1.
+    pub fn fault_bound(&self) -> usize {
+        self.holders.len().saturating_sub(1) / 3
+    }
 }
 
 impl PqDkrSession {
-    /// The endpoint old holder `i` serves masked openings at.
+    /// The endpoint old holder `i` serves the masked secret at.
     pub fn old_endpoint(&self, i: usize) -> Result<String> {
         match self.old_infos.get(i) {
             Some(Some(info)) => Ok(info.endpoint.clone()),
@@ -196,13 +231,10 @@ impl PqDkrSession {
         }
     }
 
-    /// Q_ρ is frozen (it then holds at least n − f sessions, so it is never empty).
-    pub fn frozen(&self) -> bool {
-        !self.q_rho.is_empty()
-    }
-
     /// As [`PqDkgSession::dealing_phase_expired`].
     pub fn dealing_phase_expired(&self, now: u64) -> bool {
-        self.state_code == DKR_STATE_VSS_IN_PROGRESS && now >= self.vss_start_micros.saturating_add(DEALING_PHASE_MICROS)
+        self.state_code == DKR_STATE_DUAL_GEN_MASK
+            && self.vss_start_micros != 0
+            && now >= self.vss_start_micros.saturating_add(DEALING_PHASE_MICROS)
     }
 }

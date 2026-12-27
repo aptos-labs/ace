@@ -12,7 +12,7 @@ use super::super::runtime::Runtime;
 use super::super::shares::short;
 use super::super::types::{addr_hex, Addr};
 use super::common::{as_child, Children, POLL_INTERVAL};
-use super::{dkg, dkr};
+use super::{dkg, dkr_dst, dkr_src};
 use crate::wlog;
 use anyhow::Result;
 use std::sync::Arc;
@@ -59,20 +59,64 @@ impl Client {
     }
 }
 
-fn dkg_child(env: &Env, s: Addr) -> impl std::future::Future<Output = ()> {
-    let cfg = dkg::RunConfig { connect: env.rt.connect().clone(), dkg_session: addr_hex(&s), pke_dk_hex: None, serve_port: None };
-    as_child("dkg", s, move |rx| dkg::run(cfg, rx))
+/// The key this node holds for epoch change `ec`, in the wire form; `None` if it lost its seed.
+async fn epoch_dk(env: &Env, ec: &Addr) -> Result<Option<String>> {
+    keys::epoch_dk_wire_hex(env.rt.store(), ec).await
 }
 
-fn dkr_child(env: &Env, s: Addr, side: dkr::Side) -> impl std::future::Future<Output = ()> {
-    let cfg = dkr::RunConfig {
-        connect: env.rt.connect().clone(),
-        dkr_session: addr_hex(&s),
-        pke_dk_hex: None,
-        serve_port: None,
-        side: Some(side),
-    };
-    as_child("dkr", s, move |rx| dkr::run(cfg, rx))
+/// Build a child's configuration from its session, retrying until the chain answers.
+async fn with_config<C, F, Fut>(role: &str, s: Addr, build: F) -> C
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<C>>,
+{
+    loop {
+        match build().await {
+            Ok(c) => return c,
+            Err(e) => wlog!("pq: [{role} {}] read the session: {e:#}", short(&s)),
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn dkg_child(env: Arc<Env>, s: Addr) {
+    let cfg = with_config("dkg", s, || async {
+        let g = env.rt.chain().pq_dkg(&s).await?;
+        Ok(dkg::RunConfig {
+            connect: env.rt.connect().for_child(),
+            dkg_session: addr_hex(&s),
+            pke_dk_hex: epoch_dk(&env, &g.epoch_change).await?,
+        })
+    })
+    .await;
+    as_child("dkg", s, move |rx| dkg::run(cfg, rx)).await
+}
+
+async fn dkr_src_child(env: Arc<Env>, s: Addr) {
+    let cfg = with_config("dkr src", s, || async {
+        let d = env.rt.chain().pq_dkr(&s).await?;
+        Ok(dkr_src::RunConfig {
+            connect: env.rt.connect().for_child(),
+            dkr_session: addr_hex(&s),
+            prev_session: addr_hex(&d.previous_session),
+            pke_dk_hex: epoch_dk(&env, &d.epoch_change).await?,
+        })
+    })
+    .await;
+    as_child("dkr src", s, move |rx| dkr_src::run(cfg, rx)).await
+}
+
+async fn dkr_dst_child(env: Arc<Env>, s: Addr) {
+    let cfg = with_config("dkr dst", s, || async {
+        let d = env.rt.chain().pq_dkr(&s).await?;
+        Ok(dkr_dst::RunConfig {
+            connect: env.rt.connect().for_child(),
+            dkr_session: addr_hex(&s),
+            pke_dk_hex: epoch_dk(&env, &d.epoch_change).await?,
+        })
+    })
+    .await;
+    as_child("dkr dst", s, move |rx| dkr_dst::run(cfg, rx)).await
 }
 
 async fn run(env: Arc<Env>, id: Addr, mut role: watch::Receiver<Role>) {
@@ -97,12 +141,15 @@ async fn run(env: Arc<Env>, id: Addr, mut role: watch::Receiver<Role>) {
         match rt.chain().epoch_change_subsessions(&id).await {
             Ok((dkrs, dkgs)) => {
                 for s in dkrs {
-                    let side = if matches!(phase, Role::Source { .. }) { dkr::Side::Old } else { dkr::Side::New };
-                    children.start(s, dkr_child(&env, s, side));
+                    if matches!(phase, Role::Source { .. }) {
+                        children.start(s, dkr_src_child(env.clone(), s));
+                    } else {
+                        children.start(s, dkr_dst_child(env.clone(), s));
+                    }
                 }
                 if phase == Role::Incoming {
                     for s in dkgs {
-                        children.start(s, dkg_child(&env, s));
+                        children.start(s, dkg_child(env.clone(), s));
                     }
                 }
             }
@@ -119,11 +166,11 @@ async fn run(env: Arc<Env>, id: Addr, mut role: watch::Receiver<Role>) {
 async fn recover(env: Arc<Env>, s: Addr) {
     loop {
         match env.rt.chain().session_kind(&s).await {
-            Ok(SessionKind::PqDkg) => return dkg_child(&env, s).await,
+            Ok(SessionKind::PqDkg) => return dkg_child(env.clone(), s).await,
             // The DKR opening window closed before promotion. Only DKG
             // can still assemble a share from its stored contributions.
             Ok(SessionKind::PqDkr) => return,
-            Ok(SessionKind::Other) => {}
+            Ok(SessionKind::PqVss | SessionKind::Other) => {}
             Err(e) => wlog!("pq: [session {}] read kind: {e:#}", short(&s)),
         }
         tokio::time::sleep(POLL_INTERVAL).await;

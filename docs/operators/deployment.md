@@ -79,7 +79,7 @@ It prints the version address $X$ = SHA3-256(deployer ‖ seed ‖ `0xFF`). Runn
 **Raw steps** (what the command runs):
 
 1. `0x1::resource_account::create_resource_account_and_fund(seed, [], amount)`, signed by the deployer $D$. $X$ starts with $D$'s authentication key.
-2. For each package in order, `pke`, `secret-usage`, `pq-vss`, `pq-dkg`, `pq-dkr`, `epoch-change`, `voting`, `network`:
+2. For each package in order, `pke`, `secret-usage`, `pq-vss`, `pq-recon`, `pq-dkg`, `pq-dkr`, `epoch-change`, `voting`, `network`:
    ```sh
    aptos move publish --package-dir contracts/<pkg> \
      --named-addresses ace=<X>,ace_core=<C>,deployer=<D> \
@@ -166,14 +166,16 @@ The launch commands that `ace node new` prints do not set a state store; add `--
 
 A PQ session lists the key and endpoint of every holder, so one protocol can run without a network around it. This is how the per-protocol scenarios (`test-pq-vss-protocol`, `test-pq-dkg-protocol`, `test-pq-dkr-protocol`) work, and how to debug a single session. Each protocol has its own command, named like its v5 predecessor:
 
-| Command | This node's part | Flags |
+| Command | This node's part | Flags (besides the common ones) |
 |---|---|---|
-| `network-node pq-vss-dealer` | The dealer of a `pq_vss` session: commit, serve the ciphertexts, reveal | `--vss-session`, `--serve-port`, chain, account, `--state-store` |
-| `network-node pq-vss-recipient` | A holder of a `pq_vss` session: pull its ciphertext, verify, store, ACK | `--vss-session`, `--pke-dk`, chain, account, `--state-store` |
-| `network-node pq-dkg` | Dealer and recipient of every VSS session of a `pq_dkg` session | `--dkg-session`, `--pke-dk`, `--serve-port`, chain, account, `--state-store` |
-| `network-node pq-dkr` | Old holder and/or new holder of a `pq_dkr` session | `--dkr-session`, `--pke-dk`, `--serve-port`, chain, account, `--state-store` |
+| `network-node pq-vss-dealer` | The dealer of a `pq_vss` session: commit, serve the ciphertexts, reveal | `--vss-session` |
+| `network-node pq-vss-recipient` | A holder of a `pq_vss` session (single or dual): pull its ciphertext(s), verify, store, ACK | `--vss-session`, `--pke-dk` |
+| `network-node pq-dkg` | Dealer and holder of every VSS session of a `pq_dkg` session | `--dkg-session`, `--pke-dk` |
+| `network-node pq-dkr-src` | An old holder of a `pq_dkr` session: deal, hold, take part in the reconstruction | `--dkr-session`, `--prev-session`, `--pke-dk` |
+| `network-node pq-dkr-dst` | A new holder of a `pq_dkr` session: hold, fetch the public masked secret, derive and ACK | `--dkr-session`, `--pke-dk` |
+| `network-node pq-recon` | A holder of a `pq_recon` session: aggregate, reconstruct, vote, serve the result | `--recon-session` |
 
-"Chain, account" is `--ace-deployment-api`, `--ace-deployment-apikey`, `--ace-deployment-addr` (here the address the ACE packages are published at, since there is no core around the session: the commands read `<address>::pq_vss::Session` and so on there), `--account-addr`, `--account-sk`. `--pke-dk` is the decryption key of the key the session lists for the node (`pke.DecryptionKey.toBytes()`, hex). `--serve-port` is the port peers pull from; the endpoint the session lists for the node must reach it. The recipient everything else needs (its positions, the dealer and its endpoint, the commitments) it reads from the session. Run one process per account and state store: the protocols of a process share its chain connection, state store and port. A DKG or DKR runs the dealer and recipients of its VSS sessions in its own process, the same way the commands above run them. A command that serves keeps serving peers until it is stopped. The sessions are created by `pq_vss::new_session_entry` / `new_dual_session_entry`, `pq_dkg::new_session_entry` and `pq_dkr::new_session_entry`, which take the holders' keys and endpoints as BCS `vector<Option<HolderInfo>>`.
+The common flags are `--ace-deployment-api`, `--ace-deployment-apikey`, `--ace-deployment-addr` (the deployment's core address; the node reads which version runs the network from it), `--account-addr`, `--account-sk`, `--state-store` and `--serve-port`. `--pke-dk` is the decryption key of the key the session lists for the node (`pke.DecryptionKey.toBytes()`, hex). `--serve-port` is the port peers pull from, for the commands that serve (the dealer, `pq-dkg`, `pq-dkr-src`, `pq-recon`); the endpoint the session lists for the node must reach it. Everything else (a holder's positions, the dealer and its endpoint, the commitments, the sources of a reconstruction) the commands read from the session. A protocol that contains others runs them in its own process, the same way the commands above do: `pq-dkg` runs the dealer and holders of its VSS sessions, `pq-dkr-src` runs those and `pq-recon`. Run one process per account and state store: the protocols of a process share its chain connection, state store and port. A command that serves keeps serving peers until it is stopped. The sessions are created by `pq_vss::new_session_entry` / `new_dual_session_entry`, `pq_dkg::new_session_entry` and `pq_dkr::new_session_entry`, which take the holders' keys and endpoints as BCS `vector<Option<HolderInfo>>`; a DKR creates its dual VSS sessions and, when the dealing phase is over, its `pq_recon` session itself.
 
 ## 7. Reading rule (for any reader)
 

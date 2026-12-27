@@ -5,20 +5,18 @@
 //! take the public reveal path for recipients that do not ACK.
 //!
 //! [`RunConfig`] is the flat configuration of `network-node pq-vss-dealer`. A DKG or DKR starts
-//! the dealer of its own position's VSS session the same way, with `scope` filled in.
+//! the dealer of its own position's VSS session the same way.
 //!
-//! **Dealing seeds.** A dealing's randomness derives from a seed of the session's scope
-//! ([`SeedSource`]). Dealt by itself (the session is its own attempt), or in a DKG: the epoch
-//! seed of the attempt (this attempt's key, even if the node registered too late to be in the key
-//! set). In a DKR: the attempt's `dkr_seed`, stored under the old epoch change, so that the dual
-//! polynomials `a_j`, `b_j` become unrecoverable no later than the old share (protocols.md §6.5).
-//! Dealings are deterministic in the seed, so a restarted dealer regenerates the committed
-//! dealing byte for byte.
+//! **Dealing seed.** A dealing's randomness derives from a seed the dealer samples and stores
+//! when it first deals ([`keys::stored_dealing_seed`]). Dealings are deterministic in the seed,
+//! so a restarted dealer regenerates the committed dealing byte for byte. The dealer erases the
+//! seed (and stops serving) as soon as its session is over: the polynomials of a DKR's mask
+//! (`a_j`, `b_j`) must become unrecoverable no later than the old share (protocols.md §6.5).
 
 use super::super::chain::*;
 use super::super::keys;
 use super::super::runtime::{forbidden, gone, internal, not_ready, rejected, Connect, PullHandler, Runtime, ServeResult};
-use super::super::shares::{short, Scope};
+use super::super::shares::{session_scratch, short};
 use super::super::types::{addr_hex, parse_addr, Addr};
 use super::super::vss::{Dealing, PilviVss, VssParams};
 use super::super::wire::{self, DealingMsg, MsgKind, PullRequest, WIRE_VERSION};
@@ -40,53 +38,21 @@ const REVEAL_GRACE_MICROS: u64 = 20_000_000;
 pub struct RunConfig {
     pub connect: Connect,
     pub vss_session: String,
-    /// Port this process serves peer pulls on; the session must list an endpoint that reaches
-    /// it. `None`: the process serves pulls already (the maintainer, or a parent protocol that
-    /// opened the port).
-    pub serve_port: Option<u16>,
-    /// Where the session's material and dealing seed live. Set by a parent protocol; `None`: the
-    /// session is its own attempt.
-    pub scope: Option<Scope>,
 }
 
-/// Run the dealer of `cfg.vss_session` until the session is over, then (with a `serve_port`) keep
-/// serving peers until `shutdown_rx` fires.
+/// Run the dealer of `cfg.vss_session` until the session is over, then (in a process with a
+/// serve port) keep serving peers until `shutdown_rx` fires.
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
     let rt = Runtime::shared(&cfg.connect).await?;
-    if let Some(port) = cfg.serve_port {
-        rt.serve_on(port).await?;
-    }
+    rt.start_handling().await?;
     let session = parse_addr(&normalize_account_addr(&cfg.vss_session))?;
-    let scope = cfg.scope.unwrap_or_else(|| Scope::standalone(&session));
-    if cfg.scope.is_none() {
-        // The session is its own attempt: that is where the node keeps what it deals from.
-        keys::ensure_epoch_seed(rt.store(), &session).await?;
-    }
     if rt.chain().pq_vss(&session).await?.s.dealer != rt.me() {
         bail!("this node is not the dealer of the VSS session");
     }
-    let dealer = Arc::new(Dealer { rt: rt.clone(), session, scope, cell: Mutex::new(Arc::default()) });
-    rt.register(MsgKind::Dealing, session, scope, dealer.clone());
+    let dealer = Arc::new(Dealer { rt: rt.clone(), session, cell: Mutex::new(Arc::default()) });
+    rt.register(MsgKind::Dealing, session, dealer.clone());
     wlog!("pq: [vss {}] dealing as {}", short(&session), addr_hex(&rt.me()));
-    until_shutdown(shutdown_rx, cfg.serve_port.is_some(), dealer.work()).await
-}
-
-/// Where a dealer's dealing seed comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SeedSource {
-    /// The epoch seed stored under the attempt.
-    Epoch(Addr),
-    /// The attempt's `dkr_seed`, stored under the old epoch change.
-    Dkr { old: Addr, attempt: Addr },
-}
-
-impl SeedSource {
-    fn of(scope: &Scope) -> SeedSource {
-        match scope.old_ns {
-            None => SeedSource::Epoch(scope.ns),
-            Some(old) => SeedSource::Dkr { old, attempt: scope.ns },
-        }
-    }
+    until_shutdown(shutdown_rx, cfg.connect.serve_port.is_some(), dealer.work()).await
 }
 
 struct CachedDealing {
@@ -99,7 +65,6 @@ struct CachedDealing {
 struct Dealer {
     rt: Arc<Runtime>,
     session: Addr,
-    scope: Scope,
     /// The regenerated dealing, computed once however many callers (dealer work, concurrent
     /// serves) ask for it at the same time. A cache only.
     cell: Mutex<Arc<OnceCell<Arc<CachedDealing>>>>,
@@ -107,14 +72,18 @@ struct Dealer {
 
 impl Dealer {
     async fn work(&self) -> Result<()> {
-        while !self.rt.is_erased(&self.scope.ns) && retry("vss dealer", &self.session, self.advance().await).await {}
-        Ok(())
+        loop {
+            self.rt.refresh_versions().await;
+            if !retry("vss dealer", &self.session, self.advance().await).await {
+                return Ok(());
+            }
+        }
     }
 
     async fn advance(&self) -> Result<bool> {
         let v = self.rt.chain().pq_vss(&self.session).await?;
         if v.is_terminal() {
-            *self.cell.lock().unwrap() = Arc::default();
+            self.finish_dealing().await;
             return Ok(true);
         }
         if v.s.dealer != self.rt.me() {
@@ -122,6 +91,15 @@ impl Dealer {
         }
         self.deal_or_reveal(&v).await?;
         Ok(false)
+    }
+
+    /// The session is over: forget the dealing and erase the seed.
+    async fn finish_dealing(&self) {
+        *self.cell.lock().unwrap() = Arc::default();
+        let (ns, name) = session_scratch(&self.session, keys::DEALING_SEED_ITEM);
+        if let Err(e) = self.rt.store().delete_scratch(&ns, &name).await {
+            wlog!("pq: [vss {}] erase dealing seed: {:#}", short(&self.session), e);
+        }
     }
 
     async fn deal_or_reveal(&self, v: &PqVssSession) -> Result<()> {
@@ -220,28 +198,18 @@ impl Dealer {
         Ok(())
     }
 
-    /// The dealing for `v`, regenerated from the seed of its scope, with its ciphertexts.
-    /// `create`: a missing `dkr_seed` may be sampled (only before the dealing is committed).
+    /// The dealing for `v`, regenerated from the stored seed, with its ciphertexts.
+    /// `create`: a missing seed may be sampled (only before the dealing is committed).
     async fn dealing(&self, v: &PqVssSession, create: bool) -> Result<Arc<CachedDealing>> {
         let cell = self.cell.lock().unwrap().clone();
         cell.get_or_try_init(|| self.make_dealing(v, create)).await.cloned()
     }
 
-    /// The seed of the scope. A `dkr_seed` is created under the runtime's seed lock.
+    /// The dealing seed ([`keys::stored_dealing_seed`]).
     async fn seed(&self, create: bool) -> Result<Zeroizing<[u8; 32]>> {
-        let store = self.rt.store();
-        match SeedSource::of(&self.scope) {
-            SeedSource::Epoch(ec) => store
-                .get_epoch_seed(&ec)
-                .await?
-                .ok_or_else(|| anyhow!("no epoch seed for epoch change {}: cannot (re)generate the dealing", addr_hex(&ec))),
-            SeedSource::Dkr { old, attempt } => {
-                let _creating = if create { Some(self.rt.lock_seed_creation().await) } else { None };
-                keys::dkr_seed(store, &old, &attempt, create).await?.ok_or_else(|| {
-                    anyhow!("no dkr_seed of attempt {}: cannot regenerate the committed dealing", addr_hex(&attempt))
-                })
-            }
-        }
+        keys::stored_dealing_seed(self.rt.store(), &self.session, create)
+            .await?
+            .ok_or_else(|| anyhow!("no dealing seed for VSS session {}: cannot regenerate the committed dealing", short(&self.session)))
     }
 
     /// [`Dealer::dealing`], computed. A position with no key gets no ciphertext and a zero
@@ -295,9 +263,6 @@ impl PullHandler for Dealer {
         }
         if v.s.holder_infos[p].is_none() {
             return Err(gone("this position has no key and receives no dealing"));
-        }
-        if rt.is_erased(&self.scope.ns) {
-            return Err(gone("the epoch change's material was erased"));
         }
         let d = self.dealing(&v, false).await.map_err(internal)?;
         if v.commitments32().map_err(rejected)? != d.dealing.commitments {

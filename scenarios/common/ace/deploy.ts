@@ -18,7 +18,7 @@ import { log, runCommand } from '../helpers';
 /** A version's packages in publish order; `network` must be last (its `init_module` takes the
  *  resource account's signer capability and zeroes the account's key). */
 export const VERSION_PACKAGES = [
-    'pke', 'secret-usage', 'pq-vss', 'pq-dkg', 'pq-dkr', 'epoch-change', 'voting', 'network',
+    'pke', 'secret-usage', 'pq-vss', 'pq-recon', 'pq-dkg', 'pq-dkr', 'epoch-change', 'voting', 'network',
 ] as const;
 
 /** `aptos move publish` of `contracts/<pkg>`, built into a temporary directory. */

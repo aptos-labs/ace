@@ -36,6 +36,7 @@ export const VERSION_PACKAGES: readonly string[] = [
     'pke',
     'secret-usage',
     'pq-vss',
+    'pq-recon',
     'pq-dkg',
     'pq-dkr',
     'epoch-change',

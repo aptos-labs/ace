@@ -38,7 +38,8 @@ fn a_session_belongs_to_the_version_in_its_resource_type() {
 fn only_pq_dkg_and_pq_dkr_are_worked_on_as_sessions() {
     assert_eq!(SessionModule::PqDkg.kind(), SessionKind::PqDkg);
     assert_eq!(SessionModule::PqDkr.kind(), SessionKind::PqDkr);
-    assert_eq!(SessionModule::PqVss.kind(), SessionKind::Other);
+    assert_eq!(SessionModule::PqVss.kind(), SessionKind::PqVss);
+    assert_eq!(SessionModule::PqRecon.kind(), SessionKind::Other);
     assert_eq!(SessionModule::EpochChange.kind(), SessionKind::Other);
 }
 

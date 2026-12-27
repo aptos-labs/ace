@@ -15,6 +15,7 @@ module ace::epoch_change_tests {
     };
     use ace::pq_dkg;
     use ace::pq_dkr;
+    use ace::pq_recon;
     use ace::pq_vss;
     use ace::secret_usage;
 
@@ -65,11 +66,16 @@ module ace::epoch_change_tests {
         pq_dkr::touch(dkr);
         touch(ec2);
         assert!(!completed(ec2), 7);
-        let digest = std::hash::sha3_256(b"x");
-        range(1, 5).for_each(|i| pq_dkr::on_new_holder_digest(&ws[i], dkr, digest));
+        // The four old holders agree on the masked secret (f + 1 = 2 votes), then the five new
+        // holders ACK: only all five end the window early.
+        let recon = pq_dkr::recon_session(dkr);
+        let hash = std::hash::sha3_256(b"x");
+        range(0, 2).for_each(|i| pq_recon::vote(&ws[i], recon, hash));
+        pq_dkr::touch(dkr);
+        range(1, 5).for_each(|i| pq_dkr::on_new_holder_ack(&ws[i], dkr));
         touch(ec2);
-        assert!(!completed(ec2), 13); // Four of five cannot end the window early.
-        pq_dkr::on_new_holder_digest(&ws[0], dkr, digest);
+        assert!(!completed(ec2), 13); // Four of five do not end it early.
+        pq_dkr::on_new_holder_ack(&ws[0], dkr);
         touch(ec2);
         assert!(completed(ec2), 8);
         let (nodes, secrets2, duration) = results(ec2);

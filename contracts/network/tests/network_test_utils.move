@@ -16,6 +16,7 @@ module ace::network_test_utils {
     use ace::pke::{Self, EncryptionKey};
     use ace::pq_dkg;
     use ace::pq_dkr;
+    use ace::pq_recon;
     use ace::pq_vss;
     use ace::secret_usage::{Self, Secret, SecretRequest};
     use ace::voting;
@@ -136,9 +137,15 @@ module ace::network_test_utils {
             pq_vss::deal_and_ack_for_testing(signer_of(ws, pq_vss::dealer_of(v)), v, ws);
         });
         pq_dkr::touch(dkr);
-        let digest = std::hash::sha3_256(b"x");
+        // The old holders agree on the masked secret, then the new holders ACK.
+        let recon = pq_dkr::recon_session(dkr);
+        let hash = std::hash::sha3_256(b"x");
+        pq_dkr::current_nodes_for_testing(dkr).for_each_ref(|h| {
+            if (!pq_recon::completed(recon)) pq_recon::vote(signer_of(ws, *h), recon, hash);
+        });
+        pq_dkr::touch(dkr);
         new_holders.for_each_ref(|h| {
-            if (!pq_dkr::completed(dkr)) pq_dkr::on_new_holder_digest(signer_of(ws, *h), dkr, digest);
+            if (!pq_dkr::completed(dkr)) pq_dkr::on_new_holder_ack(signer_of(ws, *h), dkr);
         });
         assert!(pq_dkr::completed(dkr), 992);
     }

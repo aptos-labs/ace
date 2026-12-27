@@ -447,14 +447,14 @@ mod tests {
         assert!(b.due(MsgKind::Dealing, &s, slot));
         b.record(MsgKind::Dealing, &s, slot, false, &p);
         assert!(!b.due(MsgKind::Dealing, &s, slot)); // backing off
-        assert!(b.due(MsgKind::Opening, &s, slot)); // independent key
+        assert!(b.due(MsgKind::Aggregate, &s, slot)); // independent key
         assert!(b.due(MsgKind::Dealing, &s, slot + 1)); // other slot
         b.record(MsgKind::Dealing, &s, slot, true, &p);
         assert!(!b.due(MsgKind::Dealing, &s, slot)); // done
         b.forget_session(&s);
         assert!(b.due(MsgKind::Dealing, &s, slot));
-        b.give_up(MsgKind::Opening, &s, 5);
-        assert!(!b.due(MsgKind::Opening, &s, 5));
+        b.give_up(MsgKind::Aggregate, &s, 5);
+        assert!(!b.due(MsgKind::Aggregate, &s, 5));
         let zero = RetryPolicy { initial: Duration::ZERO, max: Duration::ZERO };
         b.record(MsgKind::Dealing, &s, slot, false, &zero);
         assert!(b.due(MsgKind::Dealing, &s, slot));

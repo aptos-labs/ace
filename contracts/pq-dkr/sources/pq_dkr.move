@@ -6,52 +6,43 @@
 /// constant term to check.
 ///
 /// Flow (n, t, f: old committee; n', t', f': new committee; all thresholds derived, f = t - 1):
-/// 1. Double dealing. Old holder j (`current_nodes[j]`) deals one dual `pq_vss` session
-///    (`pq_vss::new_dual_session`, old segment = `current_nodes`, new segment = `new_nodes`): a
-///    fresh uniform mask rho_j, shared with the old code (a_j, degree <= t-1) and the new code
-///    (b_j, degree <= t'-1), a_j(0) = b_j(0). The joint-code Π_LA enforces the shared constant.
-///    `touch` creates one session per call. Every dual session carries, per holder in either
-///    committee, the key and endpoint the holder is reached by (`pq_vss::HolderInfo`; the
-///    epoch-change attempt passes the registrations it collected to `new_session` with its
-///    epoch-change id, the address of its `epoch_change` session). The infos are kept in
-///    `old_infos` / `new_infos`. A holder without a key gets no ciphertext, cannot ACK, and is
-///    served by the reveal path, counting toward that segment's reveal cap.
-/// 2. Freeze Q_rho. No race: the dealing phase over the n dual sessions closes by
-///    `pq_vss::dealing_phase_result`, the rule `pq_dkg` uses too. It starts when the last dual
-///    session is created (`vss_start_micros`) and lasts at most `pq_vss::dealing_phase_micros()`.
-///    Q_rho is frozen once at least n - f sessions succeeded and none is still open, or at the
-///    deadline with at least n - f successes: Q_rho = every successful session, by dealer index.
-///    Every session still open is cancelled in the same transaction, so it accepts no more
-///    commits, ACKs, z uploads or reveals. Under synchrony (the ACK window is the bound; see
-///    `ace::pq_vss`) every honest dealer succeeds, so at least n - f do, and Q_rho holds every
-///    honest dealer. In any case |Q_rho| >= n - f includes at least n - 2f >= f + 1 honest
-///    dealers. No chain randomness.
-/// 3. Masked opening (off chain). Old holder i computes rho_i = sum_{j in Q_rho} a_j(beta_i), adds
-///    it to its share and sends y_i = s_i + rho_i to every new holder, but only if it ACKed
-///    (was not revealed in) at least f + 1 of the Q_rho sessions: at most f Q_rho dealers are
-///    malicious, so one of those is honest and its a_j(beta_i) stays hidden, and then y_i hides
-///    s_i. An honest old holder that was online ACKed every honest dealing, at least
-///    n - f >= f + 1, so it always serves, whatever malicious dealers revealed of it. rho_i must
-///    be erased together with s_i.
-/// 4. Decode (off chain). New holder k RS-decodes the degree-(t-1) polynomial Delta through at
-///    least t + f of the y_i, sets x = Delta(0) (the masked secret r + rho), subtracts its share
-///    of the mask, s'_k = x - sum_{j in Q_rho} b_j(beta_k), persists s'_k, erases x, and calls
-///    `on_new_holder_digest` with the opening digest
-///      d_k = SHA3-256("ACE-PQPRF-v1/DKR-X" || session_addr || x_body),
-///    session_addr as its 32 raw bytes and x_body the 551,232-byte module-element body of x
-///    (54 x 256 canonical NTT-domain values, 319 bits each, LE bit-packed, no header, no length
-///    prefixes). The normative definition is worker-components/pilvi/SPEC.md §10.5
-///    (`pilvi::opening_digest`). The chain treats d_k as an opaque 32-byte value: it only
-///    compares digests and never computes one.
-/// 5. The opening window starts when Q_rho freezes. Every honest new holder must finish
-///    step 4 in that window. Only unanimity closes it early. Otherwise touch decides at
-///    the deadline using n' - f' equal digests submitted strictly before the deadline.
-///    Old holders stop serving openings when the window closes.
+/// 1. DUAL_GEN_MASK. `touch` creates one dual `pq_vss` session per call, one per old holder j
+///    (`current_nodes[j]` deals it; `pq_vss::new_dual_session`, old segment = `current_nodes`,
+///    new segment = `new_nodes`; one transaction cannot create them all: at n = n' = 10 that
+///    already costs 1.3M gas units, and at 20 it exceeds the execution limit): a fresh uniform
+///    mask rho_j, shared with the
+///    old code (a_j, degree <= t-1) and the new code (b_j, degree <= t'-1), a_j(0) = b_j(0). The
+///    joint-code Π_LA enforces the shared constant. Every dual session carries, per holder in
+///    either committee, the key and endpoint the holder is reached by (`pq_vss::HolderInfo`),
+///    kept in `old_infos` / `new_infos`. A holder without a key gets no ciphertext, cannot ACK,
+///    and is served by the reveal path, counting toward that segment's reveal cap. The dealing
+///    phase over the n dual sessions closes by `pq_vss::dealing_phase_result`, the rule `pq_dkg`
+///    uses too. It starts when the last dual session is created (`vss_start_micros`) and lasts at most
+///    `pq_vss::dealing_phase_micros()`. Q_rho is frozen once at least n - f sessions succeeded
+///    and none is still open, or at the deadline with at least n - f successes: Q_rho = every
+///    successful session, by dealer index. Every session still open is cancelled in the same
+///    transaction, so it accepts no more commits, ACKs, z uploads or reveals. Under synchrony
+///    every honest dealer succeeds, so at least n - f do, and Q_rho holds every honest dealer. In
+///    any case |Q_rho| >= n - f includes at least n - 2f >= f + 1 honest dealers. No chain
+///    randomness.
+/// 2. PUBLISH_MASKED_SECRET. The touch that freezes Q_rho creates a `pq_recon` session among the
+///    old holders over the sharings `previous_session` (the share s_i) and the dual sessions of
+///    Q_rho (the shares a_j(beta_i)): the old holders reconstruct x = r + rho, the secret masked by
+///    rho = sum_{j in Q_rho} a_j(0), and vote for its hash (`pq_recon`). A touch that finds the
+///    reconstruction DONE moves on; one that finds it FAILED fails the DKR.
+/// 3. AWAIT_NEW_HOLDER_ACKS. The old holders that voted for the agreed hash serve x to the new
+///    holders, which check it against the hash on chain (it is public from then on). New holder
+///    k sets s'_k = x - sum_{j in Q_rho} b_j(beta'_k), persists s'_k, erases x and its shares of
+///    the masks, and calls `on_new_holder_ack`. The old holders stop serving x when the session
+///    ends, so a new holder that has not finished by then gets no share from this DKR. Only
+///    unanimity ends the window early, so that a slow honest new holder is not left out: the
+///    session is DONE once all n' new holders acked, or, `NEW_HOLDER_ACK_WINDOW_MICROS` after
+///    entering this state, if at least n' - f' did; otherwise FAIL.
 ///
-/// FAIL if fewer than n - f dual sessions can succeed, if either phase misses its quorum
-/// at its deadline, or if the epoch change cancels an unfinished DKR.
+/// FAIL if fewer than n - f dual sessions can succeed, if a phase misses its quorum at its
+/// deadline, or if the epoch change cancels an unfinished DKR.
 ///
-/// The chain never sees y_i, x or any share; it only orders the dealings and counts digests.
+/// The chain never sees a share or x; it only orders the dealings, counts votes and acks.
 module ace::pq_dkr {
     use std::bcs;
     use std::error;
@@ -61,32 +52,32 @@ module ace::pq_dkr {
     use aptos_framework::event;
     use aptos_framework::object::{Self, ExtendRef};
     use aptos_framework::timestamp;
+    use ace::pq_recon;
     use ace::pq_vss::{Self, HolderInfo};
     use ace::secret_usage::{Self, Secret};
 
     const E_SESSION_NOT_COMPLETED: u64 = 2;
     const E_WRONG_STATE: u64 = 3;
     const E_NOT_A_NEW_HOLDER: u64 = 4;
-    const E_ALREADY_POSTED: u64 = 5;
-    const E_INVALID_DIGEST: u64 = 6;
+    const E_ALREADY_ACKED: u64 = 5;
     const E_ONLY_CALLER_CAN_DO_THIS: u64 = 8;
-    const E_OPENING_WINDOW_CLOSED: u64 = 9;
+    const E_ACK_WINDOW_CLOSED: u64 = 9;
     /// `old_infos` / `new_infos` do not have one entry per node.
     const E_INVALID_HOLDER_INFOS: u64 = 10;
 
-    /// Dual VSS sessions are being created, one per touch().
-    const STATE__START_VSSS: u8 = 0;
-    /// Every dual session exists; the dealing phase runs until Q_rho is frozen (module docs).
-    const STATE__VSS_IN_PROGRESS: u8 = 1;
+    /// The dual VSS sessions are created, one per touch, and the dealing phase runs until Q_rho
+    /// is frozen.
+    const STATE__DUAL_GEN_MASK: u8 = 1;
+    /// Numbered like in pq_dkg, so DONE and FAIL keep their codes.
     const STATE__DONE: u8 = 2;
     const STATE__FAIL: u8 = 3;
-    /// Q_rho is frozen. The opening window is running. (Numbered after DONE and
-    /// FAIL so those keep the codes they have in pq_dkg.)
-    const STATE__AWAIT_DIGESTS: u8 = 4;
+    /// Q_rho is frozen; the old holders reconstruct the masked secret (`pq_recon`).
+    const STATE__PUBLISH_MASKED_SECRET: u8 = 4;
+    /// The masked secret is public; the new holders derive their shares and ACK.
+    const STATE__AWAIT_NEW_HOLDER_ACKS: u8 = 5;
 
-    const DIGEST_BYTES: u64 = 32;
-    /// Five minutes for discovery, pulls, decoding, durable storage and digest inclusion.
-    const OPENING_WINDOW_MICROS: u64 = 300_000_000;
+    /// Five minutes for the new holders to fetch x, persist their shares and ACK.
+    const NEW_HOLDER_ACK_WINDOW_MICROS: u64 = 300_000_000;
 
     struct Session has key {
         caller: address,
@@ -111,11 +102,11 @@ module ace::pq_dkr {
         /// Q_rho: indices into vss_sessions (= into current_nodes) of every dual session that
         /// succeeded, ascending. Empty until frozen, then at least n - f entries.
         q_rho: vector<u64>,
-        /// new_holder_digests[k]: the 32-byte digest posted by new_nodes[k], empty if none yet.
-        /// Empty until Q_rho is frozen, then new_nodes.length() entries.
-        new_holder_digests: vector<vector<u8>>,
-        /// The digest posted by at least n' - f' new holders. Empty until DONE.
-        agreed_digest: vector<u8>,
+        /// The `pq_recon` session of the old holders. `@0x0` until Q_rho is frozen.
+        recon_session: address,
+        /// new_holder_acks[k]: new_nodes[k] ACKed. Empty until the masked secret is public, then
+        /// new_nodes.length() entries.
+        new_holder_acks: vector<bool>,
         /// The epoch-change id of the attempt.
         epoch_change: address,
         /// old_infos[i]: the key and endpoint every dual session uses for current_nodes[i]
@@ -123,12 +114,11 @@ module ace::pq_dkr {
         old_infos: vector<Option<HolderInfo>>,
         /// new_infos[k]: the same for new_nodes[k].
         new_infos: vector<Option<HolderInfo>>,
-        /// Block timestamp at which the session entered VSS_IN_PROGRESS (every dual session
-        /// created): the start of the dealing phase, whose deadline is
-        /// `vss_start_micros + pq_vss::dealing_phase_micros()`. 0 before.
+        /// Block timestamp at which the last dual session was created: the start of the dealing
+        /// phase, whose deadline is `vss_start_micros + pq_vss::dealing_phase_micros()`. 0 before.
         vss_start_micros: u64,
-        /// Exclusive deadline for digest submissions. Zero until Q_rho freezes.
-        opening_deadline_micros: u64,
+        /// Exclusive deadline for the new holders' ACKs. Zero until the masked secret is public.
+        ack_deadline_micros: u64,
     }
 
     struct SignerStore has key {
@@ -141,10 +131,17 @@ module ace::pq_dkr {
     }
 
     #[event]
-    /// Q_rho was frozen; old holders can now compute and send their masked shares.
+    /// Q_rho was frozen; the old holders now reconstruct the masked secret (`recon_session`).
     struct MaskDealersFrozen has drop, store {
         session_addr: address,
         q_rho: vector<u64>,
+        recon_session: address,
+    }
+
+    #[event]
+    /// The masked secret is public: the new holders can derive their shares.
+    struct MaskedSecretPublished has drop, store {
+        session_addr: address,
     }
 
     #[event]
@@ -177,8 +174,8 @@ module ace::pq_dkr {
 
     /// Reshare `secret` from `current_nodes`, which store their shares of it under
     /// `old_epoch_change`, to `new_nodes`, for the attempt `epoch_change`. Both thresholds are
-    /// derived from the committee sizes. The dual sessions carry `old_infos` (one per current
-    /// node) and `new_infos` (one per new node); see module docs.
+    /// derived from the committee sizes. The dual sessions, created by `touch`, carry `old_infos`
+    /// (one per current node) and `new_infos` (one per new node); see module docs.
     public fun new_session(
         caller: &signer,
         secret: Secret,
@@ -210,33 +207,45 @@ module ace::pq_dkr {
             current_threshold,
             new_nodes,
             new_threshold,
-            state_code: STATE__START_VSSS,
+            state_code: STATE__DUAL_GEN_MASK,
             vss_sessions: vector[],
             q_rho: vector[],
-            new_holder_digests: vector[],
-            agreed_digest: vector[],
+            recon_session: @0x0,
+            new_holder_acks: vector[],
             epoch_change,
             old_infos,
             new_infos,
             vss_start_micros: 0,
-            opening_deadline_micros: 0,
+            ack_deadline_micros: 0,
         });
         move_to(&object_signer, SignerStore { extend_ref });
         event::emit(SessionCreated { session_addr });
         session_addr
     }
 
-    /// Anyone can create the next dual session or close a phase at its deadline.
-    /// In particular, a silent new committee cannot block the timeout decision.
+    /// Anyone can close a phase at its deadline or move to the next phase once its condition
+    /// holds. In particular, a silent committee cannot block the timeout decision.
     public fun touch(session_addr: address) {
         let session = &mut Session[session_addr];
-        if (session.state_code == STATE__START_VSSS) {
-            let idx = session.vss_sessions.length();
-            if (idx >= session.current_nodes.length()) {
-                session.state_code = STATE__VSS_IN_PROGRESS;
-                session.vss_start_micros = timestamp::now_microseconds();
-                return;
-            };
+        if (session.state_code == STATE__DUAL_GEN_MASK) {
+            touch_dual_gen_mask(session_addr, session);
+        } else if (session.state_code == STATE__PUBLISH_MASKED_SECRET) {
+            touch_publish_masked_secret(session_addr, session);
+        } else if (session.state_code == STATE__AWAIT_NEW_HOLDER_ACKS
+            && timestamp::now_microseconds() >= session.ack_deadline_micros) {
+            let n = session.new_nodes.length();
+            if (acked_count(session) >= n - pq_vss::derived_fault_bound(n)) {
+                session.state_code = STATE__DONE;
+                event::emit(SessionCompleted { session_addr });
+            } else {
+                session.state_code = STATE__FAIL;
+            }
+        }
+    }
+
+    fun touch_dual_gen_mask(session_addr: address, session: &mut Session) {
+        let idx = session.vss_sessions.length();
+        if (idx < session.current_nodes.length()) {
             let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
             let infos = session.old_infos;
             infos.append(session.new_infos);
@@ -244,67 +253,68 @@ module ace::pq_dkr {
                 &caller, session.current_nodes[idx], session.current_nodes, session.new_nodes, infos,
             );
             session.vss_sessions.push_back(vss_addr);
-        } else if (session.state_code == STATE__VSS_IN_PROGRESS) {
-            let vss = session.vss_sessions;
-            let (done, fail) = pq_vss::dealing_phase_result(&vss, session.vss_start_micros);
-            if (!done && !fail) return;
-            // The phase is over: every session still open is cancelled (no-op on finished ones).
-            let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
-            vss.for_each_ref(|v| pq_vss::cancel(&caller, *v));
-            if (done) {
-                let q_rho = range(0, vss.length()).filter(|j| pq_vss::completed(vss[*j]));
-                session.q_rho = q_rho;
-                session.new_holder_digests = session.new_nodes.map_ref(|_| vector[]);
-                session.opening_deadline_micros = timestamp::now_microseconds() + OPENING_WINDOW_MICROS;
-                session.state_code = STATE__AWAIT_DIGESTS;
-                event::emit(MaskDealersFrozen { session_addr, q_rho });
-            } else {
-                session.state_code = STATE__FAIL;
-            }
-        } else if (session.state_code == STATE__AWAIT_DIGESTS
-            && timestamp::now_microseconds() >= session.opening_deadline_micros) {
-            let n = session.new_nodes.length();
-            let quorum = n - pq_vss::derived_fault_bound(n);
-            let digests = &session.new_holder_digests;
-            let (found, index) = digests.find(|d| {
-                !d.is_empty() && count_equal(digests, d) >= quorum
-            });
-            if (found) {
-                let agreed = digests[index];
-                finish(session_addr, session, agreed);
-            } else {
-                session.state_code = STATE__FAIL;
-            }
+            if (session.vss_sessions.length() == session.current_nodes.length()) {
+                session.vss_start_micros = timestamp::now_microseconds();
+            };
+            return;
+        };
+        let vss = session.vss_sessions;
+        let (done, fail) = pq_vss::dealing_phase_result(&vss, session.vss_start_micros);
+        if (!done && !fail) return;
+        // The phase is over: every session still open is cancelled (no-op on finished ones).
+        let caller = SignerStore[session_addr].extend_ref.generate_signer_for_extending();
+        vss.for_each_ref(|v| pq_vss::cancel(&caller, *v));
+        if (!done) {
+            session.state_code = STATE__FAIL;
+            return;
+        };
+        let q_rho = range(0, vss.length()).filter(|j| pq_vss::completed(vss[*j]));
+        // The old holders reconstruct s + rho: their shares of the previous output and of every
+        // mask in Q_rho.
+        let sources = vector[session.previous_session];
+        q_rho.for_each_ref(|j| sources.push_back(vss[*j]));
+        let recon = pq_recon::new_session(&caller, session.current_nodes, sources, session.old_infos);
+        session.q_rho = q_rho;
+        session.recon_session = recon;
+        session.state_code = STATE__PUBLISH_MASKED_SECRET;
+        event::emit(MaskDealersFrozen { session_addr, q_rho, recon_session: recon });
+    }
+
+    fun touch_publish_masked_secret(session_addr: address, session: &mut Session) {
+        pq_recon::touch(session.recon_session);
+        if (pq_recon::failed(session.recon_session)) {
+            session.state_code = STATE__FAIL;
+        } else if (pq_recon::completed(session.recon_session)) {
+            session.new_holder_acks = session.new_nodes.map_ref(|_| false);
+            session.ack_deadline_micros = timestamp::now_microseconds() + NEW_HOLDER_ACK_WINDOW_MICROS;
+            session.state_code = STATE__AWAIT_NEW_HOLDER_ACKS;
+            event::emit(MaskedSecretPublished { session_addr });
         }
     }
 
-    /// New holder ACK: "I decoded x, persisted s'_k and erased x". `digest` is the opaque 32-byte
-    /// opening digest of pilvi SPEC.md §10.5 (see module docs). One post per new holder.
-    /// A late transaction cannot change the outcome even if touch has not run yet.
-    public entry fun on_new_holder_digest(new_holder: &signer, session_addr: address, digest: vector<u8>) {
+    /// New holder ACK: "I derived s'_k from the public masked secret, persisted it and erased
+    /// what it was derived from". One ACK per new holder, strictly before the deadline. The
+    /// session is DONE once all new holders ACKed; at the deadline `touch` decides with the ACKs
+    /// before it (n' - f' suffice). A late transaction cannot change the outcome even if touch
+    /// has not run yet.
+    public entry fun on_new_holder_ack(new_holder: &signer, session_addr: address) {
         let session = &mut Session[session_addr];
-        assert!(session.state_code == STATE__AWAIT_DIGESTS, error::invalid_state(E_WRONG_STATE));
-        assert!(timestamp::now_microseconds() < session.opening_deadline_micros,
-            error::invalid_state(E_OPENING_WINDOW_CLOSED));
-        assert!(digest.length() == DIGEST_BYTES, error::invalid_argument(E_INVALID_DIGEST));
+        assert!(session.state_code == STATE__AWAIT_NEW_HOLDER_ACKS, error::invalid_state(E_WRONG_STATE));
+        assert!(timestamp::now_microseconds() < session.ack_deadline_micros,
+            error::invalid_state(E_ACK_WINDOW_CLOSED));
         let (found, k) = session.new_nodes.index_of(&new_holder.address_of());
         assert!(found, error::permission_denied(E_NOT_A_NEW_HOLDER));
-        assert!(session.new_holder_digests[k].is_empty(), error::invalid_state(E_ALREADY_POSTED));
-        session.new_holder_digests[k] = digest;
-        if (session.new_holder_digests.all(|d| *d == digest)) {
-            finish(session_addr, session, digest);
+        assert!(!session.new_holder_acks[k], error::invalid_state(E_ALREADY_ACKED));
+        session.new_holder_acks[k] = true;
+        if (acked_count(session) == session.new_nodes.length()) {
+            session.state_code = STATE__DONE;
+            event::emit(SessionCompleted { session_addr });
         }
     }
 
-    fun finish(session_addr: address, session: &mut Session, digest: vector<u8>) {
-        session.agreed_digest = digest;
-        session.state_code = STATE__DONE;
-        event::emit(SessionCompleted { session_addr });
-    }
-
-    fun count_equal(digests: &vector<vector<u8>>, d: &vector<u8>): u64 {
+    fun acked_count(session: &Session): u64 {
         let c = 0;
-        digests.for_each_ref(|e| if (e == d) c += 1);
+        session.new_holder_acks.for_each_ref(|a| if (*a) c += 1);
         c
     }
 
@@ -347,18 +357,23 @@ module ace::pq_dkr {
         secret_usage::new_secret(s.original_session, session_addr, s.expected_usage, s.note)
     }
 
-    /// (vss_sessions, Q_rho (ascending dealer indices), agreed digest) of a completed session.
-    public fun result(session_addr: address): (vector<address>, vector<u64>, vector<u8>) {
+    /// (vss_sessions, Q_rho (ascending dealer indices), recon session) of a completed session.
+    public fun result(session_addr: address): (vector<address>, vector<u64>, address) {
         let s = &Session[session_addr];
         assert!(s.state_code == STATE__DONE, error::invalid_state(E_SESSION_NOT_COMPLETED));
-        (s.vss_sessions, s.q_rho, s.agreed_digest)
+        (s.vss_sessions, s.q_rho, s.recon_session)
     }
 
     #[view]
     /// Q_rho (indices into the dual VSS sessions / old nodes, ascending). Empty until frozen.
-    /// Old holders read it to compute rho_i before the session is DONE.
     public fun q_rho(session_addr: address): vector<u64> {
         Session[session_addr].q_rho
+    }
+
+    #[view]
+    /// The `pq_recon` session of the old holders. `@0x0` until Q_rho is frozen.
+    public fun recon_session(session_addr: address): address {
+        Session[session_addr].recon_session
     }
 
     #[view]
@@ -372,16 +387,24 @@ module ace::pq_dkr {
     }
 
     #[test_only]
+    public fun current_nodes_for_testing(session_addr: address): vector<address> {
+        Session[session_addr].current_nodes
+    }
+
+    #[test_only]
     public fun state_code_for_testing(session_addr: address): u8 {
         Session[session_addr].state_code
     }
 
     #[test_only]
-    public fun state_await_digests(): u8 { STATE__AWAIT_DIGESTS }
+    public fun state_publish_masked_secret(): u8 { STATE__PUBLISH_MASKED_SECRET }
 
     #[test_only]
-    public fun opening_deadline_for_testing(session_addr: address): u64 {
-        Session[session_addr].opening_deadline_micros
+    public fun state_await_new_holder_acks(): u8 { STATE__AWAIT_NEW_HOLDER_ACKS }
+
+    #[test_only]
+    public fun ack_deadline_for_testing(session_addr: address): u64 {
+        Session[session_addr].ack_deadline_micros
     }
 
     #[test_only]

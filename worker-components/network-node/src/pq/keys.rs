@@ -47,6 +47,7 @@
 //! `Runtime::erase_attempt`).
 
 use super::chain::{PqChain, Registration};
+use super::shares::session_scratch;
 use super::types::Addr;
 use anyhow::{Context, Result};
 use ace_state_store::PqState;
@@ -60,27 +61,18 @@ pub const EPOCH_DK_LABEL: &[u8] = b"xwing-epoch-dk";
 /// X-Wing associated-data prefix of a dealing ciphertext.
 pub const DEALING_AD_DST: &[u8] = b"ACE-PQVSS-v1/dealing-ct";
 
-/// Scratch-name prefix of everything attempt `attempt` (an epoch-change id) stores under another
-/// epoch change (the old-segment shares `a_j(β_i)` and the `dkr_seed`, both under the DKR's old
-/// epoch change), so that a FAILED attempt's material can be found and erased wherever it is.
-pub fn attempt_prefix(attempt: &Addr) -> String {
-    format!("att/{}/", hex::encode(attempt))
-}
+/// Item name of a VSS session's dealing seed ([`super::shares::session_scratch`]).
+pub const DEALING_SEED_ITEM: &str = "dealing-seed";
 
-/// Scratch name of attempt `attempt`'s `dkr_seed` (stored under the DKR's old epoch change).
-pub fn dkr_seed_name(attempt: &Addr) -> String {
-    format!("{}dkr-seed", attempt_prefix(attempt))
-}
-
-/// The `dkr_seed` of attempt `attempt`, stored under the old epoch change `old`. If absent: with
-/// `create`, sample and persist a fresh one first (store before use); without, `None` (lost or
-/// never created).
-pub async fn dkr_seed(store: &PqState, old: &Addr, attempt: &Addr, create: bool) -> Result<Option<Zeroizing<[u8; 32]>>> {
-    let name = dkr_seed_name(attempt);
-    if let Some(b) = store.get_scratch(old, &name).await? {
+/// The dealing seed of VSS session `session`, which this node deals. If absent: with `create`,
+/// sample and persist a fresh one first (store before use); without, `None` (lost or never
+/// created). All the randomness of the dealing derives from it ([`dealing_seed`]).
+pub async fn stored_dealing_seed(store: &PqState, session: &Addr, create: bool) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    let (ns, name) = session_scratch(session, DEALING_SEED_ITEM);
+    if let Some(b) = store.get_scratch(&ns, &name).await? {
         let mut out = Zeroizing::new([0u8; 32]);
         if b.len() != 32 {
-            anyhow::bail!("stored dkr_seed is not 32 bytes");
+            anyhow::bail!("stored dealing seed is not 32 bytes");
         }
         out.copy_from_slice(&b);
         return Ok(Some(out));
@@ -90,7 +82,7 @@ pub async fn dkr_seed(store: &PqState, old: &Addr, attempt: &Addr, create: bool)
     }
     let mut seed = Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng.fill_bytes(seed.as_mut());
-    store.put_scratch(old, &name, seed.as_ref()).await.context("persist dkr_seed")?;
+    store.put_scratch(&ns, &name, seed.as_ref()).await.context("persist dealing seed")?;
     Ok(Some(seed))
 }
 
@@ -102,10 +94,10 @@ pub fn share_keypair(epoch_seed: &[u8; 32]) -> (pke_xwing::EncryptionKey, pke_xw
     pke_xwing::keygen_from_seed(&s)
 }
 
-/// Dealing seed of one VSS session: `KDF(seed, session_addr)` with `seed` = the attempt's
-/// `epoch_seed` (DKG) or `dkr_seed` (DKR). All randomness of the dealing (polynomials, salts,
-/// X-Wing coins) derives from it, so a restarted dealer regenerates byte-identical ciphertexts
-/// that still match the on-chain digests.
+/// Dealing seed of one VSS session: `KDF(seed, session_addr)` with `seed` the one stored for the
+/// session ([`stored_dealing_seed`]). All randomness of the dealing (polynomials, salts, X-Wing
+/// coins) derives from it, so a restarted dealer regenerates byte-identical ciphertexts that
+/// still match the on-chain digests.
 pub fn dealing_seed(seed: &[u8; 32], session: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let v = Zeroizing::new(kdf(seed, session, 32));
     let mut out = Zeroizing::new([0u8; 32]);
@@ -199,14 +191,18 @@ pub fn check_listed_key(dk: &pke_xwing::DecryptionKey, info: &super::chain::Hold
     Ok(())
 }
 
-/// The decryption key a protocol instance decrypts with: the one it was given (`pke_dk_hex`, the
-/// wire form), or else the one the epoch seed stored under `ec` derives. `None`: neither exists
-/// (a node that lost its store), so the node cannot receive anything in `ec`.
-pub async fn resolve_dk(store: &PqState, ec: &Addr, pke_dk_hex: Option<&str>) -> Result<Option<pke_xwing::DecryptionKey>> {
-    match pke_dk_hex {
-        Some(h) => xwing_dk_from_wire_hex(h).map(Some),
-        None => share_dk(store, ec).await,
-    }
+/// The wire form (`pke.DecryptionKey.toBytes()`, `02 ‖ ULEB(32) ‖ seed`) of `dk`, as hex: what a
+/// protocol takes as `pke_dk` ([`xwing_dk_from_wire_hex`] is the inverse).
+pub fn xwing_dk_to_wire_hex(dk: &pke_xwing::DecryptionKey) -> String {
+    let mut b = vec![2u8, dk.sk.len() as u8];
+    b.extend_from_slice(&dk.sk);
+    hex::encode(b)
+}
+
+/// The key a node decrypts with in a session of epoch change `ec`, in the wire form: the one its
+/// epoch seed derives. `None`: no seed (a node that lost its store), so the node holds no key.
+pub async fn epoch_dk_wire_hex(store: &PqState, ec: &Addr) -> Result<Option<String>> {
+    Ok(share_dk(store, ec).await?.map(|dk| xwing_dk_to_wire_hex(&dk)))
 }
 
 #[cfg(test)]

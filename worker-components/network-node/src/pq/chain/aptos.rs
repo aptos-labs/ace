@@ -5,7 +5,7 @@
 //! ([`super::versions`]).
 
 use super::versions::{classify, SessionModule, Versions};
-use super::{PqChain, PqDkgSession, PqDkrSession, PqVssSession, PqVssSessionBcs, Registration, SessionKind};
+use super::{PqChain, PqDkgSession, PqDkrSession, PqReconSession, PqVssSession, PqVssSessionBcs, Registration, SessionKind};
 use crate::pq::types::{addr_hex, parse_addr, Addr};
 use crate::pq::vss::{Reveal, OPENING_ELEMENTS};
 use crate::wlog;
@@ -20,21 +20,22 @@ pub struct AptosPqChain {
     me_hex: String,
     sk: ed25519_dalek::SigningKey,
     versions: Versions,
-    /// Every session is of this version (`--ace-deployment-addr` of the per-protocol commands);
-    /// otherwise a session's version is read from the types of the resources at its address.
-    pinned: Option<Addr>,
 }
 
 impl AptosPqChain {
     pub fn new(rpc: AptosRpc, me_hex: &str, sk: ed25519_dalek::SigningKey) -> Result<Self> {
         let me = parse_addr(me_hex)?;
-        Ok(AptosPqChain { rpc, me, me_hex: addr_hex(&me), sk, versions: Versions::default(), pinned: None })
+        Ok(AptosPqChain { rpc, me, me_hex: addr_hex(&me), sk, versions: Versions::default() })
     }
 
-    /// Take every session to be of the version published at `version`.
-    pub fn pinned_to(mut self, version: Addr) -> Self {
-        self.pinned = Some(version);
-        self
+    /// Read `core::current()` of the deployment whose core is at `core`, so that writes to a
+    /// version that no longer runs the network are skipped. (The maintainer sets the versions
+    /// itself every iteration, [`AptosPqChain::set_versions`].)
+    pub async fn follow_core(&self, core: &Addr) -> Result<()> {
+        let r = self.rpc.call_view(&format!("{}::core::current", addr_hex(core)), &[]).await?;
+        let current = r.first().and_then(|v| v.as_str()).ok_or_else(|| anyhow!("core::current: expected an address"))?;
+        self.versions.set_current(parse_addr(current)?);
+        Ok(())
     }
 
     /// The versions read this maintainer iteration ([`Versions::set`]).
@@ -58,9 +59,6 @@ impl AptosPqChain {
 
     /// The version that created the session (or epoch change) at `addr`.
     async fn version_of(&self, addr: &Addr) -> Result<Addr> {
-        if let Some(v) = self.pinned {
-            return Ok(v);
-        }
         let (version, _) = self.locate(addr).await?.ok_or_else(|| anyhow!("no ACE session at {}", addr_hex(addr)))?;
         Ok(version)
     }
@@ -258,6 +256,11 @@ impl PqChain for AptosPqChain {
         bcs::from_bytes(&b).map_err(|e| anyhow!("pq_dkr::Session BCS: {e}"))
     }
 
+    async fn pq_recon(&self, addr: &Addr) -> Result<PqReconSession> {
+        let b = self.session_bytes(addr, "pq_recon::get_session_bcs").await?;
+        bcs::from_bytes(&b).map_err(|e| anyhow!("pq_recon::Session BCS: {e}"))
+    }
+
     async fn pq_vss(&self, addr: &Addr) -> Result<PqVssSession> {
         let b = self.session_bytes(addr, "pq_vss::get_session_bcs").await?;
         let s: PqVssSessionBcs = bcs::from_bytes(&b).map_err(|e| anyhow!("pq_vss::Session BCS: {e}"))?;
@@ -351,8 +354,12 @@ impl PqChain for AptosPqChain {
         self.submit_for(vss, "pq_vss::on_dealer_reveal", &args).await
     }
 
-    async fn dkr_post_digest(&self, dkr: &Addr, digest: &[u8; 32]) -> Result<()> {
-        let d = addr_hex(dkr);
-        self.submit_for(dkr, "pq_dkr::on_new_holder_digest", &[TxnArg::Address(&d), TxnArg::Bytes(digest)]).await
+    async fn dkr_ack(&self, dkr: &Addr) -> Result<()> {
+        self.submit_for(dkr, "pq_dkr::on_new_holder_ack", &[TxnArg::Address(&addr_hex(dkr))]).await
+    }
+
+    async fn recon_vote(&self, recon: &Addr, result_hash: &[u8; 32]) -> Result<()> {
+        let r = addr_hex(recon);
+        self.submit_for(recon, "pq_recon::vote", &[TxnArg::Address(&r), TxnArg::Bytes(result_hash)]).await
     }
 }

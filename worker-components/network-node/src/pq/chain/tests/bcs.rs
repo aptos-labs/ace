@@ -144,13 +144,13 @@ fn pq_dkr_session_bcs_layout() {
         state_code: u8,
         vss_sessions: Vec<Addr>,
         q_rho: Vec<u64>,
-        new_holder_digests: Vec<Vec<u8>>,
-        agreed_digest: Vec<u8>,
+        recon_session: Addr,
+        new_holder_acks: Vec<bool>,
         epoch_change: Addr,
         old_infos: Vec<Option<InfoMirror>>,
         new_infos: Vec<Option<InfoMirror>>,
         vss_start_micros: u64,
-        opening_deadline_micros: u64,
+        ack_deadline_micros: u64,
     }
     let d = Dkr {
         caller: [1; 32],
@@ -166,13 +166,13 @@ fn pq_dkr_session_bcs_layout() {
         state_code: 4,
         vss_sessions: vec![],
         q_rho: vec![0, 3],
-        new_holder_digests: vec![vec![]; 4],
-        agreed_digest: vec![],
+        recon_session: [6; 32],
+        new_holder_acks: vec![false, true, false, false],
         epoch_change: [5; 32],
         old_infos: keyed(&[true, false, true, true]),
         new_infos: keyed(&[true; 4]),
         vss_start_micros: 77,
-        opening_deadline_micros: 300_000_100,
+        ack_deadline_micros: 300_000_100,
     };
     let back: PqDkrSession = bcs::from_bytes(&bcs::to_bytes(&d).unwrap()).unwrap();
     assert_eq!((back.previous_session, back.old_epoch_change), ([3; 32], [4; 32]));
@@ -182,8 +182,9 @@ fn pq_dkr_session_bcs_layout() {
     assert_eq!(back.old_endpoint(0).unwrap(), "http://n");
     assert!(back.old_endpoint(1).is_err());
     assert_eq!(back.vss_start_micros, 77);
-    assert_eq!(back.opening_deadline_micros, 300_000_100);
-    // AWAIT_DIGESTS: the dealing phase is over, whatever the time.
+    assert_eq!(back.ack_deadline_micros, 300_000_100);
+    assert_eq!((back.recon_session, back.new_holder_acks.clone()), ([6; 32], vec![false, true, false, false]));
+    // PUBLISH_MASKED_SECRET: the dealing phase is over, whatever the time.
     assert!(!back.dealing_phase_expired(u64::MAX));
 }
 

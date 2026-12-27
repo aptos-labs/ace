@@ -5,7 +5,8 @@
  * Helpers for the per-protocol scenarios (`test-pq-vss-protocol`, `-dkg-`, `-dkr-`): a session
  * of one protocol is created by a transaction that lists every holder's key and endpoint, and
  * each node runs its part with its own command (`network-node pq-vss-dealer | pq-vss-recipient |
- * pq-dkg | pq-dkr`). There is no network, epoch change or registration around it.
+ * pq-dkg | pq-dkr-src | pq-dkr-dst`). There is no network, epoch change or registration around
+ * it, only a core that names the admin account as the version.
  */
 
 import { Account, AccountAddress, Deserializer, Serializer } from '@aptos-labs/ts-sdk';
@@ -16,7 +17,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-import { publishMovePackage } from './ace/deploy';
+import { initializeCore, publishCore, publishMovePackage } from './ace/deploy';
 import { accountFromSeed, ed25519PrivateKeyHex, fundAccount, view, type MoveFunction, type TxnOutcome } from './chain';
 import { CONTRACTS_DIR, LOCALNET_URL, WORKER_BASE_PORT } from './config';
 import { assert, log, waitFor } from './helpers';
@@ -85,6 +86,10 @@ export async function setupProtocolTest(packages: string[], numNodes: number): P
         });
         log(`published ${pkg}`);
     }
+    // The commands take the deployment's core address; the admin account is both the core and the
+    // only version.
+    await publishCore(admin);
+    await initializeCore(admin, admin.accountAddress, new Uint8Array());
     return { localnet, admin, nodes, processes: [] };
 }
 
@@ -114,13 +119,13 @@ export function randomAddress(): AccountAddress {
 }
 
 /** The address a `SessionCreated` event of `module` names, from the transaction that created it. */
-export function createdSession(out: TxnOutcome, module: 'pq_vss' | 'pq_dkg' | 'pq_dkr'): AccountAddress {
+export function createdSession(out: TxnOutcome, module: 'pq_vss' | 'pq_dkg' | 'pq_dkr' | 'pq_recon'): AccountAddress {
     const e = out.events.find((ev) => ev.type.endsWith(`::${module}::SessionCreated`));
     assert(e !== undefined, `no ${module}::SessionCreated event in ${out.hash}`);
     return AccountAddress.fromString(String(e.data.session_addr), { maxMissingChars: 63 });
 }
 
-type Command = 'pq-vss-dealer' | 'pq-vss-recipient' | 'pq-dkg' | 'pq-dkr';
+type Command = 'pq-vss-dealer' | 'pq-vss-recipient' | 'pq-dkg' | 'pq-dkr-src' | 'pq-dkr-dst';
 
 /** What each command takes besides the chain, the account and the state store: the flag that
  *  names its session, whether it serves peers (`--serve-port`), whether it decrypts (`--pke-dk`). */
@@ -128,11 +133,14 @@ const COMMANDS: Record<Command, { session: string; serves: boolean; decrypts: bo
     'pq-vss-dealer': { session: '--vss-session', serves: true, decrypts: false },
     'pq-vss-recipient': { session: '--vss-session', serves: false, decrypts: true },
     'pq-dkg': { session: '--dkg-session', serves: true, decrypts: true },
-    'pq-dkr': { session: '--dkr-session', serves: true, decrypts: true },
+    'pq-dkr-src': { session: '--dkr-session', serves: true, decrypts: true },
+    'pq-dkr-dst': { session: '--dkr-session', serves: false, decrypts: true },
 };
 
-/** Spawn `network-node <command>` for `node` on `session`. */
-export function spawnProtocol(test: ProtocolTest, command: Command, node: ProtocolNode, session: AccountAddress): ChildProcess {
+/** Spawn `network-node <command>` for `node` on `session`, with `extra` flags. */
+export function spawnProtocol(
+    test: ProtocolTest, command: Command, node: ProtocolNode, session: AccountAddress, extra: string[] = [],
+): ChildProcess {
     const c = COMMANDS[command];
     const args = [
         command,
@@ -144,6 +152,7 @@ export function spawnProtocol(test: ProtocolTest, command: Command, node: Protoc
         c.session, session.toStringLong(),
         ...(c.serves ? ['--serve-port', String(node.port)] : []),
         ...(c.decrypts ? ['--pke-dk', `0x${node.dkHex}`] : []),
+        ...extra,
     ];
     const proc = spawnWithLog(args, `ace-${command}-${node.account.accountAddress.toStringLong().slice(0, 10)}`);
     test.processes.push(proc);
@@ -187,9 +196,10 @@ export function hasSecretShare(dir: string): boolean {
     return filesUnder(dir).some((f) => f.path.includes(`${path.sep}share${path.sep}`) && f.bytes >= SHARE_BYTES);
 }
 
-/** The node's state store holds a verified VSS share (`v1/ec/<attempt>/x/vss/<session>/<position>`). */
+/** The node's state store holds a verified VSS share (`<session>/vss/<position>` of the sessions
+ *  namespace). */
 export function hasVssShare(dir: string): boolean {
-    return filesUnder(dir).some((f) => f.path.includes(`${path.sep}x${path.sep}vss${path.sep}`) && f.bytes >= SHARE_BYTES);
+    return filesUnder(dir).some((f) => f.path.includes(`${path.sep}vss${path.sep}`) && f.bytes >= SHARE_BYTES);
 }
 
 /** Wait until `done()`, or fail after `timeoutMs`. */

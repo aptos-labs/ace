@@ -1,23 +1,23 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! The VSS recipient (protocols §6.1, §6.6). It needs a `pq_vss` session, an account and the
-//! decryption key the session lists for it; everything else it reads from the session: which
-//! positions the account holds, the dealer and its endpoint, the commitments. For each position
-//! it pulls the position's ciphertext from the dealer once the commitment is on chain, decrypts
-//! it, verifies it against the commitments, stores the share, and only then ACKs.
+//! The VSS holder (protocols §6.1, §6.6), of a single or a dual session. It needs a `pq_vss`
+//! session, an account and the decryption key the session lists for it; everything else it reads
+//! from the session: which positions the account holds (in a dual session, one per committee the
+//! account is in), the dealer and its endpoint, the commitments. For each position it pulls the
+//! position's ciphertext from the dealer once the commitment is on chain, decrypts it, verifies it
+//! against the commitments, stores the share, and only then ACKs.
 //!
 //! [`RunConfig`] is the flat configuration of `network-node pq-vss-recipient`: the flags of
-//! `vss-recipient run` of the v5 stack, except that the shares are not on chain (the recipient
-//! keeps what it receives in a state store). A DKG or DKR starts one recipient per VSS session
-//! with the same configuration, and `scope`/`segment` filled in.
+//! `vss-recipient run` of the v5 stack, except that the shares are not on chain (the holder keeps
+//! what it receives in a state store). A DKG or DKR starts one holder per VSS session the same way.
 
 use super::super::chain::{PqChain, PqVssSession, VSS_STATE_DEALER_COMMIT, VSS_STATE_RECIPIENT_ACK, VSS_STATE_SUCCESS};
 use super::super::keys;
 use super::super::runtime::{Connect, Runtime};
-use super::super::shares::{revealed_share, short, Scope};
+use super::super::shares::{revealed_share, short, vss_slot};
 use super::super::transport::Backoff;
-use super::super::types::{addr_hex, parse_addr, Addr, Segment, VssLayout};
+use super::super::types::{addr_hex, parse_addr, Addr, VssLayout};
 use super::super::vss::{CommitView, PilviVss, VssParams};
 use super::super::wire::{self, MsgKind};
 use super::common::{until_shutdown, POLL_INTERVAL};
@@ -31,49 +31,34 @@ use vss_common::{normalize_account_addr, pke, pke_xwing};
 pub struct RunConfig {
     pub connect: Connect,
     pub vss_session: String,
-    /// The wire form of the decryption key (`pke.DecryptionKey.toBytes()`, X-Wing), hex. `None`:
-    /// the key the epoch seed stored under the session's attempt derives.
-    pub pke_dk_hex: Option<String>,
-    /// Where the session's material is kept. Set by a parent protocol; `None`: the session is
-    /// its own attempt.
-    pub scope: Option<Scope>,
-    /// Only the positions of this committee (a node in both committees of a dual session holds
-    /// one position per segment, and the two committees' clients are separate). Set by a parent
-    /// protocol; `None`: every position the account holds.
-    pub segment: Option<Segment>,
+    /// The wire form of the decryption key (`pke.DecryptionKey.toBytes()`, X-Wing), hex.
+    pub pke_dk_hex: String,
 }
 
-/// Run the recipient of `cfg.vss_session` until every position this account holds is ACKed (or
-/// the session is over), or until `shutdown_rx` fires.
+/// Run the holder of `cfg.vss_session` until every position this account holds is ACKed (or the
+/// session is over), or until `shutdown_rx` fires.
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
     let rt = Runtime::shared(&cfg.connect).await?;
     let session = parse_addr(&normalize_account_addr(&cfg.vss_session))?;
-    let scope = cfg.scope.unwrap_or_else(|| Scope::standalone(&session));
-    let Some(dk) = keys::resolve_dk(rt.store(), &scope.ns, cfg.pke_dk_hex.as_deref()).await? else {
-        rt.warn_once(format!("no-seed/{}", hex::encode(scope.ns)), || {
-            format!("pq: no epoch seed for epoch change {}: this node cannot receive its shares", addr_hex(&scope.ns))
-        });
-        return Ok(());
-    };
+    let dk = keys::xwing_dk_from_wire_hex(&cfg.pke_dk_hex)?;
     wlog!("vss-recipient: starting (account={} session={})", cfg.connect.account_addr, addr_hex(&session));
-    let recipient = Recipient { rt, session, dk, scope, segment: cfg.segment, backoff: Backoff::default() };
-    until_shutdown(shutdown_rx, false, recipient.poll()).await
+    let holder = Holder { rt, session, dk, backoff: Backoff::default() };
+    until_shutdown(shutdown_rx, false, holder.poll()).await
 }
 
-struct Recipient {
+struct Holder {
     rt: Arc<Runtime>,
     session: Addr,
     /// The decryption key of the key the session lists for this node.
     dk: pke_xwing::DecryptionKey,
-    scope: Scope,
-    segment: Option<Segment>,
     backoff: Backoff,
 }
 
-impl Recipient {
-    /// Poll the session until this node's positions are done or its epoch change is erased.
+impl Holder {
+    /// Poll the session until this node's positions are done.
     async fn poll(&self) -> Result<()> {
-        while !self.rt.is_erased(&self.scope.ns) {
+        loop {
+            self.rt.refresh_versions().await;
             match self.advance().await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
@@ -81,16 +66,12 @@ impl Recipient {
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
-        Ok(())
     }
 
     /// One step. `true`: nothing is left to do.
     async fn advance(&self) -> Result<bool> {
         let v = self.rt.chain().pq_vss(&self.session).await?;
-        if self.rt.is_erased(&self.scope.ns) {
-            return Ok(true);
-        }
-        let mine = self.my_positions(&v);
+        let mine = v.positions_of(&self.rt.me());
         if mine.is_empty() {
             bail!("this node holds no position of the VSS session");
         }
@@ -110,14 +91,6 @@ impl Recipient {
         }
     }
 
-    fn my_positions(&self, v: &PqVssSession) -> Vec<usize> {
-        let in_scope = |p: usize| match self.segment {
-            None => true,
-            Some(s) => v.layout.locate(p).is_some_and(|(seg, _)| seg == s),
-        };
-        v.positions_of(&self.rt.me()).into_iter().filter(|&p| in_scope(p)).collect()
-    }
-
     /// The session is over. If the dealer revealed one of our positions publicly, keep the share
     /// that opening gives.
     async fn finish(&self, v: &PqVssSession, mine: &[usize]) -> Result<bool> {
@@ -128,7 +101,7 @@ impl Recipient {
             if !v.s.reveal_verified.get(p).copied().unwrap_or(false) {
                 continue;
             }
-            let Some((bucket, name)) = self.scope.slot(v, p)? else { continue };
+            let Some((bucket, name)) = vss_slot(v, p)? else { continue };
             if self.rt.store().get_scratch(&bucket, &name).await?.is_some() {
                 continue;
             }
@@ -149,7 +122,7 @@ impl Recipient {
         }
         // A real read, not the manifest: an ACK must mean "stored". A position without a key
         // gets no ciphertext and never ACKs.
-        let Some((bucket, name)) = self.scope.slot(v, p)? else { return Ok(true) };
+        let Some((bucket, name)) = vss_slot(v, p)? else { return Ok(true) };
         let stored = self.rt.store().get_scratch(&bucket, &name).await?.is_some() || self.pull_dealing(v, p, &bucket, &name).await?;
         if !stored {
             return Ok(false);

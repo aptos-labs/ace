@@ -31,6 +31,7 @@ pub enum SessionModule {
     PqDkg,
     PqDkr,
     PqVss,
+    PqRecon,
 }
 
 impl SessionModule {
@@ -40,6 +41,7 @@ impl SessionModule {
             "pq_dkg" => Some(SessionModule::PqDkg),
             "pq_dkr" => Some(SessionModule::PqDkr),
             "pq_vss" => Some(SessionModule::PqVss),
+            "pq_recon" => Some(SessionModule::PqRecon),
             _ => None,
         }
     }
@@ -48,7 +50,8 @@ impl SessionModule {
         match self {
             SessionModule::PqDkg => SessionKind::PqDkg,
             SessionModule::PqDkr => SessionKind::PqDkr,
-            SessionModule::EpochChange | SessionModule::PqVss => SessionKind::Other,
+            SessionModule::PqVss => SessionKind::PqVss,
+            SessionModule::EpochChange | SessionModule::PqRecon => SessionKind::Other,
         }
     }
 }
@@ -99,6 +102,11 @@ impl Versions {
     pub fn read(&self) -> Option<Addr> {
         let r = self.r.lock().unwrap();
         r.read.or(r.current)
+    }
+
+    /// The current version alone (a process that is not the maintainer reads it from the core).
+    pub fn set_current(&self, current: Addr) {
+        self.r.lock().unwrap().current = Some(current);
     }
 
     /// Whether a write to `version` can take effect: it is the current version (or none is

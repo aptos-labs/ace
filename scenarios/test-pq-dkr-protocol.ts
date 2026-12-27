@@ -3,17 +3,21 @@
 
 /**
  * PQ DKR protocol on its own (protocols §6.4; SPEC §10): mask-and-open resharing of a DKG secret
- * to a different committee, each node running `network-node pq-dkr` (old holder, new holder or
- * both).
+ * to a different committee. Each old holder runs `network-node pq-dkr-src` and each new holder
+ * `network-node pq-dkr-dst`; the old holders run the reconstruction of the masked secret
+ * (`pq_recon`) inside `pq-dkr-src`.
  *
- * 1. Localnet, all four packages up to `pq-dkr`, five nodes (0..4).
+ * 1. Localnet, the packages up to `pq-dkr` and the core, eight nodes (0..7).
  * 2. A DKG among nodes 0..3 (`pq_dkg::new_session_entry`, `pq-dkg` on each) creates the secret.
- * 3. `pq_dkr::new_session_entry`: reshare it from nodes 0..3 to nodes 1..4. Node 0 is only an
- *    old holder, node 4 only a new one, nodes 1..3 are both.
- * 4. Every node runs `pq-dkr`: each old holder deals a dual VSS session toward both committees,
- *    then opens its share plus the mask, and each new holder assembles its new share.
- * 5. The DKR is DONE, every dual VSS session SUCCEEDED with all eight positions ACKed, and the
- *    new holders (including node 4, which held no share before) have stored a share.
+ * 3. `pq_dkr::new_session_entry`: reshare it from nodes 0..3 to nodes 4..7. Every dual VSS session
+ *    exists from the start.
+ * 4. Nodes 0..3 run `pq-dkr-src` (with the DKG as `--prev-session`), nodes 4..7 `pq-dkr-dst`: each
+ *    old holder deals a dual VSS session toward both committees, the old holders reconstruct the
+ *    secret plus the mask and vote for its hash, and each new holder fetches it, derives its new
+ *    share and ACKs.
+ * 5. The DKR is DONE, and the new holders (which held no share before) have stored a share.
+ *    (A node that is in both committees runs one process per command, which one file state
+ *    store cannot serve; the epoch-change scenarios cover overlapping committees.)
  */
 
 import { AccountAddress } from '@aptos-labs/ts-sdk';
@@ -46,19 +50,19 @@ async function runDkg(t: ProtocolTest, ace: string, ec: AccountAddress): Promise
 }
 
 async function main(): Promise<void> {
-    step(1, 'Localnet, the DKR packages, five nodes');
-    test = await setupProtocolTest(['pke', 'secret-usage', 'pq-vss', 'pq-dkg', 'pq-dkr'], 5);
+    step(1, 'Localnet, the DKR packages, eight nodes');
+    test = await setupProtocolTest(['pke', 'secret-usage', 'pq-vss', 'pq-recon', 'pq-dkg', 'pq-dkr'], 8);
     const { admin, nodes } = test;
     const ace = admin.accountAddress.toStringLong();
-    const [oldNodes, newNodes] = [nodes.slice(0, 4), nodes.slice(1, 5)];
+    const [oldNodes, newNodes] = [nodes.slice(0, 4), nodes.slice(4, 8)];
 
     step(2, 'A DKG among nodes 0..3 creates the secret');
     const ec1 = randomAddress();
     const dkg = await runDkg(test, ace, ec1);
     log(`secret ${dkg.toStringLong()}`);
-    assert(!hasSecretShare(nodes[4]!.stateDir), 'node 4 holds no share before the DKR');
+    assert(newNodes.every((n) => !hasSecretShare(n.stateDir)), 'the new holders hold no share before the DKR');
 
-    step(3, 'Create the DKR session: reshare from nodes 0..3 to nodes 1..4');
+    step(3, 'Create the DKR session: reshare from nodes 0..3 to nodes 4..7');
     const ec2 = randomAddress();
     const created = await submitOk(admin, `${ace}::pq_dkr::new_session_entry`, [
         dkg, dkg, USAGE_PQ_PRF, NOTE, ec1, addrsOf(oldNodes), addrsOf(newNodes), ec2,
@@ -67,17 +71,18 @@ async function main(): Promise<void> {
     const dkr = createdSession(created, 'pq_dkr');
     log(`DKR session ${dkr.toStringLong()}`);
 
-    step(4, 'Every node runs its part');
-    nodes.forEach((n) => spawnProtocol(test!, 'pq-dkr', n, dkr));
+    step(4, 'Old holders run pq-dkr-src, new holders pq-dkr-dst');
+    oldNodes.forEach((n) => spawnProtocol(test!, 'pq-dkr-src', n, dkr, ['--prev-session', dkg.toStringLong()]));
+    newNodes.forEach((n) => spawnProtocol(test!, 'pq-dkr-dst', n, dkr));
     await waitForView(`${ace}::pq_dkr::completed`, dkr, 'the DKR to complete', 900_000);
 
-    step(5, 'Every new holder has stored a share, node 4 for the first time');
-    // The DKR is DONE once n' - f' new holders agree on the opening digest; the others may still
-    // be assembling, so wait for each of them.
+    step(5, 'Every new holder has stored a share');
+    // The DKR is DONE once all new holders ACKed (or n' - f' did by the deadline), and a new holder
+    // persists its share before it ACKs, so each of them holds one.
     for (const [i, n] of newNodes.entries()) {
-        await waitUntil(`new holder node ${i + 1} to persist its share`, () => hasSecretShare(n.stateDir), 300_000);
+        await waitUntil(`new holder node ${i + 4} to persist its share`, () => hasSecretShare(n.stateDir), 300_000);
     }
-    log('PQ DKR: the secret was reshared from nodes 0..3 to nodes 1..4.');
+    log('PQ DKR: the secret was reshared from nodes 0..3 to nodes 4..7.');
 }
 
 runScenario(main, () => {

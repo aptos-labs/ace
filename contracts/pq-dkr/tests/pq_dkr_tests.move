@@ -13,6 +13,7 @@ module ace::pq_dkr_tests {
     use aptos_std::from_bcs;
     use ace::pq_dkg;
     use ace::pq_dkr;
+    use ace::pq_recon;
     use ace::pq_rq;
     use ace::pq_vss;
     use ace::secret_usage::{Self, Secret};
@@ -55,10 +56,10 @@ module ace::pq_dkr_tests {
     }
 
     /// pq_dkr from pq_dkg `dkg` (whose holders are ws[0..n_old)) to ws[new_from..new_to), with
-    /// every dual session created (state VSS_IN_PROGRESS). Returns (dkr, vss_sessions).
+    /// every dual session created (one per touch). Returns (dkr, vss_sessions).
     fun started_dkr(framework: &signer, dkg: address, ws: &vector<signer>, n_old: u64, new_from: u64, new_to: u64): (address, vector<address>) {
         let dkr = new_dkr(framework, pq_dkg::secret_of(dkg), addrs(ws, 0, n_old), addrs(ws, new_from, new_to));
-        range(0, n_old + 1).for_each(|_| pq_dkr::touch(dkr));
+        range(0, n_old).for_each(|_| pq_dkr::touch(dkr));
         let vss = pq_dkr::vss_sessions_for_testing(dkr);
         assert!(vss.length() == n_old, 1001);
         (dkr, vss)
@@ -108,23 +109,30 @@ module ace::pq_dkr_tests {
         assert!(pq_vss::failed(vss[j]), 1004);
     }
 
-    fun post_digests(dkr: address, ws: &vector<signer>, holders: vector<u64>, digest: vector<u8>) {
-        holders.for_each(|i| pq_dkr::on_new_holder_digest(&ws[i], dkr, digest));
+    fun post_acks(dkr: address, ws: &vector<signer>, holders: vector<u64>) {
+        holders.for_each(|i| pq_dkr::on_new_holder_ack(&ws[i], dkr));
     }
 
-    // Digests are opaque to the chain (their preimage is pilvi SPEC.md §10.5), so tests use
-    // arbitrary 32-byte values.
-    fun digest_a(): vector<u8> { sha3_256(b"x = A") }
+    // Reconstruction results are opaque to the DKR, so tests use arbitrary 32-byte hashes.
+    fun hash_a(): vector<u8> { sha3_256(b"x = A") }
 
-    fun digest_b(): vector<u8> { sha3_256(b"x = B") }
-
+    /// The old holders vote for `hash_a()` until `pq_recon` completes (f + 1 votes), and the
+    /// next touch of the DKR moves it to AWAIT_NEW_HOLDER_ACKS.
+    fun publish_masked_secret(dkr: address, ws: &vector<signer>, n_old: u64) {
+        let recon = pq_dkr::recon_session(dkr);
+        let f = pq_vss::derived_fault_bound(n_old);
+        range(0, f + 1).for_each(|i| pq_recon::vote(&ws[i], recon, hash_a()));
+        assert!(pq_recon::completed(recon), 1005);
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::state_code_for_testing(dkr) == pq_dkr::state_await_new_holder_acks(), 1006);
+    }
 
     #[test(framework = @0x1)]
     /// Old n = 4 (t = 2, f = 1, n - f = 3) -> new n' = 7 (t' = 3, f' = 2), committees overlapping
     /// in 4 nodes. Dealers 2, 0 and 3 complete in that order; dealer 1 never deals. While dealer 1
     /// is open Q_rho waits (the old rule froze at the first t = 2); at the deadline it freezes
     /// with every successful session, by dealer index: [0, 2, 3]. Dealer 1's session is
-    /// cancelled. Five matching digests suffice at the opening deadline.
+    /// cancelled. Then the old holders publish the masked secret and the seven new holders ACK.
     fun test_dkr_4_to_7(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
@@ -150,33 +158,40 @@ module ace::pq_dkr_tests {
         set_time(deadline(dkr));
         pq_dkr::touch(dkr);
         assert!(pq_dkr::q_rho(dkr) == vector[0, 2, 3], 5);
-        assert!(pq_dkr::state_code_for_testing(dkr) == pq_dkr::state_await_digests(), 6);
+        assert!(pq_dkr::state_code_for_testing(dkr) == pq_dkr::state_publish_masked_secret(), 6);
         assert!(pq_vss::cancelled(vss[1]), 7);
         assert!(!pq_dkr::completed(dkr), 8);
 
-        post_digests(dkr, &ws, vector[0, 1, 2, 3], digest_a());
-        pq_dkr::touch(dkr); // no-op while waiting for digests
-        assert!(!pq_dkr::completed(dkr), 9);
-        post_digests(dkr, &ws, vector[6], digest_a());
-        let end = pq_dkr::opening_deadline_for_testing(dkr);
+        assert!(pq_dkr::state_code_for_testing(dkr) == pq_dkr::state_publish_masked_secret(), 9);
+        let recon = pq_dkr::recon_session(dkr);
+        assert!(recon != @0x0 && !pq_recon::completed(recon), 10);
+        // Old n = 4: f + 1 = 2 votes. One vote is not enough.
+        pq_recon::vote(&ws[0], recon, hash_a());
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::state_code_for_testing(dkr) == pq_dkr::state_publish_masked_secret(), 11);
+        pq_recon::vote(&ws[1], recon, hash_a());
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::state_code_for_testing(dkr) == pq_dkr::state_await_new_holder_acks(), 12);
+        let end = pq_dkr::ack_deadline_for_testing(dkr);
         assert!(end == timestamp::now_microseconds() + 300_000_000, 14);
-        set_time(end - 1);
+
+        // New n' = 7: all seven ACKs end the window early; five are not enough before the deadline.
+        post_acks(dkr, &ws, vector[0, 1, 2, 3, 6]);
         pq_dkr::touch(dkr);
         assert!(!pq_dkr::completed(dkr), 15);
-        set_time(end);
-        pq_dkr::touch(dkr);
-        assert!(pq_dkr::completed(dkr), 10);
-        let (sessions, q_rho, digest) = pq_dkr::result(dkr);
-        assert!(sessions == vss && q_rho == vector[0, 2, 3] && digest == digest_a(), 11);
+        post_acks(dkr, &ws, vector[4, 5]);
+        assert!(pq_dkr::completed(dkr), 16);
+        let (sessions, q_rho, recon_addr) = pq_dkr::result(dkr);
+        assert!(sessions == vss && q_rho == vector[0, 2, 3] && recon_addr == recon, 17);
         let secret = pq_dkr::secret_of(dkr);
-        assert!(secret_usage::secret_keypair_id(&secret) == dkg && secret_usage::secret_session(&secret) == dkr, 12);
-        assert!(secret_usage::secret_expected_usage(&secret) == 16 && secret_usage::secret_note(&secret) == utf8(b"pq"), 13);
+        assert!(secret_usage::secret_keypair_id(&secret) == dkg && secret_usage::secret_session(&secret) == dkr, 18);
+        assert!(secret_usage::secret_expected_usage(&secret) == 16 && secret_usage::secret_note(&secret) == utf8(b"pq"), 19);
     }
 
     #[test(framework = @0x1)]
     /// Old n = 7 (t = 3, f = 2, n - f = 5) -> new n' = 4 (t' = 2, f' = 1), new committee ws[5..9)
     /// (2 nodes overlap). Five dealers complete, dealers 4 and 5 stay open: Q_rho freezes at the
-    /// deadline with the five, and 4 and 5 are cancelled. DONE on unanimity. A second
+    /// deadline with the five, and 4 and 5 are cancelled. DONE once all four new holders ACKed. A second
     /// DKR chained from this one is dealt by the 4 new holders.
     fun test_dkr_7_to_4_and_chain(framework: signer) {
         let ws = setup(&framework, 9);
@@ -199,14 +214,15 @@ module ace::pq_dkr_tests {
         assert!(pq_dkr::q_rho(dkr) == vector[0, 1, 2, 3, 6], 3);
         assert!(pq_vss::cancelled(vss[4]) && pq_vss::cancelled(vss[5]), 4);
 
-        post_digests(dkr, &ws, vector[5, 8], digest_a());
+        publish_masked_secret(dkr, &ws, 7);
+        post_acks(dkr, &ws, vector[5, 8, 7]); // n' - f' = 3: not enough before the deadline
         assert!(!pq_dkr::completed(dkr), 5);
-        post_digests(dkr, &ws, vector[7, 6], digest_a());
+        post_acks(dkr, &ws, vector[6]);
         assert!(pq_dkr::completed(dkr), 6);
 
         // Chain: reshare from the 4 holders of `dkr` back to ws[0..4).
         let dkr2 = new_dkr(&framework, pq_dkr::secret_of(dkr), addrs(&ws, 5, 9), addrs(&ws, 0, 4));
-        range(0, 5).for_each(|_| pq_dkr::touch(dkr2));
+        range(0, 4).for_each(|_| pq_dkr::touch(dkr2));
         let vss2 = pq_dkr::vss_sessions_for_testing(dkr2);
         assert!(vss2.length() == 4, 8);
         assert!(pq_vss::dealer_of(vss2[0]) == worker_addr(5), 9);
@@ -267,34 +283,41 @@ module ace::pq_dkr_tests {
 
 
     #[test(framework = @0x1)]
-    /// At n' = 5 the old 2f' + 1 rule would accept three. Now four are needed.
-    fun test_five_holder_deadline(framework: signer) {
+    /// At n' = 5 (f' = 1) only unanimity ends the window early. At the deadline four ACKs make
+    /// DONE and three make FAIL.
+    fun test_five_holder_quorum(framework: signer) {
         let ws = setup(&framework, 5);
         let dkg = completed_dkg(&framework, &ws, 4);
         range(0, 3).for_each(|i| {
             let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 5);
             freeze_all(dkr, &ws, &vss);
-            if (i > 0) post_digests(dkr, &ws, vector[1, 2, 3], digest_a());
-            if (i == 2) post_digests(dkr, &ws, vector[4], digest_a());
+            publish_masked_secret(dkr, &ws, 4);
+            post_acks(dkr, &ws, vector[1, 2, 3]);
+            if (i > 0) post_acks(dkr, &ws, vector[4]);
             pq_dkr::touch(dkr);
-            assert!(!pq_dkr::completed(dkr) && !pq_dkr::failed(dkr), 0);
-            set_time(pq_dkr::opening_deadline_for_testing(dkr));
-            pq_dkr::touch(dkr);
-            assert!(pq_dkr::completed(dkr) == (i == 2), 1);
-            assert!(pq_dkr::failed(dkr) == (i != 2), 2);
+            assert!(!pq_dkr::completed(dkr) && !pq_dkr::failed(dkr), 0); // four of five do not end it early
+            if (i == 2) {
+                post_acks(dkr, &ws, vector[0]);
+                assert!(pq_dkr::completed(dkr), 1);
+            } else {
+                set_time(pq_dkr::ack_deadline_for_testing(dkr));
+                pq_dkr::touch(dkr);
+                assert!(pq_dkr::completed(dkr) == (i == 1) && pq_dkr::failed(dkr) == (i == 0), 2);
+            };
         });
     }
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x30009, location = ace::pq_dkr)]
-    fun test_late_digest_before_touch(framework: signer) {
+    fun test_late_ack_before_touch(framework: signer) {
         let ws = setup(&framework, 5);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 5);
         freeze_all(dkr, &ws, &vss);
-        post_digests(dkr, &ws, vector[0, 1, 2], digest_a());
-        set_time(pq_dkr::opening_deadline_for_testing(dkr));
-        post_digests(dkr, &ws, vector[3], digest_a());
+        publish_masked_secret(dkr, &ws, 4);
+        post_acks(dkr, &ws, vector[0, 1, 2]);
+        set_time(pq_dkr::ack_deadline_for_testing(dkr));
+        post_acks(dkr, &ws, vector[3]);
     }
 
     #[test(framework = @0x1)]
@@ -391,83 +414,87 @@ module ace::pq_dkr_tests {
 
 
     #[test(framework = @0x1)]
-    /// Five A and two B wait for the deadline even when every holder has posted.
-    fun test_mismatched_digests_below_quorum_do_not_finalize(framework: signer) {
+    /// While the old holders have not reconstructed, touch does nothing; when the
+    /// reconstruction fails at its deadline the DKR fails with it.
+    fun test_failed_reconstruction_fails_the_dkr(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
         freeze_all(dkr, &ws, &vss);
-        post_digests(dkr, &ws, vector[0, 2, 4, 6], digest_a());
-        post_digests(dkr, &ws, vector[1, 3], digest_b());
-        assert!(!pq_dkr::completed(dkr) && !pq_dkr::failed(dkr), 0);
-        post_digests(dkr, &ws, vector[5], digest_a());
-        assert!(!pq_dkr::completed(dkr), 3);
-        set_time(pq_dkr::opening_deadline_for_testing(dkr));
+        let recon = pq_dkr::recon_session(dkr);
+        pq_recon::vote(&ws[0], recon, hash_a());
+        pq_recon::vote(&ws[1], recon, sha3_256(b"x = B"));
         pq_dkr::touch(dkr);
-        assert!(pq_dkr::completed(dkr), 1);
-        let (_, _, digest) = pq_dkr::result(dkr);
-        assert!(digest == digest_a(), 2);
-    }
-
-    #[test(framework = @0x1)]
-    /// n' = 7, quorum 5: three A and three B leave one holder, so neither can reach 5 -> FAIL.
-    fun test_split_digests_fail(framework: signer) {
-        let ws = setup(&framework, 7);
-        let dkg = completed_dkg(&framework, &ws, 4);
-        let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
-        freeze_all(dkr, &ws, &vss);
-        post_digests(dkr, &ws, vector[0, 1, 2], digest_a());
-        post_digests(dkr, &ws, vector[3, 4], digest_b());
-        assert!(!pq_dkr::failed(dkr), 0); // A: 3 + 2 remaining = 5
-        post_digests(dkr, &ws, vector[5], digest_b());
-        assert!(!pq_dkr::failed(dkr), 2);
-        set_time(pq_dkr::opening_deadline_for_testing(dkr));
+        assert!(pq_dkr::state_code_for_testing(dkr) == pq_dkr::state_publish_masked_secret(), 0);
+        set_time(pq_recon::deadline_for_testing(recon));
         pq_dkr::touch(dkr);
         assert!(pq_dkr::failed(dkr) && !pq_dkr::completed(dkr), 1);
     }
 
     #[test(framework = @0x1)]
+    /// The reconstruction runs among the old holders over the previous output and the Q_rho
+    /// masks: here Q_rho = [0, 1, 3].
+    fun test_recon_session_lists_previous_output_and_q_rho(framework: signer) {
+        let ws = setup(&framework, 4);
+        let dkg = completed_dkg(&framework, &ws, 4);
+        let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 4);
+        pq_vss::deal_dummy_for_testing(&ws[2], vss[2]);
+        complete_dealing(&ws, &vss, 0);
+        complete_dealing(&ws, &vss, 1);
+        complete_dealing(&ws, &vss, 3);
+        set_time(deadline(dkr));
+        pq_dkr::touch(dkr);
+        assert!(pq_dkr::q_rho(dkr) == vector[0, 1, 3], 0);
+        let recon = pq_dkr::recon_session(dkr);
+        assert!(recon != @0x0 && !pq_recon::completed(recon) && !pq_recon::failed(recon), 1);
+    }
+
+    #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x30005, location = ace::pq_dkr)]
-    fun test_no_double_digest(framework: signer) {
+    fun test_no_double_ack(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
         freeze_all(dkr, &ws, &vss);
-        post_digests(dkr, &ws, vector[0], digest_a());
-        post_digests(dkr, &ws, vector[0], digest_a());
+        publish_masked_secret(dkr, &ws, 4);
+        post_acks(dkr, &ws, vector[0]);
+        post_acks(dkr, &ws, vector[0]);
     }
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x50004, location = ace::pq_dkr)]
-    /// Old-only holders (ws[0..5) when resharing 7 -> ws[5..9)) cannot post digests.
-    fun test_digest_from_non_new_holder(framework: signer) {
+    /// Old-only holders (ws[0..5) when resharing 7 -> ws[5..9)) cannot ACK.
+    fun test_ack_from_non_new_holder(framework: signer) {
         let ws = setup(&framework, 9);
         let dkg = completed_dkg(&framework, &ws, 7);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 7, 5, 9);
         freeze_all(dkr, &ws, &vss);
-        post_digests(dkr, &ws, vector[0], digest_a());
+        publish_masked_secret(dkr, &ws, 7);
+        post_acks(dkr, &ws, vector[0]);
     }
 
     #[test(framework = @0x1)]
     #[expected_failure(abort_code = 0x30003, location = ace::pq_dkr)]
-    /// Before Q_rho is frozen there is no x to digest (here dealers 1..3 are still open).
-    fun test_digest_before_freeze(framework: signer) {
+    /// Before the masked secret is public there is nothing to derive a share from (here the
+    /// dealers are still open).
+    fun test_ack_before_publish(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
         complete_dealing(&ws, &vss, 0);
         pq_dkr::touch(dkr);
-        post_digests(dkr, &ws, vector[0], digest_a());
+        post_acks(dkr, &ws, vector[0]);
     }
 
     #[test(framework = @0x1)]
-    #[expected_failure(abort_code = 0x10006, location = ace::pq_dkr)]
-    fun test_digest_must_be_32_bytes(framework: signer) {
+    #[expected_failure(abort_code = 0x30003, location = ace::pq_dkr)]
+    /// Q_rho is frozen but the old holders have not published yet.
+    fun test_ack_before_reconstruction(framework: signer) {
         let ws = setup(&framework, 7);
         let dkg = completed_dkg(&framework, &ws, 4);
         let (dkr, vss) = started_dkr(&framework, dkg, &ws, 4, 0, 7);
         freeze_all(dkr, &ws, &vss);
-        post_digests(dkr, &ws, vector[0], b"short");
+        post_acks(dkr, &ws, vector[0]);
     }
 
 
@@ -503,7 +530,7 @@ module ace::pq_dkr_tests {
         let dkr = pq_dkr::new_session(
             &framework, pq_dkg::secret_of(dkg), @0xec1, addrs(&ws, 0, 4), addrs(&ws, 0, 7), @0xec2, old_keys, new_keys,
         );
-        range(0, 5).for_each(|_| pq_dkr::touch(dkr));
+        range(0, 4).for_each(|_| pq_dkr::touch(dkr));
         let want = old_keys;
         want.append(new_keys);
         pq_dkr::vss_sessions_for_testing(dkr).for_each(|v| assert!(pq_vss::holder_infos(v) == want, 0));

@@ -5,9 +5,8 @@
 //! touch policy and the shutdown convention of `run(cfg, shutdown_rx)`.
 
 use super::super::runtime::{Connect, Runtime};
-use super::super::shares::Scope;
-use super::super::types::{addr_hex, Addr, Segment};
-use super::{vss_dealer as dealer, vss_recipient as recipient};
+use super::super::types::{addr_hex, Addr};
+use super::{vss_dealer as dealer, vss_recipient as holder};
 use crate::wlog;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -90,16 +89,15 @@ pub async fn until_shutdown(
     Ok(())
 }
 
-/// Who submits `pq_dkg::touch_entry` / `pq_dkr::touch_entry`: every participant while sessions
-/// are being created (each touch creates one); afterwards one rotating old-committee member per
-/// second.
-pub fn should_touch(creating: bool, idx: Option<usize>, n: usize) -> bool {
-    creating || idx.is_some_and(|i| should_submit_rotating_touch(i, n, POLL_INTERVAL.as_secs()))
+/// Who submits `pq_dkg::touch_entry` / `pq_dkr::touch_entry`: one rotating member of the
+/// committee `idx` is in (of `n`) per second.
+pub fn should_touch(idx: Option<usize>, n: usize) -> bool {
+    idx.is_some_and(|i| should_submit_rotating_touch(i, n, POLL_INTERVAL.as_secs()))
 }
 
-/// Whether a running dealing phase (`in_progress`) has passed its deadline (`expired(now)`):
-/// then every participant touches, whatever its rotating slot, so the phase closes promptly
-/// (the chain closes it only on a `touch`).
+/// Whether a running phase (`in_progress`) has passed its deadline (`expired(now)`): then every
+/// participant touches, whatever its rotating slot, so the phase closes promptly (the chain
+/// closes it only on a `touch`).
 pub async fn phase_expired(rt: &Runtime, in_progress: bool, expired: impl FnOnce(u64) -> bool) -> bool {
     use super::super::chain::PqChain;
     if !in_progress {
@@ -114,53 +112,43 @@ pub async fn phase_expired(rt: &Runtime, in_progress: bool, expired: impl FnOnce
     }
 }
 
-/// The VSS dealer and recipients a DKG or DKR runs: one recipient per VSS session (for the
-/// positions of the committee it serves), plus the node's own dealer (if any). Each is started
-/// once, by building its flat configuration and calling its `run`.
+/// The VSS dealer and holders a DKG or DKR runs: one holder per VSS session, plus the node's own
+/// dealer (if any). Each is started once, by building its flat configuration and calling its
+/// `run`.
 #[derive(Default)]
 pub struct VssClients {
     dealers: Children,
-    recipients: Children,
+    holders: Children,
     stopped: bool,
 }
 
 impl VssClients {
-    /// Start what is not running yet. `dealer`: the session this node deals.
-    pub fn discover(
-        &mut self,
-        connect: &Connect,
-        scope: Scope,
-        pke_dk_hex: &Option<String>,
-        sessions: &[Addr],
-        segment: Option<Segment>,
-        dealer: Option<Addr>,
-    ) {
+    /// Start what is not running yet. `dealer`: the session this node deals. `pke_dk_hex`: the
+    /// key the holders decrypt with; `None`: this node holds no key in these sessions, so it
+    /// receives nothing (it can still deal).
+    pub fn discover(&mut self, connect: &Connect, pke_dk_hex: &Option<String>, sessions: &[Addr], dealer: Option<Addr>) {
         if self.stopped {
             return;
         }
-        for &s in sessions {
-            let cfg = recipient::RunConfig {
-                connect: connect.clone(),
-                vss_session: addr_hex(&s),
-                pke_dk_hex: pke_dk_hex.clone(),
-                scope: Some(scope),
-                segment,
-            };
-            self.recipients.start(s, as_child("vss recipient", s, move |rx| recipient::run(cfg, rx)));
+        if let Some(dk) = pke_dk_hex {
+            for &s in sessions {
+                let cfg = holder::RunConfig { connect: connect.for_child(), vss_session: addr_hex(&s), pke_dk_hex: dk.clone() };
+                self.holders.start(s, as_child("vss holder", s, move |rx| holder::run(cfg, rx)));
+            }
         }
         if let Some(s) = dealer {
-            let cfg = dealer::RunConfig { connect: connect.clone(), vss_session: addr_hex(&s), serve_port: None, scope: Some(scope) };
+            let cfg = dealer::RunConfig { connect: connect.for_child(), vss_session: addr_hex(&s) };
             self.dealers.start(s, as_child("vss dealer", s, move |rx| dealer::run(cfg, rx)));
         }
     }
 
-    /// Stop every client. `true` the first time only (that one cleans up the parent's scratch).
+    /// Stop every client. `true` the first time only (that one cleans up).
     pub async fn stop(&mut self) -> bool {
         if self.stopped {
             return false;
         }
         self.stopped = true;
-        tokio::join!(self.dealers.stop(), self.recipients.stop());
+        tokio::join!(self.dealers.stop(), self.holders.stop());
         true
     }
 }

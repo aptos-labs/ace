@@ -48,6 +48,7 @@ The core is one package. A version is eight packages, published in this order (e
 | `secret-usage` | `secret_usage` | `Secret`, `SecretRequest`, usage masks. |
 | `pq-vss` | `pq_rq`, `pq_vss` | $R_q$ arithmetic; PQ VSS sessions, single and dual (§6.1, §6.2). |
 | `pq-dkg` | `pq_dkg` | Creates a secret (§6.3). |
+| `pq-recon` | `pq_recon` | Reconstructs a sum of sharings among their holders (§6.4). |
 | `pq-dkr` | `pq_dkr` | Reshares a secret by mask-and-open (§6.4). |
 | `epoch-change` | `epoch_change` | One epoch-change attempt (§4), holding the endpoint and X-Wing key each of its nodes registers with it (§6.5). |
 | `voting` | `voting` | Threshold vote (§5). |
@@ -304,7 +305,8 @@ Nobody chooses a threshold. Every threshold is a function of a committee size $n
 | Proposal quorum | $n - f$ of the current committee | `network::proposal_quorum` | every proposal's `voting::Session` |
 | Secret threshold | $t = f + 1$ | `pq_vss::derived_threshold` | every `pq_dkg` / `pq_dkr` / `pq_vss` session |
 | Dealings needed | $n - f$ successful dealer sessions | `pq_vss::dealing_phase_result` | `pq_dkg`, `pq_dkr` (§6.3) |
-| Digest quorum | All $n'$ digests equal before the deadline, or $n' - f'$ equal at the deadline | `pq_dkr` | DKR DONE (§6.4) |
+| Reconstruction quorum | $f + 1$ equal votes | `pq_recon` | masked secret public (§6.4) |
+| New-holder quorum | All $n'$ ACKs before the deadline, or $n' - f'$ at the deadline | `pq_dkr` | DKR DONE (§6.4) |
 | Client decoding | $t + f$ consistent partials | client | request path (§7) |
 
 For example $n = 4$: $f = 1$, quorum 3, $t = 2$; $n = 7$: $f = 2$, quorum 5, $t = 3$; $n = 20$: $f = 6$, quorum 14, $t = 7$. A committee change changes every threshold with it: each DKR deals from the old committee's $(n, t)$ to the new one's $(n', t')$. Why the secret threshold cannot be configured higher is in [`cryptography/pilvi-security.md`](./cryptography/pilvi-security.md) §2.
@@ -388,7 +390,7 @@ Every secret has usage `USAGE__PILVI_DPRF_13824_Q318 = 16` (primitive 4). The se
 **Network model.** The PQ protocols assume a **synchronous** network; their safety relies on it.
 - **VSS timing** (`pq_vss::ACK_WINDOW_MICROS`): an honest recipient fetches, verifies, stores and ACKs its share within the window after the dealer's commit. An honest dealer finishes its session (commit, then the reveal path for non-ACKers) within the dealing phase of `pq_dkg` / `pq_dkr` (`pq_vss::DEALING_PHASE_MICROS`, §6.3).
 - **An honest node that misses the window counts toward $f$.** Its shares may be published by the reveal path (§6.1), so for privacy it is treated like a corrupted node. A node with no registration in the attempt (§6.5) is in the same position.
-- **DKR timing.** Once $Q_\rho$ freezes, every honest new holder must discover the session state, obtain enough old openings, decode, persist its share and get its digest included within five minutes. Old holders must serve during this interval. The bound includes polling, contention across secrets, retries and transaction latency. Missing the window counts toward the relevant committee's fault budget. The same budget covers Byzantine members.
+- **DKR timing.** Once $Q_\rho$ freezes, the old holders have five minutes to reconstruct and vote (every honest old holder must discover the session, obtain enough aggregate shares, decode and get its vote included), then every honest new holder has five minutes to fetch $x$, persist its share and get its ACK included. Old holders must serve during these intervals. The bound includes polling, contention across secrets, retries and transaction latency. Missing a window counts toward the relevant committee's fault budget. The same budget covers Byzantine members.
 - **Detection is partial.** Under synchrony every honest dealer's session succeeds, so at least $n - f$ do. `pq_dkg` and `pq_dkr` FAIL an attempt with fewer (§6.3), and the epoch change rolls back and retries. That check catches some violations of the model, not all: an honest node that missed the window can be revealed while every session still succeeds.
 - **The values: ACK window 5 minutes, dealing phase 20 minutes.** Both cover a node restart or an RPC outage of a few minutes; a node that is away longer during the window becomes one of the $f$. They cost time only when a node really is offline or misbehaving: when everyone ACKs, a session succeeds at once, and the dealing phase closes as soon as no session is open. The node works on all its sessions at once (below) and sends its ACKs concurrently, each transaction waiting for its commit (about 1–2 s on mainnet). At $n = 20$ a node in both committees of a DKR sends up to 40 ACKs per secret; with 16 transactions in flight, $k$ secrets in one transition take $\lceil 40k/16 \rceil$ rounds of commits (3 for one secret). The rest of the window is for restarts and outages. The dealing-phase budget is in §6.3.
 - **Epoch clients.** The maintainer reads the network every 5 s. It uses one ledger snapshot for membership, promotion and retention. An epoch is a number in `network::State`. A separate `epoch_change` session identifies each attempt, so a retry can replace the candidate without advancing the number. A worker with a state store runs one [epoch client](../../worker-components/network-node/src/pq/epoch_cli.rs) for each committee it belongs to. A returning worker runs both clients during a transition. The current client deals for DKR and handles the old VSS positions. The incoming client handles the new positions, pulls openings and runs new DKGs. A pull from the same worker uses the local serving path. Both clients share one key registration per attempt. On success the incoming client stays running and the old client exits. On failure the old epoch stays active, drops its outgoing attempt and the candidate epoch exits. The previous epoch buffer serves requests (§6.5). It never extends a DKR opening window.
@@ -476,12 +478,12 @@ Every session still open is cancelled whenever the phase closes (DONE or FAIL). 
 
 *Deadline.* 20 minutes covers an honest dealer's worst case with margin: its commit delayed by its own restart (up to about 5 minutes), the 5-minute ACK window, the node's 20 s reveal grace, then $z$ (at most 3 transactions, in order) and up to $f$ reveals per segment of 11 transactions each (each in order, the reveals in parallel). A dual session at $n = n' = 20$ has up to 135 such transactions; with 8 reveal-path transactions in flight that is about $3 + \lceil 132/8 \rceil = 20$ rounds of commits, under a minute at 1–2 s per commit, and about $3 + \lceil 132k/8 \rceil$ rounds when a node reveals in $k$ sessions at once. That is about 11 minutes in all for one session; the rest is margin. A whole transition then takes at worst about 35 minutes, inside the 1-hour overall deadline (§4.2).
 
-### 6.4 `pq_dkr`: mask-and-open resharing
+### 6.4 `pq_dkr` and `pq_recon`: mask-and-open resharing
 
-`contracts/pq-dkr/sources/pq_dkr.move`. Mask-and-open resharing (called "Option C" in the code and in `worker-components/pilvi/SPEC.md` §10). No old holder reshares its own share, so no constant term has to be proven equal to a share, which hash commitments could not do. Instead, the old committee deals a fresh uniform mask $\rho$ to both committees, as $A$ toward the old committee and $B$ toward the new one, with $A(0) = B(0) = \rho$. Each old holder adds its share of the mask to its share $s_i = S(\beta_i)$ of the secret $r = S(0)$, which opens the masked secret $x = r + \rho$. Each new holder then subtracts its share of the mask: $s'_k = x - B(\beta'_k)$.
+`contracts/pq-dkr/sources/pq_dkr.move`, `contracts/pq-recon/sources/pq_recon.move`. Mask-and-open resharing (called "Option C" in the code and in `worker-components/pilvi/SPEC.md` §10). No old holder reshares its own share, so no constant term has to be proven equal to a share, which hash commitments could not do. Instead, the old committee deals a fresh uniform mask $\rho$ to both committees, as $A$ toward the old committee and $B$ toward the new one, with $A(0) = B(0) = \rho$. The old holders reconstruct the masked secret $x = r + \rho$ among themselves (`pq_recon`) and publish it. Each new holder then subtracts its share of the mask: $s'_k = x - B(\beta'_k)$.
 
 ```move
-struct Session {
+struct Session {                            // pq_dkr
     caller: address,
     original_session: address,              // the secret's pq_dkg session = keypair id
     previous_session: address,              // the pq_dkg / pq_dkr session whose output current_nodes hold
@@ -493,68 +495,84 @@ struct Session {
     vss_sessions: vector<address>,          // [j] = dual pq_vss dealt by current_nodes[j]
     q_rho: vector<u64>,                     // every successful dual session (indices into vss_sessions),
                                             //   ascending; empty until frozen, then >= n - f entries
-    new_holder_digests: vector<vector<u8>>, // [k] = digest posted by new_nodes[k] (empty = not yet)
-    agreed_digest: vector<u8>,              // empty until DONE
+    recon_session: address,                 // the old holders' pq_recon; @0x0 until Q_rho is frozen
+    new_holder_acks: vector<bool>,          // [k] = new_nodes[k] ACKed; empty until x is public
     epoch_change: address,                  // the attempt's epoch-change id (§6.5)
     old_infos: vector<Option<HolderInfo>>,  // key and endpoint of current_nodes[i] (none: no key)
     new_infos: vector<Option<HolderInfo>>,  // the same for new_nodes
     vss_start_micros: u64,                  // start of the dealing phase (§6.3); 0 before
-    opening_deadline_micros: u64,           // exclusive deadline, 0 until Q_rho freezes
+    ack_deadline_micros: u64,               // exclusive deadline for new-holder ACKs; 0 until x is public
+}
+
+struct Session {                            // pq_recon
+    caller: address,
+    holders: vector<address>,               // n holders, threshold t = f + 1
+    sources: vector<address>,               // the sharings whose shares each holder sums
+    infos: vector<Option<HolderInfo>>,      // key and endpoint of holders[i]
+    votes: vector<vector<u8>>,              // [i] = hash holders[i] voted for (empty = not yet)
+    state_code: u8,                         // ACTIVE (0), DONE (1), FAIL (2)
+    result_hash: vector<u8>,                // empty until DONE
+    deadline_micros: u64,                   // exclusive deadline for votes
 }
 ```
 
-`new_session(caller, secret, old_epoch_change, current_nodes, new_nodes, epoch_change, old_infos, new_infos)` takes the holder infos of both committees from the caller (one per node, else `E_INVALID_HOLDER_INFOS`) and `original_session` and `previous_session` from the `Secret` (its `keypair_id` and `session`). At DONE, `secret_of` returns `Secret { keypair_id: original_session, session: <this session>, expected_usage, note }`.
+`new_session(caller, secret, old_epoch_change, current_nodes, new_nodes, epoch_change, old_infos, new_infos)` takes the holder infos of both committees from the caller (one per node, else `E_INVALID_HOLDER_INFOS`) and `original_session` and `previous_session` from the `Secret` (its `keypair_id` and `session`). `touch` then creates the $n$ dual sessions, one per call (one transaction cannot create them all: at $n = n' = 10$ that already costs 1.3M gas units, and at 20 it exceeds the execution limit). At DONE, `secret_of` returns `Secret { keypair_id: original_session, session: <this session>, expected_usage, note }`.
 
 ```
-   ┌──────────────────────────┐
-   │ STATE__START_VSSS (0)    │ ← new_session(...)
-   └──────┬───────────────────┘
+   ┌──────────────────────────────┐
+   │ DUAL_GEN_MASK (1)            │ ← new_session(...)
+   └──────┬───────────────────────┘
           │ touch(), one call per old node j:
           │   pq_vss::new_dual_session(dealer = current_nodes[j],
           │       old = current_nodes, new = new_nodes, old_infos ++ new_infos)
-          │   last touch: vss_start_micros := now
-          ▼
-   ┌──────────────────────────┐
-   │ STATE__VSS_IN_PROGRESS(1)│  dealing phase, at most DEALING_PHASE_MICROS (§6.3)
-   └──────┬───────────────────┘
+          │   last touch: vss_start_micros := now; the dealing phase runs, at most
+          │   DEALING_PHASE_MICROS (§6.3)
           │ touch(), pq_vss::dealing_phase_result over the n dual sessions:
           │   ≥ n − f succeeded and (none open, or the deadline passed):
           │     q_rho := every successful session, ascending
           │     pq_vss::cancel every session still open (no-op on finished ones)
-          │     opening_deadline_micros := now + 300,000,000
-          │     emit MaskDealersFrozen { q_rho }
+          │     recon_session := pq_recon::new_session(current_nodes,
+          │         sources = [previous_session] ++ q_rho sessions, old_infos)
+          │     emit MaskDealersFrozen { q_rho, recon_session }
           │   < n − f can still succeed, or deadline passed with < n − f → FAIL (open ones cancelled)
           │ cancel() (creator, i.e. epoch_change on FAILED) → FAIL, open sessions cancelled
           ▼
-   ┌──────────────────────────┐
-   │ STATE__AWAIT_DIGESTS (4) │
-   └──────┬───────────────────┘
-          │ on_new_holder_digest(new_holder, digest): once per new holder, 32 bytes
-          │   before deadline, all n' equal → DONE
-          │ touch() at or after deadline, counting only earlier posts:
-          │   ≥ n' − f' equal → DONE, otherwise → FAIL
+   ┌──────────────────────────────┐
+   │ PUBLISH_MASKED_SECRET (4)    │  the old holders reconstruct x = r + ρ (pq_recon)
+   └──────┬───────────────────────┘
+          │ touch(): pq_recon::touch; recon FAILED → FAIL;
+          │   recon DONE (f + 1 equal votes) → ack_deadline_micros := now + 300,000,000
+          ▼
+   ┌──────────────────────────────┐
+   │ AWAIT_NEW_HOLDER_ACKS (5)    │  x is public: new holders derive and persist s'_k
+   └──────┬───────────────────────┘
+          │ on_new_holder_ack(new_holder): once per new holder, strictly before the deadline;
+          │   all n' ACKed → DONE
+          │ touch() at or after the deadline, counting only earlier ACKs:
+          │   ≥ n' − f' → DONE, otherwise → FAIL
           ▼
    ┌──────────────────────────┐        ┌──────────────────────────┐
-   │ STATE__DONE (2)          │        │ STATE__FAIL (3)          │
+   │ DONE (2)                 │        │ FAIL (3)                 │
    └──────────────────────────┘        └──────────────────────────┘
 ```
 
-DONE (2) and FAIL (3) have the same codes as in `pq_dkg`. `result()` returns `(vss_sessions, q_rho, agreed_digest)`. `q_rho()` is a view that is readable as soon as $Q_\rho$ is frozen. There is no Lagrange set and no chain randomness.
+DONE (2) and FAIL (3) have the same codes as in `pq_dkg`. `result()` returns `(vss_sessions, q_rho, recon_session)`. `q_rho()` and `recon_session()` are views readable as soon as $Q_\rho$ is frozen. There is no Lagrange set and no chain randomness.
+
+**Reconstruction (`pq_recon`).** The $n$ holders hold shares, at the same evaluation points, of every sharing listed in `sources`: the output of a `pq_dkg` / `pq_dkr` session, or the old-segment shares of a dual `pq_vss` session. Each holder adds up its shares into one aggregate share, pulls the aggregate shares of the others (§6.6), error-corrects them (any $t + f$ of the $n$ suffice) into the value the sum shares, and votes with `vote(hash)` for the hash of that value. The first hash with $f + 1$ equal votes ends the session (DONE, `result_hash`): at least one voter is honest, and every honest voter reconstructs the same value. The chain only counts votes; the value is not on chain. A holder that voted keeps the value and serves it to whoever asks; the asker checks it against `result_hash`. Votes must be posted strictly before `deadline_micros` (5 minutes after creation), and `touch` fails an unfinished session after it.
 
 **Node behavior.**
 
-1. *Old holder $j$, as dealer.* Deal the dual session `vss_sessions[j]`: sample $a_j$, $b_j$ with $a_j(0) = b_j(0) = \rho_j$ uniform, all from the dealing seed KDF(`dkr_seed`, session address). `dkr_seed` is a separate random seed per attempt, persisted (before the first dual dealing is committed) under the DKR's `old_epoch_change`, which $s_j$ is stored under, so $a_j$, $b_j$ become unrecoverable no later than $s_j$, or as soon as the attempt FAILS. An old holder that does not hold $s_j$ does not deal. Commit (commitments, ct digests and `z_hash`), serve every position its opening plus $z$ when it is pulled (§6.6), and on complaint upload $z$ and reveal, as in §6.2.
-2. *Every holder, as recipient.* For each dual session, pull each position's ciphertext from the dealer (§6.6), check $z$ against `z_hash`, verify the opening for each position you hold, persist it, and ACK each position with `on_share_holder_ack_at`. A received $a_j(\beta_i)$ is stored under the old epoch change, named after the attempt (erased with $s_i$, or when the attempt FAILS); a received $b_j(\beta'_k)$ under the attempt's epoch change. A position with no key receives nothing and uses the public reveal.
-3. *Old holder $i$, after $Q_\rho$ is frozen.* Compute $\rho_i = \sum_{j \in Q_\rho} a_j(\beta_i)$ and add it to the share: $y_i = s_i + \rho_i$. Serve $y_i$ off chain to every new holder that pulls it (§6.6), X-Wing-encrypted to the recipient's key in the attempt's key set and signed with the sender's account key ([`wire-formats.md`](./wire-formats.md) §5.8), only during AWAIT_DIGESTS and strictly before the opening deadline. **Erase $\rho_i$ together with $s_i$.**
-   **Withholding rule: old holder $i$ serves $y_i$ only if position $i$ ACKed at least $f + 1$ of the $Q_\rho$ sessions** (`share_holder_acks[i]` in the old segment); otherwise it withholds $y_i$ and counts as one of the tolerated faults. Reason: at most $f$ dealers are faulty, so among $f + 1$ ACKed sessions at least one has an honest dealer $j$. $j$ never reveals an ACKed position (`pq_vss` rejects that), so $a_j(\beta_i)$ is known only to $j$ and $i$, $\rho_i$ has a uniform term the adversary does not know, and $y_i$ hides $s_i$. A rule that looks only at reveals is not enough: a faulty dealer can keep its own share away from an honest holder and reveal it (§6.1); with a rule "withhold if revealed in any $Q_\rho$ session", one such dealer in $Q_\rho$ with $|Q_\rho| = t$ could push honest openings below $t + f$ and stall every retry. Under synchrony an honest old holder ACKs every honest dealer's session, and $Q_\rho$ holds at least $n - 2f \ge f + 1$ of them, so honest old holders always serve.
-4. *New holder $k$.* Pull $y_i$ from every old holder (§6.6), then RS-decode the unique degree-$(t-1)$ polynomial $\Delta$ that agrees with at least $t + f$ of the received $y_i$. Set $x = \Delta(0)$, which is $r + \rho$, and subtract the share of the mask: $s'_k = x - \sum_{j \in Q_\rho} b_j(\beta'_k)$. Persist $s'_k$ (under the DKR's `epoch_change`), erase $x$ and the $b_j(\beta'_k)$, then call `on_new_holder_digest` with the opening digest $d_k$ = SHA3-256(`ACE-PQPRF-v1/DKR-X` ‖ dkr session as 32 raw bytes ‖ module-element body of $x$). The body is 551,232 bytes of NTT-domain values with no header and no length prefixes. **`worker-components/pilvi/SPEC.md` §10.5 (`pilvi::opening_digest`) is normative.** The chain only compares these opaque 32-byte digests and never computes one ([`wire-formats.md`](./wire-formats.md) §5.6). A new holder with no key in the attempt's key set receives no openings and sits this DKR out (it gets a share at the next one).
-5. *Anyone.* Call `touch` at or after the opening deadline. Old holders keep polling and call it even if no new holder posts. At the deadline outstanding requests expire and the contract rejects further digests, even before the first such call. A quorum alone cannot close the window early because a slow honest holder may still be collecting openings. Only unanimity ends it early. A mismatch waits for the deadline too.
+1. *Old holder $j$, as dealer* (`pq-vss-dealer`). Deal the dual session `vss_sessions[j]`: sample $a_j$, $b_j$ with $a_j(0) = b_j(0) = \rho_j$ uniform, all from a dealing seed the dealer samples and persists before it commits. An old holder that does not hold $s_j$ does not deal. Commit (commitments, ct digests and `z_hash`), serve every position its opening plus $z$ when it is pulled (§6.6), and on complaint upload $z$ and reveal, as in §6.2. The dealer erases its seed (so $a_j$, $b_j$ become unrecoverable) as soon as its session is over, which is before $Q_\rho$ is used.
+2. *Every holder, as VSS holder* (`pq-vss-recipient`). For each dual session, pull each position's ciphertext from the dealer (§6.6), check $z$ against `z_hash`, verify the opening for each position you hold, persist it, and ACK each position with `on_share_holder_ack_at`. A position with no key receives nothing and uses the public reveal.
+3. *Old holder $i$* (`pq-dkr-src`). While DUAL_GEN_MASK, run 1 and 2. From PUBLISH_MASKED_SECRET on, take part in `recon_session` (`pq-recon`): the sources are $s_i$ and the shares $a_j(\beta_i)$ of $Q_\rho$, so the aggregate is $y_i = s_i + \rho_i$ with $\rho_i = \sum_{j \in Q_\rho} a_j(\beta_i)$. **Withholding rule: holder $i$ serves $y_i$ only if position $i$ ACKed more than $f$ of the listed VSS sessions** (`share_holder_acks[i]` in the old segment); otherwise it withholds $y_i$ and counts as one of the tolerated faults. Reason: at most $f$ dealers are faulty, so among $f + 1$ ACKed sessions at least one has an honest dealer $j$. $j$ never reveals an ACKed position (`pq_vss` rejects that), so $a_j(\beta_i)$ is known only to $j$ and $i$, $\rho_i$ has a uniform term the adversary does not know, and $y_i$ hides $s_i$. A rule that looks only at reveals is not enough: a faulty dealer can keep its own share away from an honest holder and reveal it (§6.1); with a rule "withhold if revealed in any $Q_\rho$ session", one such dealer in $Q_\rho$ with $|Q_\rho| = t$ could push honest aggregates below $t + f$ and stall every retry. Under synchrony an honest old holder ACKs every honest dealer's session, and $Q_\rho$ holds at least $n - 2f \ge f + 1$ of them, so honest old holders always serve. Aggregates are signed with the sender's account key and not encrypted ([`wire-formats.md`](./wire-formats.md) §5.8): once $x$ is public, so is $\Delta = S + A$ up to what the aggregates reveal. After the DKR is over, the old holder erases its $a_j(\beta_i)$ and the value, and $s_i$ is erased with its epoch change (§6.5). **Erase $\rho_i$ together with $s_i$.**
+4. *New holder $k$* (`pq-dkr-dst`). While DUAL_GEN_MASK, run 2. In AWAIT_NEW_HOLDER_ACKS, fetch $x$ from the old holders (§6.6) and check it against `result_hash`. The hash is $d$ = SHA3-256(`ACE-PQPRF-v1/DKR-X` ‖ recon session as 32 raw bytes ‖ module-element body of $x$); the body is 551,232 bytes of NTT-domain values with no header and no length prefixes. **`worker-components/pilvi/SPEC.md` §10.5 (`pilvi::opening_digest`) is normative.** Then set $s'_k = x - \sum_{j \in Q_\rho} b_j(\beta'_k)$, persist $s'_k$ (under the DKR's `epoch_change`), erase the $b_j(\beta'_k)$, and call `on_new_holder_ack`. A new holder with no key in the attempt's key set receives nothing and sits this DKR out (it gets a share at the next one).
+5. *Anyone.* Call `touch` to close the dealing phase, to move on once the reconstruction is DONE or FAILED, and at the ACK deadline. A quorum alone cannot close the ACK window early because the old holders stop serving $x$ when the session ends, and a slow honest new holder would be left without a share. Only unanimity ends it early. Every old and new holder polls and calls it in a rotating slot, and all of them once a deadline has passed.
 
-**After closing.** Neither side resumes opening exchange after DONE, including after a restart. A member that missed its share can receive a new one in a subsequent DKR if the old committee still has enough participating holders. It cannot deal or supply an opening for the missing share. Old share retention for requests is independent of this cutoff.
+**After closing.** The old holders keep serving $x$ until the DKR is DONE or FAILED. A member that missed its share can receive a new one in a subsequent DKR if the old committee still has enough participating holders. Old share retention for requests is independent of this cutoff.
 
-**What DONE certifies.** At least $n' - f'$ new holders submitted the same digest. At most $f'$ can be faulty, so at least $n' - 2f' \ge t'$ honest new holders decoded the same $x$, so the honest new shares are mutually consistent shares on $S' = x - B$, with $B = \sum_{j \in Q_\rho} b_j$, whose constant term is $x - \rho = r$. $Q_\rho$ has at least $n - f \ge 2f + 1$ dealers, so it contains at least $f + 1$ honest ones. With $n' \ge 3f' + 1$, the honest new holders alone can reach the $n' - f'$ quorum under the timing assumption above. A digest alone does not prove possession of a share.
+**What DONE certifies.** At least $n' - f'$ new holders (all of them, unless the deadline decided) ACKed after deriving their share from the one $x$ whose hash $f + 1$ old holders voted for. At most $f'$ can be faulty, so at least $n' - 2f' \ge t'$ honest new holders hold mutually consistent shares on $S' = x - B$, with $B = \sum_{j \in Q_\rho} b_j$, whose constant term is $x - \rho = r$. $Q_\rho$ has at least $n - f \ge 2f + 1$ dealers, so it contains at least $f + 1$ honest ones. With $n' \ge 3f' + 1$, the honest new holders alone can reach the $n' - f'$ quorum under the timing assumption above. An ACK alone does not prove possession of a share.
 
-**What the chain does not check.** The chain never sees $y_i$, $x$ or any share. Wrong or missing $y_i$ are absorbed by RS decoding: liveness needs at least $t + f$ old holders that serve a correct $y_i$. Under synchrony all $n - f \ge t + f$ honest old holders do (step 3), however the faulty dealers and holders behave; a faulty dealer can make the phase run to its deadline, but not stall the DKR.
+**What the chain does not check.** The chain never sees $y_i$, $x$ or any share. Wrong or missing $y_i$ are absorbed by error correction: liveness needs at least $t + f$ old holders that serve a correct $y_i$. Under synchrony all $n - f \ge t + f$ honest old holders do (step 3), however the faulty dealers and holders behave; a faulty dealer can make the phase run to its deadline, but not stall the DKR.
 
 **Open proof obligations.** Mask-and-open rests on these arguments, which are not yet written up as proofs (status table, a sketch for jointly generated keys, and concerns about the source paper: [`cryptography/pilvi-security.md`](./cryptography/pilvi-security.md) §3–§5):
 - **Π_LA over the dual code.** Π_LA is published for Shamir (and packed Shamir) sharings. Running it over the joint code of the two sharings is a routine generalization, but it must be written down. The proof must show that if the honest recipients' values do not come from one codeword, a random challenge lets $z$ pass with probability at most about $2^{-256}$ per NTT slot, with 256-bit (not full $\mathbb{Z}_q$) challenge scalars. It needs at least $t$ honest old and $t'$ honest new positions. DKR correctness rests on this step.
@@ -579,7 +597,7 @@ Two further questions apply to PQ secrets in general and are also open. Pilvi's 
 - **After DONE.** `network` records the attempt as `State.epoch_change`, the old one as `previous_epoch_change` (§3.2), and copies the new committee's registrations into the epoch (`State.endpoints`, `State.epoch_keys`). The state view lists each node's endpoint and key for `epoch_change` (`NodeView`); clients use those, not anything newer, which may already belong to the next transition. The maintainer passes this key's decryption key (and the previous epoch change's, during the buffer window) to its handlers in the `/secrets` snapshot ([`wire-formats.md`](./wire-formats.md) §5.9). The transition out of the epoch does not use this key: every node registers its next key first.
 - **Across a version switch.** The handoff carries `epoch_change`, `previous_epoch_change` and every committee node's endpoint and key for `epoch_change`; `activate` takes them as the new version's `State` (§2.4). Shares stay under the same epoch-change ids, so nothing changes for the node.
 - **FAILED** (§4.2). `network` stays in the old epoch (old committee, old shares, old secrets; new secrets of the attempt are not created), records nothing, drops the triggering proposal, and allows a new attempt (a new session, so a new epoch-change id). Until `network::touch` rolls back, the state view still shows the attempt as the running epoch change, with `failed` set; afterwards it does not show it at all.
-- **Seeds and erasure.** A DKG dealing derives from `KDF(epoch_seed, vss_session)`, a DKR dual dealing from `KDF(dkr_seed, vss_session)` (§6.4). The maintainer stores every share and scratch value under an epoch-change id: a DKG/DKR output share, received $f_j(\beta_k)$ / $b_j(\beta'_k)$, openings and the epoch seed under the attempt's id; a DKR old share under the old epoch change, and with it, named after the attempt, the received old-segment values $a_j(\beta_i)$ and the `dkr_seed`. For each epoch change it holds material of, the maintainer decides locally from one state view (`retention::needed`, `worker-components/network-node/src/pq/retention.rs`):
+- **Seeds and erasure.** A dealer's dealing seed is 32 random bytes it persists under the VSS session before it commits (§6.1) and erases when the session is over. The maintainer stores output shares under an epoch-change id (the `epoch_change` field of the DKG or DKR session that produced them): a DKG/DKR output share and the epoch seed under the attempt's id, a DKR old share under the old epoch change. Everything a protocol keeps of a session (received shares $f_j(\beta_k)$ / $a_j(\beta_i)$ / $b_j(\beta'_k)$, the reconstructed value) is keyed by the session and erased by the protocol that used it: the DKG when its share is persisted or it FAILED, the old holder when the DKR is DONE or FAILED (so $a_j(\beta_i)$ does not outlive the DKR, which is no later than $s_i$), the new holder when $s'_k$ is persisted. For each epoch change it holds material of, the maintainer decides locally from one state view (`retention::needed`, `worker-components/network-node/src/pq/retention.rs`):
   - `epoch_change` (current): kept.
   - the running epoch change: kept unless `failed`.
   - `previous_epoch_change`: kept for a 30-second buffer window after the node first sees the (current, previous) pair, then erased.
@@ -602,12 +620,13 @@ Nothing is pushed: the party that is missing something asks for it and drives th
 | What | Who asks, when | Who answers, until | Served only to |
 |---|---|---|---|
 | `ct_{j,p}` (opening and $z$ inside, §6.1) | The holder of position $p$, once the session is in RECIPIENT_ACK (the commitment is on chain), with backoff until it stored it or the session left RECIPIENT_ACK | Dealer $j$, while the session is in RECIPIENT_ACK or DEALER_REVEAL. It stores nothing extra: after a restart it regenerates byte-identical ciphertexts from its dealing seed (derandomized X-Wing), so they still match the on-chain `ct_digests` | The holder of position $p$ |
-| Masked opening $y_i$ (§6.4 step 3) | Every new holder $k$, from every old holder, during the opening window until $s'_k$ is assembled | Old holder $i$, only in AWAIT_DIGESTS before the deadline and while holding $s_i$. A withheld $y_i$ (position $i$ ACKed fewer than $f + 1$ of the $Q_\rho$ sessions) is answered "never" | New holder $k$, encrypted to the key it registered with the attempt |
+| Aggregate share $y_i$ (§6.4 step 3) | Every old holder $j$, from every other, while the reconstruction is ACTIVE and it has not voted | Old holder $i$, while holding all its source shares. A withheld $y_i$ (position $i$ ACKed at most $f$ of the listed VSS sessions) is answered "never" | The other old holders (signed, not encrypted) |
+| Reconstructed value $x$ (§6.4 step 4) | Every new holder (and any old holder that missed the vote), once the reconstruction is DONE | Every old holder that has it, until the DKR is over | Anyone that signs a request (the value is public; the asker checks it against `result_hash`) |
 
-- **Requests** are signed by the requester's account key over (session, requester position, H(request)) and name the responder. The responder checks the signature against the requester's on-chain authentication key, then that the requester holds that position in the session: `share_holders[p]` for a dealing, `new_nodes[k]` for an opening. A request for another responder is refused. Responses are useless to anyone else (encrypted to the requester, and checked against on-chain digests or signed by the old holder), so the signature only limits who can make a node spend bandwidth.
+- **Requests** are signed by the requester's account key over (session, requester position, H(request)) and name the responder. The responder checks the signature against the requester's on-chain authentication key, then that the requester holds that position in the session: `share_holders[p]` for a dealing, `holders[j]` for an aggregate share. A request for another responder is refused. Responses are checked against on-chain digests or signed by the sender, so the signature only limits who can make a node spend bandwidth.
 - **Limits.** The responder rate-limits per requester (token bucket, default 120 at once, 4 per second); request bodies are capped at 1 KiB and the requester reads at most 4 MiB of response. The requester pulls from all its dealers (or old holders) at once. A peer that does not answer holds up only the pulls from itself.
-- **Recipient side.** A pulled item is verified (ciphertext digest against the chain, X-Wing decryption, Π_LA against the commitments and `z_hash`; for an opening, the old holder's signature and positions) and **stored before the on-chain ACK**. Retries back off exponentially (1 s to 30 s); an answer "never" (HTTP 410) stops the retries for that item. After a restart a node simply pulls what its store is missing.
-- **Liveness.** Every node needs an endpoint reachable by the other committee members. A node that cannot be reached as a dealer gets no ACKs and takes the reveal path; one that cannot be reached as an old holder counts as one of the $f$ missing openings.
+- **Recipient side.** A pulled item is verified (ciphertext digest against the chain, X-Wing decryption, Π_LA against the commitments and `z_hash`; for an aggregate share, the sender's signature and position; for the result, its hash against `result_hash`) and **stored before the on-chain ACK**. Retries back off exponentially (1 s to 30 s); an answer "never" (HTTP 410) stops the retries for that item. After a restart a node simply pulls what its store is missing.
+- **Liveness.** Every node needs an endpoint reachable by the other committee members. A node that cannot be reached as a dealer gets no ACKs and takes the reveal path; one that cannot be reached as an old holder counts as one of the $f$ missing aggregate shares.
 
 ---
 

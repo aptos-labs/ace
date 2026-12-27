@@ -9,7 +9,7 @@
 //! [`PqChain`] is bound to one signer (this node's account). [`AptosPqChain`] implements it over
 //! the Aptos REST API (`vss_common::AptosRpc::submit_txn`, orderless transactions, optional gas
 //! station), routing every call to the version of the ACE packages it belongs to
-//! ([`versions`]). The in-process tests implement it with a simulator.
+//! ([`versions`]).
 
 mod aptos;
 mod sessions;
@@ -18,7 +18,7 @@ mod tests;
 pub mod versions;
 
 pub use aptos::AptosPqChain;
-pub use sessions::{HolderInfo, PqDkgSession, PqDkrSession, PqVssSession, PqVssSessionBcs};
+pub use sessions::{HolderInfo, PqDkgSession, PqDkrSession, PqReconSession, PqVssSession, PqVssSessionBcs};
 
 use super::types::Addr;
 use super::vss::Reveal;
@@ -37,11 +37,15 @@ pub const DKG_STATE_VSS_IN_PROGRESS: u8 = 1;
 pub const DKG_STATE_DONE: u8 = 2;
 pub const DKG_STATE_FAIL: u8 = 3;
 
-pub const DKR_STATE_START_VSSS: u8 = 0;
-pub const DKR_STATE_VSS_IN_PROGRESS: u8 = 1;
+pub const DKR_STATE_DUAL_GEN_MASK: u8 = 1;
 pub const DKR_STATE_DONE: u8 = 2;
 pub const DKR_STATE_FAIL: u8 = 3;
-pub const DKR_STATE_AWAIT_DIGESTS: u8 = 4;
+pub const DKR_STATE_PUBLISH_MASKED_SECRET: u8 = 4;
+pub const DKR_STATE_AWAIT_NEW_HOLDER_ACKS: u8 = 5;
+
+pub const RECON_STATE_ACTIVE: u8 = 0;
+pub const RECON_STATE_DONE: u8 = 1;
+pub const RECON_STATE_FAIL: u8 = 2;
 
 /// `pq_vss::ACK_WINDOW_MICROS` (5 minutes; the reasoning is in `pq_vss`).
 pub const ACK_WINDOW_MICROS: u64 = 300_000_000;
@@ -55,7 +59,8 @@ pub const MAX_ELEMENTS_PER_TX: usize = 5;
 pub enum SessionKind {
     PqDkg,
     PqDkr,
-    /// Not a `pq_dkg` / `pq_dkr` session (or not visible yet).
+    PqVss,
+    /// Not a `pq_dkg` / `pq_dkr` / `pq_vss` session (or not visible yet).
     Other,
 }
 
@@ -93,6 +98,7 @@ pub trait PqChain: Send + Sync {
     async fn epoch_change_subsessions(&self, epoch_change: &Addr) -> Result<(Vec<Addr>, Vec<Addr>)>;
     async fn pq_dkg(&self, addr: &Addr) -> Result<PqDkgSession>;
     async fn pq_dkr(&self, addr: &Addr) -> Result<PqDkrSession>;
+    async fn pq_recon(&self, addr: &Addr) -> Result<PqReconSession>;
     async fn pq_vss(&self, addr: &Addr) -> Result<PqVssSession>;
     /// `num_z_uploaded`.
     async fn vss_num_z_uploaded(&self, vss: &Addr) -> Result<u64>;
@@ -115,6 +121,8 @@ pub trait PqChain: Send + Sync {
     async fn vss_upload_z(&self, vss: &Addr, element_start: u64, elements: &[Vec<u64>]) -> Result<()>;
     /// `pq_vss::on_dealer_reveal`. `salt` must be empty unless `element_start == 0`.
     async fn vss_reveal(&self, vss: &Addr, position: u64, element_start: u64, salt: &[u8], elements: &[Vec<u64>]) -> Result<()>;
-    /// `pq_dkr::on_new_holder_digest`.
-    async fn dkr_post_digest(&self, dkr: &Addr, digest: &[u8; 32]) -> Result<()>;
+    /// `pq_dkr::on_new_holder_ack`.
+    async fn dkr_ack(&self, dkr: &Addr) -> Result<()>;
+    /// `pq_recon::vote`.
+    async fn recon_vote(&self, recon: &Addr, result_hash: &[u8; 32]) -> Result<()>;
 }

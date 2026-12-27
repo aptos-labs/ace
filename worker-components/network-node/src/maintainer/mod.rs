@@ -85,12 +85,12 @@ async fn start_pq(config: &MaintainerConfig, node: &NodeIdentity) -> Result<Opti
         rpc_url: config.ace_deployment_api.clone(),
         rpc_api_key: config.ace_deployment_apikey.clone(),
         rpc_gas_key: config.ace_deployment_gaskey.clone(),
-        // The maintainer follows version handoffs: each call goes to the version that created
-        // the session it is about.
-        ace_contract: None,
+        ace_core: node.core.clone(),
         account_addr: node.account_addr.clone(),
         account_sk_hex: config.account_sk_hex.clone(),
         state_store: state_store.to_string(),
+        // The maintainer serves the pull route on its own HTTP server.
+        serve_port: None,
     };
     Ok(Some(pq::PqMaintainer::start(connect, endpoint).await?))
 }

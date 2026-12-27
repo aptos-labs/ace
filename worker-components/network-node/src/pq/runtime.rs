@@ -12,17 +12,17 @@
 //! it decodes the pull request, checks it is addressed to this node and signed by the requester's
 //! on-chain key, rate-limits per requester, and hands it to the [`PullHandler`] that the protocol
 //! instance responsible for the item registered ([`Runtime::register`]): a VSS dealer for
-//! dealings, a DKR old holder for masked openings. Until a handler is registered the answer is
-//! "not ready" and the requester retries.
+//! dealings, a reconstruction holder for aggregate shares and the result. Until a handler is
+//! registered the answer is "not ready" and the requester retries. The pull route is served by
+//! [`Runtime::start_handling`] on the port the process was configured with (a process that has an
+//! HTTP server of its own, the maintainer, mounts [`super::pq_router`] there instead).
 //!
 //! **Erasing an epoch change** ([`Runtime::erase_attempt`], protocols.md §6.5). Everything of
-//! an attempt is deleted from the state store, and the handlers registered for its sessions are
-//! dropped with the caches they hold. Protocol instances stop as soon as their epoch change is
-//! erased ([`Runtime::is_erased`]).
+//! an attempt is deleted from the state store. Protocol instances that belong to it stop as soon
+//! as it is erased ([`Runtime::is_erased`]).
 
 use super::chain::{AptosPqChain, PqChain};
-use super::keys;
-use super::shares::Scope;
+use super::shares::SESSIONS_NS;
 use super::transport::{
     pq_router, Backoff, FetchError, HttpTransport, PqServe, PqServeTarget, RateLimit, RateLimiter,
     RetryPolicy, ServeError,
@@ -45,20 +45,31 @@ pub struct Connect {
     pub rpc_url: String,
     pub rpc_api_key: Option<String>,
     pub rpc_gas_key: Option<String>,
-    /// The address the ACE packages are published at. `Some`: every session call goes to the
-    /// packages there. `None`: each call goes to the version that created the session it is about
-    /// (the maintainer, which follows version handoffs).
-    pub ace_contract: Option<String>,
+    /// The deployment's core address (`ace_core::core`): the version it names runs the network;
+    /// each session call goes to the version that created the session.
+    pub ace_core: String,
     pub account_addr: String,
     /// Ed25519 private key hex (0x prefix optional).
     pub account_sk_hex: String,
     /// `file://…`, `sqlite://…`, … ([`ace_state_store`]).
     pub state_store: String,
+    /// Port of the pull route, for a process that serves it itself ([`Runtime::start_handling`]).
+    pub serve_port: Option<u16>,
+}
+
+impl Connect {
+    /// What a protocol hands the protocols it starts: the same process, so the same connection,
+    /// but the port is served already.
+    pub fn for_child(&self) -> Connect {
+        Connect { serve_port: None, ..self.clone() }
+    }
 }
 
 /// How long a requester's on-chain authentication key is cached by the serving side.
 const AUTH_KEY_CACHE_TTL: Duration = Duration::from_secs(60);
 const AUTH_KEY_CACHE_MAX: usize = 4096;
+/// How often the current version is re-read from the core.
+const VERSIONS_TTL: Duration = Duration::from_secs(10);
 
 pub type ServeResult = std::result::Result<Vec<u8>, ServeError>;
 
@@ -66,11 +77,6 @@ pub type ServeResult = std::result::Result<Vec<u8>, ServeError>;
 #[async_trait::async_trait]
 pub trait PullHandler: Send + Sync {
     async fn handle(&self, rt: &Runtime, request: &PullRequest) -> ServeResult;
-}
-
-struct Registered {
-    scope: Scope,
-    handler: Arc<dyn PullHandler>,
 }
 
 pub struct Runtime {
@@ -81,13 +87,11 @@ pub struct Runtime {
     transport: HttpTransport,
     limiter: RateLimiter,
     auth_keys: Mutex<HashMap<Addr, ([u8; 32], Instant)>>,
-    handlers: Mutex<HashMap<(MsgKind, Addr), Registered>>,
+    handlers: Mutex<HashMap<(MsgKind, Addr), Arc<dyn PullHandler>>>,
     erased: Mutex<HashSet<Addr>>,
-    /// Held while an attempt's `dkr_seed` may be created: every DKR of the attempt deals from
-    /// the same one, so two dealers must never both sample it.
-    seed_lock: tokio::sync::Mutex<()>,
     warned: Mutex<HashSet<String>>,
     listening: OnceCell<()>,
+    versions_read_at: Mutex<Option<Instant>>,
 }
 
 static SHARED: OnceCell<Arc<Runtime>> = OnceCell::const_new();
@@ -105,10 +109,7 @@ impl Runtime {
     async fn open(connect: &Connect) -> Result<Runtime> {
         let rpc = AptosRpc::new_with_gas_key(connect.rpc_url.clone(), connect.rpc_api_key.clone(), connect.rpc_gas_key.clone());
         let sk = parse_ed25519_signing_key_hex(&connect.account_sk_hex)?;
-        let mut chain = AptosPqChain::new(rpc, &normalize_account_addr(&connect.account_addr), sk.clone())?;
-        if let Some(ace) = &connect.ace_contract {
-            chain = chain.pinned_to(parse_addr(&normalize_account_addr(ace))?);
-        }
+        let chain = AptosPqChain::new(rpc, &normalize_account_addr(&connect.account_addr), sk.clone())?;
         let store = crate::state_store::open_state_store(Some(&connect.state_store))
             .await?
             .ok_or_else(|| anyhow!("--state-store is required"))?;
@@ -122,9 +123,9 @@ impl Runtime {
             auth_keys: Mutex::new(HashMap::new()),
             handlers: Mutex::new(HashMap::new()),
             erased: Mutex::new(HashSet::new()),
-            seed_lock: tokio::sync::Mutex::new(()),
             warned: Mutex::new(HashSet::new()),
             listening: OnceCell::new(),
+            versions_read_at: Mutex::new(None),
         })
     }
 
@@ -155,9 +156,11 @@ impl Runtime {
         }
     }
 
-    /// The pull route on `port`, for a process that has no HTTP server of its own. The first call
-    /// binds; later calls find it bound.
-    pub async fn serve_on(self: &Arc<Self>, port: u16) -> Result<()> {
+    /// Serve the pull route on the port the process was configured with, if it was. The first
+    /// call binds; later calls find it bound. A process that has no port (the maintainer, which
+    /// mounts [`pq_router`] on its own server) does nothing.
+    pub async fn start_handling(self: &Arc<Self>) -> Result<()> {
+        let Some(port) = self.connect.serve_port else { return Ok(()) };
         let rt = self.clone();
         self.listening
             .get_or_try_init(|| async move {
@@ -175,6 +178,22 @@ impl Runtime {
             .map(|_| ())
     }
 
+    /// Read which version runs the network from the core, at most every [`VERSIONS_TTL`], so that
+    /// writes to a version that no longer runs it are skipped. Called by the protocol loops.
+    pub async fn refresh_versions(&self) {
+        {
+            let mut at = self.versions_read_at.lock().unwrap();
+            if at.is_some_and(|t| t.elapsed() < VERSIONS_TTL) {
+                return;
+            }
+            *at = Some(Instant::now());
+        }
+        let core = parse_addr(&normalize_account_addr(&self.connect.ace_core));
+        if let Err(e) = async { self.chain.follow_core(&core?).await }.await {
+            wlog!("pq: read the current version from the core: {:#}", e);
+        }
+    }
+
     // ── Epoch changes: erasure ───────────────────────────────────────────────
 
     /// The share of `keypair_id` stored under epoch change `ec`, with the session that produced it.
@@ -186,32 +205,20 @@ impl Runtime {
     }
 
     /// Epoch changes this node holds material of: every epoch change with a seed, share or
-    /// scratch stored under it, and every attempt with an `att/<A>/` entry under another one.
+    /// scratch stored under it.
     pub async fn held_epoch_changes(&self) -> Vec<Addr> {
-        let mut held: HashSet<Addr> = self.store.epoch_changes().await.into_iter().collect();
-        for (_, name) in self.store.scratch_entries("att/").await {
-            let id = name.strip_prefix("att/").and_then(|r| r.get(..64)).and_then(|h| hex::decode(h).ok());
-            if let Some(a) = id.and_then(|b| Addr::try_from(b.as_slice()).ok()) {
-                held.insert(a);
-            }
-        }
-        let mut out: Vec<Addr> = held.into_iter().collect();
-        out.sort();
-        out
+        let mut held: Vec<Addr> = self.store.epoch_changes().await;
+        held.retain(|ns| *ns != SESSIONS_NS);
+        held.sort();
+        held
     }
 
-    /// Erase everything of epoch change `ec`: what is stored under it (epoch seed, any share
-    /// assembled in it, its scratch) and every `att/<ec>/` entry under any epoch change
-    /// (`a_j(β_i)`, `dkr_seed`), plus the handlers (and their caches) of its sessions. Protocol
-    /// instances of it stop. Returns the number of store entries deleted.
+    /// Erase everything stored under epoch change `ec` (epoch seed, any share assembled in it,
+    /// its scratch). Protocol instances of it stop. Returns the number of store entries deleted.
     pub async fn erase_attempt(&self, ec: &Addr) -> Result<usize> {
         self.erased.lock().unwrap().insert(*ec);
-        self.handlers.lock().unwrap().retain(|_, r| r.scope.ns != *ec && r.scope.old_ns != Some(*ec));
-        let entries = self.store.scratch_entries(&keys::attempt_prefix(ec)).await;
-        self.store.delete_scratch_entries(&entries).await?;
         let r = self.store.gc_where(|e| e != ec).await?;
-        Ok(entries.len()
-            + r.seeds_deleted.len()
+        Ok(r.seeds_deleted.len()
             + r.shares_deleted.len()
             + r.scratch_deleted.len()
             + r.ledger_versions_deleted.len())
@@ -219,11 +226,6 @@ impl Runtime {
 
     pub fn is_erased(&self, ec: &Addr) -> bool {
         self.erased.lock().unwrap().contains(ec)
-    }
-
-    /// Serialize the creation of `dkr_seed`s (see the field).
-    pub async fn lock_seed_creation(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.seed_lock.lock().await
     }
 
     // ── Pull client ──────────────────────────────────────────────────────────
@@ -296,10 +298,15 @@ impl Runtime {
 
     // ── Pull server ──────────────────────────────────────────────────────────
 
-    /// Answer pulls of `kind` for `session` with `handler`, for as long as `scope`'s epoch change
-    /// is not erased. Replaces the handler of an earlier registration of the same item.
-    pub fn register(&self, kind: MsgKind, session: Addr, scope: Scope, handler: Arc<dyn PullHandler>) {
-        self.handlers.lock().unwrap().insert((kind, session), Registered { scope, handler });
+    /// Answer pulls of `kind` for `session` with `handler`. Replaces the handler of an earlier
+    /// registration of the same item.
+    pub fn register(&self, kind: MsgKind, session: Addr, handler: Arc<dyn PullHandler>) {
+        self.handlers.lock().unwrap().insert((kind, session), handler);
+    }
+
+    /// Stop answering pulls of `kind` for `session`, and drop what the handler caches.
+    pub fn unregister(&self, kind: MsgKind, session: &Addr) {
+        self.handlers.lock().unwrap().remove(&(kind, *session));
     }
 
     /// The requester's on-chain authentication key (cached for [`AUTH_KEY_CACHE_TTL`]).
@@ -338,7 +345,7 @@ impl Runtime {
 
     /// [`Runtime::serve`] after the signature (or for this node's own pulls).
     async fn serve_verified(&self, kind: MsgKind, r: &PullRequest) -> ServeResult {
-        let handler = self.handlers.lock().unwrap().get(&(kind, r.session)).map(|h| h.handler.clone());
+        let handler = self.handlers.lock().unwrap().get(&(kind, r.session)).cloned();
         match handler {
             Some(h) => h.handle(self, r).await,
             None => Err(not_ready("this node is not serving that session yet")),

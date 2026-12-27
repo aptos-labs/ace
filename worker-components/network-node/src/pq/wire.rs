@@ -27,19 +27,22 @@
 //! inside `ct`, so serving `ct_{j,k}` only to `k` also serves z only to recipients. The backend
 //! checks z against the on-chain `z_hash`.
 //!
-//! **Masked opening** (response to a [`MsgKind::Opening`] pull; DKR old holder `i` → new holder
-//! `k`, protocols.md §6.4 step 3). Not on chain, so it is **signed** with the sender's account
+//! **Aggregate share** (response to a [`MsgKind::Aggregate`] pull; `pq_recon` holder `i` → another
+//! holder, protocols.md §6.4 step 2). Not on chain, so it is **signed** with the sender's account
 //! key over
 //!
 //! ```text
-//! "ACE-PQ-DKR-OPENING-v1" ‖ dkr_session (32) ‖ u64 sender_pos ‖ recipient (32) ‖ SHA3-256(ct)
+//! "ACE-PQ-RECON-AGGREGATE-v1" ‖ recon_session (32) ‖ u64 sender_pos ‖ SHA3-256(share)
 //! ```
 //!
 //! and the receiver checks the signature against the sender's on-chain authentication key and
-//! that `current_nodes[sender_pos] == sender`. Without this an outsider could inject more than
-//! `f` openings and defeat RS decoding. `ct` is BCS(`pke::Ciphertext::XWing`) of the pilvi
-//! masked-opening wire object (kind `0x03`, header index `sender_pos`) under the recipient's
-//! share key for `recipient_epoch_change`, with AD [`opening_ad`] (defense in depth).
+//! that `holders[sender_pos] == sender`. Without this an outsider could inject more than `f`
+//! aggregate shares and defeat error correction. `share` is the pilvi masked-opening wire object
+//! (kind `0x03`, header index `sender_pos`). It is not encrypted: once the reconstructed value is
+//! public, so is everything these shares determine beyond it.
+//!
+//! **Result** (response to a [`MsgKind::Result`] pull): the reconstructed value itself, which is
+//! public. The asker checks its hash against the on-chain `pq_recon` result.
 
 use super::types::Addr;
 use anyhow::{anyhow, Result};
@@ -49,10 +52,8 @@ use sha3::{Digest, Sha3_256};
 
 /// Current version of every message format here.
 pub const WIRE_VERSION: u8 = 1;
-/// Signature domain of a masked opening.
-pub const OPENING_SIG_DST: &[u8] = b"ACE-PQ-DKR-OPENING-v1";
-/// X-Wing associated-data prefix of a masked opening.
-pub const OPENING_AD_DST: &[u8] = b"ACE-PQ-DKR-OPENING-v1/ct";
+/// Signature domain of an aggregate share.
+pub const AGGREGATE_SIG_DST: &[u8] = b"ACE-PQ-RECON-AGGREGATE-v1";
 /// Signature domain of a pull request.
 pub const PULL_SIG_DST: &[u8] = b"ACE-PQ-PULL-v1";
 /// The one PQ route: `POST` a [`SignedPullRequest`], get the item (BCS) back.
@@ -69,23 +70,26 @@ pub enum MsgKind {
     /// `ct_{j,k}` (with z inside) of one VSS position, from its dealer. `session` is the
     /// `pq_vss` session, `requester_pos` the requester's global position in it.
     Dealing,
-    /// The masked opening of the responder (an old holder) for new holder `requester_pos`.
-    /// `session` is the `pq_dkr` session.
-    Opening,
+    /// The aggregate share of the responder (a holder of the `pq_recon` session `session`).
+    Aggregate,
+    /// The reconstructed value of the `pq_recon` session `session`.
+    Result,
 }
 
 impl MsgKind {
     pub fn code(self) -> u8 {
         match self {
             MsgKind::Dealing => 0,
-            MsgKind::Opening => 1,
+            MsgKind::Aggregate => 1,
+            MsgKind::Result => 2,
         }
     }
 
     pub fn from_code(c: u8) -> Option<Self> {
         match c {
             0 => Some(MsgKind::Dealing),
-            1 => Some(MsgKind::Opening),
+            1 => Some(MsgKind::Aggregate),
+            2 => Some(MsgKind::Result),
             _ => None,
         }
     }
@@ -97,13 +101,13 @@ pub struct PullRequest {
     pub version: u8,
     /// [`MsgKind::code`].
     pub kind: u8,
-    /// Dealing: the `pq_vss` session; opening: the `pq_dkr` session.
+    /// Dealing: the `pq_vss` session; aggregate and result: the `pq_recon` session.
     pub session: Addr,
     pub requester: Addr,
     /// Dealing: the requester's global position in the VSS session (dual: old segment first);
-    /// opening: its new-committee index `k`.
+    /// aggregate: its index among the holders; result: not checked.
     pub requester_pos: u64,
-    /// The node asked (the dealer, or the old holder). Another node rejects the request.
+    /// The node asked (the dealer, or a holder). Another node rejects the request.
     pub responder: Addr,
 }
 
@@ -128,23 +132,17 @@ pub struct DealingMsg {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpeningMsg {
+pub struct AggregateMsg {
     pub version: u8,
-    pub dkr_session: Addr,
+    pub recon_session: Addr,
     pub sender: Addr,
-    /// Old committee index i (= `current_nodes` index).
+    /// Index among the session's holders.
     pub sender_pos: u64,
-    pub recipient: Addr,
-    /// New committee index k (= `new_nodes` index).
-    pub recipient_pos: u64,
-    /// The DKR's `epoch_change`: the attempt whose seed derives the key `ct` is encrypted to
-    /// (the one `pq_dkr::Session.new_infos[recipient_pos]` lists).
-    pub recipient_epoch_change: Addr,
-    /// BCS(`pke::Ciphertext`) of the pilvi masked opening (kind 0x03).
-    pub ct: Vec<u8>,
+    /// The pilvi masked-opening wire object (kind 0x03).
+    pub share: Vec<u8>,
     /// Sender's Ed25519 public key (32 bytes).
     pub sender_pk: Vec<u8>,
-    /// Ed25519 signature over [`opening_signing_message`] (64 bytes).
+    /// Ed25519 signature over [`aggregate_signing_message`] (64 bytes).
     pub sig: Vec<u8>,
 }
 
@@ -152,14 +150,13 @@ pub fn sha3(bytes: &[u8]) -> [u8; 32] {
     Sha3_256::digest(bytes).into()
 }
 
-/// The bytes a masked-opening sender signs.
-pub fn opening_signing_message(dkr_session: &Addr, sender_pos: u64, recipient: &Addr, ct: &[u8]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(OPENING_SIG_DST.len() + 32 + 8 + 32 + 32);
-    m.extend_from_slice(OPENING_SIG_DST);
-    m.extend_from_slice(dkr_session);
+/// The bytes an aggregate-share sender signs.
+pub fn aggregate_signing_message(recon_session: &Addr, sender_pos: u64, share: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(AGGREGATE_SIG_DST.len() + 32 + 8 + 32);
+    m.extend_from_slice(AGGREGATE_SIG_DST);
+    m.extend_from_slice(recon_session);
     m.extend_from_slice(&sender_pos.to_le_bytes());
-    m.extend_from_slice(recipient);
-    m.extend_from_slice(&sha3(ct));
+    m.extend_from_slice(&sha3(share));
     m
 }
 
@@ -208,15 +205,6 @@ impl SignedPullRequest {
     }
 }
 
-/// X-Wing associated data of a masked opening.
-pub fn opening_ad(dkr_session: &Addr, sender_pos: u64, recipient_pos: u64) -> Vec<u8> {
-    let mut ad = OPENING_AD_DST.to_vec();
-    ad.extend_from_slice(dkr_session);
-    ad.extend_from_slice(&sender_pos.to_le_bytes());
-    ad.extend_from_slice(&recipient_pos.to_le_bytes());
-    ad
-}
-
 /// Aptos single-key Ed25519 authentication key: SHA3-256(pk ‖ 0x00).
 pub fn ed25519_auth_key(pk: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha3_256::new();
@@ -225,39 +213,26 @@ pub fn ed25519_auth_key(pk: &[u8; 32]) -> [u8; 32] {
     h.finalize().into()
 }
 
-impl OpeningMsg {
+impl AggregateMsg {
     /// Build and sign.
-    #[allow(clippy::too_many_arguments)]
-    pub fn signed(
-        sk: &ed25519_dalek::SigningKey,
-        dkr_session: Addr,
-        sender: Addr,
-        sender_pos: u64,
-        recipient: Addr,
-        recipient_pos: u64,
-        recipient_epoch_change: Addr,
-        ct: Vec<u8>,
-    ) -> Self {
-        let sig = sk.sign(&opening_signing_message(&dkr_session, sender_pos, &recipient, &ct));
-        OpeningMsg {
+    pub fn signed(sk: &ed25519_dalek::SigningKey, recon_session: Addr, sender: Addr, sender_pos: u64, share: Vec<u8>) -> Self {
+        let sig = sk.sign(&aggregate_signing_message(&recon_session, sender_pos, &share));
+        AggregateMsg {
             version: WIRE_VERSION,
-            dkr_session,
+            recon_session,
             sender,
             sender_pos,
-            recipient,
-            recipient_pos,
-            recipient_epoch_change,
-            ct,
+            share,
             sender_pk: sk.verifying_key().to_bytes().to_vec(),
             sig: sig.to_bytes().to_vec(),
         }
     }
 
     /// Check the signature and that `sender_pk` is the key behind `expected_auth_key` (the
-    /// sender's on-chain authentication key). Does not check the sender's committee position.
+    /// sender's on-chain authentication key). Does not check the sender's position.
     pub fn verify_signature(&self, expected_auth_key: &[u8; 32]) -> Result<()> {
-        let msg = opening_signing_message(&self.dkr_session, self.sender_pos, &self.recipient, &self.ct);
-        verify_ed25519(&self.sender_pk, &self.sig, &msg, expected_auth_key, "masked opening")
+        let msg = aggregate_signing_message(&self.recon_session, self.sender_pos, &self.share);
+        verify_ed25519(&self.sender_pk, &self.sig, &msg, expected_auth_key, "aggregate share")
     }
 }
 
@@ -287,10 +262,10 @@ pub fn decode_pull_request(b: &[u8]) -> Result<(MsgKind, SignedPullRequest)> {
     Ok((kind, m))
 }
 
-pub fn decode_opening(b: &[u8]) -> Result<OpeningMsg> {
-    let m: OpeningMsg = bcs::from_bytes(b).map_err(|e| anyhow!("opening BCS decode: {e}"))?;
+pub fn decode_aggregate(b: &[u8]) -> Result<AggregateMsg> {
+    let m: AggregateMsg = bcs::from_bytes(b).map_err(|e| anyhow!("aggregate share BCS decode: {e}"))?;
     if m.version != WIRE_VERSION {
-        return Err(anyhow!("unsupported opening version {}", m.version));
+        return Err(anyhow!("unsupported aggregate share version {}", m.version));
     }
     Ok(m)
 }
@@ -313,11 +288,11 @@ mod tests {
     }
 
     #[test]
-    fn signed_opening_round_trip_and_tamper() {
+    fn signed_aggregate_round_trip_and_tamper() {
         let k = sk(1);
         let auth = ed25519_auth_key(&k.verifying_key().to_bytes());
-        let m = OpeningMsg::signed(&k, [9; 32], [1; 32], 2, [5; 32], 3, [7; 32], vec![1, 2, 3]);
-        let m2 = decode_opening(&encode(&m)).unwrap();
+        let m = AggregateMsg::signed(&k, [9; 32], [1; 32], 2, vec![1, 2, 3]);
+        let m2 = decode_aggregate(&encode(&m)).unwrap();
         assert_eq!(m, m2);
         m2.verify_signature(&auth).unwrap();
 
@@ -330,13 +305,10 @@ mod tests {
         t.sender_pos = 1;
         assert!(t.verify_signature(&auth).is_err());
         let mut t = m2.clone();
-        t.recipient = [6; 32];
+        t.recon_session = [8; 32];
         assert!(t.verify_signature(&auth).is_err());
         let mut t = m2.clone();
-        t.dkr_session = [8; 32];
-        assert!(t.verify_signature(&auth).is_err());
-        let mut t = m2.clone();
-        t.ct.push(0);
+        t.share.push(0);
         assert!(t.verify_signature(&auth).is_err());
         // Unsigned.
         let mut t = m2.clone();
@@ -351,9 +323,9 @@ mod tests {
     fn signed_pull_request_round_trip_and_tamper() {
         let k = sk(4);
         let auth = ed25519_auth_key(&k.verifying_key().to_bytes());
-        let m = SignedPullRequest::signed(&k, MsgKind::Opening, [9; 32], [4; 32], 3, [1; 32]);
+        let m = SignedPullRequest::signed(&k, MsgKind::Aggregate, [9; 32], [4; 32], 3, [1; 32]);
         let (kind, m2) = decode_pull_request(&encode(&m)).unwrap();
-        assert_eq!((kind, &m2), (MsgKind::Opening, &m));
+        assert_eq!((kind, &m2), (MsgKind::Aggregate, &m));
         m2.verify_signature(&auth).unwrap();
         assert!(encode(&m).len() < MAX_REQUEST_BYTES);
 

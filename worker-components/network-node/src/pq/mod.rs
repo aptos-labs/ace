@@ -57,7 +57,7 @@ pub mod wire;
 
 pub use chain::{AptosPqChain, PqChain};
 pub use maintainer::{NetworkObservation, PqMaintainer, RunningEpochChange};
-pub use protocols::{dkg, dkr, vss_dealer, vss_recipient};
+pub use protocols::{dkg, dkr_dst, dkr_src, recon, vss_dealer, vss_recipient};
 pub use runtime::{Connect, Runtime};
 pub use transport::{pq_router, HttpTransport, PqServe, PqServeTarget};
 pub use types::{Addr, VssLayout};

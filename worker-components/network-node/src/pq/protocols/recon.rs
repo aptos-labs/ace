@@ -49,7 +49,7 @@ pub struct RunConfig {
 
 /// Run this node's part of the reconstruction until the value is public and this node has it (or
 /// the session failed), then (in a process with a serve port) keep serving peers until
-/// `shutdown_rx` fires. The handlers stay registered until [`stop_serving`] is called.
+/// `shutdown_rx` fires. The handlers are served for a TTL after the last [`keep_serving`].
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
     let (chain, store) = (cfg.connect.chain()?, cfg.connect.store().await?);
     let server = http_server::init_or_get(cfg.serve_port)?;
@@ -68,12 +68,13 @@ pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<(
     until_shutdown(shutdown_rx, cfg.serve_port.is_some(), work).await
 }
 
-/// Stop serving the reconstruction `id` to peers. (The value this node kept of it is erased by
-/// the maintainer, by tag.)
-pub fn stop_serving(id: &Addr) {
+/// Keep serving the reconstruction `id` to peers for another TTL. The reconstruction's own loop
+/// does so while it runs; whoever still needs its value served afterwards (a DKR's old holder,
+/// until the new holders have it) calls this each iteration.
+pub fn keep_serving(id: &Addr) {
     if let Ok(server) = http_server::init_or_get(None) {
-        server.unregister(MsgKind::Aggregate, id);
-        server.unregister(MsgKind::Result, id);
+        server.renew(MsgKind::Aggregate, id);
+        server.renew(MsgKind::Result, id);
     }
 }
 
@@ -141,6 +142,7 @@ impl Recon {
     /// One step. `true`: nothing is left to do.
     async fn advance(&self) -> Result<bool> {
         self.chain.refresh_versions().await;
+        keep_serving(&self.id);
         let r = self.chain.pq_recon(&self.id).await?;
         match r.state_code {
             RECON_STATE_FAIL => Ok(true),

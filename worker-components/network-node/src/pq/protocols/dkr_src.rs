@@ -18,7 +18,7 @@ use super::super::chain::*;
 use super::super::chain::AptosPqChain;
 use super::super::shares::{has_share_from, Tags};
 use super::super::types::{addr_hex, parse_addr, Addr};
-use super::common::{as_child, phase_expired, retry, should_touch, until_shutdown, Children, Connect, VssClients};
+use super::common::{phase_expired, retry, should_touch, until_shutdown, Children, Connect, VssClients};
 use super::recon;
 use ace_state_store::PqState;
 use anyhow::{bail, Result};
@@ -64,7 +64,7 @@ pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<(
 #[derive(Default)]
 struct State {
     vss: VssClients,
-    recon: Children,
+    recon: Children<Addr>,
 }
 
 struct Src {
@@ -89,17 +89,11 @@ impl Src {
         }
         let Some(i) = d.current_nodes.iter().position(|a| *a == chain.me()) else { return Ok(true) };
         if matches!(d.state_code, DKR_STATE_DONE | DKR_STATE_FAIL) {
-            st.vss.stop().await;
-            st.recon.stop().await;
-            if d.recon_session != [0u8; 32] {
-                recon::stop_serving(&d.recon_session);
-            }
             return Ok(true);
         }
         if d.state_code == DKR_STATE_DUAL_GEN_MASK {
             self.deal_and_hold(st, &d, i).await?;
         } else {
-            st.vss.stop().await;
             self.reconstruct(st, &d);
         }
         if self.should_touch(&d, i).await {
@@ -114,7 +108,7 @@ impl Src {
     async fn deal_and_hold(&self, st: &mut State, d: &PqDkrSession, i: usize) -> Result<()> {
         let can_deal = has_share_from(&self.store, &self.prev).await?;
         let dealer = if can_deal { d.vss_sessions.get(i).copied() } else { None };
-        st.vss.discover(&self.connect, &self.tags, self.serve_port, &self.pke_dk_hex, &d.vss_sessions, dealer);
+        st.vss.ensure(&self.connect, &self.tags, self.serve_port, &self.pke_dk_hex, &d.vss_sessions, dealer);
         Ok(())
     }
 
@@ -127,7 +121,10 @@ impl Src {
             tag: self.tags.new.clone(),
             old_tag: self.tags.old.clone(),
         };
-        st.recon.start(d.recon_session, as_child("recon", d.recon_session, move |rx| recon::run(cfg, rx)));
+        st.recon.ensure(d.recon_session, &format!("recon {}", hex::encode(&d.recon_session[..4])), move |rx| recon::run(cfg, rx));
+        // What the reconstruction serves (its value, to the new holders) is kept served while the
+        // DKR runs, also once the reconstruction itself is done.
+        recon::keep_serving(&d.recon_session);
     }
 
     /// Every old holder while the dual sessions are being created (each touch creates one); then

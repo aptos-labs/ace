@@ -15,7 +15,7 @@ use super::super::keys;
 use super::super::chain::AptosPqChain;
 use super::super::shares::short;
 use super::super::types::{addr_hex, parse_addr, Addr};
-use super::common::{as_child, until_shutdown, Children, Connect, POLL_INTERVAL};
+use super::common::{until_shutdown, until_stopped, Children, Connect, POLL_INTERVAL};
 use super::{dkg, dkr_dst, dkr_src};
 use crate::wlog;
 use ace_state_store::PqState;
@@ -78,23 +78,27 @@ async fn epoch_dk(env: &Env, ec: &Addr) -> Result<Option<String>> {
     keys::epoch_dk_wire_hex(&env.store, ec).await
 }
 
-/// Build a child's configuration from its session, retrying until the chain answers.
-async fn with_config<C, F, Fut>(role: &str, s: Addr, build: F) -> C
+/// Build a child's configuration from its session, retrying until the chain answers; `None` if
+/// the child is told to stop meanwhile.
+async fn with_config<C, F, Fut>(role: &str, s: Addr, stop: &mut oneshot::Receiver<()>, build: F) -> Option<C>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<C>>,
 {
-    loop {
-        match build().await {
-            Ok(c) => return c,
-            Err(e) => wlog!("pq: [{role} {}] read the session: {e:#}", short(&s)),
+    let attempt = async {
+        loop {
+            match build().await {
+                Ok(c) => return c,
+                Err(e) => wlog!("pq: [{role} {}] read the session: {e:#}", short(&s)),
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
+    };
+    until_stopped(stop, attempt).await
 }
 
-async fn dkg_child(env: Arc<Env>, s: Addr) {
-    let cfg = with_config("dkg", s, || async {
+async fn dkg_child(env: Arc<Env>, s: Addr, mut stop: oneshot::Receiver<()>) -> Result<()> {
+    let cfg = with_config("dkg", s, &mut stop, || async {
         let g = env.chain.pq_dkg(&s).await?;
         Ok(dkg::RunConfig {
             connect: env.connect.clone(),
@@ -105,11 +109,14 @@ async fn dkg_child(env: Arc<Env>, s: Addr) {
         })
     })
     .await;
-    as_child("dkg", s, move |rx| dkg::run(cfg, rx)).await
+    match cfg {
+        Some(cfg) => dkg::run(cfg, stop).await,
+        None => Ok(()),
+    }
 }
 
-async fn dkr_src_child(env: Arc<Env>, s: Addr) {
-    let cfg = with_config("dkr src", s, || async {
+async fn dkr_src_child(env: Arc<Env>, s: Addr, mut stop: oneshot::Receiver<()>) -> Result<()> {
+    let cfg = with_config("dkr src", s, &mut stop, || async {
         let d = env.chain.pq_dkr(&s).await?;
         Ok(dkr_src::RunConfig {
             connect: env.connect.clone(),
@@ -122,11 +129,14 @@ async fn dkr_src_child(env: Arc<Env>, s: Addr) {
         })
     })
     .await;
-    as_child("dkr src", s, move |rx| dkr_src::run(cfg, rx)).await
+    match cfg {
+        Some(cfg) => dkr_src::run(cfg, stop).await,
+        None => Ok(()),
+    }
 }
 
-async fn dkr_dst_child(env: Arc<Env>, s: Addr) {
-    let cfg = with_config("dkr dst", s, || async {
+async fn dkr_dst_child(env: Arc<Env>, s: Addr, mut stop: oneshot::Receiver<()>) -> Result<()> {
+    let cfg = with_config("dkr dst", s, &mut stop, || async {
         let d = env.chain.pq_dkr(&s).await?;
         Ok(dkr_dst::RunConfig {
             connect: env.connect.clone(),
@@ -137,45 +147,45 @@ async fn dkr_dst_child(env: Arc<Env>, s: Addr) {
         })
     })
     .await;
-    as_child("dkr dst", s, move |rx| dkr_dst::run(cfg, rx)).await
+    match cfg {
+        Some(cfg) => dkr_dst::run(cfg, stop).await,
+        None => Ok(()),
+    }
 }
 
+/// Follow the attempt until it is over: each iteration renews the protocols it calls for, the DKGs
+/// and DKRs it has created so far. When it is over, this ends and so do they.
 async fn follow(env: Arc<Env>, id: Addr, role: Role) {
-    let mut children = Children::default();
+    let mut children: Children<Addr> = Children::default();
     let mut registration = JoinSet::new();
     if matches!(role, Role::Incoming | Role::Source { register: true }) {
         registration.spawn(register_if_needed(env.clone(), id));
     }
     loop {
-        // The sub-sessions are read after the attempt is found over, so none is missed.
-        let over = env.chain.epoch_change_over(&id).await;
-        start_children(&env, &id, role, &mut children).await;
-        if matches!(over, Ok(true)) {
-            registration.shutdown().await;
-            if children.is_idle() {
-                return;
-            }
-        }
-        if let Err(e) = over {
-            wlog!("pq: [epoch change {}] read the attempt: {e:#}", short(&id));
+        match env.chain.epoch_change_over(&id).await {
+            Ok(true) => return,
+            Ok(false) => ensure_children(&env, &id, role, &mut children).await,
+            Err(e) => wlog!("pq: [epoch change {}] read the attempt: {e:#}", short(&id)),
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
-async fn start_children(env: &Arc<Env>, id: &Addr, role: Role, children: &mut Children) {
+async fn ensure_children(env: &Arc<Env>, id: &Addr, role: Role, children: &mut Children<Addr>) {
     match env.chain.epoch_change_subsessions(id).await {
         Ok((dkrs, dkgs)) => {
             for s in dkrs {
+                let env = env.clone();
                 if matches!(role, Role::Source { .. }) {
-                    children.start(s, dkr_src_child(env.clone(), s));
+                    children.ensure(s, &format!("dkr src {}", short(&s)), move |stop| dkr_src_child(env, s, stop));
                 } else {
-                    children.start(s, dkr_dst_child(env.clone(), s));
+                    children.ensure(s, &format!("dkr dst {}", short(&s)), move |stop| dkr_dst_child(env, s, stop));
                 }
             }
             if role == Role::Incoming {
                 for s in dkgs {
-                    children.start(s, dkg_child(env.clone(), s));
+                    let env = env.clone();
+                    children.ensure(s, &format!("dkg {}", short(&s)), move |stop| dkg_child(env, s, stop));
                 }
             }
         }

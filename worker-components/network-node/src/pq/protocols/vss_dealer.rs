@@ -89,6 +89,9 @@ impl Dealer {
     async fn work(&self) -> Result<()> {
         loop {
             self.chain.refresh_versions().await;
+            if let Ok(server) = http_server::init_or_get(None) {
+                server.renew(MsgKind::Dealing, &self.session);
+            }
             if !retry("vss dealer", &self.session, self.advance().await).await {
                 return Ok(());
             }

@@ -171,9 +171,9 @@ impl PqMaintainer {
             wlog!("network-node: [pq] {:#}", e);
             return;
         }
-        self.clients.lock().unwrap().reconcile(&self.connect, self.chain.me(), obs);
         let shown = obs.shown();
         let buffer_passed = self.buffer_passed(&shown);
+        self.clients.lock().unwrap().reconcile(&self.connect, self.chain.me(), obs, !buffer_passed);
         let secrets: Vec<(Addr, Addr)> =
             obs.pq_secrets.iter().zip(&obs.pq_secret_sessions).map(|((kid, _), session)| (*kid, *session)).collect();
         if let Err(e) = sync_epoch_index(&self.store, obs.epoch, &shown, buffer_passed, obs.ledger_version.is_some(), &secrets).await {

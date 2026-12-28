@@ -70,11 +70,10 @@ impl Dkg {
         let mut g = chain.pq_dkg(&id).await?;
         let Some(i) = g.workers.iter().position(|w| *w == chain.me()) else { return Ok(true) };
         if g.state == DKG_STATE_FAIL {
-            vss.stop().await;
             return Ok(true);
         }
         if dealing_phase(g.state) {
-            self.discover(vss, &g, i);
+            self.ensure_vss(vss, &g, i);
             let creating = g.state == DKG_STATE_START_VSSS;
             if creating
                 || should_touch(Some(i), g.workers.len())
@@ -83,12 +82,11 @@ impl Dkg {
                 chain.touch_pq_dkg(&id).await?;
                 g = chain.pq_dkg(&id).await?;
                 if dealing_phase(g.state) {
-                    self.discover(vss, &g, i);
+                    self.ensure_vss(vss, &g, i);
                 }
             }
         }
         if g.state == DKG_STATE_AWAIT_WORKER_ACKS {
-            vss.stop().await;
             self.derive_share_and_ack(&g, i).await?;
             if should_touch(Some(i), g.workers.len()) || phase_expired(chain, true, |now| now >= g.ack_deadline_micros).await {
                 chain.touch_pq_dkg(&id).await?;
@@ -96,7 +94,6 @@ impl Dkg {
             return Ok(false);
         }
         if g.state == DKG_STATE_DONE {
-            vss.stop().await;
             return Ok(true);
         }
         Ok(false)
@@ -115,8 +112,9 @@ impl Dkg {
         Ok(())
     }
 
-    fn discover(&self, vss: &mut VssClients, g: &PqDkgSession, i: usize) {
-        vss.discover(&self.connect, &self.tags, self.serve_port, &self.pke_dk_hex, &g.vss_sessions, g.vss_sessions.get(i).copied());
+    /// The VSS dealer and holders the dealing phase calls for.
+    fn ensure_vss(&self, vss: &mut VssClients, g: &PqDkgSession, i: usize) {
+        vss.ensure(&self.connect, &self.tags, self.serve_port, &self.pke_dk_hex, &g.vss_sessions, g.vss_sessions.get(i).copied());
     }
 
     /// DKG DONE: sum the contributions of every qualified dealer into this node's share and

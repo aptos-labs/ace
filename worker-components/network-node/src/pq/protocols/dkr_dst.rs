@@ -71,7 +71,6 @@ impl Dst {
         let d = chain.pq_dkr(&id).await?;
         let Some(k) = d.new_nodes.iter().position(|a| *a == chain.me()) else { return Ok(true) };
         if matches!(d.state_code, DKR_STATE_DONE | DKR_STATE_FAIL) {
-            vss.stop().await;
             return Ok(true);
         }
         if d.new_infos[k].is_none() {
@@ -79,9 +78,7 @@ impl Dst {
             return Ok(true);
         }
         if d.state_code == DKR_STATE_DUAL_GEN_MASK {
-            vss.discover(&self.connect, &self.tags, None, &self.pke_dk_hex, &d.vss_sessions, None);
-        } else {
-            vss.stop().await;
+            vss.ensure(&self.connect, &self.tags, None, &self.pke_dk_hex, &d.vss_sessions, None);
         }
         if d.state_code == DKR_STATE_AWAIT_NEW_HOLDER_ACKS {
             self.derive_share_and_ack(&d, k).await?;

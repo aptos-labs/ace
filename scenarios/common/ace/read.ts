@@ -35,6 +35,13 @@ export function nodeAddrs(state: StateView): AccountAddress[] {
     return state.nodes.map((n: NodeView) => n.addr);
 }
 
+/** `C::worker_config::get_user_endpoint` and `get_peer_endpoint` of `worker`. */
+export async function registeredEndpoints(core: AccountAddress, worker: AccountAddress): Promise<{ user: unknown; peer: unknown }> {
+    const [user] = await view(`${core.toStringLong()}::worker_config::get_user_endpoint`, [worker.toStringLong()]);
+    const [peer] = await view(`${core.toStringLong()}::worker_config::get_peer_endpoint`, [worker.toStringLong()]);
+    return { user, peer };
+}
+
 /** Long-hex strings, for comparing address lists. */
 export function longHex(addrs: AccountAddress[]): string[] {
     return addrs.map((a) => a.toStringLong());

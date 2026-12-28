@@ -9,7 +9,7 @@ import { submitOk } from '../chain';
 import { log, waitFor } from '../helpers';
 import { epochSpecBcs, type EpochSpec } from './epoch-spec';
 import { currentVersion, nodeAddrs, proposalQuorum, readNetwork, readStateView } from './read';
-import type { StateView } from './state-view';
+import type { EpochChangeView, StateView } from './state-view';
 
 /** A spec that keeps `state` as it is (same version, committee, duration and secrets, no new
  *  secret), with `change` applied. */
@@ -99,4 +99,22 @@ export async function waitForHandover(
         return false;
     }, timeoutMs, 2_000);
     return readStateView(from);
+}
+
+/**
+ * Without proposing, wait until the network starts the epoch change that ends epoch `s` when it
+ * runs out (a scheduled resharing); returns it. Throws if a proposal triggered it.
+ */
+export async function waitForScheduledEpochChange(core: AccountAddress, s: StateView): Promise<EpochChangeView> {
+    const endsInMs = Number((s.epochStartTimeMicros + s.epochDurationMicros) / 1000n) - Date.now();
+    log(`epoch ${s.epoch} runs out in ${Math.round(endsInMs / 1000)} s; nobody proposes`);
+    let info: EpochChangeView | undefined;
+    await waitFor('the scheduled epoch change', async () => {
+        const now = await readNetwork(core);
+        if (now.epoch !== s.epoch) throw new Error(`epoch ${now.epoch} began before its epoch change was seen`);
+        info = now.epochChangeInfo;
+        return info !== undefined;
+    }, Math.max(endsInMs, 0) + 180_000, 2_000);
+    if (info!.triggeringProposalIdx !== undefined) throw new Error('the epoch change was triggered by a proposal');
+    return info!;
 }

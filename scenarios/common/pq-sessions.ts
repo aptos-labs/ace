@@ -101,6 +101,21 @@ export async function readDkrSession(pkg: AccountAddress, session: AccountAddres
     return { currentNodes, newNodes, stateCode, vssSessions, qRho, recon, newHolderAcks };
 }
 
+/** The DKR is DONE, every dealing succeeded with every holder's ACK and no reveal, and every new
+ *  holder ACKed: everyone took part. */
+export async function assertDkrFullyAcked(pkg: AccountAddress, session: AccountAddress): Promise<void> {
+    const dkr = await readDkrSession(pkg, session);
+    const fail = (why: string) => { throw new Error(`DKR ${session.toStringLong()}: ${why}`); };
+    if (dkr.stateCode !== DKR_DONE) fail(`state ${dkr.stateCode}`);
+    if (dkr.qRho.length !== dkr.currentNodes.length) fail(`Q_rho has ${dkr.qRho.length} of ${dkr.currentNodes.length} dealers`);
+    for (const [j, s] of dkr.vssSessions.entries()) {
+        const vss = await readVssSession(pkg, s);
+        if (vss.stateCode !== VSS_SUCCESS) fail(`dealing ${j}: state ${vss.stateCode}`);
+        if (!vss.acks.every((a) => a) || vss.revealed.some((r) => r)) fail(`dealing ${j}: ACKs ${vss.acks}, reveals ${vss.revealed}`);
+    }
+    if (!dkr.newHolderAcks.every((a) => a)) fail(`new holder ACKs ${dkr.newHolderAcks}`);
+}
+
 export interface ReconState {
     holders: AccountAddress[];
     sources: AccountAddress[];

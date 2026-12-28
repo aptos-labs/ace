@@ -5,6 +5,7 @@
 //! touch policy and the shutdown convention of `run(cfg, shutdown_rx)`.
 
 use super::super::chain::{self, AptosPqChain, ChainConfig, PqChain};
+use super::super::shares::Tags;
 use super::super::types::{addr_hex, Addr};
 use super::{vss_dealer as dealer, vss_recipient as holder};
 use crate::wlog;
@@ -174,6 +175,7 @@ impl VssClients {
     pub fn discover(
         &mut self,
         connect: &Connect,
+        tags: &Tags,
         serve_port: Option<u16>,
         pke_dk_hex: &Option<String>,
         sessions: &[Addr],
@@ -184,12 +186,24 @@ impl VssClients {
         }
         if let Some(dk) = pke_dk_hex {
             for &s in sessions {
-                let cfg = holder::RunConfig { connect: connect.clone(), vss_session: addr_hex(&s), pke_dk_hex: dk.clone() };
+                let cfg = holder::RunConfig {
+                    connect: connect.clone(),
+                    vss_session: addr_hex(&s),
+                    pke_dk_hex: dk.clone(),
+                    tag: tags.new.clone(),
+                    old_tag: tags.old.clone(),
+                };
                 self.holders.start(s, as_child("vss holder", s, move |rx| holder::run(cfg, rx)));
             }
         }
         if let Some(s) = dealer {
-            let cfg = dealer::RunConfig { connect: connect.clone(), vss_session: addr_hex(&s), serve_port };
+            let cfg = dealer::RunConfig {
+                connect: connect.clone(),
+                vss_session: addr_hex(&s),
+                serve_port,
+                tag: tags.new.clone(),
+                old_tag: tags.old.clone(),
+            };
             self.dealers.start(s, as_child("vss dealer", s, move |rx| dealer::run(cfg, rx)));
         }
     }

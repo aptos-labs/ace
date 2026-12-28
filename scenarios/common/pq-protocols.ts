@@ -188,14 +188,13 @@ function filesUnder(dir: string): { path: string; bytes: number }[] {
     return out;
 }
 
-/** The node's state store holds a persisted share (`v1/ec/<attempt>/share/<secret>`): what a DKG
- *  or DKR leaves it. */
+/** The node's state store holds a persisted output share (`v1/shares/<session>/my-result`): what
+ *  a DKG or DKR leaves it. */
 export function hasSecretShare(dir: string): boolean {
-    return filesUnder(dir).some((f) => f.path.includes(`${path.sep}share${path.sep}`) && f.bytes >= SHARE_BYTES);
+    return filesUnder(dir).some((f) => f.path.includes(`${path.sep}shares${path.sep}`) && f.bytes >= SHARE_BYTES);
 }
 
-/** The node's state store holds a verified VSS share (`<session>/vss/<position>` of the sessions
- *  namespace). */
+/** The node's state store holds a verified VSS share (`v1/<holder role>/<session>/vss/<position>`). */
 export function hasVssShare(dir: string): boolean {
     return filesUnder(dir).some((f) => f.path.includes(`${path.sep}vss${path.sep}`) && f.bytes >= SHARE_BYTES);
 }

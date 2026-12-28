@@ -26,7 +26,8 @@ use super::request::handle_request;
 use super::state::{AppState, PullServerState};
 use super::status::{NodeStatus, PublicNodeConfig};
 use crate::secret_usage;
-use crate::secrets::{PqShareEntry, PqShareKey, RequestSecrets};
+use crate::secrets::{PqShareEntry, RequestSecrets};
+use ace_state_store::EpochIndex;
 use crate::verify::{AptosContractId, ContractId, PqEnvelope, PqPrfRequestPayload, WorkerRequest};
 use crate::ChainRpcConfig;
 
@@ -51,23 +52,24 @@ fn node_status() -> Arc<NodeStatus> {
 /// Secrets held in memory: the epoch keys and shares a test gives a node.
 #[derive(Default)]
 pub(crate) struct FixedSecrets {
-    pub epochs: HashMap<u64, [u8; 32]>,
+    pub epochs: HashMap<u64, EpochIndex>,
     pub keys: Vec<([u8; 32], pke_xwing::DecryptionKey)>,
-    pub shares: HashMap<PqShareKey, PqShareEntry>,
+    /// By producing session.
+    pub shares: HashMap<[u8; 32], PqShareEntry>,
 }
 
 #[async_trait::async_trait]
 impl RequestSecrets for FixedSecrets {
-    async fn epoch_change_of(&self, epoch: u64) -> anyhow::Result<Option<[u8; 32]>> {
-        Ok(self.epochs.get(&epoch).copied())
+    async fn epoch_index(&self, epoch: u64) -> anyhow::Result<Option<EpochIndex>> {
+        Ok(self.epochs.get(&epoch).cloned())
     }
 
     async fn epoch_dk(&self, ec: &[u8; 32]) -> anyhow::Result<Option<Arc<pke_xwing::DecryptionKey>>> {
         Ok(self.keys.iter().find(|(e, _)| e == ec).map(|(_, dk)| Arc::new(dk.clone())))
     }
 
-    async fn share(&self, keypair_id: &str, ec: &[u8; 32]) -> anyhow::Result<Option<PqShareEntry>> {
-        Ok(self.shares.get(&(keypair_id.to_string(), *ec)).cloned())
+    async fn share(&self, session: &[u8; 32]) -> anyhow::Result<Option<PqShareEntry>> {
+        Ok(self.shares.get(session).cloned())
     }
 }
 
@@ -119,9 +121,8 @@ fn keypair_id() -> [u8; 32] {
     [0xab; 32]
 }
 
-fn kid_str() -> String {
-    format!("0x{}", hex::encode(keypair_id()))
-}
+/// The session whose output is the node's share of `keypair_id()` in epoch `EPOCH`.
+const SESSION: [u8; 32] = [0x5e; 32];
 
 fn payload(epoch_change: [u8; 32]) -> PqPrfRequestPayload {
     PqPrfRequestPayload {
@@ -164,12 +165,12 @@ fn entry(share: &pilvi::Share, usage: u64) -> PqShareEntry {
 fn secrets_of(i: usize) -> FixedSecrets {
     let (_, sh) = shares();
     let mut pq = HashMap::new();
-    pq.insert(
-        (kid_str(), EC),
-        entry(&sh[i], secret_usage::USAGE_PILVI_DPRF_13824_Q318),
-    );
+    pq.insert(SESSION, entry(&sh[i], secret_usage::USAGE_PILVI_DPRF_13824_Q318));
     FixedSecrets {
-        epochs: HashMap::from([(EPOCH, EC), (EPOCH - 1, PREV_EC)]),
+        epochs: HashMap::from([
+            (EPOCH, EpochIndex { epoch_change: EC, secrets: vec![(keypair_id(), SESSION)] }),
+            (EPOCH - 1, EpochIndex { epoch_change: PREV_EC, secrets: vec![] }),
+        ]),
         keys: vec![(EC, epoch_key(&EC).1), (PREV_EC, epoch_key(&PREV_EC).1)],
         shares: pq,
     }
@@ -178,6 +179,11 @@ fn secrets_of(i: usize) -> FixedSecrets {
 /// An `AppState` over `secrets`.
 fn app_state_of(secrets: FixedSecrets) -> AppState {
     app_state_over(Some(Arc::new(secrets)))
+}
+
+/// What the node serves for `EPOCH`.
+async fn index_of(secrets: &FixedSecrets) -> EpochIndex {
+    secrets.epoch_index(EPOCH).await.unwrap().unwrap()
 }
 
 async fn post(state: AppState, body: String) -> (StatusCode, String) {

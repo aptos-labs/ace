@@ -67,6 +67,20 @@ struct ConnectArgs {
     state_store: String,
 }
 
+/// What a maintainer erases a protocol's material by: opaque strings given by whoever starts the
+/// protocol (a parent protocol passes its own on). A directory without a tag is never erased that
+/// way.
+#[derive(Parser)]
+struct TagArgs {
+    /// Tag of the material of the epoch change this protocol runs in.
+    #[arg(long)]
+    tag: Option<String>,
+    /// Tag of the material derived from an old share (a DKR's old holders, the first segment of a
+    /// dual VSS session): that of the epoch change it reshares from.
+    #[arg(long)]
+    old_tag: Option<String>,
+}
+
 /// The port of a command that serves peers: the endpoint its account registered must reach it.
 #[derive(Parser)]
 struct ServeArgs {
@@ -94,6 +108,8 @@ impl ConnectArgs {
 struct VssRecipientArgs {
     #[command(flatten)]
     connect: ConnectArgs,
+    #[command(flatten)]
+    tags: TagArgs,
     #[arg(long)]
     vss_session: String,
     /// The decryption key (`pke.DecryptionKey.toBytes()`, hex) of the key the session lists.
@@ -106,6 +122,8 @@ struct VssDealerArgs {
     #[command(flatten)]
     connect: ConnectArgs,
     #[command(flatten)]
+    tags: TagArgs,
+    #[command(flatten)]
     serve: ServeArgs,
     #[arg(long)]
     vss_session: String,
@@ -115,6 +133,8 @@ struct VssDealerArgs {
 struct DkgArgs {
     #[command(flatten)]
     connect: ConnectArgs,
+    #[command(flatten)]
+    tags: TagArgs,
     #[command(flatten)]
     serve: ServeArgs,
     #[arg(long)]
@@ -127,6 +147,8 @@ struct DkgArgs {
 struct DkrSrcArgs {
     #[command(flatten)]
     connect: ConnectArgs,
+    #[command(flatten)]
+    tags: TagArgs,
     #[command(flatten)]
     serve: ServeArgs,
     #[arg(long)]
@@ -150,6 +172,8 @@ enum EpochChangeRole {
 struct EpochChangeArgs {
     #[command(flatten)]
     connect: ConnectArgs,
+    #[command(flatten)]
+    tags: TagArgs,
     #[arg(long)]
     epoch_change_session: String,
     #[arg(long, value_enum)]
@@ -164,6 +188,8 @@ struct EpochChangeArgs {
 struct DkrDstArgs {
     #[command(flatten)]
     connect: ConnectArgs,
+    #[command(flatten)]
+    tags: TagArgs,
     #[arg(long)]
     dkr_session: String,
     #[arg(long)]
@@ -174,6 +200,8 @@ struct DkrDstArgs {
 struct ReconArgs {
     #[command(flatten)]
     connect: ConnectArgs,
+    #[command(flatten)]
+    tags: TagArgs,
     #[command(flatten)]
     serve: ServeArgs,
     #[arg(long)]
@@ -481,12 +509,24 @@ async fn main() {
         }
         Commands::PqVssRecipient(a) => {
             use network_node::pq::vss_recipient::{run, RunConfig};
-            let cfg = RunConfig { connect: a.connect.connect(), vss_session: a.vss_session, pke_dk_hex: a.pke_dk };
+            let cfg = RunConfig {
+                connect: a.connect.connect(),
+                vss_session: a.vss_session,
+                pke_dk_hex: a.pke_dk,
+                tag: a.tags.tag,
+                old_tag: a.tags.old_tag,
+            };
             finish("vss-recipient", run(cfg, shutdown_on_ctrl_c())).await
         }
         Commands::PqVssDealer(a) => {
             use network_node::pq::vss_dealer::{run, RunConfig};
-            let cfg = RunConfig { connect: a.connect.connect(), vss_session: a.vss_session, serve_port: Some(a.serve.serve_port) };
+            let cfg = RunConfig {
+                connect: a.connect.connect(),
+                vss_session: a.vss_session,
+                serve_port: Some(a.serve.serve_port),
+                tag: a.tags.tag,
+                old_tag: a.tags.old_tag,
+            };
             finish("vss-dealer", run(cfg, shutdown_on_ctrl_c())).await
         }
         Commands::PqDkg(a) => {
@@ -496,6 +536,7 @@ async fn main() {
                 dkg_session: a.dkg_session,
                 pke_dk_hex: Some(a.pke_dk),
                 serve_port: Some(a.serve.serve_port),
+                tag: a.tags.tag,
             };
             finish("pq-dkg", run(cfg, shutdown_on_ctrl_c())).await
         }
@@ -507,12 +548,20 @@ async fn main() {
                 prev_session: a.prev_session,
                 pke_dk_hex: Some(a.pke_dk),
                 serve_port: Some(a.serve.serve_port),
+                tag: a.tags.tag,
+                old_tag: a.tags.old_tag,
             };
             finish("pq-dkr-src", run(cfg, shutdown_on_ctrl_c())).await
         }
         Commands::PqDkrDst(a) => {
             use network_node::pq::dkr_dst::{run, RunConfig};
-            let cfg = RunConfig { connect: a.connect.connect(), dkr_session: a.dkr_session, pke_dk_hex: Some(a.pke_dk) };
+            let cfg = RunConfig {
+                connect: a.connect.connect(),
+                dkr_session: a.dkr_session,
+                pke_dk_hex: Some(a.pke_dk),
+                tag: a.tags.tag,
+                old_tag: a.tags.old_tag,
+            };
             finish("pq-dkr-dst", run(cfg, shutdown_on_ctrl_c())).await
         }
         Commands::PqEpochChange(a) => {
@@ -521,12 +570,24 @@ async fn main() {
                 EpochChangeRole::Source => Role::Source { register: a.register },
                 EpochChangeRole::Incoming => Role::Incoming,
             };
-            let cfg = RunConfig { connect: a.connect.connect(), epoch_change_session: a.epoch_change_session, role };
+            let cfg = RunConfig {
+                connect: a.connect.connect(),
+                epoch_change_session: a.epoch_change_session,
+                role,
+                tag: a.tags.tag,
+                old_tag: a.tags.old_tag,
+            };
             finish("pq-epoch-change", run(cfg, shutdown_on_ctrl_c())).await
         }
         Commands::PqRecon(a) => {
             use network_node::pq::recon::{run, RunConfig};
-            let cfg = RunConfig { connect: a.connect.connect(), recon_session: a.recon_session, serve_port: Some(a.serve.serve_port) };
+            let cfg = RunConfig {
+                connect: a.connect.connect(),
+                recon_session: a.recon_session,
+                serve_port: Some(a.serve.serve_port),
+                tag: a.tags.tag,
+                old_tag: a.tags.old_tag,
+            };
             finish("pq-recon", run(cfg, shutdown_on_ctrl_c())).await
         }
     }

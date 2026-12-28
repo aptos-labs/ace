@@ -39,7 +39,7 @@ use std::sync::Arc;
 
 pub use file::FileStore;
 pub use memory::MemoryStore;
-pub use typed::{epoch_change_hex, GcReport, PqState};
+pub use typed::{epoch_change_hex, EpochIndex, GcReport, PqState, Role};
 pub use url_spec::{Backend, StoreUrl};
 
 #[cfg(feature = "redis")]

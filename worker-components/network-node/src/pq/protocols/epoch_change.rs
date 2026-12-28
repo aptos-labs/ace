@@ -31,6 +31,10 @@ pub struct RunConfig {
     /// The attempt's `epoch_change` session.
     pub epoch_change_session: String,
     pub role: Role,
+    /// What the maintainer erases the attempt's material by, given to every protocol it starts:
+    /// `tag` is the attempt itself, `old_tag` the epoch change the attempt reshares from.
+    pub tag: Option<String>,
+    pub old_tag: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,11 +52,19 @@ struct Env {
     chain: Arc<AptosPqChain>,
     store: Arc<PqState>,
     connect: Connect,
+    tag: Option<String>,
+    old_tag: Option<String>,
 }
 
 /// Run this node's side of the attempt until it is over.
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
-    let env = Arc::new(Env { chain: cfg.connect.chain()?, store: cfg.connect.store().await?, connect: cfg.connect.clone() });
+    let env = Arc::new(Env {
+        chain: cfg.connect.chain()?,
+        store: cfg.connect.store().await?,
+        connect: cfg.connect.clone(),
+        tag: cfg.tag.clone(),
+        old_tag: cfg.old_tag.clone(),
+    });
     let id = parse_addr(&normalize_account_addr(&cfg.epoch_change_session))?;
     until_shutdown(shutdown_rx, false, async {
         follow(env, id, cfg.role).await;
@@ -89,6 +101,7 @@ async fn dkg_child(env: Arc<Env>, s: Addr) {
             dkg_session: addr_hex(&s),
             pke_dk_hex: epoch_dk(&env, &g.epoch_change).await?,
             serve_port: None,
+            tag: env.tag.clone(),
         })
     })
     .await;
@@ -104,6 +117,8 @@ async fn dkr_src_child(env: Arc<Env>, s: Addr) {
             prev_session: addr_hex(&d.previous_session),
             pke_dk_hex: epoch_dk(&env, &d.epoch_change).await?,
             serve_port: None,
+            tag: env.tag.clone(),
+            old_tag: env.old_tag.clone(),
         })
     })
     .await;
@@ -117,6 +132,8 @@ async fn dkr_dst_child(env: Arc<Env>, s: Addr) {
             connect: env.connect.clone(),
             dkr_session: addr_hex(&s),
             pke_dk_hex: epoch_dk(&env, &d.epoch_change).await?,
+            tag: env.tag.clone(),
+            old_tag: env.old_tag.clone(),
         })
     })
     .await;

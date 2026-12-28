@@ -14,7 +14,7 @@ async fn robust_decoding_of_all_responses_gives_the_dealt_key_value() {
     let mut responses: Vec<(u8, pilvi::Partial)> = Vec::new();
     for i in 0..N {
         let secrets = secrets_of(i);
-        let e = preflight(&secrets, &p, &EC).await.unwrap_or_else(|_| panic!("preflight"));
+        let e = preflight(&secrets, &p, &index_of(&secrets).await).await.unwrap_or_else(|_| panic!("preflight"));
         let partial = open_response(&ok_hex(respond(&p, &e)), &p, i).unwrap();
         responses.push((i as u8, partial));
     }
@@ -23,7 +23,8 @@ async fn robust_decoding_of_all_responses_gives_the_dealt_key_value() {
     assert_eq!(v.as_bytes(), expected.as_bytes());
 
     // A response whose header slot is not the responder's committee index is dropped.
-    let e1 = preflight(&secrets_of(1), &p, &EC).await.unwrap_or_else(|_| panic!("preflight"));
+    let s1 = secrets_of(1);
+    let e1 = preflight(&s1, &p, &index_of(&s1).await).await.unwrap_or_else(|_| panic!("preflight"));
     assert!(open_response(&ok_hex(respond(&p, &e1)), &p, 2).is_none());
     // A response for another request (different label, so different ad_resp) does not open.
     let mut other = payload(EC);

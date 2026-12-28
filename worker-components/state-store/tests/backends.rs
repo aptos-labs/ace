@@ -17,7 +17,7 @@
 
 #![allow(dead_code, unused_imports)]
 
-use ace_state_store::{open, PqState, StateStore};
+use ace_state_store::{open, PqState, Role, StateStore};
 use std::sync::Arc;
 
 fn url(var: &str) -> String {
@@ -38,40 +38,31 @@ async fn exercise(url: &str) {
     let second = open(url).await.expect("open second handle");
     ace_state_store::conformance::shared(raw.as_ref(), second.as_ref(), &unique_prefix()).await;
 
-    // Typed layer end to end, including reopen and GC.
-    // The typed layer's keys are not namespaced per run, so start by GC'ing everything a
-    // previous run may have left behind.
+    // Typed layer end to end, including reopen and deleting a session directory.
     let st = PqState::open(raw.clone()).await.expect("open typed");
-    st.gc_where(|_| false).await.unwrap();
-    for k in st.pending_keys().await.unwrap() {
-        st.delete_pending(&k).await.unwrap();
-    }
-    let (ec1, ec2, ec3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    let (s1, s2, ec1, ec2) = ([1u8; 32], [2u8; 32], [11u8; 32], [12u8; 32]);
+    let share = vec![0x5Au8; 487 * 1024];
     st.put_epoch_seed(&ec1, &[1u8; 32]).await.unwrap();
     st.put_epoch_seed(&ec2, &[2u8; 32]).await.unwrap();
-    st.put_epoch_seed(&ec3, &[3u8; 32]).await.unwrap();
-    let share = vec![0x5Au8; 487 * 1024];
-    st.put_share("0xsecret", &ec1, &share).await.unwrap();
-    st.put_share("0xsecret", &ec3, &share).await.unwrap();
-    st.put_pending("dkr/0xsession", b"pending").await.unwrap();
+    st.put_item(Role::Shares, &s1, Some("t1"), "my-result", &share).await.unwrap();
+    st.put_item(Role::Shares, &s2, Some("t2"), "my-result", &share).await.unwrap();
     drop(st);
 
     let raw = open(url).await.expect("reopen backend");
     let st = PqState::open(raw.clone()).await.expect("reopen typed");
-    assert_eq!(st.epoch_changes().await.unwrap(), vec![ec1, ec2, ec3]);
-    assert_eq!(&**st.get_share("0xsecret", &ec3).await.unwrap().unwrap(), &share[..]);
-    let r = st.gc_where(|e| *e != ec1).await.unwrap();
-    assert_eq!(r.seeds_deleted, vec![ec1]);
-    assert_eq!(r.shares_deleted, vec![("0xsecret".to_string(), ec1)]);
-    assert!(st.get_share("0xsecret", &ec1).await.unwrap().is_none());
+    assert!(st.epoch_changes().await.unwrap().contains(&ec1));
+    assert_eq!(&**st.get_item(Role::Shares, &s2, "my-result").await.unwrap().unwrap(), &share[..]);
+    assert_eq!(st.get_tag(Role::Shares, &s1).await.unwrap().as_deref(), Some("t1"));
+    assert!(st.sessions(Role::Shares).await.unwrap().contains(&s1));
+    st.delete_session(Role::Shares, &s1).await.unwrap();
+    assert!(st.get_item(Role::Shares, &s1, "my-result").await.unwrap().is_none());
     assert_eq!(*st.get_epoch_seed(&ec2).await.unwrap().unwrap(), [2u8; 32]);
 
-    // Wrong account key cannot read anything.
-
     // Clean up.
-    st.gc_where(|_| false).await.unwrap();
-    st.delete_pending("dkr/0xsession").await.unwrap();
-    assert!(st.epoch_changes().await.unwrap().is_empty());
+    st.delete_session(Role::Shares, &s2).await.unwrap();
+    st.gc_where(|e| *e != ec1 && *e != ec2).await.unwrap();
+    let r = st.gc_where(|_| false).await.unwrap();
+    assert!(r.seeds_deleted.contains(&ec1) && r.seeds_deleted.contains(&ec2));
 }
 
 #[cfg(feature = "redis")]

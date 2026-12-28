@@ -16,13 +16,13 @@ use super::super::chain::{PqChain, PqVssSession, VSS_STATE_DEALER_COMMIT, VSS_ST
 use super::super::keys;
 use super::super::chain::AptosPqChain;
 use super::super::pull::{self, Backoff};
-use super::super::shares::{revealed_share, short, vss_slot};
+use super::super::shares::{revealed_share, short, vss_item, Tags};
 use super::super::types::{addr_hex, parse_addr, Addr, VssLayout};
 use super::super::vss::{CommitView, PilviVss, VssParams};
 use super::super::wire::{self, MsgKind};
 use super::common::{until_shutdown, Connect, POLL_INTERVAL};
 use crate::wlog;
-use ace_state_store::PqState;
+use ace_state_store::{PqState, Role};
 use anyhow::{anyhow, bail, Context, Result};
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -34,6 +34,10 @@ pub struct RunConfig {
     pub vss_session: String,
     /// The wire form of the decryption key (`pke.DecryptionKey.toBytes()`, X-Wing), hex.
     pub pke_dk_hex: String,
+    /// What the maintainer erases the holder's shares by ([`Tags`]): `tag` for a single session
+    /// and the second segment of a dual one, `old_tag` for the first segment of a dual one.
+    pub tag: Option<String>,
+    pub old_tag: Option<String>,
 }
 
 /// Run the holder of `cfg.vss_session` until every position this account holds is ACKed (or the
@@ -43,7 +47,8 @@ pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<(
     let session = parse_addr(&normalize_account_addr(&cfg.vss_session))?;
     let dk = keys::xwing_dk_from_wire_hex(&cfg.pke_dk_hex)?;
     wlog!("vss-recipient: starting (account={} session={})", cfg.connect.account_addr, addr_hex(&session));
-    let holder = Holder { chain, store, session, dk, backoff: Backoff::default() };
+    let tags = Tags { new: cfg.tag.clone(), old: cfg.old_tag.clone() };
+    let holder = Holder { chain, store, session, tags, dk, backoff: Backoff::default() };
     until_shutdown(shutdown_rx, false, holder.poll()).await
 }
 
@@ -51,6 +56,7 @@ struct Holder {
     chain: Arc<AptosPqChain>,
     store: Arc<PqState>,
     session: Addr,
+    tags: Tags,
     /// The decryption key of the key the session lists for this node.
     dk: pke_xwing::DecryptionKey,
     backoff: Backoff,
@@ -103,12 +109,12 @@ impl Holder {
             if !v.s.reveal_verified.get(p).copied().unwrap_or(false) {
                 continue;
             }
-            let Some((bucket, name)) = vss_slot(v, p)? else { continue };
-            if self.store.get_scratch(&bucket, &name).await?.is_some() {
+            let Some((role, tag)) = self.tags.holder_slot(v, p)? else { continue };
+            if self.store.get_item(role, &v.addr, &vss_item(p)).await?.is_some() {
                 continue;
             }
             let share = revealed_share(self.chain.as_ref(), v, p).await?;
-            self.store.put_scratch(&bucket, &name, &pilvi::serialize_share(&share)).await?;
+            self.store.put_item(role, &v.addr, tag, &vss_item(p), &pilvi::serialize_share(&share)).await?;
             wlog!("pq: [vss {}] position {p} recovered from the public reveal", short(&v.addr));
         }
         Ok(true)
@@ -122,8 +128,8 @@ impl Holder {
         }
         // A real read, not the manifest: an ACK must mean "stored". A position without a key
         // gets no ciphertext and never ACKs.
-        let Some((bucket, name)) = vss_slot(v, p)? else { return Ok(true) };
-        let stored = self.store.get_scratch(&bucket, &name).await?.is_some() || self.pull_dealing(v, p, &bucket, &name).await?;
+        let Some((role, tag)) = self.tags.holder_slot(v, p)? else { return Ok(true) };
+        let stored = self.store.get_item(role, &v.addr, &vss_item(p)).await?.is_some() || self.pull_dealing(v, p, role, tag).await?;
         if !stored {
             return Ok(false);
         }
@@ -136,11 +142,11 @@ impl Holder {
     }
 
     /// One pull of position `p`'s ciphertext unless it is backing off; `true` = stored now.
-    async fn pull_dealing(&self, v: &PqVssSession, p: usize, bucket: &Addr, name: &str) -> Result<bool> {
+    async fn pull_dealing(&self, v: &PqVssSession, p: usize, role: Role, tag: Option<&str>) -> Result<bool> {
         let endpoint = self.chain.endpoint_of(&v.s.dealer).await?;
         Ok(pull::pull(&self.backoff, &endpoint, MsgKind::Dealing, &v.addr, p as u64, |body| async move {
             let share = self.verify_dealing(v, p, &body)?;
-            self.store.put_scratch(bucket, name, &pilvi::serialize_share(&share)).await
+            self.store.put_item(role, &v.addr, tag, &vss_item(p), &pilvi::serialize_share(&share)).await
         })
         .await)
     }

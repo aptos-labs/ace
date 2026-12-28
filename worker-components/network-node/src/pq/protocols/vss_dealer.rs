@@ -9,15 +9,16 @@
 //!
 //! **Dealing seed.** A dealing's randomness derives from a seed the dealer samples and stores
 //! when it first deals ([`keys::stored_dealing_seed`]). Dealings are deterministic in the seed,
-//! so a restarted dealer regenerates the committed dealing byte for byte. The dealer erases the
-//! seed (and stops serving) as soon as its session is over: the polynomials of a DKR's mask
-//! (`a_j`, `b_j`) must become unrecoverable no later than the old share (protocols.md §6.5).
+//! so a restarted dealer regenerates the committed dealing byte for byte. The dealer does not
+//! erase the seed: the maintainer does, by tag. A DKR's dealer is an old holder, and the
+//! polynomials of its mask (`a_j`, `b_j`) must become unrecoverable no later than the old share
+//! (protocols.md §6.5), so a dual session's seed carries the old tag ([`Tags`]).
 
 use super::super::chain::*;
 use super::super::keys;
 use super::super::chain::AptosPqChain;
 use super::super::http_server::{self, gone, internal, not_ready, rejected, PullHandler, ServeResult};
-use super::super::shares::{session_scratch, short};
+use super::super::shares::{short, Tags};
 use super::super::types::{addr_hex, parse_addr, Addr};
 use super::super::vss::{Dealing, PilviVss, VssParams};
 use super::super::wire::{self, DealingMsg, MsgKind, PullRequest, WIRE_VERSION};
@@ -44,6 +45,10 @@ pub struct RunConfig {
     /// `None`: a process that serves already (its HTTP server, or the protocol that started
     /// this one).
     pub serve_port: Option<u16>,
+    /// What the maintainer erases the dealing seed by ([`Tags`]): `tag` for a session of an
+    /// epoch change, `old_tag` for a dual session (the epoch change it reshares from).
+    pub tag: Option<String>,
+    pub old_tag: Option<String>,
 }
 
 /// Run the dealer of `cfg.vss_session` until the session is over, then (in a process with a
@@ -56,7 +61,8 @@ pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<(
     if chain.pq_vss(&session).await?.s.dealer != chain.me() {
         bail!("this node is not the dealer of the VSS session");
     }
-    let dealer = Arc::new(Dealer { chain: chain.clone(), store, session, cell: Mutex::new(Arc::default()) });
+    let tags = Tags { new: cfg.tag.clone(), old: cfg.old_tag.clone() };
+    let dealer = Arc::new(Dealer { chain: chain.clone(), store, session, tags, cell: Mutex::new(Arc::default()) });
     server.register(MsgKind::Dealing, session, dealer.clone());
     wlog!("pq: [vss {}] dealing as {}", short(&session), addr_hex(&chain.me()));
     until_shutdown(shutdown_rx, cfg.serve_port.is_some(), dealer.work()).await
@@ -73,6 +79,7 @@ struct Dealer {
     chain: Arc<AptosPqChain>,
     store: Arc<PqState>,
     session: Addr,
+    tags: Tags,
     /// The regenerated dealing, computed once however many callers (dealer work, concurrent
     /// serves) ask for it at the same time. A cache only.
     cell: Mutex<Arc<OnceCell<Arc<CachedDealing>>>>,
@@ -91,7 +98,7 @@ impl Dealer {
     async fn advance(&self) -> Result<bool> {
         let v = self.chain.pq_vss(&self.session).await?;
         if v.is_terminal() {
-            self.finish_dealing().await;
+            *self.cell.lock().unwrap() = Arc::default();
             return Ok(true);
         }
         if v.s.dealer != self.chain.me() {
@@ -99,15 +106,6 @@ impl Dealer {
         }
         self.deal_or_reveal(&v).await?;
         Ok(false)
-    }
-
-    /// The session is over: forget the dealing and erase the seed.
-    async fn finish_dealing(&self) {
-        *self.cell.lock().unwrap() = Arc::default();
-        let (ns, name) = session_scratch(&self.session, keys::DEALING_SEED_ITEM);
-        if let Err(e) = self.store.delete_scratch(&ns, &name).await {
-            wlog!("pq: [vss {}] erase dealing seed: {:#}", short(&self.session), e);
-        }
     }
 
     async fn deal_or_reveal(&self, v: &PqVssSession) -> Result<()> {
@@ -214,8 +212,8 @@ impl Dealer {
     }
 
     /// The dealing seed ([`keys::stored_dealing_seed`]).
-    async fn seed(&self, create: bool) -> Result<Zeroizing<[u8; 32]>> {
-        keys::stored_dealing_seed(&self.store, &self.session, create)
+    async fn seed(&self, v: &PqVssSession, create: bool) -> Result<Zeroizing<[u8; 32]>> {
+        keys::stored_dealing_seed(&self.store, self.tags.dealer_slot(v), &self.session, create)
             .await?
             .ok_or_else(|| anyhow!("no dealing seed for VSS session {}: cannot regenerate the committed dealing", short(&self.session)))
     }
@@ -223,7 +221,7 @@ impl Dealer {
     /// [`Dealer::dealing`], computed. A position with no key gets no ciphertext and a zero
     /// digest (the chain ignores it; the position can only be served by the reveal path).
     async fn make_dealing(&self, v: &PqVssSession, create: bool) -> Result<Arc<CachedDealing>> {
-        let seed = self.seed(create).await?;
+        let seed = self.seed(v, create).await?;
         let ds = keys::dealing_seed(&seed, &v.addr);
         let dealing = PilviVss.deal(&params(v), &ds)?;
         let n = v.s.share_holders.len();

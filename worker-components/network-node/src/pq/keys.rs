@@ -21,12 +21,11 @@
 //! | dealing seed of DKG VSS session `s` | `KDF(epoch_seed, s)` (32 raw address bytes) |
 //! | dealing seed of DKR dual session `s` | `KDF(dkr_seed, s)` |
 //!
-//! **DKR dealing seed.** A DKR dealer's dual polynomials must die no later than
-//! its old share, but `epoch_seed` lives through the epoch it starts. So each attempt has a
-//! separate random `dkr_seed`, stored as scratch [`dkr_seed_name`] under the DKR's *old* epoch
-//! change (the one whose share it reshares): it is erased with the old share, or with the
-//! attempt's other material if the attempt FAILS. It is sampled and persisted before the first
-//! dual dealing of the attempt is committed, and only read afterwards.
+//! **DKR dealing seed.** A DKR dealer's dual polynomials must die no later than its old share,
+//! but `epoch_seed` lives through the epoch it starts. So the seed of a dual session is stored
+//! under the *old* epoch change's tag (`shares::Tags`, the one whose share it reshares): the
+//! maintainer erases it with the old share. It is sampled and persisted before the dual dealing
+//! is committed, and only read afterwards.
 //!
 //! `KDF` is `vss_common::crypto::kdf` (SHA3-256 blocks over BCS(seed) ‖ BCS(dst) ‖ len ‖ idx).
 //! Everything inside a dealing (polynomials, mask, salts, and the X-Wing `eseed` per position)
@@ -41,16 +40,15 @@
 //! tolerates; see the state-loss table in `docs/operators/state-store.md`). It sits out until
 //! the next attempt, where it registers a key from a new seed.
 //!
-//! **Erasure.** A seed is deleted with everything else stored under its epoch change once the
-//! network snapshot no longer shows that epoch change as current, previous (during the buffer
-//! window) or running, and at once when it shows the attempt FAILED (`retention::needed`,
-//! `shares::erase_attempt`).
+//! **Erasure.** The maintainer deletes an epoch change's seed, after everything tagged with it,
+//! once the network snapshot no longer shows that epoch change as current, previous (during the
+//! buffer window) or running, and at once when it shows the attempt FAILED
+//! (`retention::needed`, `shares::erase_attempt`).
 
 use super::chain::{PqChain, Registration};
-use super::shares::session_scratch;
 use super::types::Addr;
 use anyhow::{Context, Result};
-use ace_state_store::PqState;
+use ace_state_store::{PqState, Role};
 use rand::RngCore;
 use vss_common::crypto::kdf;
 use vss_common::pke_xwing;
@@ -61,15 +59,21 @@ pub const EPOCH_DK_LABEL: &[u8] = b"xwing-epoch-dk";
 /// X-Wing associated-data prefix of a dealing ciphertext.
 pub const DEALING_AD_DST: &[u8] = b"ACE-PQVSS-v1/dealing-ct";
 
-/// Item name of a VSS session's dealing seed ([`super::shares::session_scratch`]).
+/// Item name of a VSS session's dealing seed.
 pub const DEALING_SEED_ITEM: &str = "dealing-seed";
 
-/// The dealing seed of VSS session `session`, which this node deals. If absent: with `create`,
-/// sample and persist a fresh one first (store before use); without, `None` (lost or never
-/// created). All the randomness of the dealing derives from it ([`dealing_seed`]).
-pub async fn stored_dealing_seed(store: &PqState, session: &Addr, create: bool) -> Result<Option<Zeroizing<[u8; 32]>>> {
-    let (ns, name) = session_scratch(session, DEALING_SEED_ITEM);
-    if let Some(b) = store.get_scratch(&ns, &name).await? {
+/// The dealing seed of VSS session `session`, which this node deals, kept under `role` (the
+/// dealer's role for the session's layout, [`super::shares::Tags::dealer_slot`]) with `tag`. If
+/// absent: with `create`, sample and persist a fresh one first (store before use); without,
+/// `None` (lost or never created). All the randomness of the dealing derives from it
+/// ([`dealing_seed`]).
+pub async fn stored_dealing_seed(
+    store: &PqState,
+    (role, tag): (Role, Option<&str>),
+    session: &Addr,
+    create: bool,
+) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    if let Some(b) = store.get_item(role, session, DEALING_SEED_ITEM).await? {
         let mut out = Zeroizing::new([0u8; 32]);
         if b.len() != 32 {
             anyhow::bail!("stored dealing seed is not 32 bytes");
@@ -82,7 +86,7 @@ pub async fn stored_dealing_seed(store: &PqState, session: &Addr, create: bool) 
     }
     let mut seed = Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng.fill_bytes(seed.as_mut());
-    store.put_scratch(&ns, &name, seed.as_ref()).await.context("persist dealing seed")?;
+    store.put_item(role, session, tag, DEALING_SEED_ITEM, seed.as_ref()).await.context("persist dealing seed")?;
     Ok(Some(seed))
 }
 

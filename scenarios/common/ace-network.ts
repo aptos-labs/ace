@@ -44,6 +44,8 @@ export interface PqNetwork {
     processes: ChildProcess[];
     /** processesByIndex[i]: node i's process(es) (maintainer + handler when split). */
     processesByIndex: ChildProcess[][];
+    /** stateDirs[i]: node i's state store directory. */
+    stateDirs: string[];
     /** The SDK's deployment: the core address. */
     aceDeployment: ACE.AceDeployment;
 }
@@ -72,14 +74,13 @@ async function setupWorkers(total: number): Promise<Account[]> {
 }
 
 /** Node i: the first half run split (maintainer + handler), the rest as monoliths. */
-function spawnNodes(core: AccountAddress, workers: Account[]): ChildProcess[][] {
-    const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ace-pq-state-'));
+function spawnNodes(core: AccountAddress, workers: Account[], stateDirs: string[]): ChildProcess[][] {
     return workers.map((runAs, i) => spawnNetworkNode({
         runAs,
         core,
         port: WORKER_BASE_PORT + i,
         endpoint: workerEndpoint(i),
-        stateStore: `file://${path.join(stateRoot, `worker-${i}`)}`,
+        stateStore: `file://${stateDirs[i]}`,
         maintainerPort: i < Math.ceil(workers.length / 2) ? WORKER_BASE_PORT + 100 + i : undefined,
     }));
 }
@@ -118,10 +119,12 @@ export async function setupPqNetwork(opts: {
         const workers = await setupWorkers(opts.totalWorkers);
         const epochDuration = opts.epochDurationSecs ?? DEFAULT_EPOCH_DURATION_SECS;
         const { core, version } = await genesis(actors, workers, opts.genesisCommittee, epochDuration);
-        processesByIndex.push(...spawnNodes(core, workers));
+        const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ace-pq-state-'));
+        const stateDirs = workers.map((_, i) => path.join(stateRoot, `worker-${i}`));
+        processesByIndex.push(...spawnNodes(core, workers, stateDirs));
         await sleep(2_000);
         const aceDeployment = new ACE.AceDeployment({ apiEndpoint: LOCALNET_URL, contractAddr: core });
-        return { localnetProc, actors, core, version, workers, processes: processesByIndex.flat(), processesByIndex, aceDeployment };
+        return { localnetProc, actors, core, version, workers, processes: processesByIndex.flat(), processesByIndex, stateDirs, aceDeployment };
     } catch (e) {
         cleanupScenario(processesByIndex.flat(), localnetProc);
         throw e;

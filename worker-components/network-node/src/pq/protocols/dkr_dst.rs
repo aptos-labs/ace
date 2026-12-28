@@ -7,8 +7,8 @@
 //! - DUAL_GEN_MASK: hold its position in every dual VSS session.
 //! - AWAIT_NEW_HOLDER_ACKS: the masked secret x is public. Fetch it from the old holders (checked
 //!   against the hash the reconstruction agreed on), derive `s'_k = x - Σ_{j∈Q_ρ} b_j(β'_k)`,
-//!   persist it, erase what it was derived from, and ACK.
-//! - DONE or FAILED: erase what it received.
+//!   persist it, and ACK.
+//! - DONE or FAILED: stop. Nothing is erased here: the maintainer erases material by tag.
 //!
 //! [`RunConfig`] is the flat configuration of `network-node pq-dkr-dst`. The epoch-change client
 //! starts the same for the incoming committee.
@@ -16,8 +16,8 @@
 use super::super::chain::*;
 use super::super::chain::AptosPqChain;
 use super::super::pull::Backoff;
-use super::super::shares::{encode_share_record, erase_received, has_share_from, received_shares, short};
-use super::super::types::{addr_hex, parse_addr, Addr};
+use super::super::shares::{has_share_from, received_shares, short, store_share, Tags};
+use super::super::types::{parse_addr, Addr};
 use super::common::{phase_expired, retry, should_touch, until_shutdown, Connect, VssClients};
 use super::recon;
 use crate::wlog;
@@ -35,13 +35,17 @@ pub struct RunConfig {
     /// (`pke.DecryptionKey.toBytes()`), hex. `None`: this node holds no key there, so it sits the
     /// DKR out.
     pub pke_dk_hex: Option<String>,
+    /// What the maintainer erases this DKR's material by (see `dkr_src::RunConfig`).
+    pub tag: Option<String>,
+    pub old_tag: Option<String>,
 }
 
 /// Run this node's part of the DKR as a new holder until the DKR is over.
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
     let (chain, store) = (cfg.connect.chain()?, cfg.connect.store().await?);
     let id = parse_addr(&normalize_account_addr(&cfg.dkr_session))?;
-    let dst = Dst { chain, store, id, connect: cfg.connect.clone(), pke_dk_hex: cfg.pke_dk_hex, backoff: Backoff::default() };
+    let tags = Tags { new: cfg.tag.clone(), old: cfg.old_tag.clone() };
+    let dst = Dst { chain, store, id, tags, connect: cfg.connect.clone(), pke_dk_hex: cfg.pke_dk_hex, backoff: Backoff::default() };
     let work = async {
         let mut vss = VssClients::default();
         while retry("dkr dst", &id, dst.advance(&mut vss).await).await {}
@@ -54,17 +58,10 @@ struct Dst {
     chain: Arc<AptosPqChain>,
     store: Arc<PqState>,
     id: Addr,
+    tags: Tags,
     connect: Connect,
     pke_dk_hex: Option<String>,
     backoff: Backoff,
-}
-
-/// Erase this node's shares in the sessions of `d` outside Q_ρ (cancelled masks) at the
-/// positions satisfying `mine`.
-pub(super) async fn erase_unused(chain: &AptosPqChain, store: &PqState, d: &PqDkrSession, mine: impl Fn(usize) -> bool) {
-    let unused: Vec<Addr> =
-        d.vss_sessions.iter().enumerate().filter(|(j, _)| !d.q_rho.contains(&(*j as u64))).map(|(_, v)| *v).collect();
-    erase_received(chain, store, &unused, |_, p| mine(p)).await;
 }
 
 impl Dst {
@@ -73,10 +70,8 @@ impl Dst {
         chain.refresh_versions().await;
         let d = chain.pq_dkr(&id).await?;
         let Some(k) = d.new_nodes.iter().position(|a| *a == chain.me()) else { return Ok(true) };
-        let n_old = d.current_nodes.len();
         if matches!(d.state_code, DKR_STATE_DONE | DKR_STATE_FAIL) {
             vss.stop().await;
-            erase_received(chain, &self.store, &d.vss_sessions, |_, p| p >= n_old).await;
             return Ok(true);
         }
         if d.new_infos[k].is_none() {
@@ -84,9 +79,9 @@ impl Dst {
             return Ok(true);
         }
         if d.state_code == DKR_STATE_DUAL_GEN_MASK {
-            vss.discover(&self.connect, None, &self.pke_dk_hex, &d.vss_sessions, None);
-        } else if vss.stop().await {
-            erase_unused(chain, &self.store, &d, |p| p >= n_old).await;
+            vss.discover(&self.connect, &self.tags, None, &self.pke_dk_hex, &d.vss_sessions, None);
+        } else {
+            vss.stop().await;
         }
         if d.state_code == DKR_STATE_AWAIT_NEW_HOLDER_ACKS {
             self.derive_share_and_ack(&d, k).await?;
@@ -107,7 +102,7 @@ impl Dst {
     /// The masked secret is public: derive and persist `s'_k` unless done, then ACK unless done.
     async fn derive_share_and_ack(&self, d: &PqDkrSession, k: usize) -> Result<()> {
         let id = self.id;
-        if !has_share_from(&self.store, &addr_hex(&d.original_session), &d.epoch_change, &id).await? && !self.derive_share(d, k).await? {
+        if !has_share_from(&self.store, &id).await? && !self.derive_share(d, k).await? {
             return Ok(());
         }
         if !d.new_holder_acks.get(k).copied().unwrap_or(false) {
@@ -120,7 +115,7 @@ impl Dst {
     async fn derive_share(&self, d: &PqDkrSession, k: usize) -> Result<bool> {
         let (chain, store, id) = (&self.chain, &self.store, &self.id);
         let r = chain.pq_recon(&d.recon_session).await?;
-        if !recon::fetch_result(chain, store, &self.backoff, &d.recon_session, &r).await? {
+        if !recon::fetch_result(chain, store, self.tags.new.as_deref(), &self.backoff, &d.recon_session, &r).await? {
             return Ok(false);
         }
         let x_bytes = recon::stored_result(store, &d.recon_session, &r).await?.ok_or_else(|| anyhow!("the reconstructed value vanished"))?;
@@ -128,7 +123,7 @@ impl Dst {
         let q_rho: Vec<Addr> = d.q_rho.iter().map(|&j| d.vss_sessions[j as usize]).collect();
         let pos = d.current_nodes.len() + k;
         let mut b = Vec::with_capacity(q_rho.len());
-        for (_, s) in received_shares(chain, store, &q_rho, pos).await? {
+        for (_, s) in received_shares(chain, store, &self.tags, &q_rho, pos).await? {
             let Some(s) = s else { return Ok(false) };
             b.push(s);
         }
@@ -138,16 +133,8 @@ impl Dst {
         if s_new.index() as usize != k {
             bail!("assembled share has index {} but this node is new holder {}", s_new.index(), k);
         }
-        store
-            .put_share(&addr_hex(&d.original_session), &d.epoch_change, &encode_share_record(id, d.expected_usage, &s_new))
-            .await
-            .context("persist new share")?;
+        store_share(store, self.tags.new.as_deref(), id, d.expected_usage, &s_new).await.context("persist new share")?;
         wlog!("pq: [dkr {}] new share persisted (epoch change {}, Q_rho {:?})", short(id), short(&d.epoch_change), d.q_rho);
-        erase_received(chain, store, &q_rho, |_, p| p >= d.current_nodes.len()).await;
-        if !d.current_nodes.contains(&chain.me()) {
-            // No old-holder client of this node serves the value: this copy is not needed.
-            recon::release(store, &d.recon_session).await;
-        }
         Ok(true)
     }
 }

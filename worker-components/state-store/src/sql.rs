@@ -144,13 +144,13 @@ mod sqlite_impl {
                 std::sync::Arc::new(SqliteStore::open_path(&path).await.unwrap());
             let st = crate::PqState::open(raw).await.unwrap();
             st.put_epoch_seed(&[10u8; 32], &[2u8; 32]).await.unwrap();
-            st.put_share("0xs", &[10u8; 32], &vec![5u8; 500_000]).await.unwrap();
+            st.put_item(crate::Role::Shares, &[3u8; 32], Some("t"), "my-result", &vec![5u8; 500_000]).await.unwrap();
             drop(st);
             let raw: std::sync::Arc<dyn StateStore> =
                 std::sync::Arc::new(SqliteStore::open_path(&path).await.unwrap());
             let st = crate::PqState::open(raw).await.unwrap();
             assert_eq!(*st.get_epoch_seed(&[10u8; 32]).await.unwrap().unwrap(), [2u8; 32]);
-            assert_eq!(st.get_share("0xs", &[10u8; 32]).await.unwrap().unwrap().len(), 500_000);
+            assert_eq!(st.get_item(crate::Role::Shares, &[3u8; 32], "my-result").await.unwrap().unwrap().len(), 500_000);
             assert_eq!(st.gc_where(|_| false).await.unwrap().seeds_deleted, vec![[10u8; 32]]);
             assert!(st.epoch_changes().await.unwrap().is_empty());
         }

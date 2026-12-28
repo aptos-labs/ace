@@ -98,14 +98,14 @@ async fn pq_prf_wire_fixture_matches() {
     assert_eq!(on_disk, build_fixture(), "regenerate with `cargo test -p network-node regenerate_pq_prf_wire_fixture -- --ignored`");
     // The worker opens the fixture's request with the epoch key.
     let secrets = FixedSecrets {
-        epochs: HashMap::from([(EPOCH, EC)]),
+        epochs: HashMap::from([(EPOCH, EpochIndex { epoch_change: EC, secrets: vec![] })]),
         keys: vec![(EC, epoch_key(&EC).1)],
         ..Default::default()
     };
     let ct = hex::decode(on_disk["request_body_hex"].as_str().unwrap()).unwrap();
     let mut ctx = Default::default();
-    let (req, ec) = crate::http_server::request::test_open_pq(&secrets, &ct, &mut ctx).await.unwrap_or_else(|_| panic!("open"));
-    assert_eq!(ec, EC);
+    let (req, index) = crate::http_server::request::test_open_pq(&secrets, &ct, &mut ctx).await.unwrap_or_else(|_| panic!("open"));
+    assert_eq!(index.epoch_change, EC);
     assert_eq!(hex::encode(bcs::to_bytes(&req).unwrap()), on_disk["payload_bcs_hex"].as_str().unwrap());
 }
 

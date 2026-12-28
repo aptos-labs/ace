@@ -7,24 +7,29 @@ use vss_common::pke::Ciphertext;
 use vss_common::pke_xwing;
 
 use super::super::outcome::{Outcome, Reason, RequestContext};
+use ace_state_store::EpochIndex;
+
 use crate::secrets::{epoch_change_str, RequestSecrets};
 use crate::verify::{pq_prf_request_ad, PqEnvelope, PqPrfRequestPayload, WorkerRequest};
 
 /// Open a PQ envelope with this node's key for the epoch it names (wire-formats §3.1) and parse
-/// the `WorkerRequest::PqPrf` inside. Returns the request and the epoch change that set up that
-/// epoch (wire-formats §3.5, step 1).
+/// the `WorkerRequest::PqPrf` inside. Returns the request and what the node serves for that epoch
+/// (the epoch change that set it up, and its secrets' sessions; wire-formats §3.5, step 1).
 pub(crate) async fn decrypt_and_parse_pq_request(
     secrets: &dyn RequestSecrets,
     body: &[u8],
     ctx: &mut RequestContext,
-) -> Result<(PqPrfRequestPayload, [u8; 32]), Outcome> {
+) -> Result<(PqPrfRequestPayload, EpochIndex), Outcome> {
     let decrypt_start = Instant::now();
     let PqEnvelope { epoch, ct } = match bcs::from_bytes(body) {
         Ok(envelope) => envelope,
         Err(e) => return Err(bad_request(format!("bcs decode PQ envelope failed: {}", e))),
     };
     let Ciphertext::XWing(ct) = ct else { return Err(not_a_pq_ciphertext()) };
-    let ec = epoch_change_of(secrets, epoch).await?;
+    let Some(index) = secrets.epoch_index(epoch).await.map_err(store_unavailable)? else {
+        return Err(no_epoch_key(epoch));
+    };
+    let ec = index.epoch_change;
     let Some(dk) = secrets.epoch_dk(&ec).await.map_err(store_unavailable)? else {
         return Err(no_epoch_key(epoch));
     };
@@ -47,15 +52,7 @@ pub(crate) async fn decrypt_and_parse_pq_request(
             epoch_change_str(&ec)
         )));
     }
-    Ok((request, ec))
-}
-
-/// The epoch change that set up `epoch`; 503 if this node does not serve that epoch.
-async fn epoch_change_of(secrets: &dyn RequestSecrets, epoch: u64) -> Result<[u8; 32], Outcome> {
-    match secrets.epoch_change_of(epoch).await.map_err(store_unavailable)? {
-        Some(ec) => Ok(ec),
-        None => Err(no_epoch_key(epoch)),
-    }
+    Ok((request, index))
 }
 
 fn no_epoch_key(epoch: u64) -> Outcome {

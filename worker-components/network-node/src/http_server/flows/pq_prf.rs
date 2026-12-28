@@ -14,6 +14,8 @@ use super::super::outcome::{Outcome, Reason, RequestContext};
 use super::super::state::AppState;
 use super::forbidden;
 use crate::secret_usage;
+use ace_state_store::EpochIndex;
+
 use crate::secrets::{epoch_change_str, PqShareEntry, RequestSecrets};
 use crate::verify::{self, ContractId, PqPrfRequestPayload};
 
@@ -21,10 +23,10 @@ pub(crate) async fn handle_pq_prf(
     state: &AppState,
     secrets: &dyn RequestSecrets,
     payload: &PqPrfRequestPayload,
-    epoch_change: &[u8; 32],
+    index: &EpochIndex,
     ctx: &mut RequestContext,
 ) -> Outcome {
-    let entry = match preflight(secrets, payload, epoch_change).await {
+    let entry = match preflight(secrets, payload, index).await {
         Ok(entry) => entry,
         Err(outcome) => return outcome,
     };
@@ -44,10 +46,14 @@ pub(crate) async fn handle_pq_prf(
 pub(crate) async fn preflight(
     secrets: &dyn RequestSecrets,
     payload: &PqPrfRequestPayload,
-    epoch_change: &[u8; 32],
+    index: &EpochIndex,
 ) -> Result<PqShareEntry, Outcome> {
     let keypair_id = keypair_id_str(&payload.keypair_id);
-    let held = secrets.share(&keypair_id, epoch_change).await.map_err(super::super::request::store_unavailable)?;
+    let epoch_change = &index.epoch_change;
+    let held = match index.session_of(&payload.keypair_id) {
+        Some(session) => secrets.share(&session).await.map_err(super::super::request::store_unavailable)?,
+        None => None,
+    };
     let Some(entry) = held else {
         let body = format!(
             "this node holds no share of {} under epoch change {}; it sits out of this secret \

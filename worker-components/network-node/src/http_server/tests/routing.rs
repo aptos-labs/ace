@@ -19,9 +19,9 @@ async fn pq_envelope_opens_with_current_key_and_serves_the_partial() {
     assert_eq!(&ct[..8], &EPOCH.to_le_bytes(), "the epoch, u64 little endian");
     assert_eq!(&ct[8..11], &[0x02, 0xe0, 0x08], "scheme 2, ULEB(1120)");
     let mut ctx = Default::default();
-    let (req, ec) = crate::http_server::request::test_open_pq(&secrets, &ct, &mut ctx).await.unwrap_or_else(|_| panic!("open"));
-    assert_eq!(ec, EC);
-    let e = preflight(&secrets, &req, &ec).await.unwrap_or_else(|_| panic!("preflight"));
+    let (req, index) = crate::http_server::request::test_open_pq(&secrets, &ct, &mut ctx).await.unwrap_or_else(|_| panic!("open"));
+    assert_eq!(index.epoch_change, EC);
+    let e = preflight(&secrets, &req, &index).await.unwrap_or_else(|_| panic!("preflight"));
     let resp = ok_hex(respond(&req, &e));
     assert_eq!(resp.len(), 2 * 4184, "response body size (wire-formats §3.5)");
     let partial = open_response(&resp, &req, 1).expect("response opens");

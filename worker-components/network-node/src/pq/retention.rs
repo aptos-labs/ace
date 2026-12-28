@@ -23,7 +23,7 @@
 use super::shares;
 use super::types::{addr_hex, Addr};
 use crate::wlog;
-use ace_state_store::PqState;
+use ace_state_store::{epoch_change_hex, EpochIndex, PqState};
 use anyhow::Result;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -159,7 +159,9 @@ async fn snapshot_covers(store: &PqState, ec: &Addr, ledger_version: u64) -> boo
 }
 
 /// Make the store's epoch index (`v1/epoch/<N>`, read by the request path) list the epochs this
-/// node serves: the current epoch, and the previous one until the buffer window has passed. New
+/// node serves: the current epoch, and the previous one until the buffer window has passed. The
+/// current epoch's entry is written from `secrets` (`(keypair id, producing session)` of every
+/// current secret): an epoch's entry is written once, while it is current, and kept after. New
 /// entries are written first; entries of other epochs are deleted only on a snapshot with a
 /// ledger version, like the material itself ([`erase_unneeded`]).
 pub async fn sync_epoch_index(
@@ -168,25 +170,34 @@ pub async fn sync_epoch_index(
     shown: &ShownEpochChanges,
     buffer_passed: bool,
     may_delete: bool,
+    secrets: &[(Addr, Addr)],
 ) -> Result<()> {
-    let mut served: Vec<(u64, Addr)> = Vec::new();
-    served.extend(shown.current.map(|ec| (epoch, ec)));
-    if !buffer_passed {
-        served.extend(shown.previous.map(|ec| (epoch.saturating_sub(1), ec)));
-    }
-    for (n, ec) in &served {
-        if store.get_epoch_index(*n).await? != Some(*ec) {
-            store.put_epoch_index(*n, ec).await?;
+    let mut served: Vec<u64> = Vec::new();
+    if let Some(ec) = shown.current {
+        let entry = EpochIndex { epoch_change: ec, secrets: secrets.to_vec() };
+        if store.get_epoch_index(epoch).await?.as_ref() != Some(&entry) {
+            store.put_epoch_index(epoch, &entry).await?;
         }
+        served.push(epoch);
+    }
+    if !buffer_passed && shown.previous.is_some() {
+        served.push(epoch.saturating_sub(1));
     }
     if may_delete {
         for n in store.indexed_epochs().await? {
-            if !served.iter().any(|(m, _)| *m == n) {
+            if !served.contains(&n) {
                 store.delete_epoch_index(n).await?;
             }
         }
     }
     Ok(())
+}
+
+/// Erase what `ec` owns: the session directories tagged with it, then (only if that succeeded) its
+/// seed and ledger version. Returns the number of directories and of entries erased.
+async fn erase_epoch_change(store: &PqState, ec: &Addr) -> Result<(usize, usize)> {
+    let dirs = shares::erase_tagged(store, &epoch_change_hex(ec)).await?;
+    Ok((dirs, shares::erase_attempt(store, ec).await?))
 }
 
 /// Erase the material of every epoch change `node` holds that is not [`needed`] according to
@@ -212,9 +223,14 @@ pub async fn erase_unneeded(
         if needed(&ec, shown, buffer_passed) || !snapshot_covers(store, &ec, ledger_version).await {
             continue;
         }
-        match shares::erase_attempt(store, &ec).await {
-            Ok(n) => {
-                wlog!("network-node: [pq] epoch change {} no longer needed: erased its material ({} entries)", addr_hex(&ec), n);
+        // The tagged material first, the seed last: a crash in between leaves the seed, which
+        // marks the epoch change as still to be erased.
+        match erase_epoch_change(store, &ec).await {
+            Ok((dirs, entries)) => {
+                wlog!(
+                    "network-node: [pq] epoch change {} no longer needed: erased its material ({dirs} session directories, {entries} entries)",
+                    addr_hex(&ec)
+                );
                 erased.push(ec);
             }
             Err(e) => wlog!("network-node: [pq] erase epoch change {}: {:#}", addr_hex(&ec), e),
@@ -269,6 +285,31 @@ mod tests {
         for other in [2, 4, 6, 9] {
             assert!(!needed(&ec(other), &s, false), "{other}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_unneeded_epoch_change_loses_its_tagged_directories_then_its_seed() {
+        use ace_state_store::{MemoryStore, Role};
+        use std::sync::Arc;
+        let store = PqState::open(Arc::new(MemoryStore::new())).await.unwrap();
+        for b in [1u8, 2] {
+            store.put_epoch_seed(&ec(b), &[b; 32]).await.unwrap();
+            let tag = epoch_change_hex(&ec(b));
+            store.put_item(Role::VssHolders, &[b; 32], Some(&tag), "vss/0", b"s").await.unwrap();
+            store.put_item(Role::Shares, &[0x10 + b; 32], Some(&tag), "my-result", b"x").await.unwrap();
+        }
+        store.put_item(Role::ReconPlayers, &[9u8; 32], None, "result", b"untagged").await.unwrap();
+        let shown = shown(Some(2), None, None, false);
+        let erased = erase_unneeded(&store, &shown, Some(10), false).await;
+        assert_eq!(erased, vec![ec(1)]);
+        assert!(store.get_epoch_seed(&ec(1)).await.unwrap().is_none());
+        assert!(store.get_item(Role::VssHolders, &[1u8; 32], "vss/0").await.unwrap().is_none());
+        assert!(store.get_item(Role::Shares, &[0x11; 32], "my-result").await.unwrap().is_none());
+        assert!(store.get_epoch_seed(&ec(2)).await.unwrap().is_some());
+        assert!(store.get_item(Role::Shares, &[0x12; 32], "my-result").await.unwrap().is_some());
+        assert!(store.get_item(Role::ReconPlayers, &[9u8; 32], "result").await.unwrap().is_some(), "untagged material stays");
+        // Nothing is erased on a snapshot without a ledger version.
+        assert!(erase_unneeded(&store, &shown, None, false).await.is_empty());
     }
 
     #[test]

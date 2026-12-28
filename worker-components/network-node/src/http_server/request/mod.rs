@@ -44,7 +44,7 @@ pub(crate) async fn test_open_pq(
     secrets: &dyn crate::secrets::RequestSecrets,
     ct_bytes: &[u8],
     ctx: &mut RequestContext,
-) -> Result<(crate::verify::PqPrfRequestPayload, [u8; 32]), Outcome> {
+) -> Result<(crate::verify::PqPrfRequestPayload, ace_state_store::EpochIndex), Outcome> {
     parse::decrypt_and_parse_pq_request(secrets, ct_bytes, ctx).await
 }
 
@@ -52,10 +52,10 @@ pub(crate) async fn test_open_pq(
 /// key, read from the state store.
 async fn handle_pq_envelope(state: &AppState, ct_bytes: &[u8], ctx: &mut RequestContext) -> Outcome {
     let Some(secrets) = state.secrets.as_deref() else { return parse::no_state_store() };
-    let (payload, epoch_change) = match parse::decrypt_and_parse_pq_request(secrets, ct_bytes, ctx).await {
+    let (payload, index) = match parse::decrypt_and_parse_pq_request(secrets, ct_bytes, ctx).await {
         Ok(r) => r,
         Err(outcome) => return outcome,
     };
     metadata::record_pq_prf(ctx, &payload);
-    flows::handle_pq_prf(state, secrets, &payload, &epoch_change, ctx).await
+    flows::handle_pq_prf(state, secrets, &payload, &index, ctx).await
 }

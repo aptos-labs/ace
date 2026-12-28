@@ -20,12 +20,12 @@ use super::super::chain::*;
 use super::super::chain::AptosPqChain;
 use super::super::http_server::{self, gone, internal, not_ready, PullHandler, ServeResult};
 use super::super::pull::{self, Backoff};
-use super::super::shares::{decode_share_record, received_share, session_scratch, short, RECON_RESULT_ITEM};
+use super::super::shares::{load_share, received_share, short, Tags, RECON_RESULT_ITEM};
 use super::super::types::{addr_hex, parse_addr, Addr};
 use super::super::wire::{self, AggregateMsg, MsgKind, PullRequest};
 use super::common::{retry, until_shutdown, Connect};
 use crate::wlog;
-use ace_state_store::PqState;
+use ace_state_store::{PqState, Role};
 use anyhow::{anyhow, bail, Result};
 use rand::RngCore;
 use std::collections::HashMap;
@@ -40,11 +40,16 @@ pub struct RunConfig {
     pub recon_session: String,
     /// Port this process serves peer pulls on (see `vss_dealer::RunConfig`).
     pub serve_port: Option<u16>,
+    /// What the maintainer erases the reconstructed value by: `tag` is the epoch change the
+    /// reconstruction runs in. `old_tag` is the one the shares it reads were dealt in (a revealed
+    /// share the holder recovers is kept under it, like the holder protocol does).
+    pub tag: Option<String>,
+    pub old_tag: Option<String>,
 }
 
 /// Run this node's part of the reconstruction until the value is public and this node has it (or
 /// the session failed), then (in a process with a serve port) keep serving peers until
-/// `shutdown_rx` fires. The handlers stay registered until [`release`] is called.
+/// `shutdown_rx` fires. The handlers stay registered until [`stop_serving`] is called.
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
     let (chain, store) = (cfg.connect.chain()?, cfg.connect.store().await?);
     let server = http_server::init_or_get(cfg.serve_port)?;
@@ -52,7 +57,8 @@ pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<(
     let id = parse_addr(&normalize_account_addr(&cfg.recon_session))?;
     let r = chain.pq_recon(&id).await?;
     let pos = r.holders.iter().position(|h| *h == chain.me()).ok_or_else(|| anyhow!("this node is not a holder of the reconstruction"))?;
-    let recon = Arc::new(Recon { chain, store, id, pos, aggregate: Mutex::new(None), received: Mutex::new(HashMap::new()), backoff: Backoff::default() });
+    let tags = Tags { new: cfg.tag.clone(), old: cfg.old_tag.clone() };
+    let recon = Arc::new(Recon { chain, store, id, pos, tags, aggregate: Mutex::new(None), received: Mutex::new(HashMap::new()), backoff: Backoff::default() });
     server.register(MsgKind::Aggregate, id, Arc::new(AggregateHandler(recon.clone())));
     server.register(MsgKind::Result, id, Arc::new(ResultHandler(recon.clone())));
     let work = async {
@@ -62,22 +68,18 @@ pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<(
     until_shutdown(shutdown_rx, cfg.serve_port.is_some(), work).await
 }
 
-/// Stop serving the reconstruction `id` and erase the value this node kept of it.
-pub async fn release(store: &PqState, id: &Addr) {
+/// Stop serving the reconstruction `id` to peers. (The value this node kept of it is erased by
+/// the maintainer, by tag.)
+pub fn stop_serving(id: &Addr) {
     if let Ok(server) = http_server::init_or_get(None) {
         server.unregister(MsgKind::Aggregate, id);
         server.unregister(MsgKind::Result, id);
-    }
-    let (ns, name) = session_scratch(id, RECON_RESULT_ITEM);
-    if let Err(e) = store.delete_scratch(&ns, &name).await {
-        wlog!("pq: [recon {}] erase result: {:#}", short(id), e);
     }
 }
 
 /// The reconstructed value of `id`, once public and stored (checked against its hash on chain).
 pub async fn stored_result(store: &PqState, id: &Addr, r: &PqReconSession) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    let (ns, name) = session_scratch(id, RECON_RESULT_ITEM);
-    let Some(b) = store.get_scratch(&ns, &name).await? else { return Ok(None) };
+    let Some(b) = store.get_item(Role::ReconPlayers, id, RECON_RESULT_ITEM).await? else { return Ok(None) };
     Ok(matches_hash(id, r, &b).then_some(b))
 }
 
@@ -87,19 +89,24 @@ fn matches_hash(id: &Addr, r: &PqReconSession, body: &[u8]) -> bool {
 
 /// Pull the public value of the finished reconstruction `id` from its holders until one answers
 /// with a value whose hash is the agreed one; store it. `true` once it is stored.
-pub async fn fetch_result(chain: &AptosPqChain, store: &PqState, backoff: &Backoff, id: &Addr, r: &PqReconSession) -> Result<bool> {
+pub async fn fetch_result(
+    chain: &AptosPqChain,
+    store: &PqState,
+    tag: Option<&str>,
+    backoff: &Backoff,
+    id: &Addr,
+    r: &PqReconSession,
+) -> Result<bool> {
     if stored_result(store, id, r).await?.is_some() {
         return Ok(true);
     }
-    let (ns, name) = session_scratch(id, RECON_RESULT_ITEM);
     for (j, holder) in r.holders.iter().enumerate().filter(|(_, h)| **h != chain.me()) {
         let Ok(endpoint) = chain.endpoint_of(holder).await else { continue };
-        let (ns, name) = (&ns, &name);
         let stored = pull::pull(backoff, &endpoint, MsgKind::Result, id, j as u64, |body| async move {
             if !matches_hash(id, r, &body) {
                 bail!("the value does not have the hash the reconstruction agreed on");
             }
-            store.put_scratch(ns, name, &body).await
+            store.put_item(Role::ReconPlayers, id, tag, RECON_RESULT_ITEM, &body).await
         })
         .await;
         if stored {
@@ -123,6 +130,7 @@ struct Recon {
     id: Addr,
     /// This node's index among the holders.
     pos: usize,
+    tags: Tags,
     aggregate: Mutex<Option<Arc<pilvi::Share>>>,
     /// The verified aggregate shares pulled from other holders, by holder index.
     received: Mutex<HashMap<usize, pilvi::Share>>,
@@ -139,7 +147,7 @@ impl Recon {
             RECON_STATE_DONE => {
                 *self.aggregate.lock().unwrap() = None;
                 self.received.lock().unwrap().clear();
-                fetch_result(&self.chain, &self.store, &self.backoff, &self.id, &r).await
+                fetch_result(&self.chain, &self.store, self.tags.new.as_deref(), &self.backoff, &self.id, &r).await
             }
             _ => {
                 self.reconstruct(&r).await?;
@@ -173,8 +181,7 @@ impl Recon {
             wlog!("pq: [recon {}] aggregate shares of holders {:?} disagree and were discarded", short(&self.id), dec.disagreeing);
         }
         let hash = pilvi::opening_digest(&self.id, &dec.x);
-        let (ns, name) = session_scratch(&self.id, RECON_RESULT_ITEM);
-        self.store.put_scratch(&ns, &name, &dec.x.to_bytes()).await?;
+        self.store.put_item(Role::ReconPlayers, &self.id, self.tags.new.as_deref(), RECON_RESULT_ITEM, &dec.x.to_bytes()).await?;
         self.chain.recon_vote(&self.id, &hash).await?;
         wlog!("pq: [recon {}] voted for the reconstructed value ({} aggregate shares)", short(&self.id), ys.len());
         Ok(())
@@ -223,15 +230,13 @@ impl Recon {
                     let v = chain.pq_vss(src).await?;
                     vss_total += 1;
                     vss_hidden += usize::from(v.s.share_holder_acks.get(self.pos).copied().unwrap_or(false));
-                    received_share(chain, &self.store, &v, self.pos).await?
+                    received_share(chain, &self.store, &self.tags, &v, self.pos).await?
                 }
                 SessionKind::PqDkg => {
-                    let g = chain.pq_dkg(src).await?;
-                    self.output_share(src, src, &g.epoch_change).await?
+                    self.output_share(src).await?
                 }
                 SessionKind::PqDkr => {
-                    let d = chain.pq_dkr(src).await?;
-                    self.output_share(&d.original_session, src, &d.epoch_change).await?
+                    self.output_share(src).await?
                 }
                 SessionKind::Other => bail!("source {} is not a sharing session", addr_hex(src)),
             };
@@ -249,12 +254,11 @@ impl Recon {
         Ok(Aggregate::Ready(sum))
     }
 
-    /// The share of keypair `keypair_id` stored under `ec`, if `producer` produced it.
-    async fn output_share(&self, keypair_id: &Addr, producer: &Addr, ec: &Addr) -> Result<Option<pilvi::Share>> {
-        let Some(raw) = self.store.get_share(&addr_hex(keypair_id), ec).await? else { return Ok(None) };
-        let record = decode_share_record(&raw)?;
+    /// The output share `producer` (a DKG or DKR the reconstruction lists) gave this node.
+    async fn output_share(&self, producer: &Addr) -> Result<Option<pilvi::Share>> {
+        let Some(record) = load_share(&self.store, producer).await? else { return Ok(None) };
         if record.session != *producer {
-            bail!("stored share of {} was produced by {}, but the reconstruction lists {}", addr_hex(keypair_id), addr_hex(&record.session), addr_hex(producer));
+            bail!("the share kept for {} was produced by {}", addr_hex(producer), addr_hex(&record.session));
         }
         Ok(Some(record.share))
     }

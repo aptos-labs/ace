@@ -8,8 +8,8 @@
 //! [`RunConfig`] is the flat configuration of `network-node pq-dkg`.
 
 use super::super::chain::*;
-use super::super::shares::{encode_share_record, erase_received, has_share_from, received_shares, short};
-use super::super::types::{addr_hex, parse_addr, Addr};
+use super::super::shares::{has_share_from, received_shares, short, store_share, Tags};
+use super::super::types::{parse_addr, Addr};
 use super::common::{phase_expired, retry, should_touch, until_shutdown, Connect, VssClients};
 use crate::wlog;
 use ace_state_store::PqState;
@@ -28,6 +28,9 @@ pub struct RunConfig {
     pub pke_dk_hex: Option<String>,
     /// Port this process serves peer pulls on (see `vss_dealer::RunConfig`).
     pub serve_port: Option<u16>,
+    /// What the maintainer erases this DKG's material by: the epoch change it runs in. Given to
+    /// the VSS sessions it starts, and written with the output share.
+    pub tag: Option<String>,
 }
 
 /// Run this node's part of the DKG until its share is persisted (or the DKG failed), then (in a
@@ -35,7 +38,8 @@ pub struct RunConfig {
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
     let (chain, store) = (cfg.connect.chain()?, cfg.connect.store().await?);
     let id = parse_addr(&normalize_account_addr(&cfg.dkg_session))?;
-    let dkg = Dkg { chain, store, id, connect: cfg.connect.clone(), serve_port: cfg.serve_port, pke_dk_hex: cfg.pke_dk_hex };
+    let tags = Tags { new: cfg.tag.clone(), old: None };
+    let dkg = Dkg { chain, store, id, tags, connect: cfg.connect.clone(), serve_port: cfg.serve_port, pke_dk_hex: cfg.pke_dk_hex };
     let work = async {
         let mut vss = VssClients::default();
         while retry("dkg", &id, dkg.advance(&mut vss).await).await {}
@@ -52,6 +56,7 @@ struct Dkg {
     chain: Arc<AptosPqChain>,
     store: Arc<PqState>,
     id: Addr,
+    tags: Tags,
     connect: Connect,
     /// The port the dealer of this node's VSS session serves on.
     serve_port: Option<u16>,
@@ -66,7 +71,6 @@ impl Dkg {
         let Some(i) = g.workers.iter().position(|w| *w == chain.me()) else { return Ok(true) };
         if g.state == DKG_STATE_FAIL {
             vss.stop().await;
-            erase_received(chain, &self.store, &g.vss_sessions, |_, _| true).await;
             return Ok(true);
         }
         if dealing_phase(g.state) {
@@ -93,7 +97,6 @@ impl Dkg {
         }
         if g.state == DKG_STATE_DONE {
             vss.stop().await;
-            erase_received(chain, &self.store, &g.vss_sessions, |_, _| true).await;
             return Ok(true);
         }
         Ok(false)
@@ -103,7 +106,7 @@ impl Dkg {
     /// ACK unless done.
     async fn derive_share_and_ack(&self, g: &PqDkgSession, i: usize) -> Result<()> {
         let id = self.id;
-        if !has_share_from(&self.store, &addr_hex(&id), &g.epoch_change, &id).await? && !self.finish(g, i).await? {
+        if !has_share_from(&self.store, &id).await? && !self.finish(g, i).await? {
             return Ok(());
         }
         if !g.worker_acks.get(i).copied().unwrap_or(false) {
@@ -113,19 +116,19 @@ impl Dkg {
     }
 
     fn discover(&self, vss: &mut VssClients, g: &PqDkgSession, i: usize) {
-        vss.discover(&self.connect, self.serve_port, &self.pke_dk_hex, &g.vss_sessions, g.vss_sessions.get(i).copied());
+        vss.discover(&self.connect, &self.tags, self.serve_port, &self.pke_dk_hex, &g.vss_sessions, g.vss_sessions.get(i).copied());
     }
 
     /// DKG DONE: sum the contributions of every qualified dealer into this node's share and
     /// persist it. `false` while a contribution is missing.
     async fn finish(&self, g: &PqDkgSession, my_idx: usize) -> Result<bool> {
         let g_addr = &self.id;
-        let (ec, kid) = (g.epoch_change, addr_hex(g_addr));
+        let ec = g.epoch_change;
         let qualified: Vec<usize> =
             (0..g.vss_sessions.len()).filter(|&j| g.qualified.get(j).copied().unwrap_or(false)).collect();
         let addrs: Vec<Addr> = qualified.iter().map(|&j| g.vss_sessions[j]).collect();
         let mut parts = Vec::with_capacity(addrs.len());
-        for (j, (_, s)) in qualified.iter().zip(received_shares(&self.chain, &self.store, &addrs, my_idx).await?) {
+        for (j, (_, s)) in qualified.iter().zip(received_shares(&self.chain, &self.store, &self.tags, &addrs, my_idx).await?) {
             let Some(s) = s else {
                 wlog!("pq: [dkg {}] no share from qualified dealer {} (ACKed but not in the store?)", short(g_addr), j);
                 return Ok(false);
@@ -137,7 +140,7 @@ impl Dkg {
         if share.index() as usize != my_idx {
             bail!("aggregated share has index {} but this node is worker {}", share.index(), my_idx);
         }
-        self.store.put_share(&kid, &ec, &encode_share_record(g_addr, g.expected_usage, &share)).await.context("persist DKG share")?;
+        store_share(&self.store, self.tags.new.as_deref(), g_addr, g.expected_usage, &share).await.context("persist DKG share")?;
         wlog!("pq: [dkg {}] share persisted (epoch change {}, {} qualified dealers)", short(g_addr), short(&ec), qualified.len());
         Ok(true)
     }

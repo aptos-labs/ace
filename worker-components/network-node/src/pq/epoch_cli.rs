@@ -23,6 +23,7 @@ use super::protocols::common::{as_child, Connect};
 use super::protocols::epoch_change::{self, Role};
 use super::types::{addr_hex, Addr};
 use crate::wlog;
+use ace_state_store::epoch_change_hex;
 use std::collections::HashMap;
 use tokio::sync::watch;
 
@@ -38,8 +39,9 @@ struct Epoch {
 /// What the newest admitted network snapshot shows a client about its epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum View {
-    /// Set up by the epoch change that is running.
-    Next,
+    /// Set up by the epoch change that is running; `old`: the epoch change that set up the
+    /// current epoch, the one it reshares from.
+    Next { old: Option<Addr> },
     /// The current epoch; `leaving`: the epoch change that replaces it, if one runs.
     Current { leaving: Option<Leaving> },
     /// Not current any more (the previous epoch, or older), or an attempt that failed.
@@ -83,7 +85,7 @@ impl Clients {
             views.push((id, View::Current { leaving }));
         }
         if let Some(e) = running.filter(|e| e.nxt_nodes.contains(&me)) {
-            views.push((Epoch { number: obs.epoch + 1, created_by: Some(e.session) }, View::Next));
+            views.push((Epoch { number: obs.epoch + 1, created_by: Some(e.session) }, View::Next { old: obs.pq_current }));
         }
         for id in self.live.keys() {
             if !views.iter().any(|(v, _)| v == id) {
@@ -120,7 +122,7 @@ impl Clients {
 async fn run(id: Epoch, connect: Connect, mut view: watch::Receiver<View>) {
     wlog!("network-node: [pq] starting epoch {} client", id.number);
     if set_up(&id, &connect, &mut view).await {
-        serve_and_hand_over(&connect, &mut view).await;
+        serve_and_hand_over(&connect, id.created_by, &mut view).await;
         serve_a_bit_more().await;
     }
     wlog!("network-node: [pq] stopped epoch {} client", id.number);
@@ -130,24 +132,24 @@ async fn run(id: Epoch, connect: Connect, mut view: watch::Receiver<View>) {
 /// failed, or the client stopped).
 async fn set_up(id: &Epoch, connect: &Connect, view: &mut watch::Receiver<View>) -> bool {
     let initial = *view.borrow();
-    if let (Some(session), View::Next) = (id.created_by, initial) {
+    if let (Some(session), View::Next { old }) = (id.created_by, initial) {
         tokio::select! {
-            _ = run_epoch_change(connect, session, Role::Incoming) => {}
+            _ = run_epoch_change(connect, session, Role::Incoming, old) => {}
             _ = view.wait_for(|v| *v == View::Retired) => {}
         }
     }
-    matches!(view.wait_for(|v| *v != View::Next).await.map(|v| *v), Ok(View::Current { .. }))
+    matches!(view.wait_for(|v| !matches!(v, View::Next { .. })).await.map(|v| *v), Ok(View::Current { .. }))
 }
 
 /// Phases 2 and 3, until the epoch is retired.
-async fn serve_and_hand_over(connect: &Connect, view: &mut watch::Receiver<View>) {
+async fn serve_and_hand_over(connect: &Connect, own_ec: Option<Addr>, view: &mut watch::Receiver<View>) {
     let mut handed: Option<Addr> = None;
     loop {
         let seen = *view.borrow_and_update();
         match seen {
             View::Retired => return,
             View::Current { leaving: Some(l) } if handed != Some(l.session) => {
-                hand_over(connect, l, view.clone()).await;
+                hand_over(connect, l, own_ec, view.clone()).await;
                 handed = Some(l.session);
                 continue;
             }
@@ -161,9 +163,9 @@ async fn serve_and_hand_over(connect: &Connect, view: &mut watch::Receiver<View>
 
 /// Phase 3: run the epoch change `l` until it is over, or the snapshots stop showing it (it
 /// failed and was replaced, or the epoch ended).
-async fn hand_over(connect: &Connect, l: Leaving, mut view: watch::Receiver<View>) {
+async fn hand_over(connect: &Connect, l: Leaving, own_ec: Option<Addr>, mut view: watch::Receiver<View>) {
     tokio::select! {
-        _ = run_epoch_change(connect, l.session, Role::Source { register: l.register_key }) => {}
+        _ = run_epoch_change(connect, l.session, Role::Source { register: l.register_key }, own_ec) => {}
         _ = view.wait_for(|v| v.leaving_session() != Some(l.session)) => {}
     }
 }
@@ -174,8 +176,16 @@ async fn serve_a_bit_more() {
     tokio::time::sleep(BUFFER_WINDOW).await;
 }
 
-/// This node's side of epoch change `session`, until it is over.
-async fn run_epoch_change(connect: &Connect, session: Addr, role: Role) {
-    let cfg = epoch_change::RunConfig { connect: connect.clone(), epoch_change_session: addr_hex(&session), role };
+/// This node's side of epoch change `session`, until it is over. Its material is tagged with the
+/// attempt (`session`) and the epoch change it reshares from (`old_ec`), which is what the
+/// maintainer erases it by ([`crate::pq::retention`]).
+async fn run_epoch_change(connect: &Connect, session: Addr, role: Role, old_ec: Option<Addr>) {
+    let cfg = epoch_change::RunConfig {
+        connect: connect.clone(),
+        epoch_change_session: addr_hex(&session),
+        role,
+        tag: Some(epoch_change_hex(&session)),
+        old_tag: old_ec.map(|ec| epoch_change_hex(&ec)),
+    };
     as_child("epoch change", session, move |rx| epoch_change::run(cfg, rx)).await
 }

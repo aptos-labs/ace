@@ -16,10 +16,10 @@ async fn preflight_rejects_wrong_usage_key_scheme_and_contract() {
     let (_, sh) = shares();
     let mut secrets = secrets_of(0);
     let mut pq = HashMap::new();
-    pq.insert((kid_str(), EC), entry(&sh[0], 4));
+    pq.insert(SESSION, entry(&sh[0], 4));
     secrets.shares = pq;
     assert!(matches!(
-        preflight(&secrets, &payload(EC), &EC).await,
+        preflight(&secrets, &payload(EC), &index_of(&secrets).await).await,
         Err(Outcome::Rejected { reason: Reason::BadRequest, .. })
     ));
 
@@ -27,7 +27,7 @@ async fn preflight_rejects_wrong_usage_key_scheme_and_contract() {
     let mut p = payload(EC);
     p.response_enc_key = EncryptionKey::HpkeX25519ChaCha20Poly1305(hpke::EncryptionKey { pk: vec![0; 32] });
     assert!(matches!(
-        preflight(&secrets, &p, &EC).await,
+        preflight(&secrets, &p, &index_of(&secrets).await).await,
         Err(Outcome::Rejected { reason: Reason::BadRequest, .. })
     ));
 
@@ -40,12 +40,12 @@ async fn preflight_rejects_wrong_usage_key_scheme_and_contract() {
     p.contract_id = bcs::from_bytes(&solana).unwrap();
     assert!(matches!(p.contract_id, ContractId::Solana(_)));
     assert!(matches!(
-        preflight(&secrets, &p, &EC).await,
+        preflight(&secrets, &p, &index_of(&secrets).await).await,
         Err(Outcome::Rejected { reason: Reason::BadRequest, .. })
     ));
 
     assert!(matches!(
-        preflight(&secrets, &payload(EC), &PREV_EC).await,
+        preflight(&secrets, &payload(EC), &secrets.epoch_index(EPOCH - 1).await.unwrap().unwrap()).await,
         Err(Outcome::RejectedWithBody { reason: Reason::NotFound, .. })
     ));
 }

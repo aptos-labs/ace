@@ -15,10 +15,10 @@
 
 import { AccountAddress } from '@aptos-labs/ts-sdk';
 
-import { longHex } from './common/ace/read';
+import { longHex, readNetwork } from './common/ace/read';
 import { setupPqNetwork, type PqNetwork } from './common/ace-network';
 import { assert, cleanupScenario, hex, log, runScenario, sameBytes, step } from './common/helpers';
-import { assertEpochKeys, runEpochChange, runPqDkg } from './common/pq';
+import { assertEpochKeys, assertOnlyCurrentMaterialKept, runEpochChange, runPqDkg } from './common/pq';
 import { pqDeriveEventually, type DeriveArgs } from './common/pq-derive';
 import { setupPrfApp } from './common/prf-app';
 
@@ -64,6 +64,9 @@ async function main(): Promise<void> {
     await reshareTo(net, [1, 2, 3, 4], keypairId);
     const v2 = await pqDeriveEventually(args);
     assert(sameBytes(v2, v0), `output changed across the swap: ${hex(v2)} vs ${hex(v0)}`);
+
+    step(5, 'Past the buffer window, only the current epoch\'s material is left in the state stores');
+    await assertOnlyCurrentMaterialKept(net, (await readNetwork(net.core)).epochChange, 120_000);
 
     log('PQ DKR: the derived output is identical before and after resharing (4 -> 5, then a member swap).');
 }

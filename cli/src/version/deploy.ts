@@ -49,13 +49,21 @@ async function submit(aptos: Aptos, signer: Account, fn: string, args: unknown[]
     return resp.hash;
 }
 
+/**
+ * The account's authentication key, or `undefined` if the account does not exist. The REST API
+ * answers `GET /accounts/<addr>` for any address (sequence number 0, authentication key = the
+ * address), so existence is read from the `0x1::account::Account` resource, which is 404 until
+ * the account is created.
+ */
 async function authKeyOf(aptos: Aptos, addr: string): Promise<string | undefined> {
+    const accountAddress = AccountAddress.fromString(addr);
     try {
-        return (await aptos.getAccountInfo({ accountAddress: AccountAddress.fromString(addr) })).authentication_key;
+        await aptos.getAccountResource({ accountAddress, resourceType: '0x1::account::Account' });
     } catch (e) {
         if ((e as { status?: number })?.status === 404) return undefined;
         throw e;
     }
+    return (await aptos.getAccountInfo({ accountAddress })).authentication_key;
 }
 
 /**

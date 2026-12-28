@@ -10,6 +10,7 @@
     "test-pq-dkg-protocol": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-dkg-protocol.ts",
     "test-pq-dkr-protocol": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-dkr-protocol.ts",
     "test-pq-recon-protocol": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-recon-protocol.ts",
+    "test-pq-epoch-change-protocol": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-epoch-change-protocol.ts",
     "test-pq-dkg-derive": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-dkg-derive.ts",
     "test-pq-dkr-derive": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-dkr-derive.ts",
     "test-pq-fault-tolerance": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-fault-tolerance.ts",

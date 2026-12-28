@@ -19,11 +19,13 @@ import * as os from 'os';
 import * as path from 'path';
 
 import { initializeCore, publishCore, publishMovePackage } from './ace/deploy';
+import { USAGE_PQ_PRF } from './ace/epoch-spec';
 import { accountFromSeed, ed25519PrivateKeyHex, fundAccount, submitOk, view, type MoveFunction, type TxnOutcome } from './chain';
 import { CONTRACTS_DIR, LOCALNET_URL, WORKER_BASE_PORT } from './config';
 import { assert, log, waitFor } from './helpers';
 import { startLocalnet } from './localnet';
 import { spawnWithLog } from './network-clients';
+import { hasSecretShare } from './pq-store';
 
 /** One node of a protocol scenario: its account, the key its sessions list and where it serves. */
 export interface ProtocolNode {
@@ -202,4 +204,25 @@ export async function waitForView(fn: MoveFunction, session: AccountAddress, wha
 /** Wait until `done()`, or fail after `timeoutMs`. */
 export async function waitUntil(what: string, done: () => boolean, timeoutMs: number): Promise<void> {
     await waitFor(what, async () => done(), timeoutMs, 1_000);
+}
+
+/**
+ * A DKG among `nodes` (`pq_dkg::new_session_entry` under epoch-change id `ec`, `pq-dkg` on each):
+ * waits until it is DONE and every node has stored its share, then stops the processes. Returns
+ * the DKG session (the secret's keypair id).
+ */
+export async function runDkg(t: ProtocolTest, nodes: ProtocolNode[], ec: AccountAddress): Promise<AccountAddress> {
+    const ace = t.core.toStringLong();
+    const created = await submitOk(t.admin, `${ace}::pq_dkg::new_session_entry`, [
+        addrsOf(nodes), USAGE_PQ_PRF, 'PQ PRF secret', ec, holderInfos(nodes),
+    ]);
+    const dkg = createdSession(created, 'pq_dkg');
+    const procs = nodes.map((n) => spawnProtocol(t, 'pq-dkg', n, dkg));
+    await waitForView(`${ace}::pq_dkg::completed`, dkg, 'the DKG to complete', 600_000);
+    // DONE needs only n - f nodes to have finished; stop the others only after they hold a share.
+    for (const [i, n] of nodes.entries()) {
+        await waitUntil(`node ${i} to persist its DKG share`, () => hasSecretShare(n.stateDir), 120_000);
+    }
+    await stopAll(procs);
+    return dkg;
 }

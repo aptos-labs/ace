@@ -19,11 +19,10 @@
  * 5. The DKR is DONE, and the new holders (which held no share before) have stored a share.
  */
 
-import { AccountAddress } from '@aptos-labs/ts-sdk';
 import { assert, cleanupScenario, log, runScenario, step } from './common/helpers';
 import { submitOk } from './common/chain';
 import {
-    addrsOf, createdSession, holderInfos, randomAddress, setupProtocolTest, spawnProtocol, stopAll, waitForView,
+    addrsOf, createdSession, holderInfos, randomAddress, runDkg, setupProtocolTest, spawnProtocol, waitForView,
     waitUntil, type ProtocolTest,
 } from './common/pq-protocols';
 import { hasSecretShare } from './common/pq-store';
@@ -32,22 +31,6 @@ import { USAGE_PQ_PRF } from './common/ace/epoch-spec';
 let test: ProtocolTest | undefined;
 
 const NOTE = 'PQ PRF secret';
-
-async function runDkg(t: ProtocolTest, ace: string, ec: AccountAddress): Promise<AccountAddress> {
-    const old = t.nodes.slice(0, 4);
-    const created = await submitOk(t.admin, `${ace}::pq_dkg::new_session_entry`, [
-        addrsOf(old), USAGE_PQ_PRF, NOTE, ec, holderInfos(old),
-    ]);
-    const dkg = createdSession(created, 'pq_dkg');
-    const procs = old.map((n) => spawnProtocol(t, 'pq-dkg', n, dkg));
-    await waitForView(`${ace}::pq_dkg::completed`, dkg, 'the DKG to complete', 600_000);
-    // DONE needs only n - f nodes to have finished; stop the others only after they hold a share.
-    for (const [i, n] of old.entries()) {
-        await waitUntil(`node ${i} to persist its DKG share`, () => hasSecretShare(n.stateDir), 120_000);
-    }
-    await stopAll(procs);
-    return dkg;
-}
 
 async function main(): Promise<void> {
     step(1, 'Localnet, the DKR packages, five nodes');
@@ -58,7 +41,7 @@ async function main(): Promise<void> {
 
     step(2, 'A DKG among nodes 0..3 creates the secret');
     const ec1 = randomAddress();
-    const dkg = await runDkg(test, ace, ec1);
+    const dkg = await runDkg(test, oldNodes, ec1);
     log(`secret ${dkg.toStringLong()}`);
     assert(!hasSecretShare(nodes[4]!.stateDir), 'node 4 holds no share before the DKR');
 

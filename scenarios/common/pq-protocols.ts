@@ -154,9 +154,10 @@ const COMMANDS: Record<Command, { session: string; serves: boolean; decrypts: bo
  *  for a command that decrypts. */
 export type SpawnNode = Pick<ProtocolNode, 'account' | 'port' | 'stateStore'> & { dkHex?: string };
 
-/** Spawn `network-node <command>` for `node` on `session`, with `extra` flags. */
+/** Spawn `network-node <command>` for `node` on `session`, with `extra` flags; its log is
+ *  `ace-<label>-<account>.log` in the temp directory. */
 export function spawnProtocol(
-    host: ProtocolHost, command: Command, node: SpawnNode, session: AccountAddress, extra: string[] = [],
+    host: ProtocolHost, command: Command, node: SpawnNode, session: AccountAddress, extra: string[] = [], label: string = command,
 ): ChildProcess {
     const c = COMMANDS[command];
     assert(!c.decrypts || node.dkHex !== undefined, `${command} needs the node's decryption key`);
@@ -172,7 +173,7 @@ export function spawnProtocol(
         ...(c.decrypts ? ['--pke-dk', `0x${node.dkHex}`] : []),
         ...extra,
     ];
-    const proc = spawnWithLog(args, `ace-${command}-${node.account.accountAddress.toStringLong().slice(0, 10)}`);
+    const proc = spawnWithLog(args, `ace-${label}-${node.account.accountAddress.toStringLong().slice(0, 10)}`);
     host.processes.push(proc);
     return proc;
 }

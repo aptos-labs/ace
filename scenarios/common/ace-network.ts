@@ -122,6 +122,9 @@ export async function setupPqNetwork(opts: {
     totalWorkers: number;
     genesisCommittee: number[];
     epochDurationSecs?: bigint;
+    /** Spawn `network-node run` for every worker (the default). Without it nothing runs the nodes,
+     *  and nothing registers their endpoints. */
+    spawnNodes?: boolean;
 }): Promise<PqNetwork> {
     await buildRustWorkspace();
     const localnetProc = await startLocalnet();
@@ -133,8 +136,10 @@ export async function setupPqNetwork(opts: {
         const { core, version } = await genesis(actors, workers, opts.genesisCommittee, epochDuration);
         const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ace-pq-state-'));
         const stateDirs = workers.map((_, i) => path.join(stateRoot, `worker-${i}`));
-        processesByIndex.push(...spawnNodes(core, workers, stateDirs));
-        await sleep(2_000);
+        if (opts.spawnNodes ?? true) {
+            processesByIndex.push(...spawnNodes(core, workers, stateDirs));
+            await sleep(2_000);
+        }
         const aceDeployment = new ACE.AceDeployment({ apiEndpoint: LOCALNET_URL, contractAddr: core });
         return { localnetProc, actors, core, version, workers, processes: processesByIndex.flat(), processesByIndex, stateDirs, aceDeployment };
     } catch (e) {

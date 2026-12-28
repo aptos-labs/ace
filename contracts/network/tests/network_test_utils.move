@@ -105,7 +105,7 @@ module ace::network_test_utils {
         range(0, ws.length()).for_each(|i| {
             let w = &ws[i];
             if (epoch_change::must_register(ec, address_of(w))) {
-                worker_config::register_endpoint(w, endpoint(i));
+                worker_config::register_endpoints(w, endpoint(i), endpoint(i));
                 epoch_change::register(w, ec, pke::test_xwing_ek_bytes((i as u8)));
             }
         });

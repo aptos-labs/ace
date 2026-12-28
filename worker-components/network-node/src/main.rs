@@ -47,8 +47,8 @@ enum Commands {
 }
 
 /// What every per-protocol command connects to: the chain, the account and the state store; and
-/// the port a process that serves peers serves them on (the endpoint a session lists for the
-/// node must reach it).
+/// the port a command that serves its peers serves them on (the peer endpoint the node registered
+/// must reach it).
 #[derive(Parser)]
 struct ConnectArgs {
     #[arg(long, default_value = "http://localhost:8080/v1")]
@@ -65,6 +65,10 @@ struct ConnectArgs {
     account_sk: String,
     #[arg(long)]
     state_store: String,
+    /// The port of the maintainer data server, for a command that serves its peers (the dealer,
+    /// `pq-dkg`, `pq-dkr-src`, `pq-recon`, `pq-epoch-change`).
+    #[arg(long)]
+    peer_port: Option<u16>,
 }
 
 /// What a maintainer erases a protocol's material by: opaque strings given by whoever starts the
@@ -81,14 +85,6 @@ struct TagArgs {
     old_tag: Option<String>,
 }
 
-/// The port of a command that serves peers: the endpoint its account registered must reach it.
-#[derive(Parser)]
-struct ServeArgs {
-    /// Port this process serves peer pulls on.
-    #[arg(long)]
-    serve_port: u16,
-}
-
 impl ConnectArgs {
     fn connect(self) -> network_node::pq::Connect {
         network_node::pq::Connect {
@@ -99,6 +95,7 @@ impl ConnectArgs {
             account_addr: self.account_addr,
             account_sk_hex: self.account_sk,
             state_store: self.state_store,
+            peer_port: self.peer_port,
         }
     }
 }
@@ -123,8 +120,6 @@ struct VssDealerArgs {
     connect: ConnectArgs,
     #[command(flatten)]
     tags: TagArgs,
-    #[command(flatten)]
-    serve: ServeArgs,
     #[arg(long)]
     vss_session: String,
 }
@@ -135,8 +130,6 @@ struct DkgArgs {
     connect: ConnectArgs,
     #[command(flatten)]
     tags: TagArgs,
-    #[command(flatten)]
-    serve: ServeArgs,
     #[arg(long)]
     dkg_session: String,
     #[arg(long)]
@@ -149,8 +142,6 @@ struct DkrSrcArgs {
     connect: ConnectArgs,
     #[command(flatten)]
     tags: TagArgs,
-    #[command(flatten)]
-    serve: ServeArgs,
     #[arg(long)]
     dkr_session: String,
     /// The `pq_dkg` or `pq_dkr` session whose output the old holders reshare.
@@ -202,8 +193,6 @@ struct ReconArgs {
     connect: ConnectArgs,
     #[command(flatten)]
     tags: TagArgs,
-    #[command(flatten)]
-    serve: ServeArgs,
     #[arg(long)]
     recon_session: String,
 }
@@ -250,26 +239,30 @@ struct RunArgs {
     /// Falls back to `ACE_STATE_STORE` / `ACE_CONFIG_JSON.stateStore`.
     #[arg(long)]
     state_store: Option<String>,
-    /// This node's public endpoint, e.g. `https://node1.example.com` (maintainer / monolith).
-    /// The node registers it, with its epoch key, for every epoch change it takes part in;
-    /// clients and peers reach the node there during that epoch. Required with a state store.
-    /// Falls back to `ACE_ENDPOINT` / `ACE_CONFIG_JSON.endpoint`.
+    /// Where clients send their requests, e.g. `https://node1.example.com` (maintainer /
+    /// monolith): the node's user endpoint, the user port from outside. Registered in
+    /// `ace_core::worker_config`; the epoch's state carries it. Required with a state store.
+    /// Falls back to `ACE_USER_ENDPOINT` / `ACE_CONFIG_JSON.userEndpoint`.
     #[arg(long)]
-    endpoint: Option<String>,
+    user_endpoint: Option<String>,
+    /// Where the other nodes pull what this node's protocols serve, e.g.
+    /// `https://peer.node1.example.com` (maintainer / monolith): the node's peer endpoint, the
+    /// peer port from outside. Registered in `ace_core::worker_config`. Required with a state store.
+    /// Falls back to `ACE_PEER_ENDPOINT` / `ACE_CONFIG_JSON.peerEndpoint`.
+    #[arg(long)]
+    peer_endpoint: Option<String>,
+    /// The port of the maintainer data server: what the protocols serve the other nodes, and the
+    /// maintainer's health and status. Required in maintainer mode and with a state store.
+    #[arg(long)]
+    peer_port: Option<u16>,
 
-    /// TCP port (all modes). In monolith and handler modes serves `POST /` (user requests);
-    /// in maintainer mode serves the PQ pull route that peers and handlers pull from.
-    /// Optional in monolith mode (omitting it runs maintenance only).
+    /// The user port (monolith and handler modes): serves `POST /`, user requests. Optional in
+    /// monolith mode (omitting it runs maintenance only).
     #[arg(long)]
     port: Option<u16>,
     /// Maximum concurrent in-flight HTTP requests.
     #[arg(long)]
     max_concurrent: Option<usize>,
-
-    /// Base URL of the peer maintainer. The handler forwards the PQ pulls it receives there.
-    /// Required in handler mode.
-    #[arg(long)]
-    maintainer_url: Option<String>,
 
     /// Per-chain Aptos fullnode URLs and API keys, used by user-request verification.
     #[arg(long, default_value = "https://api.mainnet.aptoslabs.com/v1")]
@@ -299,7 +292,8 @@ struct RunArgs {
 struct EnvConfig {
     account_sk: Option<String>,
     state_store: Option<String>,
-    endpoint: Option<String>,
+    user_endpoint: Option<String>,
+    peer_endpoint: Option<String>,
     deployment_api_key: Option<String>,
     deployment_gas_key: Option<String>,
     aptos_mainnet_api_key: Option<String>,
@@ -359,7 +353,8 @@ impl RunArgs {
             "ACE_STATE_STORE",
             cfg.state_store.clone(),
         );
-        self.endpoint = option_or_env_or_config(self.endpoint, "ACE_ENDPOINT", cfg.endpoint.clone());
+        self.user_endpoint = option_or_env_or_config(self.user_endpoint, "ACE_USER_ENDPOINT", cfg.user_endpoint.clone());
+        self.peer_endpoint = option_or_env_or_config(self.peer_endpoint, "ACE_PEER_ENDPOINT", cfg.peer_endpoint.clone());
         self.aptos_mainnet_apikey = option_or_env_or_config(
             self.aptos_mainnet_apikey,
             "ACE_APTOS_MAINNET_APIKEY",
@@ -440,7 +435,9 @@ fn build_maintainer_config(args: &RunArgs) -> network_node::MaintainerConfig {
         account_addr: require_str("account-addr", &args.account_addr),
         account_sk_hex: require_str("account-sk", &args.account_sk),
         state_store: args.state_store.clone(),
-        endpoint: args.endpoint.clone(),
+        user_endpoint: args.user_endpoint.clone(),
+        peer_endpoint: args.peer_endpoint.clone(),
+        peer_port: args.peer_port,
     }
 }
 
@@ -455,14 +452,13 @@ fn build_mode(args: &RunArgs) -> network_node::Mode {
                 max_concurrent: args.max_concurrent,
             }),
         },
-        CliMode::Maintainer => network_node::Mode::Maintainer {
-            maintainer: build_maintainer_config(args),
-            port: require("port", args.port),
-        },
+        CliMode::Maintainer => {
+            require("peer-port", args.peer_port);
+            network_node::Mode::Maintainer { maintainer: build_maintainer_config(args) }
+        }
         CliMode::Handler => {
             network_node::Mode::Handler {
                 state_store: require("state-store", args.state_store.clone()),
-                maintainer_url: require("maintainer-url", args.maintainer_url.clone()),
                 port: require("port", args.port),
                 chain_rpc: build_chain_rpc(args),
                 max_concurrent: args.max_concurrent,
@@ -478,6 +474,39 @@ fn shutdown_on_ctrl_c() -> oneshot::Receiver<()> {
         let _ = shutdown_tx.send(());
     });
     shutdown_rx
+}
+
+/// A command that serves its peers: run it to its end, then keep serving what it served until it
+/// is stopped.
+async fn finish_serving<F, Fut>(name: &str, run: F)
+where
+    F: FnOnce(oneshot::Receiver<()>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let mut ctrl_c = shutdown_on_ctrl_c();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let work = run(stop_rx);
+    tokio::pin!(work);
+    tokio::select! {
+        r = &mut work => {
+            if let Err(e) = r {
+                network_node::wlog!("{name}: fatal: {:#}", e);
+                std::process::exit(1);
+            }
+            network_node::wlog!("{name}: duties done; still serving peers");
+            loop {
+                network_node::maintainer_data_server::renew_all();
+                tokio::select! {
+                    _ = &mut ctrl_c => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                }
+            }
+        }
+        _ = &mut ctrl_c => {
+            let _ = stop_tx.send(());
+            let _ = work.await;
+        }
+    }
 }
 
 /// Run a protocol command to its end; a failure ends the process.
@@ -523,11 +552,10 @@ async fn main() {
             let cfg = RunConfig {
                 connect: a.connect.connect(),
                 vss_session: a.vss_session,
-                serve_port: Some(a.serve.serve_port),
                 tag: a.tags.tag,
                 old_tag: a.tags.old_tag,
             };
-            finish("vss-dealer", run(cfg, shutdown_on_ctrl_c())).await
+            finish_serving("vss-dealer", |stop| run(cfg, stop)).await
         }
         Commands::PqDkg(a) => {
             use network_node::pq::dkg::{run, RunConfig};
@@ -535,10 +563,9 @@ async fn main() {
                 connect: a.connect.connect(),
                 dkg_session: a.dkg_session,
                 pke_dk_hex: Some(a.pke_dk),
-                serve_port: Some(a.serve.serve_port),
                 tag: a.tags.tag,
             };
-            finish("pq-dkg", run(cfg, shutdown_on_ctrl_c())).await
+            finish_serving("pq-dkg", |stop| run(cfg, stop)).await
         }
         Commands::PqDkrSrc(a) => {
             use network_node::pq::dkr_src::{run, RunConfig};
@@ -547,11 +574,10 @@ async fn main() {
                 dkr_session: a.dkr_session,
                 prev_session: a.prev_session,
                 pke_dk_hex: Some(a.pke_dk),
-                serve_port: Some(a.serve.serve_port),
                 tag: a.tags.tag,
                 old_tag: a.tags.old_tag,
             };
-            finish("pq-dkr-src", run(cfg, shutdown_on_ctrl_c())).await
+            finish_serving("pq-dkr-src", |stop| run(cfg, stop)).await
         }
         Commands::PqDkrDst(a) => {
             use network_node::pq::dkr_dst::{run, RunConfig};
@@ -584,11 +610,10 @@ async fn main() {
             let cfg = RunConfig {
                 connect: a.connect.connect(),
                 recon_session: a.recon_session,
-                serve_port: Some(a.serve.serve_port),
                 tag: a.tags.tag,
                 old_tag: a.tags.old_tag,
             };
-            finish("pq-recon", run(cfg, shutdown_on_ctrl_c())).await
+            finish_serving("pq-recon", |stop| run(cfg, stop)).await
         }
     }
 }

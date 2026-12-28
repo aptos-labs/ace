@@ -43,15 +43,18 @@ export interface NodeSpawnInput {
     runAs: Account;
     /** The core address (`--ace-deployment-addr`): the node follows `core::current()`. */
     core: AccountAddress;
-    /** Public port: user requests and peer pulls. */
+    /** User port: user requests. */
     port: number;
-    /** The public URL of `port`: what the node registers with every epoch change it takes
-     *  part in (`--endpoint`). */
-    endpoint: string;
+    /** The public URL of `port` (`--user-endpoint`): where clients send their requests. */
+    userEndpoint: string;
+    /** Peer port (`--peer-port`): what the node's protocols serve the other nodes. */
+    peerPort: number;
+    /** The public URL of `peerPort` (`--peer-endpoint`): where the other nodes pull from. */
+    peerEndpoint: string;
     /** State store URL (`file://…`) for the node's PQ shares and epoch keys. */
     stateStore: string;
-    /** Split the node into a maintainer (on `maintainerPort`) and a handler (on `port`). */
-    maintainerPort?: number;
+    /** Split the node into a maintainer (on `peerPort`) and a handler (on `port`). */
+    split?: boolean;
 }
 
 function chainArgs(opts: NodeSpawnInput): string[] {
@@ -61,27 +64,29 @@ function chainArgs(opts: NodeSpawnInput): string[] {
         '--account-addr', opts.runAs.accountAddress.toStringLong(),
         '--account-sk', `0x${ed25519PrivateKeyHex(opts.runAs)}`,
         '--state-store', opts.stateStore,
-        '--endpoint', opts.endpoint,
+        '--user-endpoint', opts.userEndpoint,
+        '--peer-endpoint', opts.peerEndpoint,
+        '--peer-port', String(opts.peerPort),
     ];
 }
 
 /**
  * Spawn one node: a monolith on `port`, or (with `maintainerPort`) a maintainer that touches the
- * chain and serves the PQ pull route, plus a handler on `port` that reads the same state store
- * and forwards pulls to it. Returns the
+ * chain and serves its peers on `peerPort`, plus a handler on `port` that reads the same state
+ * store. Returns the
  * processes spawned.
  */
 export function spawnNetworkNode(opts: NodeSpawnInput): ChildProcess[] {
     const label = `ace-node-${opts.runAs.accountAddress.toStringLong()}`;
-    if (opts.maintainerPort === undefined) {
+    if (!opts.split) {
         return [spawnWithLog(['run', ...chainArgs(opts), '--port', String(opts.port)], label)];
     }
     const maintainer = spawnWithLog(
-        ['run', '--mode', 'maintainer', ...chainArgs(opts), '--port', String(opts.maintainerPort)],
+        ['run', '--mode', 'maintainer', ...chainArgs(opts)],
         `${label}-maintainer`,
     );
     const handler = spawnWithLog(
-        ['run', '--mode', 'handler', '--state-store', opts.stateStore, '--maintainer-url', `http://127.0.0.1:${opts.maintainerPort}`, '--port', String(opts.port)],
+        ['run', '--mode', 'handler', '--state-store', opts.stateStore, '--port', String(opts.port)],
         `${label}-handler`,
     );
     return [maintainer, handler];

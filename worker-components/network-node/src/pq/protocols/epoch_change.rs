@@ -66,7 +66,7 @@ pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<(
         old_tag: cfg.old_tag.clone(),
     });
     let id = parse_addr(&normalize_account_addr(&cfg.epoch_change_session))?;
-    until_shutdown(shutdown_rx, false, async {
+    until_shutdown(shutdown_rx, async {
         follow(env, id, cfg.role).await;
         Ok(())
     })
@@ -104,7 +104,6 @@ async fn dkg_child(env: Arc<Env>, s: Addr, mut stop: oneshot::Receiver<()>) -> R
             connect: env.connect.clone(),
             dkg_session: addr_hex(&s),
             pke_dk_hex: epoch_dk(&env, &g.epoch_change).await?,
-            serve_port: None,
             tag: env.tag.clone(),
         })
     })
@@ -123,7 +122,6 @@ async fn dkr_src_child(env: Arc<Env>, s: Addr, mut stop: oneshot::Receiver<()>) 
             dkr_session: addr_hex(&s),
             prev_session: addr_hex(&d.previous_session),
             pke_dk_hex: epoch_dk(&env, &d.epoch_change).await?,
-            serve_port: None,
             tag: env.tag.clone(),
             old_tag: env.old_tag.clone(),
         })

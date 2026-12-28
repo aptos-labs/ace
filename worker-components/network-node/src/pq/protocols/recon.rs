@@ -18,12 +18,12 @@
 
 use super::super::chain::*;
 use super::super::chain::AptosPqChain;
-use super::super::http_server::{self, gone, internal, not_ready, PullHandler, ServeResult};
 use super::super::pull::{self, Backoff};
 use super::super::shares::{load_share, received_share, short, Tags, RECON_RESULT_ITEM};
 use super::super::types::{addr_hex, parse_addr, Addr};
-use super::super::wire::{self, AggregateMsg, MsgKind, PullRequest};
+use super::super::wire::{self, AggregateMsg};
 use super::common::{retry, until_shutdown, Connect};
+use crate::maintainer_data_server::{self, gone, internal, not_ready, Handler, ServeResult};
 use crate::wlog;
 use ace_state_store::{PqState, Role};
 use anyhow::{anyhow, bail, Result};
@@ -38,8 +38,6 @@ use zeroize::Zeroizing;
 pub struct RunConfig {
     pub connect: Connect,
     pub recon_session: String,
-    /// Port this process serves peer pulls on (see `vss_dealer::RunConfig`).
-    pub serve_port: Option<u16>,
     /// What the maintainer erases the reconstructed value by: `tag` is the epoch change the
     /// reconstruction runs in. `old_tag` is the one the shares it reads were dealt in (a revealed
     /// share the holder recovers is kept under it, like the holder protocol does).
@@ -48,33 +46,33 @@ pub struct RunConfig {
 }
 
 /// Run this node's part of the reconstruction until the value is public and this node has it (or
-/// the session failed), then (in a process with a serve port) keep serving peers until
-/// `shutdown_rx` fires. The handlers are served for a TTL after the last [`keep_serving`].
+/// the session failed). It serves its aggregate share and the value at its peer endpoint while it
+/// runs; a parent that still needs the value served afterwards calls [`keep_serving_result`].
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
     let (chain, store) = (cfg.connect.chain()?, cfg.connect.store().await?);
-    let server = http_server::init_or_get(cfg.serve_port)?;
-    server.start_handling().await?;
+    let port = cfg.connect.peer_port()?;
     let id = parse_addr(&normalize_account_addr(&cfg.recon_session))?;
     let r = chain.pq_recon(&id).await?;
     let pos = r.holders.iter().position(|h| *h == chain.me()).ok_or_else(|| anyhow!("this node is not a holder of the reconstruction"))?;
     let tags = Tags { new: cfg.tag.clone(), old: cfg.old_tag.clone() };
-    let recon = Arc::new(Recon { chain, store, id, pos, tags, aggregate: Mutex::new(None), received: Mutex::new(HashMap::new()), backoff: Backoff::default() });
-    server.register(MsgKind::Aggregate, id, Arc::new(AggregateHandler(recon.clone())));
-    server.register(MsgKind::Result, id, Arc::new(ResultHandler(recon.clone())));
+    let recon = Arc::new(Recon { chain, store, id, pos, tags, port, aggregate: Mutex::new(None), received: Mutex::new(HashMap::new()), backoff: Backoff::default() });
     let work = async {
         while retry("recon", &id, recon.advance().await).await {}
         Ok(())
     };
-    until_shutdown(shutdown_rx, cfg.serve_port.is_some(), work).await
+    until_shutdown(shutdown_rx, work).await
 }
 
-/// Keep serving the reconstruction `id` to peers for another TTL. The reconstruction's own loop
-/// does so while it runs; whoever still needs its value served afterwards (a DKR's old holder,
-/// until the new holders have it) calls this each iteration.
-pub fn keep_serving(id: &Addr) {
-    if let Ok(server) = http_server::init_or_get(None) {
-        server.renew(MsgKind::Aggregate, id);
-        server.renew(MsgKind::Result, id);
+/// Serve the value of the reconstruction `id` for another TTL. The reconstruction's own loop does
+/// so while it runs; whoever still needs the value served afterwards (a DKR's old holder, until
+/// the new holders have it) calls this each iteration.
+pub async fn keep_serving_result(connect: &Connect, id: &Addr) {
+    let served = async {
+        let handler = ResultHandler { chain: connect.chain()?, store: connect.store().await?, id: *id };
+        maintainer_data_server::serve(connect.peer_port()?, &wire::result_path(id), Arc::new(handler)).await
+    };
+    if let Err(e) = served.await {
+        wlog!("pq: [recon {}] serve the value: {e:#}", short(id));
     }
 }
 
@@ -101,9 +99,9 @@ pub async fn fetch_result(
     if stored_result(store, id, r).await?.is_some() {
         return Ok(true);
     }
-    for (j, holder) in r.holders.iter().enumerate().filter(|(_, h)| **h != chain.me()) {
-        let Ok(endpoint) = chain.endpoint_of(holder).await else { continue };
-        let stored = pull::pull(backoff, &endpoint, MsgKind::Result, id, j as u64, |body| async move {
+    for holder in r.holders.iter().filter(|h| **h != chain.me()) {
+        let Ok(endpoint) = chain.peer_endpoint_of(holder).await else { continue };
+        let stored = pull::pull(backoff, &endpoint, &wire::result_path(id), |body| async move {
             if !matches_hash(id, r, &body) {
                 bail!("the value does not have the hash the reconstruction agreed on");
             }
@@ -132,6 +130,8 @@ struct Recon {
     /// This node's index among the holders.
     pos: usize,
     tags: Tags,
+    /// The port of the maintainer data server.
+    port: u16,
     aggregate: Mutex<Option<Arc<pilvi::Share>>>,
     /// The verified aggregate shares pulled from other holders, by holder index.
     received: Mutex<HashMap<usize, pilvi::Share>>,
@@ -139,10 +139,17 @@ struct Recon {
 }
 
 impl Recon {
+    /// Serve (again) this node's aggregate share and the value.
+    async fn serve(self: &Arc<Self>) -> Result<()> {
+        let result = ResultHandler { chain: self.chain.clone(), store: self.store.clone(), id: self.id };
+        maintainer_data_server::serve(self.port, &wire::aggregate_path(&self.id), Arc::new(AggregateHandler(self.clone()))).await?;
+        maintainer_data_server::serve(self.port, &wire::result_path(&self.id), Arc::new(result)).await
+    }
+
     /// One step. `true`: nothing is left to do.
-    async fn advance(&self) -> Result<bool> {
+    async fn advance(self: &Arc<Self>) -> Result<bool> {
         self.chain.refresh_versions().await;
-        keep_serving(&self.id);
+        self.serve().await?;
         let r = self.chain.pq_recon(&self.id).await?;
         match r.state_code {
             RECON_STATE_FAIL => Ok(true),
@@ -192,8 +199,8 @@ impl Recon {
     async fn pull_aggregates(&self, r: &PqReconSession) {
         let missing: Vec<usize> = (0..r.holders.len()).filter(|j| !self.received.lock().unwrap().contains_key(j)).collect();
         let pulls = missing.into_iter().map(|j| async move {
-            let Ok(endpoint) = self.chain.endpoint_of(&r.holders[j]).await else { return };
-            pull::pull(&self.backoff, &endpoint, MsgKind::Aggregate, &self.id, j as u64, |body| async move {
+            let Ok(endpoint) = self.chain.peer_endpoint_of(&r.holders[j]).await else { return };
+            pull::pull(&self.backoff, &endpoint, &wire::aggregate_path(&self.id), |body| async move {
                 let y = self.verify_aggregate(r, j, &body).await?;
                 self.received.lock().unwrap().insert(j, y);
                 Ok(())
@@ -266,15 +273,22 @@ impl Recon {
     }
 }
 
+/// This node's aggregate share, for another holder.
 struct AggregateHandler(Arc<Recon>);
-struct ResultHandler(Arc<Recon>);
+
+/// The public reconstructed value.
+struct ResultHandler {
+    chain: Arc<AptosPqChain>,
+    store: Arc<PqState>,
+    id: Addr,
+}
 
 #[async_trait::async_trait]
-impl PullHandler for AggregateHandler {
+impl Handler for AggregateHandler {
     /// This node's aggregate share, signed, for another holder.
-    async fn handle(&self, req: &PullRequest) -> ServeResult {
+    async fn handle(&self) -> ServeResult {
         let recon = &self.0;
-        let r = recon.chain.pq_recon(&req.session).await.map_err(|e| not_ready(format!("pq_recon session not readable: {e:#}")))?;
+        let r = recon.chain.pq_recon(&recon.id).await.map_err(|e| not_ready(format!("pq_recon session not readable: {e:#}")))?;
         if r.state_code != RECON_STATE_ACTIVE {
             return Err(gone("reconstruction over"));
         }
@@ -291,16 +305,16 @@ impl PullHandler for AggregateHandler {
 }
 
 #[async_trait::async_trait]
-impl PullHandler for ResultHandler {
+impl Handler for ResultHandler {
     /// The public reconstructed value, once the session agreed on it.
-    async fn handle(&self, req: &PullRequest) -> ServeResult {
-        let r = self.0.chain.pq_recon(&req.session).await.map_err(|e| not_ready(format!("pq_recon session not readable: {e:#}")))?;
+    async fn handle(&self) -> ServeResult {
+        let r = self.chain.pq_recon(&self.id).await.map_err(|e| not_ready(format!("pq_recon session not readable: {e:#}")))?;
         match r.state_code {
             RECON_STATE_DONE => {}
             RECON_STATE_FAIL => return Err(gone("reconstruction failed")),
             _ => return Err(not_ready("reconstruction not finished")),
         }
-        match stored_result(&self.0.store, &self.0.id, &r).await.map_err(internal)? {
+        match stored_result(&self.store, &self.id, &r).await.map_err(internal)? {
             Some(x) => Ok(x.to_vec()),
             None => Err(not_ready("this node does not have the value (yet)")),
         }

@@ -590,13 +590,21 @@ The dealing phase of either module ends at the latest at `vss_start_micros + pq_
 - **Epoch-change id.** The address of the attempt's `epoch_change` session (32 B). Every attempt is a session of its own, so a retried transition has a new id; it is not the epoch number. `0x0` means "none". Epoch-change views: `must_register(session, node)` (in `nxt_nodes`, or in `cur_nodes` and a secret is reshared), `registered(session, node)`, `holders(session)`, `registrations_bcs(session)` (below), `awaiting_keys(session)`, `failed(session)`, `failure_reason(session)` (0 none, 1 keys, 2 sub-session, 3 deadline), `deadlines_micros(session) → (AWAIT_KEYS deadline, overall deadline)`. `state_code`: 0 START_DKRS, 1 START_DKGS, 2 AWAIT_SUBSESSION_COMPLETION, 3 DONE, 4 AWAIT_KEYS, 5 FAILED.
 - **Epoch changes in effect.** `StateView.epoch_change` (current) and `previous_epoch_change` (§4.5). Clients look up each node's endpoint and key for `epoch_change` (`NodeView`), not anything newer, which may already belong to the next transition. A FAILED attempt is rolled back by `network::touch` (event `EpochChangeAbandoned { epoch, session_addr, triggering_proposal_idx }`) and never recorded.
 - **Registration** (`contracts/epoch-change/sources/epoch_change.move`). `register(worker, session, reg_data)` with `reg_data` = BCS `HolderInfo { pk: pke::EncryptionKey }` = `02 | c0 09 | 1216 B`: X-Wing only (`0x10007`), nothing after it (`0x10006`). Only a holder of the attempt (`0x50003`), once (`0x10005`), while the attempt is in AWAIT_KEYS (`0x30002`). `registrations_bcs(session)` = BCS `Registrations { holders: vector<address>, regs: vector<Option<HolderInfo>> }` = `ULEB(h) ‖ h × 32B ‖ ULEB(h) ‖ h × (00 | 01 ‖ HolderInfo)`; `regs[i]` is `holders[i]`'s registration. Final once the attempt left AWAIT_KEYS. At DONE `network` copies the new committee's keys, and the endpoints they registered in `worker_config`, into the epoch (`NodeView`, §4.5); at activation it takes them from the handoff (§4.4). There is no per-worker registry and nothing is retained across attempts.
-- **Endpoint.** `ace_core::worker_config` (in the core package): `register_endpoint(worker, endpoint: String)` registers or replaces the endpoint of the signer's account (1 to 256 bytes, else `0x10001`); views `get_endpoint(address)` (aborts `0x60002` if none) and `has_endpoint(address)`; the resource `Endpoint { endpoint: String }` lives under the worker's account.
+- **Endpoints.** `ace_core::worker_config` (in the core package): `register_endpoints(worker, user_endpoint: String, peer_endpoint: String)` registers or replaces both endpoints of the signer's account (each 1 to 256 bytes, else `0x10001`); views `get_user_endpoint(address)` and `get_peer_endpoint(address)` (abort `0x60002` if none) and `has_endpoints(address)`; the resource `Endpoints { user, peer }` lives under the worker's account. The **user endpoint** is where clients send requests (`NodeView.endpoint` is a copy of it); the **peer endpoint** is where the other nodes pull what the protocols serve (§5.8).
 - **Holder info.** `HolderInfo { pk: pke::EncryptionKey }` is the BCS of a registration; a registration is a `HolderInfo`. A VSS session's `holder_infos` (§5.5) hold one `Option<HolderInfo>` per position, as BCS `00` / `01 ‖ HolderInfo`: `epoch_change` passes its registrations (`None` for a holder that did not register) to `pq_dkg::new_session` / `pq_dkr::new_session`, which pass them to `pq_vss::new_session` / `new_dual_session`. The session keeps them; nobody looks a key up anywhere else. A `None` position gets no ciphertext (the dealer commits an all-zero `ct_digest`, which the chain ignores) and cannot ACK (`E_NO_KEY`, `0x30012`); it is served by the reveal path. Wrong info count: `E_INVALID_HOLDER_INFOS` (`0x10013` in `pq_vss`, `0x10003` in `pq_dkg`, `0x1000a` in `pq_dkr`); trailing bytes in an entry function's BCS: `E_MALFORMED_HOLDER_INFOS` (`0x10014`, `pq_vss`).
 - **Key derivation** (off chain, [`protocols.md`](./protocols.md) §6.5): `epoch_seed` is 32 random bytes persisted in the state store under the epoch change its key is registered with; the X-Wing key pair is `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))`. The dealing seed of VSS session `s` (32 raw address bytes) is `KDF(seed_s, s)`, where `seed_s` is 32 random bytes the dealer samples and persists before it commits (and erases when the session is over). `KDF` is `vss_common::crypto::kdf`.
 
 ### 5.8 Point-to-point PQ messages (pulled by the recipient)
 
-Recipients pull; nothing is pushed ([`protocols.md`](./protocols.md) §6.6). One route per node: `POST {the endpoint the responder registered in worker_config}/pq/v1/fetch`, request body = BCS `PullRequest`, `application/octet-stream`, ≤ 1 KiB (larger bodies get 413). The response body is the BCS item, ≤ 4 MiB (the requester stops reading beyond that). Handlers forward the route to their maintainer.
+Recipients pull; nothing is pushed ([`protocols.md`](./protocols.md) §6.6). Every item is a path on the responder's **peer endpoint** (the one it registered in `worker_config`, §5.7), `GET {peer endpoint}{path}` with no body; the response is `application/octet-stream`, ≤ 4 MiB (the requester stops reading beyond that). A responder serves a path while its protocol keeps serving it (30 s after the last time), so what no protocol asks to serve any more is answered 503.
+
+| Path | Item | Served by |
+|---|---|---|
+| `/dealings/<session>/<position>` | `DealingMsg` of one position of the `pq_vss` session | its dealer |
+| `/recons/<recon session>/aggregate` | the responder's `AggregateMsg` | a holder of the `pq_recon` session |
+| `/recons/<recon session>/reconstructed` | the raw reconstructed value | a holder that has it |
+
+(`<session>` is the 32-byte address as 64 lowercase hex digits.)
 
 | Status | Meaning | Requester |
 |---|---|---|
@@ -607,13 +615,6 @@ Recipients pull; nothing is pushed ([`protocols.md`](./protocols.md) §6.6). One
 | 500 | local failure | retry with backoff |
 
 ```rust
-struct PullRequest {
-    version: u8,              // 1
-    kind: u8,                 // 0 = dealing, 1 = aggregate share, 2 = result
-    session: [u8; 32],        // dealing: the pq_vss session; aggregate, result: the pq_recon session
-    position: u64,            // dealing: global position in the VSS session (dual: old segment first);
-                              // aggregate, result: not used
-}
 //   Unsigned: anyone may ask for anything. Served if
 //     dealing: this node is the dealer, the state is RECIPIENT_ACK or DEALER_REVEAL, and
 //              holder_infos[position] is Some;

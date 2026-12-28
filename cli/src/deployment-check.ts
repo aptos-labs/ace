@@ -311,7 +311,7 @@ function computeDiffMono(node: TrackedNode, running: ParsedArgs): DiffRow[] {
 /**
  * Microservices diff: the worker config is split across two Cloud Run services.
  *   - Maintainer carries the chain/admin secrets (api/addr/apikey/gaskey/account-addr/account-sk).
- *   - Handler carries the per-chain RPC overrides + the always-on `--maintainer-url`.
+ *   - Handler carries the per-chain RPC overrides.
  *   - Both share the image; we diff both copies so drift on either side surfaces.
  *   - VPC: maintainer follows the same chainRpc rule as monolith; handler is hard-wired
  *     to network=default, subnet=default, egress=all-traffic (see gcpDeployCmdMicroservices).

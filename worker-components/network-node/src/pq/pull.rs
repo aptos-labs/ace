@@ -1,15 +1,14 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! The pull client (protocols.md §6.6): **holders pull**. One attempt POSTs a [`PullRequest`]
-//! to the endpoint of the node that has the item and returns the response body (at most
+//! The pull client (protocols.md §6.6): **holders pull**. One attempt `GET`s the item's path
+//! (`wire::dealing_path` and the like) at the peer endpoint of the node that has the item and returns the response body (at most
 //! [`MAX_RESPONSE_BYTES`]); retries with exponential backoff are scheduled by the caller's
 //! [`Backoff`], the party that knows what it is missing, so a slow peer never blocks anything.
 //! The module knows nothing of chains or stores: the caller names the endpoint and checks what
 //! it gets.
 
-use super::types::Addr;
-use super::wire::{self, MsgKind, PullRequest, MAX_RESPONSE_BYTES, PULL_PATH};
+use super::wire::MAX_RESPONSE_BYTES;
 use crate::wlog;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -54,26 +53,19 @@ fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(30)).build().expect("reqwest client"))
 }
 
-/// One pull attempt of item `(kind, session, position)` from the node serving at `endpoint`.
-pub async fn fetch(endpoint: &str, kind: MsgKind, session: &Addr, position: u64) -> Result<Vec<u8>, FetchError> {
-    let request = wire::encode(&PullRequest::new(kind, *session, position));
-    let url = format!("{}{}", endpoint.trim_end_matches('/'), PULL_PATH);
-    let resp = client()
-        .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-        .body(request)
-        .send()
-        .await
-        .map_err(|e| FetchError::Retry(format!("POST {url}: {e}")))?;
+/// One pull attempt of the item at `path` from the node serving at `endpoint`.
+pub async fn fetch(endpoint: &str, path: &str) -> Result<Vec<u8>, FetchError> {
+    let url = format!("{}{}", endpoint.trim_end_matches('/'), path);
+    let resp = client().get(&url).send().await.map_err(|e| FetchError::Retry(format!("GET {url}: {e}")))?;
     let status = resp.status();
     if status == reqwest::StatusCode::OK {
-        return read_capped(resp, MAX_RESPONSE_BYTES).await.map_err(|e| FetchError::Retry(format!("POST {url}: {e}")));
+        return read_capped(resp, MAX_RESPONSE_BYTES).await.map_err(|e| FetchError::Retry(format!("GET {url}: {e}")));
     }
     let text: String = read_capped(resp, 1024)
         .await
         .map(|b| String::from_utf8_lossy(&b).chars().take(200).collect())
         .unwrap_or_default();
-    let msg = format!("POST {url}: {status}: {text}");
+    let msg = format!("GET {url}: {status}: {text}");
     if status == reqwest::StatusCode::GONE {
         Err(FetchError::Gone(msg))
     } else {
@@ -81,35 +73,34 @@ pub async fn fetch(endpoint: &str, kind: MsgKind, session: &Addr, position: u64)
     }
 }
 
-/// Pull item `(kind, session, position)` from `endpoint` unless it is backing off in `backoff`;
-/// check and store it with `accept`. `true` = stored now. A "never" answer stops further pulls of
-/// the item.
-pub async fn pull<F, Fut>(backoff: &Backoff, endpoint: &str, kind: MsgKind, session: &Addr, position: u64, accept: F) -> bool
+/// Pull the item at `path` from `endpoint` unless it is backing off in `backoff`; check and store
+/// it with `accept`. `true` = stored now. A "never" answer stops further pulls of the item.
+pub async fn pull<F, Fut>(backoff: &Backoff, endpoint: &str, path: &str, accept: F) -> bool
 where
     F: FnOnce(Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    if !backoff.due(kind, session, position) {
+    let key = format!("{}{}", endpoint.trim_end_matches('/'), path);
+    if !backoff.due(&key) {
         return false;
     }
     let policy = RetryPolicy::default();
-    let r = match fetch(endpoint, kind, session, position).await {
+    let r = match fetch(endpoint, path).await {
         Ok(body) => accept(body).await.map_err(|e| FetchError::Retry(format!("{e:#}"))),
         Err(e) => Err(e),
     };
-    let s = hex::encode(&session[..4]);
     match r {
         Ok(()) => {
-            backoff.record(kind, session, position, true, &policy);
+            backoff.record(&key, true, &policy);
             true
         }
         Err(FetchError::Gone(m)) => {
-            backoff.give_up(kind, session, position);
-            wlog!("pq: [pull {s}] {kind:?} {position}: {m} (not asking again)");
+            backoff.give_up(&key);
+            wlog!("pq: [pull] {key}: {m} (not asking again)");
             false
         }
         Err(FetchError::Retry(_)) => {
-            backoff.record(kind, session, position, false, &policy);
+            backoff.record(&key, false, &policy);
             false
         }
     }
@@ -131,14 +122,11 @@ impl Default for RetryPolicy {
 }
 
 /// Per-item pull bookkeeping (in memory; after a restart everything still missing is simply
-/// pulled again, and responders answer idempotently).
-///
-/// An item is identified by `(kind, session, slot)`: for a dealing, the VSS session and this
-/// node's global position in it (an address can hold two positions in a dual session); for a
-/// masked opening, the DKR session and the old holder's index.
+/// pulled again, and responders answer idempotently). An item is identified by its URL: the
+/// responder's endpoint and the item's path.
 #[derive(Default)]
 pub struct Backoff {
-    entries: Mutex<HashMap<(MsgKind, Addr, u64), BackoffEntry>>,
+    entries: Mutex<HashMap<String, BackoffEntry>>,
 }
 
 #[derive(Clone, Copy)]
@@ -150,22 +138,18 @@ struct BackoffEntry {
 }
 
 impl Backoff {
-    /// Whether `(kind, session, slot)` should be pulled now.
-    pub fn due(&self, kind: MsgKind, session: &Addr, slot: u64) -> bool {
-        match self.entries.lock().unwrap().get(&(kind, *session, slot)) {
+    /// Whether the item at `key` should be pulled now.
+    pub fn due(&self, key: &str) -> bool {
+        match self.entries.lock().unwrap().get(key) {
             None => true,
             Some(e) => !e.finished && Instant::now() >= e.next,
         }
     }
 
     /// Record one attempt; `ok` = fetched and stored.
-    pub fn record(&self, kind: MsgKind, session: &Addr, slot: u64, ok: bool, policy: &RetryPolicy) {
+    pub fn record(&self, key: &str, ok: bool, policy: &RetryPolicy) {
         let mut m = self.entries.lock().unwrap();
-        let e = m.entry((kind, *session, slot)).or_insert(BackoffEntry {
-            finished: false,
-            failures: 0,
-            next: Instant::now(),
-        });
+        let e = m.entry(key.to_string()).or_insert(BackoffEntry { finished: false, failures: 0, next: Instant::now() });
         if ok {
             e.finished = true;
         } else {
@@ -176,19 +160,10 @@ impl Backoff {
     }
 
     /// The responder will never serve this item: stop pulling it.
-    pub fn give_up(&self, kind: MsgKind, session: &Addr, slot: u64) {
+    pub fn give_up(&self, key: &str) {
         let mut m = self.entries.lock().unwrap();
-        let e = m.entry((kind, *session, slot)).or_insert(BackoffEntry {
-            finished: true,
-            failures: 0,
-            next: Instant::now(),
-        });
+        let e = m.entry(key.to_string()).or_insert(BackoffEntry { finished: true, failures: 0, next: Instant::now() });
         e.finished = true;
-    }
-
-    /// Forget a finished session.
-    pub fn forget_session(&self, session: &Addr) {
-        self.entries.lock().unwrap().retain(|(_, s, _), _| s != session);
     }
 }
 
@@ -200,20 +175,17 @@ mod tests {
     fn backoff_schedule() {
         let b = Backoff::default();
         let p = RetryPolicy { initial: Duration::from_secs(10), max: Duration::from_secs(60) };
-        let (s, slot) = ([1u8; 32], 2u64);
-        assert!(b.due(MsgKind::Dealing, &s, slot));
-        b.record(MsgKind::Dealing, &s, slot, false, &p);
-        assert!(!b.due(MsgKind::Dealing, &s, slot)); // backing off
-        assert!(b.due(MsgKind::Aggregate, &s, slot)); // independent key
-        assert!(b.due(MsgKind::Dealing, &s, slot + 1)); // other slot
-        b.record(MsgKind::Dealing, &s, slot, true, &p);
-        assert!(!b.due(MsgKind::Dealing, &s, slot)); // done
-        b.forget_session(&s);
-        assert!(b.due(MsgKind::Dealing, &s, slot));
-        b.give_up(MsgKind::Aggregate, &s, 5);
-        assert!(!b.due(MsgKind::Aggregate, &s, 5));
+        let (item, other) = ("http://a/dealings/x/2", "http://a/dealings/x/3");
+        assert!(b.due(item));
+        b.record(item, false, &p);
+        assert!(!b.due(item)); // backing off
+        assert!(b.due(other)); // another item
+        b.record(item, true, &p);
+        assert!(!b.due(item)); // done
+        b.give_up("http://b/recons/y/aggregate");
+        assert!(!b.due("http://b/recons/y/aggregate"));
         let zero = RetryPolicy { initial: Duration::ZERO, max: Duration::ZERO };
-        b.record(MsgKind::Dealing, &s, slot, false, &zero);
-        assert!(b.due(MsgKind::Dealing, &s, slot));
+        b.record(other, false, &zero);
+        assert!(b.due(other));
     }
 }

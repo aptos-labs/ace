@@ -124,11 +124,13 @@ pub trait PqChain: Send + Sync {
     async fn must_register(&self, epoch_change: &Addr) -> Result<bool>;
     /// `epoch_change::register(epoch_change, bcs(HolderInfo))`.
     async fn register(&self, epoch_change: &Addr, reg: &Registration) -> Result<()>;
-    /// The endpoint `worker` registered in `ace_core::worker_config` (a long-term resource of its
-    /// account).
-    async fn endpoint(&self, worker: &Addr) -> Result<String>;
-    /// `ace_core::worker_config::register_endpoint`: this node's endpoint, replacing the old one.
-    async fn register_endpoint(&self, endpoint: &str) -> Result<()>;
+    /// The user endpoint `worker` registered in `ace_core::worker_config` (a long-term resource of
+    /// its account): where clients send their requests.
+    async fn user_endpoint(&self, worker: &Addr) -> Result<String>;
+    /// Its peer endpoint: where the other nodes pull what its protocols serve.
+    async fn peer_endpoint(&self, worker: &Addr) -> Result<String>;
+    /// `ace_core::worker_config::register_endpoints`: this node's endpoints, replacing the old ones.
+    async fn register_endpoints(&self, user: &str, peer: &str) -> Result<()>;
 
     /// Whether `addr` is a `pq_dkg` / `pq_dkr` session.
     async fn session_kind(&self, addr: &Addr) -> Result<SessionKind>;

@@ -25,7 +25,7 @@ mod status;
 mod tests;
 
 pub use self::serve::{
-    run_pull_admin_server, run_pull_server, run_user_admin_server, run_user_server,
+    run_pull_admin_server, run_user_admin_server, run_user_server,
 };
 pub use self::state::{AppState, PullServerState};
 pub use self::status::{

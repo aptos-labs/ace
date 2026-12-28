@@ -5,7 +5,7 @@
 //!
 //! * opens the process's chain connection, state store and pull server, and keeps one epoch
 //!   client for each epoch this node has material of ([`super::epoch_cli`]); the pull server
-//!   answers peers' pulls ([`PqMaintainer::serve_target`]);
+//!   serves its peers what they pull ([`crate::maintainer_data_server`]);
 //! * learns the versions of the ACE packages from the maintainer loop every iteration
 //!   ([`PqMaintainer::set_versions`]: the current one, and the one endpoint reads go to), which
 //!   routes the node's chain calls (`chain::versions`);
@@ -23,11 +23,9 @@
 
 use super::epoch_cli::Clients;
 use super::chain::{AptosPqChain, PqChain};
-use super::http_server::{self, HttpServer};
 use super::protocols::common::Connect;
 use ace_state_store::PqState;
 use super::retention::{erase_unneeded, sync_epoch_index, ShownEpochChanges, SnapshotGuard};
-use super::http_server::PqServeTarget;
 use super::types::Addr;
 use crate::wlog;
 use anyhow::Result;
@@ -109,7 +107,6 @@ impl NetworkObservation {
 pub struct PqMaintainer {
     chain: Arc<AptosPqChain>,
     store: Arc<PqState>,
-    http: Arc<HttpServer>,
     connect: Connect,
     clients: Mutex<Clients>,
     watermark: Mutex<Option<Watermark>>,
@@ -117,19 +114,17 @@ pub struct PqMaintainer {
 }
 
 impl PqMaintainer {
-    /// Open the chain connection, state store and pull server. The first network snapshot starts the epoch clients. `endpoint` is what
-    /// the node registers as its own, if it is not registered yet.
-    pub async fn start(connect: Connect, endpoint: String) -> Result<Arc<Self>> {
+    /// Open the chain connection and the state store. The first network snapshot starts the epoch
+    /// clients. `user_endpoint` and `peer_endpoint` are what the node registers as its own, if
+    /// they are not registered yet.
+    pub async fn start(connect: Connect, user_endpoint: String, peer_endpoint: String) -> Result<Arc<Self>> {
         let (chain, store) = (connect.chain()?, connect.store().await?);
-        chain.ensure_endpoint(&endpoint).await?;
-        // The maintainer's own HTTP server mounts the pull route: nothing to listen on here.
-        let http = http_server::init_or_get(None)?;
+        chain.ensure_endpoints(&user_endpoint, &peer_endpoint).await?;
         wlog!("network-node: [pq] node started (backend {})", "pilvi::vss");
         Ok(Arc::new(PqMaintainer {
             connect,
             chain,
             store,
-            http,
             clients: Mutex::default(),
             watermark: Mutex::new(None),
             guard: SnapshotGuard::default(),
@@ -140,11 +135,6 @@ impl PqMaintainer {
     /// endpoint reads go to (`None`: the current one).
     pub fn set_versions(&self, current: Addr, read: Option<Addr>) {
         self.chain.set_versions(current, read);
-    }
-
-    /// Who answers this process's PQ pull route (in-process).
-    pub fn serve_target(&self) -> PqServeTarget {
-        PqServeTarget::Local(self.http.clone())
     }
 
     /// The state store the node's protocols write and its request path reads.

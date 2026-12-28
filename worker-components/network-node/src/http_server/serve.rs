@@ -14,26 +14,13 @@ use super::status::{DebugStatusResponse, PublicStatusResponse};
 use super::state::{AppState, PullServerState};
 use crate::wlog;
 
-/// Spawn the user-request server. Runs until the process exits. `pq`: the PQ inbound routes
-/// (`crate::pq::pq_router`), served on the same port.
-pub async fn run_user_server(port: u16, state: AppState, pq: Option<Router>) {
-    serve(port, with_extra(user_router(state), pq), "http-server (user)").await;
-}
-
-fn with_extra(router: Router, extra: Option<Router>) -> Router {
-    match extra {
-        Some(e) => router.merge(e),
-        None => router,
-    }
+/// Spawn the user-request server. Runs until the process exits.
+pub async fn run_user_server(port: u16, state: AppState) {
+    serve(port, user_router(state), "http-server (user)").await;
 }
 
 pub async fn run_user_admin_server(port: u16, state: AppState) {
     serve_loopback(port, user_admin_router(state), "http-server (user-admin)").await;
-}
-
-/// `pq`: the PQ inbound routes, handled in this (maintainer) process; handlers forward theirs here.
-pub async fn run_pull_server(port: u16, state: PullServerState, pq: Option<Router>) {
-    serve(port, with_extra(pull_router(state), pq), "http-server (pull)").await;
 }
 
 pub async fn run_pull_admin_server(port: u16, state: PullServerState) {
@@ -55,13 +42,6 @@ fn user_admin_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-fn pull_router(state: PullServerState) -> Router {
-    Router::new()
-        .route("/healthz", get(handle_healthz))
-        .route("/status", get(handle_pull_status))
-        .with_state(state)
-}
-
 fn pull_admin_router(state: PullServerState) -> Router {
     Router::new()
         .route("/debug/status", get(handle_pull_debug_status))
@@ -78,10 +58,6 @@ async fn handle_user_status(State(state): State<AppState>) -> Json<PublicStatusR
 
 async fn handle_user_debug_status(State(state): State<AppState>) -> Json<DebugStatusResponse> {
     Json(state.status.debug_response().await)
-}
-
-async fn handle_pull_status(State(state): State<PullServerState>) -> Json<PublicStatusResponse> {
-    Json(state.status.public_response())
 }
 
 async fn handle_pull_debug_status(State(state): State<PullServerState>) -> Json<DebugStatusResponse> {
@@ -134,14 +110,6 @@ mod tests {
     async fn public_user_router_does_not_expose_debug_status() {
         assert_eq!(
             get_status(user_router(app_state()), "/debug/status").await,
-            StatusCode::NOT_FOUND
-        );
-    }
-
-    #[tokio::test]
-    async fn public_pull_router_does_not_expose_debug_status() {
-        assert_eq!(
-            get_status(pull_router(pull_state()), "/debug/status").await,
             StatusCode::NOT_FOUND
         );
     }

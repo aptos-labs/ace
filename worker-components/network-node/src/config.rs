@@ -42,12 +42,12 @@ pub enum Mode {
         maintainer: MaintainerConfig,
         handler: Option<HandlerLocalConfig>,
     },
-    /// Maintenance only; serves the PQ pull route on `port`.
-    Maintainer { maintainer: MaintainerConfig, port: u16 },
-    /// Request handling only; reads its secrets from the state store the maintainer writes.
+    /// Maintenance only; serves its peers on `maintainer.peer_port`.
+    Maintainer { maintainer: MaintainerConfig },
+    /// Request handling only, on the user port; reads its secrets from the state store the
+    /// maintainer writes.
     Handler {
         state_store: String,
-        maintainer_url: String,
         port: u16,
         chain_rpc: ChainRpcConfig,
         max_concurrent: Option<usize>,
@@ -66,9 +66,15 @@ pub struct MaintainerConfig {
     /// `--state-store <url>` (file://, sqlite://, redis://, postgres://, s3://). `None`: no
     /// state store, and no PQ work (the maintainer still activates versions and touches).
     pub state_store: Option<String>,
-    /// `--endpoint <url>`: where clients and peers reach this node. Registered with every
-    /// epoch-change attempt the node takes part in, next to its epoch key. Required for PQ work.
-    pub endpoint: Option<String>,
+    /// `--user-endpoint <url>`: where clients send their requests (the user port). Registered in
+    /// `ace_core::worker_config`; the versions copy it into the epoch's state. Required for PQ work.
+    pub user_endpoint: Option<String>,
+    /// `--peer-endpoint <url>`: where the other nodes pull what this node's protocols serve (the
+    /// peer port). Registered in `ace_core::worker_config`. Required for PQ work.
+    pub peer_endpoint: Option<String>,
+    /// `--peer-port`: the port of the maintainer data server. Required in maintainer mode and for
+    /// PQ work.
+    pub peer_port: Option<u16>,
 }
 
 /// The user-request server of a monolith.

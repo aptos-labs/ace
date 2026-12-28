@@ -616,7 +616,7 @@ Two further questions apply to PQ secrets in general and are also open. Pilvi's 
 
 ### 6.6 Off-chain delivery: recipients pull
 
-Nothing is pushed: the party that is missing something asks for it and drives the retries, and nodes accept no unsolicited large uploads. Every node serves one route at the endpoint its sessions list for it (the one it registered, §6.5), `POST /pq/v1/fetch` ([`wire-formats.md`](./wire-formats.md) §5.8). In handler/maintainer deployments the handlers forward it to the maintainer, whose protocols answer it.
+Nothing is pushed: the party that is missing something asks for it and drives the retries, and nodes accept no unsolicited large uploads. Every node serves, at its **peer endpoint** (registered in `worker_config`, apart from its user endpoint), one `GET` path per item ([`wire-formats.md`](./wire-formats.md) §5.8): the protocol that has the item serves its path, and keeps serving it by asking again, since an item nobody asks to serve for 30 s stops being served. Handlers (user endpoint) are not involved.
 
 | What | Who asks, when | Who answers, until | Served only to |
 |---|---|---|---|

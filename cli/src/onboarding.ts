@@ -325,24 +325,22 @@ export function gcpDeployCmd(
 /**
  * Emit the microservices-mode deploy script.
  *
- * The script is **ordered**: the Handler's `--maintainer-url` flag needs the
- * Maintainer's auto-assigned Cloud Run URL, which is NOT derivable from
- * `<service>-<project_number>` ahead of time (Cloud Run mixes that with a
- * legacy `<service>-<hash>-<region>.a.run.app` form for some services /
- * projects). Capturing it post-deploy via `gcloud run services describe`
- * is the only correct path. The emitted shell script does that with a
- * `MAINT_URL=$(gcloud …)` substitution, then deploys the Handler.
+ * The node has two endpoints. The **Handler**'s URL is the user endpoint: clients send their
+ * requests there. The **Maintainer**'s URL is the peer endpoint: the other nodes pull what its
+ * protocols serve from there, so it must be reachable from outside (no `--ingress=internal`);
+ * what it serves is encrypted to the one who needs it, signed, or public. The Handler and the
+ * Maintainer do not talk to each other: they share the state store.
  *
- * Auth model: the Maintainer is reachable only via VPC (`--ingress=internal`),
- * but invocation itself is unauthenticated. The Handler is given Direct VPC
- * egress so its outbound to the Maintainer's `*.run.app` URL is recognized as
- * same-project internal and passes the ingress filter. No OIDC tokens are
- * needed — the worker code does plain HTTP GETs.
+ * Both URLs are auto-assigned by Cloud Run and NOT derivable ahead of time (Cloud Run mixes
+ * `<service>-<project_number>` with a legacy `<service>-<hash>-<region>.a.run.app` form for some
+ * services / projects), so the script captures them post-deploy with `gcloud run services
+ * describe` and gives them to the Maintainer, which registers them.
  *
  * Step order:
- *   1. Deploy the Maintainer (internal-only, min=max=1, no auth required).
+ *   1. Deploy the Maintainer (public, min=max=1).
  *   2. Capture the Maintainer URL.
- *   3. Deploy the Handler with VPC egress + `--maintainer-url=$MAINT_URL`.
+ *   3. Deploy the Handler.
+ *   4. Give the Maintainer both URLs.
  */
 export function gcpDeployCmdMicroservices(
     cfg: {
@@ -358,8 +356,7 @@ export function gcpDeployCmdMicroservices(
     chainRpc?: ChainRpcOverrides,
 ): GcpDeployScript {
     // Maintainer's VPC needs follow the chain-RPC rule (it only talks to the
-    // chain). Handler ALWAYS needs VPC egress so it can reach the Maintainer's
-    // internal-only *.run.app URL.
+    // chain). The Handler gets VPC egress to reach the state store it reads.
     const maintainerVpcLines = rpcUrlsNeedVpcEgress(chainRpc) ? [
         `  --network=${DEFAULT_VPC_NETWORK}`,
         `  --subnet=${DEFAULT_VPC_SUBNET}`,
@@ -386,13 +383,12 @@ export function gcpDeployCmdMicroservices(
         `--ace-deployment-api=${rpcUrl}`,
         `--ace-deployment-addr=${aceAddr}`,
         `--account-addr=${node.accountAddr}`,
-        ...(node.endpoint ? [`--endpoint=${node.endpoint}`] : []),
-        `--port=8080`,
+        ...(node.endpoint ? [`--user-endpoint=${node.endpoint}`] : []),
+        `--peer-port=8080`,
     ];
-    // Handler args use a shell variable for --maintainer-url; the deploy line
-    // below interpolates $MAINT_URL after capture.
-    const handlerArgsBeforeUrl = ['run', '--mode=handler'];
-    const handlerArgsAfterUrl = [
+    const handlerArgs = [
+        'run',
+        '--mode=handler',
         `--port=8080`,
         ...chainRpcArgs(chainRpc, { includeSecrets: false }),
     ];
@@ -402,7 +398,6 @@ export function gcpDeployCmdMicroservices(
         `  --image docker.io/${image}`,
         `  --project ${cfg.project}`,
         `  --region ${cfg.region}`,
-        `  --ingress=internal`,
         `  --allow-unauthenticated`,
         `  --min-instances 1`,
         `  --max-instances 1`,
@@ -425,7 +420,7 @@ export function gcpDeployCmdMicroservices(
         `  --concurrency=${DEFAULT_CONTAINER_CONCURRENCY}`,
         ...cloudRunSecretFlags(secretBindings),
         ...handlerVpcLines,
-        `  --args "${handlerArgsBeforeUrl.join(',')},--maintainer-url=\${MAINT_URL},${handlerArgsAfterUrl.join(',')}"`,
+        `  --args "${handlerArgs.join(',')}"`,
     ].join(' \\\n');
 
     const script = [
@@ -443,16 +438,14 @@ export function gcpDeployCmdMicroservices(
         `echo "Maintainer URL: $MAINT_URL"`,
         ``,
         `# 3. Deploy the Handler (public, scales 1..${cfg.handlerMaxInstances}).`,
-        `#    Direct VPC egress (all-traffic) is required so the Handler's outbound`,
-        `#    to the Maintainer is recognized as same-project internal traffic.`,
         handlerDeploy,
         ``,
-        `# 4. Give the Maintainer the node's public endpoint (the Handler URL). It registers it,`,
-        `#    with its epoch key, at every epoch change the node takes part in.`,
+        `# 4. Give the Maintainer the node's two endpoints: the Handler URL (user endpoint) and its own`,
+        `#    URL (peer endpoint). It registers them in the core.`,
         `HANDLER_URL=$(gcloud run services describe ${cfg.handlerServiceName} \\`,
         `  --project=${cfg.project} --region=${cfg.region} --format='value(status.url)')`,
         `gcloud run services update ${cfg.maintainerServiceName} \\`,
-        `  --project=${cfg.project} --region=${cfg.region} --update-env-vars ACE_ENDPOINT=$HANDLER_URL`,
+        `  --project=${cfg.project} --region=${cfg.region} --update-env-vars ACE_USER_ENDPOINT=$HANDLER_URL,ACE_PEER_ENDPOINT=$MAINT_URL`,
     ].join('\n');
     return { display: script, run: script, env: secretEnv(secretBindings) };
 }
@@ -474,7 +467,7 @@ export function dockerRunCmd(
         ...(rpcApiKey     ? [`  --ace-deployment-apikey=${rpcApiKey}`]     : []),
         ...(gasStationKey ? [`  --ace-deployment-gaskey=${gasStationKey}`] : []),
         `  --account-addr=${node.accountAddr}`,
-        ...(node.endpoint ? [`  --endpoint=${node.endpoint}`] : []),
+        ...(node.endpoint ? [`  --user-endpoint=${node.endpoint}`] : []),
         `  --account-sk=${node.accountSk}`,
         `  --port=${port}`,
         ...chainRpcArgs(chainRpc),
@@ -498,7 +491,7 @@ export function localRunCmd(
         ...(rpcApiKey     ? [`  --ace-deployment-apikey=${rpcApiKey}`]     : []),
         ...(gasStationKey ? [`  --ace-deployment-gaskey=${gasStationKey}`] : []),
         `  --account-addr=${node.accountAddr}`,
-        ...(node.endpoint ? [`  --endpoint=${node.endpoint}`] : []),
+        ...(node.endpoint ? [`  --user-endpoint=${node.endpoint}`] : []),
         `  --account-sk=${node.accountSk}`,
         `  --port=${port}`,
         ...chainRpcArgs(chainRpc).map(a => `  ${a}`),
@@ -518,7 +511,7 @@ export function localRunArgs(
         ...(rpcApiKey     ? [`--ace-deployment-apikey=${rpcApiKey}`]     : []),
         ...(gasStationKey ? [`--ace-deployment-gaskey=${gasStationKey}`] : []),
         `--account-addr=${node.accountAddr}`,
-        ...(node.endpoint ? [`--endpoint=${node.endpoint}`] : []),
+        ...(node.endpoint ? [`--user-endpoint=${node.endpoint}`] : []),
         `--account-sk=${node.accountSk}`,
         `--port=${port}`,
         ...chainRpcArgs(chainRpc),
@@ -547,7 +540,7 @@ function nodeRunArgs(
         ...(includeSecrets && rpcApiKey     ? [`--ace-deployment-apikey=${rpcApiKey}`]     : []),
         ...(includeSecrets && gasStationKey ? [`--ace-deployment-gaskey=${gasStationKey}`] : []),
         `--account-addr=${node.accountAddr}`,
-        ...(node.endpoint ? [`--endpoint=${node.endpoint}`] : []),
+        ...(node.endpoint ? [`--user-endpoint=${node.endpoint}`] : []),
         ...(includeSecrets ? [`--account-sk=${node.accountSk}`] : []),
         '--port=8080',
         ...chainRpcArgs(chainRpc, { includeSecrets }),

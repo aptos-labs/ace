@@ -669,8 +669,7 @@ export function defaultsFor(
  * The Cloud Run auto-assigned URL follows
  *   `https://<service>-<project_number>.<region>.run.app`
  * and is fully derivable from the service name + project number + region.
- * That lets us bake the Maintainer URL directly into the Handler's
- * `--maintainer-url` flag at generate time — no post-deploy capture needed.
+ * That would let the Maintainer URL be known at generate time, without a post-deploy capture.
  */
 export function cloudRunUrl(serviceName: string, projectNumber: string, region: string): string {
     return `https://${serviceName}-${projectNumber}.${region}.run.app`;

@@ -5,12 +5,12 @@
 //! pull**: the dealer (or DKR old holder) serves, the party that is missing something asks and
 //! retries. Nodes accept no unsolicited large uploads.
 //!
-//! **Request** ([`PullRequest`], BCS, `POST {responder endpoint}`[`PULL_PATH`], ≤
-//! [`MAX_REQUEST_BYTES`]): which item (kind, session, position). Unsigned: anyone may ask for
-//! anything. A response is useless to anyone else: it is encrypted to the holder it is for, signed
-//! by its sender and checked by the asker, or public.
+//! **Request**: `GET {responder peer endpoint}{path}`, no body. The path names the item
+//! ([`dealing_path`], [`aggregate_path`], [`result_path`]). Unsigned: anyone may ask for anything.
+//! A response is useless to anyone else: it is encrypted to the holder it is for, signed by its
+//! sender and checked by the asker, or public.
 //!
-//! **Dealing** (response to a [`MsgKind::Dealing`] pull; `pq_vss` dealer → share holder).
+//! **Dealing** (response to `GET` [`dealing_path`]; `pq_vss` dealer → share holder).
 //! Authenticated by the chain: the recipient accepts it only if `SHA3-256(ct) ==
 //! ct_digests[position]`, which the dealer posted in its signed `on_dealer_commit` transaction.
 //! `ct` is BCS(`pke::Ciphertext::XWing`) under the per-epoch share key the session lists for the recipient with AD
@@ -20,7 +20,7 @@
 //! inside `ct`, so serving `ct_{j,k}` only to `k` also serves z only to recipients. The backend
 //! checks z against the on-chain `z_hash`.
 //!
-//! **Aggregate share** (response to a [`MsgKind::Aggregate`] pull; `pq_recon` holder `i` → another
+//! **Aggregate share** (response to `GET` [`aggregate_path`]; `pq_recon` holder `i` → another
 //! holder, protocols.md §6.4 step 2). Not on chain, so it is **signed** with the sender's account
 //! key over
 //!
@@ -34,7 +34,7 @@
 //! (kind `0x03`, header index `sender_pos`). It is not encrypted: once the reconstructed value is
 //! public, so is everything these shares determine beyond it.
 //!
-//! **Result** (response to a [`MsgKind::Result`] pull): the reconstructed value itself, which is
+//! **Result** (response to `GET` [`result_path`]): the reconstructed value itself, which is
 //! public. The asker checks its hash against the on-chain `pq_recon` result.
 
 use super::types::Addr;
@@ -47,62 +47,24 @@ use sha3::{Digest, Sha3_256};
 pub const WIRE_VERSION: u8 = 1;
 /// Signature domain of an aggregate share.
 pub const AGGREGATE_SIG_DST: &[u8] = b"ACE-PQ-RECON-AGGREGATE-v1";
-/// The one PQ route: `POST` a [`PullRequest`], get the item back.
-pub const PULL_PATH: &str = "/pq/v1/fetch";
-/// Largest accepted request body (a request is 42 bytes).
-pub const MAX_REQUEST_BYTES: usize = 1024;
 /// Largest accepted response body. A dealing is ≈ 0.56 MB of opening plus z (≈ 70–133 KB at
 /// t = 7), at most ≈ 0.7 MB of ciphertext; a masked opening ≈ 0.55 MB.
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// What a pull asks for (`PullRequest::kind`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MsgKind {
-    /// `ct_{j,k}` (with z inside) of one VSS position, from its dealer. `session` is the
-    /// `pq_vss` session, `position` the holder's global position in it.
-    Dealing,
-    /// The aggregate share of the responder (a holder of the `pq_recon` session `session`).
-    Aggregate,
-    /// The reconstructed value of the `pq_recon` session `session`.
-    Result,
+/// `GET` path of the dealing for global position `position` of the `pq_vss` session `session`
+/// (`ct_{j,k}` with z inside), served by its dealer.
+pub fn dealing_path(session: &Addr, position: u64) -> String {
+    format!("/dealings/{}/{position}", hex::encode(session))
 }
 
-impl MsgKind {
-    pub fn code(self) -> u8 {
-        match self {
-            MsgKind::Dealing => 0,
-            MsgKind::Aggregate => 1,
-            MsgKind::Result => 2,
-        }
-    }
-
-    pub fn from_code(c: u8) -> Option<Self> {
-        match c {
-            0 => Some(MsgKind::Dealing),
-            1 => Some(MsgKind::Aggregate),
-            2 => Some(MsgKind::Result),
-            _ => None,
-        }
-    }
+/// `GET` path of the aggregate share of the responder, a holder of the `pq_recon` session `recon`.
+pub fn aggregate_path(recon: &Addr) -> String {
+    format!("/recons/{}/aggregate", hex::encode(recon))
 }
 
-/// A pull: which item.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PullRequest {
-    pub version: u8,
-    /// [`MsgKind::code`].
-    pub kind: u8,
-    /// Dealing: the `pq_vss` session; aggregate and result: the `pq_recon` session.
-    pub session: Addr,
-    /// Dealing: the global position in the VSS session (dual: old segment first); aggregate and
-    /// result: not used.
-    pub position: u64,
-}
-
-impl PullRequest {
-    pub fn new(kind: MsgKind, session: Addr, position: u64) -> Self {
-        PullRequest { version: WIRE_VERSION, kind: kind.code(), session, position }
-    }
+/// `GET` path of the reconstructed value of the `pq_recon` session `recon`.
+pub fn result_path(recon: &Addr) -> String {
+    format!("/recons/{}/reconstructed", hex::encode(recon))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,19 +164,6 @@ pub fn decode_dealing(b: &[u8]) -> Result<DealingMsg> {
     Ok(m)
 }
 
-/// Decode a pull request: version and kind checked, strict BCS, at most [`MAX_REQUEST_BYTES`].
-pub fn decode_pull_request(b: &[u8]) -> Result<(MsgKind, PullRequest)> {
-    if b.len() > MAX_REQUEST_BYTES {
-        return Err(anyhow!("pull request larger than {MAX_REQUEST_BYTES} bytes"));
-    }
-    let m: PullRequest = bcs::from_bytes(b).map_err(|e| anyhow!("pull request BCS decode: {e}"))?;
-    if m.version != WIRE_VERSION {
-        return Err(anyhow!("unsupported pull request version {}", m.version));
-    }
-    let kind = MsgKind::from_code(m.kind).ok_or_else(|| anyhow!("unknown pull kind {}", m.kind))?;
-    Ok((kind, m))
-}
-
 pub fn decode_aggregate(b: &[u8]) -> Result<AggregateMsg> {
     let m: AggregateMsg = bcs::from_bytes(b).map_err(|e| anyhow!("aggregate share BCS decode: {e}"))?;
     if m.version != WIRE_VERSION {
@@ -273,21 +222,13 @@ mod tests {
     }
 
     #[test]
-    fn pull_request_round_trip_and_checks() {
-        let m = PullRequest::new(MsgKind::Aggregate, [9; 32], 3);
-        let (kind, m2) = decode_pull_request(&encode(&m)).unwrap();
-        assert_eq!((kind, &m2), (MsgKind::Aggregate, &m));
-        assert!(encode(&m).len() < MAX_REQUEST_BYTES);
-        let mut bad = m.clone();
-        bad.kind = 7;
-        assert!(decode_pull_request(&encode(&bad)).is_err());
-        let mut bad = m.clone();
-        bad.version = 2;
-        assert!(decode_pull_request(&encode(&bad)).is_err());
-        let mut trailing = encode(&m);
-        trailing.push(0);
-        assert!(decode_pull_request(&trailing).is_err());
-        assert!(decode_pull_request(&vec![0u8; MAX_REQUEST_BYTES + 1]).is_err());
+    fn paths_name_one_item_each() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(dealing_path(&a, 3), format!("/dealings/{}/3", "01".repeat(32)));
+        assert_ne!(dealing_path(&a, 3), dealing_path(&a, 4));
+        assert_ne!(dealing_path(&a, 3), dealing_path(&b, 3));
+        assert_eq!(result_path(&b), format!("/recons/{}/reconstructed", "02".repeat(32)));
+        assert_ne!(aggregate_path(&a), result_path(&a));
     }
 
     #[test]

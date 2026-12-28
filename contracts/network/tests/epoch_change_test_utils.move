@@ -32,7 +32,7 @@ module ace::epoch_change_test_utils {
     /// ws[i] registers its endpoint "http://n" and (key tweak i) with attempt `ec`, for each i in `idx`.
     public fun register(ws: &vector<signer>, idx: vector<u64>, ec: address) {
         idx.for_each(|i| {
-            worker_config::register_endpoint(&ws[i], std::string::utf8(b"http://n"));
+            worker_config::register_endpoints(&ws[i], std::string::utf8(b"http://n"), std::string::utf8(b"http://p"));
             epoch_change::register(&ws[i], ec, epoch_change::test_reg_data((i as u8)));
         });
     }

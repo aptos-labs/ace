@@ -433,7 +433,7 @@ module ace::epoch_change {
     public fun registrations_of(session_addr: address, nodes: &vector<address>): (vector<Option<String>>, vector<Option<EncryptionKey>>) {
         let session = &Session[session_addr];
         let regs = infos(session, nodes);
-        let endpoints = nodes.map_ref(|n| worker_config::endpoint_of(*n));
+        let endpoints = nodes.map_ref(|n| worker_config::user_endpoint_of(*n));
         let keys = regs.map_ref(|r: &Option<HolderInfo>| {
             if (r.is_some()) option::some(pq_vss::holder_info_key(r.borrow())) else option::none()
         });

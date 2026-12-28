@@ -27,10 +27,12 @@ import { spawnWithLog } from './network-clients';
 /** One node of a protocol scenario: its account, the key its sessions list and where it serves. */
 export interface ProtocolNode {
     account: Account;
-    /** Port of the node's pull route. */
+    /** The node's peer port: what its protocols serve the other nodes on (`--peer-port`). */
     port: number;
-    /** What the node registers as its endpoint. */
-    endpoint: string;
+    /** What the node registers as its user endpoint (nothing listens there in these scenarios). */
+    userEndpoint: string;
+    /** What the node registers as its peer endpoint. */
+    peerEndpoint: string;
     /** The wire form of its decryption key, hex (`--pke-dk`). */
     dkHex: string;
     pk: ACE.pke.EncryptionKey;
@@ -58,7 +60,8 @@ function newNode(i: number): ProtocolNode {
     return {
         account: accountFromSeed(100 + i),
         port,
-        endpoint: `${ENDPOINT_HOST}:${port}`,
+        userEndpoint: `${ENDPOINT_HOST}:${port + 1000}`,
+        peerEndpoint: `${ENDPOINT_HOST}:${port}`,
         dkHex: Buffer.from(new ACE.pke.DecryptionKey(scheme, decryptionKey).toBytes()).toString('hex'),
         pk: new ACE.pke.EncryptionKey(scheme, encryptionKey),
         stateStore: `file://${stateDir}`,
@@ -87,7 +90,7 @@ export async function setupProtocolTest(packages: string[], numNodes: number): P
     await initializeCore(admin, admin.accountAddress, new Uint8Array());
     // Where each node serves is its own long-term resource, not part of a session.
     for (const n of nodes) {
-        await submitOk(n.account, `${admin.accountAddress.toStringLong()}::worker_config::register_endpoint`, [n.endpoint]);
+        await submitOk(n.account, `${admin.accountAddress.toStringLong()}::worker_config::register_endpoints`, [n.userEndpoint, n.peerEndpoint]);
     }
     return { localnet, admin, nodes, processes: [] };
 }
@@ -126,7 +129,7 @@ export function createdSession(out: TxnOutcome, module: 'pq_vss' | 'pq_dkg' | 'p
 type Command = 'pq-vss-dealer' | 'pq-vss-recipient' | 'pq-dkg' | 'pq-dkr-src' | 'pq-dkr-dst';
 
 /** What each command takes besides the chain, the account and the state store: the flag that
- *  names its session, whether it serves peers (`--serve-port`), whether it decrypts (`--pke-dk`). */
+ *  names its session, whether it serves peers (`--peer-port`), whether it decrypts (`--pke-dk`). */
 const COMMANDS: Record<Command, { session: string; serves: boolean; decrypts: boolean }> = {
     'pq-vss-dealer': { session: '--vss-session', serves: true, decrypts: false },
     'pq-vss-recipient': { session: '--vss-session', serves: false, decrypts: true },
@@ -148,7 +151,7 @@ export function spawnProtocol(
         '--account-sk', `0x${ed25519PrivateKeyHex(node.account)}`,
         '--state-store', node.stateStore,
         c.session, session.toStringLong(),
-        ...(c.serves ? ['--serve-port', String(node.port)] : []),
+        ...(c.serves ? ['--peer-port', String(node.port)] : []),
         ...(c.decrypts ? ['--pke-dk', `0x${node.dkHex}`] : []),
         ...extra,
     ];

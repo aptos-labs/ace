@@ -66,29 +66,29 @@ impl AptosPqChain {
         }
     }
 
-    /// The endpoint `worker` registered (a long-term resource of its account), cached for a
-    /// minute.
-    pub async fn endpoint_of(&self, worker: &Addr) -> Result<String> {
+    /// The peer endpoint `worker` registered (a long-term resource of its account), cached for a
+    /// minute: where its protocols serve this node what it pulls.
+    pub async fn peer_endpoint_of(&self, worker: &Addr) -> Result<String> {
         if let Some((e, at)) = self.endpoints.lock().unwrap().get(worker) {
             if at.elapsed() < ENDPOINT_CACHE_TTL {
                 return Ok(e.clone());
             }
         }
-        let e = self.endpoint(worker).await.with_context(|| format!("endpoint of {}", addr_hex(worker)))?;
+        let e = self.peer_endpoint(worker).await.with_context(|| format!("peer endpoint of {}", addr_hex(worker)))?;
         self.endpoints.lock().unwrap().insert(*worker, (e.clone(), std::time::Instant::now()));
         Ok(e)
     }
 
-    /// Make `endpoint` this node's registered endpoint: nothing if it is, else one transaction.
-    pub async fn ensure_endpoint(&self, endpoint: &str) -> Result<()> {
-        match self.endpoint(&self.me).await {
-            Ok(e) if e == endpoint => Ok(()),
-            _ => {
-                self.register_endpoint(endpoint).await.context("register the endpoint")?;
-                wlog!("pq: registered endpoint {endpoint}");
-                Ok(())
-            }
+    /// Make `user` and `peer` this node's registered endpoints: nothing if they are, else one
+    /// transaction.
+    pub async fn ensure_endpoints(&self, user: &str, peer: &str) -> Result<()> {
+        let registered = (self.user_endpoint(&self.me).await, self.peer_endpoint(&self.me).await);
+        if matches!(&registered, (Ok(u), Ok(p)) if u == user && p == peer) {
+            return Ok(());
         }
+        self.register_endpoints(user, peer).await.context("register the endpoints")?;
+        wlog!("pq: registered endpoints (user {user}, peer {peer})");
+        Ok(())
     }
 
     /// Read `core::current()` of the deployment this node is on, so that writes to a
@@ -179,6 +179,11 @@ impl AptosPqChain {
     }
 
     /// A view of the session at `session`, in the version that created it.
+    async fn endpoint_view(&self, view: &str, worker: &Addr) -> Result<String> {
+        let r = self.view(&self.core, view, &[a(worker)]).await?;
+        r.first().and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| anyhow!("{view}: expected a string"))
+    }
+
     async fn session_view(&self, session: &Addr, module_fn: &str, args: &[Value]) -> Result<Vec<Value>> {
         let version = self.version_of(session).await?;
         self.view(&version, module_fn, args).await
@@ -297,15 +302,18 @@ impl PqChain for AptosPqChain {
             .await
     }
 
-    async fn endpoint(&self, worker: &Addr) -> Result<String> {
-        let r = self.view(&self.core, "worker_config::get_endpoint", &[a(worker)]).await?;
-        r.first().and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| anyhow!("worker_config::get_endpoint: expected a string"))
+    async fn user_endpoint(&self, worker: &Addr) -> Result<String> {
+        self.endpoint_view("worker_config::get_user_endpoint", worker).await
     }
 
-    async fn register_endpoint(&self, endpoint: &str) -> Result<()> {
+    async fn peer_endpoint(&self, worker: &Addr) -> Result<String> {
+        self.endpoint_view("worker_config::get_peer_endpoint", worker).await
+    }
+
+    async fn register_endpoints(&self, user: &str, peer: &str) -> Result<()> {
         let vk = self.sk.verifying_key();
-        let function = format!("{}::worker_config::register_endpoint", addr_hex(&self.core));
-        self.rpc.submit_txn(&self.sk, &vk, &self.me_hex, &function, &[], &[TxnArg::Str(endpoint)]).await?;
+        let function = format!("{}::worker_config::register_endpoints", addr_hex(&self.core));
+        self.rpc.submit_txn(&self.sk, &vk, &self.me_hex, &function, &[], &[TxnArg::Str(user), TxnArg::Str(peer)]).await?;
         Ok(())
     }
 

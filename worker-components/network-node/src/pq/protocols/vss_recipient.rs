@@ -19,7 +19,7 @@ use super::super::pull::{self, Backoff};
 use super::super::shares::{revealed_share, short, vss_item, Tags};
 use super::super::types::{addr_hex, parse_addr, Addr, VssLayout};
 use super::super::vss::{CommitView, PilviVss, VssParams};
-use super::super::wire::{self, MsgKind};
+use super::super::wire;
 use super::common::{until_shutdown, Connect, POLL_INTERVAL};
 use crate::wlog;
 use ace_state_store::{PqState, Role};
@@ -49,7 +49,7 @@ pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<(
     wlog!("vss-recipient: starting (account={} session={})", cfg.connect.account_addr, addr_hex(&session));
     let tags = Tags { new: cfg.tag.clone(), old: cfg.old_tag.clone() };
     let holder = Holder { chain, store, session, tags, dk, backoff: Backoff::default() };
-    until_shutdown(shutdown_rx, false, holder.poll()).await
+    until_shutdown(shutdown_rx, holder.poll()).await
 }
 
 struct Holder {
@@ -143,8 +143,8 @@ impl Holder {
 
     /// One pull of position `p`'s ciphertext unless it is backing off; `true` = stored now.
     async fn pull_dealing(&self, v: &PqVssSession, p: usize, role: Role, tag: Option<&str>) -> Result<bool> {
-        let endpoint = self.chain.endpoint_of(&v.s.dealer).await?;
-        Ok(pull::pull(&self.backoff, &endpoint, MsgKind::Dealing, &v.addr, p as u64, |body| async move {
+        let endpoint = self.chain.peer_endpoint_of(&v.s.dealer).await?;
+        Ok(pull::pull(&self.backoff, &endpoint, &wire::dealing_path(&v.addr, p as u64), |body| async move {
             let share = self.verify_dealing(v, p, &body)?;
             self.store.put_item(role, &v.addr, tag, &vss_item(p), &pilvi::serialize_share(&share)).await
         })

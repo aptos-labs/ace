@@ -36,6 +36,10 @@ pub struct Connect {
     pub account_sk_hex: String,
     /// `file://…`, `sqlite://…`, … ([`ace_state_store`]).
     pub state_store: String,
+    /// The port of this process's maintainer data server, where the protocols that serve their
+    /// peers serve ([`crate::maintainer_data_server`]); the peer endpoint the node registered
+    /// must reach it. `None`: a protocol that serves fails.
+    pub peer_port: Option<u16>,
 }
 
 impl Connect {
@@ -48,6 +52,11 @@ impl Connect {
             worker_addr: self.account_addr.clone(),
             worker_sk_hex: self.account_sk_hex.clone(),
         })
+    }
+
+    /// The peer port, for a protocol that serves.
+    pub fn peer_port(&self) -> Result<u16> {
+        self.peer_port.ok_or_else(|| anyhow::anyhow!("this protocol serves its peers: it needs the peer port (--peer-port)"))
     }
 
     pub async fn store(&self) -> Result<Arc<PqState>> {
@@ -199,34 +208,11 @@ async fn supervise(
     };
 }
 
-/// Run `work` until it ends or `shutdown_rx` fires. A protocol that serves peers on a port
-/// (`serving`) then keeps serving until `shutdown_rx` fires: everything it registered with the
-/// pull server stays served.
-pub async fn until_shutdown(
-    mut shutdown_rx: oneshot::Receiver<()>,
-    serving: bool,
-    work: impl Future<Output = Result<()>>,
-) -> Result<()> {
+/// Run `work` until it ends or `shutdown_rx` fires.
+pub async fn until_shutdown(mut shutdown_rx: oneshot::Receiver<()>, work: impl Future<Output = Result<()>>) -> Result<()> {
     tokio::select! {
-        r = work => r?,
-        _ = &mut shutdown_rx => return Ok(()),
-    }
-    if serving {
-        wlog!("pq: duties done; still serving peers");
-        keep_serving_until(shutdown_rx).await;
-    }
-    Ok(())
-}
-
-async fn keep_serving_until(mut shutdown_rx: oneshot::Receiver<()>) {
-    loop {
-        if let Ok(server) = super::super::http_server::init_or_get(None) {
-            server.renew_all();
-        }
-        tokio::select! {
-            _ = &mut shutdown_rx => return,
-            _ = tokio::time::sleep(POLL_INTERVAL) => {}
-        }
+        r = work => r,
+        _ = &mut shutdown_rx => Ok(()),
     }
 }
 
@@ -277,7 +263,6 @@ impl VssClients {
         &mut self,
         connect: &Connect,
         tags: &Tags,
-        serve_port: Option<u16>,
         pke_dk_hex: &Option<String>,
         sessions: &[Addr],
         dealer: Option<Addr>,
@@ -298,7 +283,6 @@ impl VssClients {
             let cfg = dealer::RunConfig {
                 connect: connect.clone(),
                 vss_session: addr_hex(&s),
-                serve_port,
                 tag: tags.new.clone(),
                 old_tag: tags.old.clone(),
             };

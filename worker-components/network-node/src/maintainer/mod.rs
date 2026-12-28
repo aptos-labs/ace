@@ -28,11 +28,10 @@ pub(crate) struct NodeIdentity {
 }
 
 /// Run the maintainer until `shutdown_rx` fires: with `handler_local`, also the user-request
-/// server (monolith); with `pull_server_port`, the pull server (maintainer mode).
+/// server (monolith); the maintainer data server (peer port) comes up with the first thing the PQ node serves, and the status at once.
 pub(crate) async fn run_with_maintainer(
     config: MaintainerConfig,
     handler_local: Option<HandlerLocalConfig>,
-    pull_server_port: Option<u16>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
     let rpc = AptosRpc::new_with_gas_key(
@@ -49,14 +48,11 @@ pub(crate) async fn run_with_maintainer(
     wlog!("network-node: starting (account={} core={})", node.account_addr, node.core);
 
     let pq = start_pq(&config, &node).await?;
-    let pq_routes = || pq.as_ref().map(|m| pq::pq_router(m.serve_target()));
     if let Some(h) = handler_local {
         let secrets = pq.as_ref().map(|m| Arc::new(StoreSecrets::new(m.store())) as Arc<dyn RequestSecrets>);
-        servers::spawn_user_server(h, &node, secrets, pq_routes());
+        servers::spawn_user_server(h, &node, secrets);
     }
-    if let Some(port) = pull_server_port {
-        servers::spawn_pull_server(port, &node, pq_routes());
-    }
+    let status = config.peer_port.map(|port| (port, servers::maintainer_status(port, &node)));
 
     let mut network = network::NetworkLoop::new(node, sk, pq)?;
     let mut interval = tokio::time::interval(ITERATION_INTERVAL);
@@ -67,7 +63,12 @@ pub(crate) async fn run_with_maintainer(
                 wlog!("network-node: shutdown signal received.");
                 return Ok(());
             }
-            _ = interval.tick() => network.iterate().await,
+            _ = interval.tick() => {
+                if let Some((port, status)) = &status {
+                    servers::serve_status(*port, status).await;
+                }
+                network.iterate().await
+            }
         }
     }
 }
@@ -78,9 +79,12 @@ async fn start_pq(config: &MaintainerConfig, node: &NodeIdentity) -> Result<Opti
         wlog!("network-node: no state store: maintaining the network only (no PQ secrets)");
         return Ok(None);
     };
-    let endpoint = config.endpoint.clone().filter(|e| !e.is_empty()).ok_or_else(|| {
-        anyhow::anyhow!("--endpoint (ACE_ENDPOINT / ACE_CONFIG_JSON.endpoint) is required with a state store")
-    })?;
+    let endpoint = |value: &Option<String>, what: &str| {
+        value.clone().filter(|e| !e.is_empty()).ok_or_else(|| anyhow::anyhow!("{what} is required with a state store"))
+    };
+    let user_endpoint = endpoint(&config.user_endpoint, "--user-endpoint (ACE_USER_ENDPOINT / ACE_CONFIG_JSON.userEndpoint)")?;
+    let peer_endpoint = endpoint(&config.peer_endpoint, "--peer-endpoint (ACE_PEER_ENDPOINT / ACE_CONFIG_JSON.peerEndpoint)")?;
+    let peer_port = config.peer_port.ok_or_else(|| anyhow::anyhow!("--peer-port is required with a state store"))?;
     let connect = pq::Connect {
         rpc_url: config.ace_deployment_api.clone(),
         rpc_api_key: config.ace_deployment_apikey.clone(),
@@ -89,6 +93,7 @@ async fn start_pq(config: &MaintainerConfig, node: &NodeIdentity) -> Result<Opti
         account_addr: node.account_addr.clone(),
         account_sk_hex: config.account_sk_hex.clone(),
         state_store: state_store.to_string(),
+        peer_port: Some(peer_port),
     };
-    Ok(Some(pq::PqMaintainer::start(connect, endpoint).await?))
+    Ok(Some(pq::PqMaintainer::start(connect, user_endpoint, peer_endpoint).await?))
 }

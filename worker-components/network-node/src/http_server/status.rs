@@ -29,7 +29,7 @@ pub struct PublicNodeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_server: Option<PublicServerConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pull_server: Option<PublicServerConfig>,
+    pub peer_server: Option<PublicServerConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_requests: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,6 +58,8 @@ pub struct PublicDependencyConfig {
 #[serde(rename_all = "snake_case")]
 pub enum DependencyKind {
     AptosFullnode,
+    /// An HTTP JSON endpoint (no node mode probes one at the moment).
+    #[allow(dead_code)]
     HttpJson,
 }
 
@@ -71,6 +73,7 @@ pub struct DependencyTarget {
 #[derive(Clone)]
 enum DependencyProbe {
     Aptos { rpc: AptosRpc },
+    #[allow(dead_code)]
     HttpJson { client: reqwest::Client },
 }
 
@@ -180,7 +183,7 @@ impl PublicNodeConfig {
             account_addr: None,
             ace_deployment_addr: None,
             user_server: None,
-            pull_server: None,
+            peer_server: None,
             max_concurrent_requests: None,
             maintainer_url: None,
             dependencies: Vec::new(),
@@ -205,6 +208,7 @@ impl DependencyTarget {
         }
     }
 
+    #[allow(dead_code)]
     pub fn http_json(name: &str, url: String) -> Self {
         let client = reqwest::Client::builder()
             .timeout(PROBE_TIMEOUT)

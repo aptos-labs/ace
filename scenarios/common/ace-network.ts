@@ -52,8 +52,18 @@ export interface PqNetwork {
 
 export const DEFAULT_EPOCH_DURATION_SECS = 600n;
 
+/** Node `i`'s user endpoint: where clients send requests. */
 export function workerEndpoint(i: number): string {
     return `http://127.0.0.1:${WORKER_BASE_PORT + i}`;
+}
+
+/** Node `i`'s peer port, and the peer endpoint: where the other nodes pull from. */
+export function workerPeerPort(i: number): number {
+    return WORKER_BASE_PORT + 100 + i;
+}
+
+export function workerPeerEndpoint(i: number): string {
+    return `http://127.0.0.1:${workerPeerPort(i)}`;
 }
 
 async function setupActors(): Promise<Actors> {
@@ -79,9 +89,11 @@ function spawnNodes(core: AccountAddress, workers: Account[], stateDirs: string[
         runAs,
         core,
         port: WORKER_BASE_PORT + i,
-        endpoint: workerEndpoint(i),
+        userEndpoint: workerEndpoint(i),
+        peerPort: workerPeerPort(i),
+        peerEndpoint: workerPeerEndpoint(i),
         stateStore: `file://${stateDirs[i]}`,
-        maintainerPort: i < Math.ceil(workers.length / 2) ? WORKER_BASE_PORT + 100 + i : undefined,
+        split: i < Math.ceil(workers.length / 2),
     }));
 }
 

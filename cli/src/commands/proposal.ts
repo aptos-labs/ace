@@ -58,7 +58,7 @@ function generateTemplate(view: networkView.StateView, nextVersion?: string): st
         ``,
         `# The next committee: ${MIN_COMMITTEE} to ${MAX_COMMITTEE} distinct nodes. Nothing is needed on chain beforehand:`,
         `# every node of it registers its endpoint and epoch key with the epoch change itself, so each`,
-        `# must be running (\`--endpoint\` set) when the epoch change starts.`,
+        `# must be running (\`--user-endpoint\` and \`--peer-endpoint\` set) when the epoch change starts.`,
         `nodes = [`,
         ...view.nodes.map(n => `    "${n.addr.toStringLong()}",`),
         `]`,

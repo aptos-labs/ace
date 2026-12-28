@@ -26,8 +26,6 @@ pub struct RunConfig {
     /// (`pke.DecryptionKey.toBytes()`), hex. `None`: this node holds no key in the session, so it
     /// receives nothing (it still deals).
     pub pke_dk_hex: Option<String>,
-    /// Port this process serves peer pulls on (see `vss_dealer::RunConfig`).
-    pub serve_port: Option<u16>,
     /// What the maintainer erases this DKG's material by: the epoch change it runs in. Given to
     /// the VSS sessions it starts, and written with the output share.
     pub tag: Option<String>,
@@ -39,13 +37,13 @@ pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<(
     let (chain, store) = (cfg.connect.chain()?, cfg.connect.store().await?);
     let id = parse_addr(&normalize_account_addr(&cfg.dkg_session))?;
     let tags = Tags { new: cfg.tag.clone(), old: None };
-    let dkg = Dkg { chain, store, id, tags, connect: cfg.connect.clone(), serve_port: cfg.serve_port, pke_dk_hex: cfg.pke_dk_hex };
+    let dkg = Dkg { chain, store, id, tags, connect: cfg.connect.clone(), pke_dk_hex: cfg.pke_dk_hex };
     let work = async {
         let mut vss = VssClients::default();
         while retry("dkg", &id, dkg.advance(&mut vss).await).await {}
         Ok(())
     };
-    until_shutdown(shutdown_rx, cfg.serve_port.is_some(), work).await
+    until_shutdown(shutdown_rx, work).await
 }
 
 fn dealing_phase(state: u8) -> bool {
@@ -58,8 +56,6 @@ struct Dkg {
     id: Addr,
     tags: Tags,
     connect: Connect,
-    /// The port the dealer of this node's VSS session serves on.
-    serve_port: Option<u16>,
     pke_dk_hex: Option<String>,
 }
 
@@ -114,7 +110,7 @@ impl Dkg {
 
     /// The VSS dealer and holders the dealing phase calls for.
     fn ensure_vss(&self, vss: &mut VssClients, g: &PqDkgSession, i: usize) {
-        vss.ensure(&self.connect, &self.tags, self.serve_port, &self.pke_dk_hex, &g.vss_sessions, g.vss_sessions.get(i).copied());
+        vss.ensure(&self.connect, &self.tags, &self.pke_dk_hex, &g.vss_sessions, g.vss_sessions.get(i).copied());
     }
 
     /// DKG DONE: sum the contributions of every qualified dealer into this node's share and

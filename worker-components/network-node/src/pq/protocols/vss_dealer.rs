@@ -17,12 +17,12 @@
 use super::super::chain::*;
 use super::super::keys;
 use super::super::chain::AptosPqChain;
-use super::super::http_server::{self, gone, internal, not_ready, rejected, PullHandler, ServeResult};
 use super::super::shares::{short, Tags};
 use super::super::types::{addr_hex, parse_addr, Addr};
 use super::super::vss::{Dealing, PilviVss, VssParams};
-use super::super::wire::{self, DealingMsg, MsgKind, PullRequest, WIRE_VERSION};
+use super::super::wire::{self, DealingMsg, WIRE_VERSION};
 use super::common::{retry, until_shutdown, Connect};
+use crate::maintainer_data_server::{self, gone, internal, not_ready, Handler, ServeError, ServeResult};
 use crate::wlog;
 use ace_state_store::PqState;
 use anyhow::{anyhow, bail, Context, Result};
@@ -41,31 +41,25 @@ const REVEAL_GRACE_MICROS: u64 = 20_000_000;
 pub struct RunConfig {
     pub connect: Connect,
     pub vss_session: String,
-    /// Port this process serves peer pulls on; the endpoint the dealer registered must reach it.
-    /// `None`: a process that serves already (its HTTP server, or the protocol that started
-    /// this one).
-    pub serve_port: Option<u16>,
     /// What the maintainer erases the dealing seed by ([`Tags`]): `tag` for a session of an
     /// epoch change, `old_tag` for a dual session (the epoch change it reshares from).
     pub tag: Option<String>,
     pub old_tag: Option<String>,
 }
 
-/// Run the dealer of `cfg.vss_session` until the session is over, then (in a process with a
-/// serve port) keep serving peers until `shutdown_rx` fires.
+/// Run the dealer of `cfg.vss_session` until the session is over. It serves its dealings at its
+/// peer endpoint ([`maintainer_data_server`]) for as long as it runs.
 pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
     let (chain, store) = (cfg.connect.chain()?, cfg.connect.store().await?);
-    let server = http_server::init_or_get(cfg.serve_port)?;
-    server.start_handling().await?;
+    let port = cfg.connect.peer_port()?;
     let session = parse_addr(&normalize_account_addr(&cfg.vss_session))?;
     if chain.pq_vss(&session).await?.s.dealer != chain.me() {
         bail!("this node is not the dealer of the VSS session");
     }
     let tags = Tags { new: cfg.tag.clone(), old: cfg.old_tag.clone() };
-    let dealer = Arc::new(Dealer { chain: chain.clone(), store, session, tags, cell: Mutex::new(Arc::default()) });
-    server.register(MsgKind::Dealing, session, dealer.clone());
+    let dealer = Arc::new(Dealer { chain: chain.clone(), store, session, tags, port, cell: Mutex::new(Arc::default()) });
     wlog!("pq: [vss {}] dealing as {}", short(&session), addr_hex(&chain.me()));
-    until_shutdown(shutdown_rx, cfg.serve_port.is_some(), dealer.work()).await
+    until_shutdown(shutdown_rx, dealer.work()).await
 }
 
 struct CachedDealing {
@@ -80,26 +74,26 @@ struct Dealer {
     store: Arc<PqState>,
     session: Addr,
     tags: Tags,
+    /// The port of the maintainer data server the dealings are served on.
+    port: u16,
     /// The regenerated dealing, computed once however many callers (dealer work, concurrent
     /// serves) ask for it at the same time. A cache only.
     cell: Mutex<Arc<OnceCell<Arc<CachedDealing>>>>,
 }
 
 impl Dealer {
-    async fn work(&self) -> Result<()> {
+    async fn work(self: &Arc<Self>) -> Result<()> {
         loop {
             self.chain.refresh_versions().await;
-            if let Ok(server) = http_server::init_or_get(None) {
-                server.renew(MsgKind::Dealing, &self.session);
-            }
             if !retry("vss dealer", &self.session, self.advance().await).await {
                 return Ok(());
             }
         }
     }
 
-    async fn advance(&self) -> Result<bool> {
+    async fn advance(self: &Arc<Self>) -> Result<bool> {
         let v = self.chain.pq_vss(&self.session).await?;
+        self.serve_dealings(&v).await?;
         if v.is_terminal() {
             *self.cell.lock().unwrap() = Arc::default();
             return Ok(true);
@@ -109,6 +103,17 @@ impl Dealer {
         }
         self.deal_or_reveal(&v).await?;
         Ok(false)
+    }
+
+    /// Serve (again) the dealing of every position that has a key.
+    async fn serve_dealings(self: &Arc<Self>, v: &PqVssSession) -> Result<()> {
+        for (p, info) in v.s.holder_infos.iter().enumerate() {
+            if info.is_some() {
+                let handler = Arc::new(DealingAt { dealer: self.clone(), position: p });
+                maintainer_data_server::serve(self.port, &wire::dealing_path(&self.session, p as u64), handler).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn deal_or_reveal(&self, v: &PqVssSession) -> Result<()> {
@@ -253,17 +258,20 @@ fn params(v: &PqVssSession) -> VssParams {
     VssParams { session: v.addr, layout: v.layout }
 }
 
+/// The dealing of one position.
+struct DealingAt {
+    dealer: Arc<Dealer>,
+    position: usize,
+}
+
 #[async_trait::async_trait]
-impl PullHandler for Dealer {
-    /// `ct_{j,p}` of the session this node deals, for position `p`.
-    async fn handle(&self, r: &PullRequest) -> ServeResult {
-        let v = self.chain.pq_vss(&r.session).await.map_err(|e| not_ready(format!("pq_vss session not readable: {e:#}")))?;
-        if v.s.dealer != self.chain.me() {
-            return Err(rejected("this node is not the dealer of that session"));
-        }
-        let p = usize::try_from(r.position).map_err(rejected)?;
-        if p >= v.s.share_holders.len() {
-            return Err(rejected("position out of range"));
+impl Handler for DealingAt {
+    /// `ct_{j,p}` of the session this node deals, for the position `p`.
+    async fn handle(&self) -> ServeResult {
+        let (dealer, p) = (&self.dealer, self.position);
+        let v = dealer.chain.pq_vss(&dealer.session).await.map_err(|e| not_ready(format!("pq_vss session not readable: {e:#}")))?;
+        if v.s.dealer != dealer.chain.me() {
+            return Err(ServeError::Rejected("this node is not the dealer of that session".into()));
         }
         match v.s.state_code {
             VSS_STATE_DEALER_COMMIT => return Err(not_ready("dealing not committed yet")),
@@ -273,10 +281,10 @@ impl PullHandler for Dealer {
         if v.s.holder_infos[p].is_none() {
             return Err(gone("this position has no key and receives no dealing"));
         }
-        let d = self.dealing(&v, false).await.map_err(internal)?;
-        if v.commitments32().map_err(rejected)? != d.dealing.commitments {
+        let d = dealer.dealing(&v, false).await.map_err(internal)?;
+        if v.commitments32().map_err(|e| ServeError::Rejected(e.to_string()))? != d.dealing.commitments {
             return Err(internal(anyhow!("on-chain commitments differ from the regenerated dealing")));
         }
-        Ok(wire::encode(&DealingMsg { version: WIRE_VERSION, vss_session: v.addr, position: r.position, ct: d.cts[p].clone() }))
+        Ok(wire::encode(&DealingMsg { version: WIRE_VERSION, vss_session: v.addr, position: p as u64, ct: d.cts[p].clone() }))
     }
 }

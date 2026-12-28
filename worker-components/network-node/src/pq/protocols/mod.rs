@@ -19,7 +19,7 @@
 //! protocol's configuration and calling its `run`. The process's chain connection, state store
 //! and pull server are each opened by the first protocol that uses them, and later ones get the
 //! same ([`super::chain::init_or_get`], `crate::state_store::init_or_get`,
-//! [`super::http_server::init_or_get`]); a protocol knows only those it uses. [`epoch_change`] starts the DKGs and DKR old and new holders of an attempt the same way.
+//! `crate::maintainer_data_server`); a protocol knows only those it uses. [`epoch_change`] starts the DKGs and DKR old and new holders of an attempt the same way.
 //!
 //! **Holders pull** (protocols.md §6.6; [`super::wire`]). A VSS holder asks the dealer for its
 //! ciphertext once the dealer's commitment is on chain, and keeps asking with backoff until it

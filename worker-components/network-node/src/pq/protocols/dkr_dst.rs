@@ -51,7 +51,7 @@ pub async fn run(cfg: RunConfig, shutdown_rx: oneshot::Receiver<()>) -> Result<(
         while retry("dkr dst", &id, dst.advance(&mut vss).await).await {}
         Ok(())
     };
-    until_shutdown(shutdown_rx, false, work).await
+    until_shutdown(shutdown_rx, work).await
 }
 
 struct Dst {
@@ -78,7 +78,7 @@ impl Dst {
             return Ok(true);
         }
         if d.state_code == DKR_STATE_DUAL_GEN_MASK {
-            vss.ensure(&self.connect, &self.tags, None, &self.pke_dk_hex, &d.vss_sessions, None);
+            vss.ensure(&self.connect, &self.tags, &self.pke_dk_hex, &d.vss_sessions, None);
         }
         if d.state_code == DKR_STATE_AWAIT_NEW_HOLDER_ACKS {
             self.derive_share_and_ack(&d, k).await?;

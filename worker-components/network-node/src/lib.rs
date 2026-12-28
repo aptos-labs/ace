@@ -8,29 +8,31 @@
 //!
 //! * `Monolith` (default): one process maintains the network and its secrets and serves user
 //!   requests (`POST /` on `port`).
-//! * `Maintainer`: maintenance only; the HTTP surface is the PQ pull route that peers pull
-//!   from, instead of `POST /`.
-//! * `Handler`: user requests only. No chain account and no network reads; it answers from the
-//!   epoch keys and PQ shares in the state store, which the maintainer's protocols write
-//!   (`secrets`), and forwards the PQ pulls it receives to the maintainer.
+//! * `Maintainer`: maintenance only. It serves what its protocols have for the other nodes (and
+//!   its health and status) on the **peer port**: the node's peer endpoint
+//!   (`maintainer_data_server`).
+//! * `Handler`: user requests only, on the **user port**: the node's user endpoint. No chain
+//!   account and no network reads; it answers from the epoch keys and PQ shares in the state
+//!   store, which the maintainer's protocols write (`secrets`).
 //!
-//! The two share nothing but the state store (`--state-store`, a backend several processes, on
-//! one machine or several, can open). That lets the maintainer remain a `min/max=1` singleton
-//! while handlers scale out behind a load balancer.
+//! A monolith runs both, on two ports. The two share nothing but the state store
+//! (`--state-store`, a backend several processes, on one machine or several, can open). That
+//! lets the maintainer remain a `min/max=1` singleton while handlers scale out behind a load
+//! balancer.
 //!
 //! The maintainer holds only the deployment's core address (`--ace-deployment-addr`). Every
 //! iteration it reads the version that runs the network and its state (`state_view`), activates
 //! a new version after a handover, and touches the network in its rotating slot. With a
 //! persistent state store (`--state-store <url>`) it also runs the PQ node ([`pq::PqMaintainer`]): per-epoch-change X-Wing
-//! keys, PQ DKG/DKR roles and the PQ pull route (`POST /pq/v1/fetch`, which handlers forward to the
-//! maintainer). Without a state store the node holds no secrets and serves no requests
-//! successfully.
+//! keys and PQ DKG/DKR roles, serving peers what they pull on the peer port. Without a state
+//! store the node holds no secrets and serves no requests successfully.
 
 mod capacity;
 mod config;
 mod handler;
 mod http_server;
 mod maintainer;
+pub mod maintainer_data_server;
 pub mod pq;
 mod secret_usage;
 pub mod secrets;
@@ -75,13 +77,11 @@ macro_rules! wlog {
 pub async fn run(mode: Mode, shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
     match mode {
         Mode::Monolith { maintainer, handler } => {
-            maintainer::run_with_maintainer(maintainer, handler, None, shutdown_rx).await
+            maintainer::run_with_maintainer(maintainer, handler, shutdown_rx).await
         }
-        Mode::Maintainer { maintainer, port } => {
-            maintainer::run_with_maintainer(maintainer, None, Some(port), shutdown_rx).await
-        }
-        Mode::Handler { state_store, maintainer_url, port, chain_rpc, max_concurrent } => {
-            handler::run_handler(state_store, maintainer_url, port, chain_rpc, max_concurrent, shutdown_rx).await
+        Mode::Maintainer { maintainer } => maintainer::run_with_maintainer(maintainer, None, shutdown_rx).await,
+        Mode::Handler { state_store, port, chain_rpc, max_concurrent } => {
+            handler::run_handler(state_store, port, chain_rpc, max_concurrent, shutdown_rx).await
         }
     }
 }

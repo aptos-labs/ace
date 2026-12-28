@@ -143,12 +143,16 @@ jobs:
       matrix:
         scenario:
           - test-pq-vss-protocol
+          - test-pq-dual-vss-protocol
           - test-pq-dkg-protocol
           - test-pq-dkr-protocol
+          - test-pq-recon-protocol
+          - test-pq-epoch-change-protocol
           - test-pq-dkg-derive
           - test-pq-dkr-derive
           - test-pq-fault-tolerance
           - test-pq-version-switch
+          - test-pq-full-lifecycle
       fail-fast: false
     runs-on: ubuntu-latest
     timeout-minutes: 60

@@ -15,6 +15,7 @@
     "test-pq-dkr-derive": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-dkr-derive.ts",
     "test-pq-fault-tolerance": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-fault-tolerance.ts",
     "test-pq-version-switch": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-version-switch.ts",
+    "test-pq-full-lifecycle": "pnpm --filter @aptos-labs/ace-sdk build && tsx test-pq-full-lifecycle.ts",
     "typecheck": "pnpm --filter @aptos-labs/ace-sdk build && tsc --noEmit"
   },
   "dependencies": {

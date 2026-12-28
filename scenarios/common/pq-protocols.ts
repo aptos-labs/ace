@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Helpers for the per-protocol scenarios (`test-pq-vss-protocol`, `-dkg-`, `-dkr-`): a session
- * of one protocol is created by a transaction that lists every holder's key, and
- * each node runs its part with its own command (`network-node pq-vss-dealer | pq-vss-recipient |
- * pq-dkg | pq-dkr-src | pq-dkr-dst`). There is no network, epoch change or registration around
- * it, only a core that names the admin account as the version.
+ * Helpers for the per-protocol scenarios (`test-pq-*-protocol`): a session of one protocol is
+ * created by a transaction that lists every holder's key, and each node runs its part with its own
+ * command (`network-node pq-vss-dealer | pq-vss-recipient | pq-dkg | pq-dkr-src | pq-dkr-dst |
+ * pq-recon | pq-epoch-change`). There is no network, epoch change or registration around it, only
+ * a core that names the admin account as the version (except for `pq-epoch-change`, which runs
+ * in a deployed network: `pq-epoch-change.ts`).
  */
 
-import { Account, AccountAddress, Deserializer, Serializer } from '@aptos-labs/ts-sdk';
+import { Account, AccountAddress, Serializer } from '@aptos-labs/ts-sdk';
 import * as ACE from '@aptos-labs/ace-sdk';
 import { randomBytes } from 'crypto';
 import { type ChildProcess } from 'child_process';
@@ -41,12 +42,18 @@ export interface ProtocolNode {
     stateDir: string;
 }
 
-export interface ProtocolTest {
+/** Where protocol processes run: the deployment's core (what every command takes) and the list of
+ *  processes the scenario stops at the end. */
+export interface ProtocolHost {
+    core: AccountAddress;
+    processes: ChildProcess[];
+}
+
+export interface ProtocolTest extends ProtocolHost {
     localnet: ChildProcess;
-    /** The account the packages are published at. */
+    /** The account the packages are published at (also the core). */
     admin: Account;
     nodes: ProtocolNode[];
-    processes: ChildProcess[];
 }
 
 const ENDPOINT_HOST = 'http://127.0.0.1';
@@ -92,7 +99,7 @@ export async function setupProtocolTest(packages: string[], numNodes: number): P
     for (const n of nodes) {
         await submitOk(n.account, `${admin.accountAddress.toStringLong()}::worker_config::register_endpoints`, [n.userEndpoint, n.peerEndpoint]);
     }
-    return { localnet, admin, nodes, processes: [] };
+    return { localnet, admin, core: admin.accountAddress, nodes, processes: [] };
 }
 
 /** BCS `vector<Option<pq_vss::HolderInfo>>`: each holder's key, `undefined` for a holder without
@@ -126,7 +133,7 @@ export function createdSession(out: TxnOutcome, module: 'pq_vss' | 'pq_dkg' | 'p
     return AccountAddress.fromString(String(e.data.session_addr), { maxMissingChars: 63 });
 }
 
-type Command = 'pq-vss-dealer' | 'pq-vss-recipient' | 'pq-dkg' | 'pq-dkr-src' | 'pq-dkr-dst';
+type Command = 'pq-vss-dealer' | 'pq-vss-recipient' | 'pq-dkg' | 'pq-dkr-src' | 'pq-dkr-dst' | 'pq-recon' | 'pq-epoch-change';
 
 /** What each command takes besides the chain, the account and the state store: the flag that
  *  names its session, whether it serves peers (`--peer-port`), whether it decrypts (`--pke-dk`). */
@@ -136,17 +143,25 @@ const COMMANDS: Record<Command, { session: string; serves: boolean; decrypts: bo
     'pq-dkg': { session: '--dkg-session', serves: true, decrypts: true },
     'pq-dkr-src': { session: '--dkr-session', serves: true, decrypts: true },
     'pq-dkr-dst': { session: '--dkr-session', serves: false, decrypts: true },
+    'pq-recon': { session: '--recon-session', serves: true, decrypts: false },
+    // Registers its own epoch key; serves only through the children that need it.
+    'pq-epoch-change': { session: '--epoch-change-session', serves: true, decrypts: false },
 };
+
+/** What a command needs of a node: its account, peer port and state store, and the decryption key
+ *  for a command that decrypts. */
+export type SpawnNode = Pick<ProtocolNode, 'account' | 'port' | 'stateStore'> & { dkHex?: string };
 
 /** Spawn `network-node <command>` for `node` on `session`, with `extra` flags. */
 export function spawnProtocol(
-    test: ProtocolTest, command: Command, node: ProtocolNode, session: AccountAddress, extra: string[] = [],
+    host: ProtocolHost, command: Command, node: SpawnNode, session: AccountAddress, extra: string[] = [],
 ): ChildProcess {
     const c = COMMANDS[command];
+    assert(!c.decrypts || node.dkHex !== undefined, `${command} needs the node's decryption key`);
     const args = [
         command,
         '--ace-deployment-api', LOCALNET_URL,
-        '--ace-deployment-addr', test.admin.accountAddress.toStringLong(),
+        '--ace-deployment-addr', host.core.toStringLong(),
         '--account-addr', node.account.accountAddress.toStringLong(),
         '--account-sk', `0x${ed25519PrivateKeyHex(node.account)}`,
         '--state-store', node.stateStore,
@@ -156,13 +171,19 @@ export function spawnProtocol(
         ...extra,
     ];
     const proc = spawnWithLog(args, `ace-${command}-${node.account.accountAddress.toStringLong().slice(0, 10)}`);
-    test.processes.push(proc);
+    host.processes.push(proc);
     return proc;
+}
+
+/** Resolves with the exit code once `proc` has exited (`null` if a signal ended it). */
+export function exited(proc: ChildProcess): Promise<number | null> {
+    if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve(proc.exitCode);
+    return new Promise((resolve) => proc.once('exit', (code) => resolve(code)));
 }
 
 /** Stop `procs` and wait until they have exited (their ports are free again). */
 export async function stopAll(procs: ChildProcess[]): Promise<void> {
-    const exits = procs.map((p) => new Promise<void>((resolve) => (p.exitCode !== null ? resolve() : p.once('exit', () => resolve()))));
+    const exits = procs.map(exited);
     procs.forEach((p) => p.kill('SIGTERM'));
     await Promise.all(exits);
 }
@@ -178,78 +199,7 @@ export async function waitForView(fn: MoveFunction, session: AccountAddress, wha
     }, timeoutMs, 2_000);
 }
 
-function filesUnder(dir: string): { path: string; bytes: number }[] {
-    const out: { path: string; bytes: number }[] = [];
-    const walk = (d: string) => {
-        for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-            const p = path.join(d, e.name);
-            if (e.isDirectory()) walk(p);
-            else out.push({ path: p, bytes: fs.statSync(p).size });
-        }
-    };
-    walk(dir);
-    return out;
-}
-
-/** The node's state store holds a persisted output share (`v1/shares/<session>/my-result`): what
- *  a DKG or DKR leaves it. */
-export function hasSecretShare(dir: string): boolean {
-    return filesUnder(dir).some((f) => f.path.includes(`${path.sep}shares${path.sep}`) && f.bytes >= SHARE_BYTES);
-}
-
-/** The node's state store holds a verified VSS share (`v1/<holder role>/<session>/vss/<position>`). */
-export function hasVssShare(dir: string): boolean {
-    return filesUnder(dir).some((f) => f.path.includes(`${path.sep}vss${path.sep}`) && f.bytes >= SHARE_BYTES);
-}
-
 /** Wait until `done()`, or fail after `timeoutMs`. */
 export async function waitUntil(what: string, done: () => boolean, timeoutMs: number): Promise<void> {
     await waitFor(what, async () => done(), timeoutMs, 1_000);
 }
-
-/** A share (pilvi wire form) is 551,235 bytes. */
-export const SHARE_BYTES = 551_235;
-
-export interface VssState {
-    dealer: AccountAddress;
-    holders: AccountAddress[];
-    withKey: boolean[];
-    stateCode: number;
-    acks: boolean[];
-    revealed: boolean[];
-}
-
-/** Decode `pq_vss::get_session_bcs` of the session at `session` (field order: wire-formats §5.5). */
-export async function readVssSession(test: ProtocolTest, session: AccountAddress): Promise<VssState> {
-    const fn = `${test.admin.accountAddress.toStringLong()}::pq_vss::get_session_bcs` as MoveFunction;
-    const raw = (await view(fn, [session.toStringLong()]))[0];
-    const d = new Deserializer(Uint8Array.from(Buffer.from(String(raw).replace(/^0x/, ''), 'hex')));
-    const dealer = AccountAddress.deserialize(d);
-    const holders = d.deserializeVector(AccountAddress);
-    d.deserializeU64(); // threshold
-    const withKey: boolean[] = [];
-    for (let i = d.deserializeUleb128AsU32(); i > 0; i--) {
-        const some = d.deserializeU8() === 1;
-        if (some) {
-            d.deserializeUleb128AsU32(); // pke scheme
-            d.deserializeBytes(); // key
-        }
-        withKey.push(some);
-    }
-    const stateCode = d.deserializeU8();
-    d.deserializeU64(); // deal_time_micros
-    for (let k = 0; k < 2; k++) for (let i = d.deserializeUleb128AsU32(); i > 0; i--) d.deserializeBytes(); // commitments, ct_digests
-    d.deserializeBytes(); // challenge_seed
-    d.deserializeBytes(); // z_hash
-    const bools = () => {
-        const out: boolean[] = [];
-        for (let i = d.deserializeUleb128AsU32(); i > 0; i--) out.push(d.deserializeBool());
-        return out;
-    };
-    const acks = bools();
-    const revealed = bools();
-    return { dealer, holders, withKey, stateCode, acks, revealed };
-}
-
-/** `pq_vss::SUCCESS`. */
-export const VSS_SUCCESS = 4;

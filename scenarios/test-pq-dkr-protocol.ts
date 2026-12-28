@@ -23,9 +23,10 @@ import { AccountAddress } from '@aptos-labs/ts-sdk';
 import { assert, cleanupScenario, log, runScenario, step } from './common/helpers';
 import { submitOk } from './common/chain';
 import {
-    addrsOf, createdSession, hasSecretShare, holderInfos, randomAddress, setupProtocolTest, spawnProtocol, stopAll,
-    waitForView, waitUntil, type ProtocolTest,
+    addrsOf, createdSession, holderInfos, randomAddress, setupProtocolTest, spawnProtocol, stopAll, waitForView,
+    waitUntil, type ProtocolTest,
 } from './common/pq-protocols';
+import { hasSecretShare } from './common/pq-store';
 import { USAGE_PQ_PRF } from './common/ace/epoch-spec';
 
 let test: ProtocolTest | undefined;

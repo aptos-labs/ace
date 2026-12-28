@@ -17,9 +17,11 @@ import { AccountAddress } from '@aptos-labs/ts-sdk';
 import { assert, cleanupScenario, log, runScenario, step } from './common/helpers';
 import { submitOk, view, type MoveFunction } from './common/chain';
 import {
-    addrsOf, createdSession, hasSecretShare, holderInfos, randomAddress, readVssSession, setupProtocolTest,
-    spawnProtocol, VSS_SUCCESS, waitForView, waitUntil, type ProtocolTest,
+    addrsOf, createdSession, holderInfos, randomAddress, setupProtocolTest, spawnProtocol, waitForView, waitUntil,
+    type ProtocolTest,
 } from './common/pq-protocols';
+import { readVssSession, VSS_SUCCESS } from './common/pq-sessions';
+import { hasSecretShare } from './common/pq-store';
 import { USAGE_PQ_PRF } from './common/ace/epoch-spec';
 
 let test: ProtocolTest | undefined;
@@ -45,7 +47,7 @@ async function main(): Promise<void> {
     const [sessions, qualified] = await view(`${ace}::pq_dkg::vss_sessions_and_qualified` as MoveFunction, [dkg.toStringLong()]);
     assert((qualified as boolean[]).length === 4 && (qualified as boolean[]).every(Boolean), `qualified ${JSON.stringify(qualified)}`);
     for (const [j, a] of (sessions as string[]).entries()) {
-        const s = await readVssSession(test, AccountAddress.fromString(a, { maxMissingChars: 63 }));
+        const s = await readVssSession(test.core, AccountAddress.fromString(a, { maxMissingChars: 63 }));
         assert(s.stateCode === VSS_SUCCESS, `VSS session ${j}: state ${s.stateCode}`);
         assert(s.dealer.equals(nodes[j]!.account.accountAddress), `VSS session ${j} is dealt by node ${j}`);
     }

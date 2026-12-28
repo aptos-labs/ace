@@ -17,9 +17,10 @@
 import { cleanupScenario, assert, log, runScenario, step } from './common/helpers';
 import { submitOk } from './common/chain';
 import {
-    addrsOf, createdSession, hasVssShare, holderInfos, readVssSession, setupProtocolTest, spawnProtocol,
-    VSS_SUCCESS, waitForView, waitUntil, type ProtocolTest,
+    addrsOf, createdSession, holderInfos, setupProtocolTest, spawnProtocol, waitForView, waitUntil, type ProtocolTest,
 } from './common/pq-protocols';
+import { readVssSession, VSS_SUCCESS } from './common/pq-sessions';
+import { hasVssShare } from './common/pq-store';
 
 let test: ProtocolTest | undefined;
 
@@ -44,7 +45,7 @@ async function main(): Promise<void> {
     await waitForView(`${ace}::pq_vss::completed`, session, 'the VSS session to complete', 300_000);
 
     step(4, 'Every position ACKed, none revealed; every node stored its share');
-    const s = await readVssSession(test, session);
+    const s = await readVssSession(test.core, session);
     assert(s.stateCode === VSS_SUCCESS, `state ${s.stateCode}, expected SUCCESS`);
     assert(s.dealer.equals(nodes[0]!.account.accountAddress), 'dealer is node 0');
     assert(s.withKey.every(Boolean), 'every holder has a key in the session');

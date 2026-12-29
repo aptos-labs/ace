@@ -61,7 +61,7 @@ The client accepts $V$ only if some $t + f$ responders have every $t$-subset rec
 
 > **A dealer whose shares are not consistent with its commitments is detected.**
 
-Each recipient checks its opening against the hash commitment and the Π_LA relation before it ACKs. A recipient that does not ACK forces the dealer to reveal that opening on chain, where Move checks the commitment and the relation ([`protocols.md`](./protocols.md) §6.1). In a DKR, the mask's two sharings are bound by a shared $z_0$, and new holders agree on a digest of the opened value before the DKR is DONE ([`protocols.md`](./protocols.md) §6.4).
+Each recipient checks its opening against the hash commitment and the Π_LA relation before it ACKs. A recipient that does not ACK forces the dealer to reveal that opening on chain, where Move checks the commitment and the relation ([`protocols.md`](./protocols.md) §6.1). In a DKR, the mask's two sharings are bound by a shared $z_0$, the old holders vote on a hash of the opened value, and each new holder checks the value it receives against that hash before it ACKs ([`protocols.md`](./protocols.md) §6.4).
 
 ### Claim 6: Code integrity
 
@@ -76,7 +76,7 @@ The core and every package of a version are immutable; a version's account key i
 | Adversary | Can | Cannot |
 |-----------|-----|--------|
 | **Requester** | Send any request to every node; choose any label, response key and proof. | Obtain a partial for a request the app's view rejects. |
-| **Single malicious node** | Refuse to serve; return a wrong partial (robust decoding absorbs it); withhold its dealing (the dealing phase completes with $n - f$ dealers); see the metadata and proofs of requests it handles. If an app's view does not bind the response key: replay a request it served with its own key and learn that output (§7). | Compute an output alone for a request whose proof binds its response key. Corrupt a secret (dealings are checked; DKR digests must agree). Make other nodes accept a request the app's view rejects (each node asks the view on its own). |
+| **Single malicious node** | Refuse to serve; return a wrong partial (robust decoding absorbs it); withhold its dealing (the dealing phase completes with $n - f$ dealers); see the metadata and proofs of requests it handles. If an app's view does not bind the response key: replay a request it served with its own key and learn that output (§7). | Compute an output alone for a request whose proof binds its response key. Corrupt a secret (dealings are checked; $f + 1$ old holders must vote for the same hash of a DKR's opened value). Make other nodes accept a request the app's view rejects (each node asks the view on its own). |
 | **Coalition of at most $f$ nodes** | All of the above together. Make a DKG or DKR phase run to its deadline. | Learn a secret, or an output of a request whose proof binds its response key. Make the client accept a wrong output. Make an epoch change succeed with inconsistent shares. Block a proposal ($n - f$ honest votes pass it). |
 | **Coalition of $f + 1$ or more** | **Trust assumption broken.** Reconstruct any secret they hold shares of and compute any output. Block every proposal (fewer than $n - f$ votes remain). | — *(no protocol defense; mitigated by committee composition)* |
 | **Coalition reaching the quorum $n - f$** | Pass any proposal: admit colluders, drop secrets, switch to a version of their choice (vetting by honest nodes does not stop a quorum). | — |
@@ -108,7 +108,7 @@ Out of scope: stake-based admission, per-request fees or rewards, slashing. A pe
 
 ### 4.5 Denial of service
 
-`POST /` has a concurrency limit (`--max-concurrent`, 429 beyond it) and a 1 MiB body cap; the PQ pull route has only a request size cap and answers anyone ([`protocols.md`](./protocols.md) §6.6). There is no per-source limit on `POST /`, no proof of work and no IP filtering; mitigations are operational (gateway rate limits, autoscaling).
+`POST /` has a concurrency limit (`--max-concurrent`, 429 beyond it) and a 1 MiB body cap. The peer endpoint answers bodiless `GET`s from anyone and has no rate limit ([`protocols.md`](./protocols.md) §6.6). There is no per-source limit on `POST /`, no proof of work and no IP filtering; mitigations are operational (gateway rate limits, autoscaling).
 
 ### 4.6 Implementation faults
 
@@ -125,9 +125,9 @@ Vetting shows that a version runs given sources; it does not show those sources 
 | Primitive | Assumption | Used by |
 |-----------|------------|---------|
 | Pilvi distributed PRF | LWR/LWE hardness at the SPEC.md parameters; ROM for $H$ and the KDF | Secrets and partials |
-| X-Wing (ML-KEM-768 + X25519), HKDF-SHA256, ChaCha20-Poly1305 | IND-CCA of the hybrid KEM if either component holds; AEAD security | Dealings, masked openings, requests, responses |
+| X-Wing (ML-KEM-768 + X25519), HKDF-SHA256, ChaCha20-Poly1305 | IND-CCA of the hybrid KEM if either component holds; AEAD security | Dealings, requests, responses |
 | SHA3-256 | Collision resistance; ROM for Fiat–Shamir | Commitments, `z_hash`, challenges, digests |
-| Ed25519 | EUF-CMA | Nodes' pull and opening signatures |
+| Ed25519 | EUF-CMA | Nodes' transactions, and their signed aggregate shares in `pq_recon` |
 | Synchrony | Honest recipients ACK within 5 minutes; honest dealers finish within the 20-minute dealing phase | `pq_vss`, `pq_dkg`, `pq_dkr` ([`protocols.md`](./protocols.md) §6) |
 | Aptos chain | BFT with an honest 2/3 supermajority | Ordering, clock, truth of view results |
 
@@ -138,7 +138,7 @@ Vetting shows that a version runs given sources; it does not show those sources 
 | Material | Where | Lifetime |
 |---|---|---|
 | Account key (`--account-sk`, or `ACE_CONFIG_JSON.accountSk`) | The node's configuration | Long-lived |
-| Epoch seeds, DKR seeds, shares, received openings | The state store (`--state-store`) | Per epoch change; erased by the retention rule |
+| Epoch seeds, dealing seeds, shares, received VSS shares, reconstructed DKR values | The state store (`--state-store`) | Per epoch change; erased by the retention rule |
 
 - The state store is the node's only copy of its shares. Losing it makes the node sit out until the next resharing; leaking it leaks this node's shares of the current secrets. The store is not encrypted at rest, so it needs the same protection as the account key. See [`../operators/state-store.md`](../operators/state-store.md).
 - The request handler reads the epoch seeds and shares from the same store, so a handler process needs the same access to the store, and the same protection, as the maintainer. A handler on another machine reaches a `redis://`, `postgres://` or `s3://` store over a private, authenticated connection.

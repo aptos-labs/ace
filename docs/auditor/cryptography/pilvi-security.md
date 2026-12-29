@@ -28,7 +28,7 @@ $Q$ is not a hard cap. Past it the bound degrades by one bit per doubling ($2^{6
 
 | Symbol | Value |
 |---|---|
-| module rank $n$ | **54** ($n \cdot \varphi = 13824$). The minimum for the 143.2-bit static target is 53 (145.6 bits); one rank of margin gives 148.5 bits static and about 133.2 bits adaptive within an epoch. Raised from 49 on 2026-12-11 |
+| module rank $n$ | **54** ($n \cdot \varphi = 13824$). The minimum for the 143.2-bit static target is 53 (145.6 bits); one rank of margin gives 148.5 bits static and about 133.2 bits adaptive within an epoch |
 | $\log_2 q$ | **318.24**, $q = \texttt{0x4b95623e69f937} \cdot 2^{264} + 1$ (a proven Proth prime; SPEC.md §1.1) |
 | $p$ | $2^{95}$ |
 | $u$ | 2 |
@@ -37,7 +37,7 @@ $Q$ is not a hard cap. Past it the bound degrades by one bit per doubling ($2^{6
 | one $R_q$ element | about 9.9 KB |
 | partial $\varphi \cdot \log p$ | about 2.97 KB |
 | hashed input $y$ | about 4.4 Mbit, local only |
-| worker evaluation | 13,824 modular multiplications at 318 bits plus one inverse NTT; measured about 0.95 ms per core including hashing (0.87 ms at rank 49). Keep $s_i$ in NTT form |
+| worker evaluation | 13,824 modular multiplications at 318 bits plus one inverse NTT; measured about 0.95 ms per core including hashing. Keep $s_i$ in NTT form |
 
 ### 1.3 How the parameters were checked
 
@@ -61,7 +61,7 @@ PQ secrets ignore a configurable threshold. `pq_dkg` and `pq_dkr` derive $f = \l
 
 - Privacy needs $t \ge f + 1$. Hash-only robustness needs $t \le n - 2f$ (SPEC.md §10.3). Under BFT the two meet at $t = f + 1$.
 - Every node is an independent party. No guarantee depends on which operator runs which nodes.
-- **Rejected (Dec 2026): a configurable threshold.** Hash-only decoding corrects only $\lfloor (n-t)/2 \rfloor$ wrong values, so $t > f + 1$ at $n = 3f + 1$ lets fewer than $f$ malicious nodes block requests (every decode fails) or epoch changes (they refuse to ACK beyond a smaller reveal cap).
+- **Not supported: a configurable threshold.** Hash-only decoding corrects only $\lfloor (n-t)/2 \rfloor$ wrong values, so $t > f + 1$ at $n = 3f + 1$ lets fewer than $f$ malicious nodes block requests (every decode fails) or epoch changes (they refuse to ACK beyond a smaller reveal cap).
 - The cost of the derived threshold: at $n = 20$ the PQ design tolerates 6 colluding nodes. A scheme whose shares can be checked one by one needs only $n \ge t + f$, so it tolerates up to $\lfloor (n-1)/2 \rfloor$ (10 at $n = 20$). Per-share verifiability needs lattice commitments and zero-knowledge proofs, which were rejected for size and complexity.
 
 ## 3. Security status

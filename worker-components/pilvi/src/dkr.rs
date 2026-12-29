@@ -652,8 +652,9 @@ pub fn assemble_new_share(b_sum: &Share, x: &OpenedValue) -> Share {
     s
 }
 
-/// d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x) with dkr_session the 32-byte address
-/// of the DKR session object and x its 551,232-byte module-element body (SPEC.md §10.5).
+/// d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x) with dkr_session the 32-byte address of
+/// the session `x` was reconstructed in (the node passes its `pq_recon` session) and x its
+/// 551,232-byte module-element body (SPEC.md §10.5).
 pub fn opening_digest(dkr_session: &[u8; 32], x: &OpenedValue) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(DKR_DIGEST_DST);

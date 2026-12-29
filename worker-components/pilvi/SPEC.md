@@ -1,7 +1,7 @@
 # ACE-PQPRF-v1: frozen conventions for the Pilvi dPRF
 
 This document freezes every convention an independent implementation needs to interoperate
-with this crate: the TypeScript and Python SDKs, and any future Rust rewrite. It covers the field, the
+with this crate: the TypeScript SDK (`ts-sdk/src/pilvi`), and any future rewrite. It covers the field, the
 NTT, input hashing, rounding, output encoding, the KDF, wire formats and robust decoding, plus
 the DKR Option C resharing math (§10) and the `pq_vss` Π_LA dealing (§11).
 
@@ -482,11 +482,12 @@ the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §6.4).
 - `ρ_i = Σ_{j∈Q_ρ} a_j(β_i)`, then `y_i = s_i + ρ_i`, both elementwise mod `q` in `R_q^54`.
   The old holder adds its share of the mask to its share, so the `y_i` lie on `Δ = S + A`
   (with `A = Σ_{j∈Q_ρ} a_j`) and open the masked secret `Δ(0) = r + ρ`.
-- `y_i` is sent to every new holder as a **masked opening**: wire kind `0x03`, header index `i`,
-  and the module-element body of `y_i` (§4). That is 551,235 B.
+- `y_i` is old holder `i`'s aggregate share in the `pq_recon` session (`docs/auditor/protocols.md`
+  §6.4): the other old holders pull it, signed, as a **masked opening**: wire kind `0x03`,
+  header index `i`, and the module-element body of `y_i` (§4). That is 551,235 B.
 - `y_i` hides `s_i` only while some `a_j(β_i)` in the sum, from an honest dealer, is unknown to
   the adversary. A public reveal of position `i` makes that dealer's term public. The worker
-  therefore sends `y_i` only if position `i` ACKed (was never revealed in) at least `f + 1`
+  therefore serves `y_i` only if position `i` ACKed (was never revealed in) at least `f + 1`
   sessions of `Q_ρ`; at most `f` dealers are faulty, so one of them is honest. Otherwise it
   withholds `y_i` and counts as one of the `f` missing openings.
 - **Erasure rule (normative).**
@@ -507,7 +508,7 @@ the DKR used for PQ secrets (protocol: `docs/auditor/protocols.md` §6.4).
 - X-Wing encryption of `y_i` in transit is recommended as defense in depth. That is a
   transport concern and does not change the bytes defined here.
 
-### 10.3 Decoding (new holder `k`)
+### 10.3 Decoding (old holder, as a `pq_recon` player)
 
 **Rule (normative).**
 - **Input:** received `y_i` from distinct old slots `i < n`. Missing senders are absent. The
@@ -577,23 +578,23 @@ wrong values or nothing.
   is `(r + ρ) − ρ = r`. So every PRF output is unchanged.
 - Tests check this through `robust_decode` on the new committee's partials.
 
-### 10.5 Opening digest (ACK payload)
+### 10.5 Opening digest (reconstruction vote)
 
 ```
-d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x_body)
+d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ recon_session ‖ x_body)
 ```
 
 - The separator is the 18 ASCII bytes `ACE-PQPRF-v1/DKR-X`.
-- `dkr_session` is exactly **32 bytes**: the account address of the `pq_dkr` session object,
+- `recon_session` is exactly **32 bytes**: the account address of the `pq_recon` session object,
   as its raw 32 address bytes (the big-endian bytes of the `0x…` hex form, which is also its
   BCS encoding).
 - `x_body` is the **module-element body** of `x` (§4): 54·256 canonical NTT-domain elements,
   319 bits each, LE bit-packed. That is 551,232 B with no header.
 - All fields have fixed lengths, so there are no length prefixes.
-- The session binding stops ACKs from being replayed across sessions. The chain only compares
-  digests. All `n'` matching ACKs finalize early. Otherwise, at the opening deadline,
-  `touch` requires at least `n' − f'` matching ACKs included before that deadline.
-  The chain never recomputes `d`.
+- The session binding stops votes from being replayed across sessions. The chain only compares
+  digests: `pq_recon::vote` records each old holder's `d`, and the first `d` with `f + 1` votes
+  is the session's result. New holders check the `x` they fetch against it. The chain never
+  recomputes `d`.
 
 ### 10.6 Known-answer vectors
 
@@ -620,7 +621,7 @@ d = SHA3-256("ACE-PQPRF-v1/DKR-X" ‖ dkr_session ‖ x_body)
   first 64 bytes. These are recorded before junk is substituted or missing slots are dropped.
 - The disagreeing set.
 - `x`: the SHA3-256 of its body and its first 64 bytes.
-- `d` with `dkr_session = 00 01 … 1f`.
+- `d` with `recon_session = 00 01 … 1f`.
 - The SHA3-256 of every new share's wire bytes.
 - A PRF check: the new committee's value for the base KAT's input equals the base KAT's PRF
   value.

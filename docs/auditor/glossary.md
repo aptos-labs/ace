@@ -46,7 +46,7 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **Requester** — The end user who asks for a derivation with a proof the app's view accepts. ACE does not authenticate them.
 
-- **Node / worker / operator** — Runs one `network-node` process; holds an Ed25519 account key, one X-Wing key per epoch change, and Shamir shares of every current secret. Deals and receives shares in epoch changes and serves requests. "Worker" and "node" are used interchangeably.
+- **Node / worker / operator** — Runs `network-node` for one account (one process, or a maintainer and handlers sharing a state store); holds an Ed25519 account key, one X-Wing key per epoch change, and Shamir shares of every current secret. Deals and receives shares in epoch changes and serves requests. "Worker" and "node" are used interchangeably.
 
 - **Committee** — The nodes of the current epoch, $4 \le n \le 20$. Every threshold is derived from $n$ ([`protocols.md`](./protocols.md) §3.5).
 
@@ -66,7 +66,7 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **Partial** ($c_i$) — `ParEval(s_i, H(x))`, what node $i$ returns for a permitted request (3043 bytes with its header).
 
-- **Epoch key** — The X-Wing key a node registered with one epoch-change attempt (`epoch_change::register`). It receives that transition's dealings and masked openings; after DONE it is the node's request-envelope key for the epoch.
+- **Epoch key** — The X-Wing key a node registered with one epoch-change attempt (`epoch_change::register`). It receives that transition's dealings; after DONE it is the node's request-envelope key for the epoch.
 
 - **Holder info** — A holder's X-Wing key (`pq_vss::HolderInfo`). A registration is one; every PQ session carries one per position, so it can be read and checked on its own.
 
@@ -74,7 +74,9 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **$\beta_i$** — The evaluation point of committee slot $i$, $X^{16 i}$ in $R_q$.
 
-- **Mask** ($\rho$) — The fresh uniform value a DKR deals to both committees; old holders open $x = r + \rho$, new holders subtract their share of $\rho$.
+- **Mask** ($\rho$) — The fresh uniform value a DKR deals to both committees; old holders reconstruct $x = r + \rho$ (`pq_recon`), new holders subtract their share of $\rho$.
+
+- **Aggregate share** ($y_i$) — Old holder $i$'s sum of its shares of the sharings a `pq_recon` session lists; in a DKR, $y_i = s_i + \rho_i$. The other old holders pull it, signed, and decode $x$ from $t + f$ of them.
 
 ---
 
@@ -84,13 +86,13 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **DKG** — Distributed Key Generation; here `pq_dkg`, which creates a secret. See [`protocols.md`](./protocols.md) §6.3.
 
-- **DKR** — Distributed Key Resharing; here `pq_dkr`, mask-and-open resharing of a secret from the old committee to the new one ("Option C" in the code and in pilvi `SPEC.md` §10). See [`protocols.md`](./protocols.md) §6.4.
+- **DKR** — Distributed Key Resharing; here `pq_dkr`, mask-and-open resharing of a secret from the old committee to the new one (pilvi `SPEC.md` §10, "Option C"). See [`protocols.md`](./protocols.md) §6.4.
 
 - **Π_LA** — The linear-relation check that binds a dealing: a public polynomial $z$ and Fiat–Shamir scalars let anyone check a revealed opening against the commitments.
 
 - **Pilvi** — The lattice-based distributed PRF the secrets belong to (ePrint 2025/1691); parameters frozen in `worker-components/pilvi/SPEC.md`.
 
-- **PKE** — Public-Key Encryption. X-Wing (scheme 2) carries every point-to-point dealing, masked opening, request and response. See [`cryptography/pke.md`](./cryptography/pke.md).
+- **PKE** — Public-Key Encryption. X-Wing (scheme 2) carries every point-to-point dealing, request and response. See [`cryptography/pke.md`](./cryptography/pke.md).
 
 - **X-Wing** — The hybrid ML-KEM-768 + X25519 KEM used for every key of this network.
 
@@ -106,7 +108,7 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **Proof** — The opaque `proof` bytes of a PQ PRF request. ACE passes them, with the label and the response key, to the app's `on_ace_prf_request` view, which alone decides; the proof must bind the response key ([`wire-formats.md`](./wire-formats.md) §3.4).
 
-- **Opening digest** ($d_k$) — The 32-byte hash a new holder posts after persisting its share. DKR finishes early on unanimity or at the opening deadline with $n' - f'$ matching digests.
+- **Reconstruction hash** ($d$) — The 32-byte hash of a DKR's opened value $x$, bound to the `pq_recon` session (`pilvi::opening_digest`). Old holders vote for it; the first hash with $f + 1$ votes is the session's `result_hash`, and new holders check the $x$ they fetch against it ([`protocols.md`](./protocols.md) §6.4).
 
 ---
 

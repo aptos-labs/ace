@@ -12,7 +12,7 @@ Audit-oriented technical specifications. These docs are versioned with the code;
 
 **Reading order for a fresh auditor:** trust-model → [`cryptography/`](./cryptography/) → protocols → wire-formats. Each doc cross-references the others where relevant.
 
-**Source of truth.** When a doc and the code disagree, the code is authoritative; please file an issue. Citations in the docs are `path:line` against this commit.
+**Source of truth.** When a doc and the code disagree, the code is authoritative; please file an issue. Citations in the docs are file paths (and function names) in this commit.
 
 ## Out of scope
 

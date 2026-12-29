@@ -1,6 +1,6 @@
 # Public-Key Encryption (`pke::*`)
 
-Three PKE schemes exist in the code, selected by a 1-byte scheme tag. **This network accepts only scheme `0x02` (X-Wing)**: for epoch keys (`epoch_change::register` rejects any other), point-to-point dealings and masked openings, request envelopes and response keys ([`../wire-formats.md`](../wire-formats.md) §2.4). Schemes `0x00` and `0x01` remain in the `pke` package and the libraries; the SDK uses them for flows served by release-v5 networks.
+Three PKE schemes exist in the code, selected by a 1-byte scheme tag. **This network accepts only scheme `0x02` (X-Wing)**: for epoch keys (`epoch_change::register` rejects any other), point-to-point dealings, request envelopes and response keys ([`../wire-formats.md`](../wire-formats.md) §2.4). Schemes `0x00` and `0x01` are in the `pke` package and the libraries; the SDK uses them for flows served by release-v5 networks.
 
 | Scheme | Tag | On this network | Defined |
 |--------|-----|-----------------|---------|
@@ -23,7 +23,7 @@ info   = b""       (empty)
 aad    = b""       (empty by default; callers do NOT pass AAD)
 ```
 
-**TS implementation** uses [`@hpke/core`](https://www.npmjs.com/package/@hpke/core) for browser+node WebCrypto-backed primitives (`ts-sdk/src/pke/hpke_x25519_chacha20poly1305.ts`). **Rust implementation** uses [`hpke`](https://docs.rs/hpke/latest/hpke/) crate (`worker-components/vss-common/src/pke_hpke_x25519_chacha20poly1305.rs:19-23`). **Move implementation** is decoder-only (`contracts/pke/sources/pke_hpke_x25519_chacha20poly1305.move`); no on-chain encrypt/decrypt is needed.
+**TS implementation** uses [`@hpke/core`](https://www.npmjs.com/package/@hpke/core) for browser+node WebCrypto-backed primitives (`ts-sdk/src/pke/hpke_x25519_chacha20poly1305.ts`). **Rust implementation** uses [`hpke`](https://docs.rs/hpke/latest/hpke/) crate (`worker-components/vss-common/src/pke_hpke_x25519_chacha20poly1305.rs`). **Move implementation** is decoder-only (`contracts/pke/sources/pke_hpke_x25519_chacha20poly1305.move`); no on-chain encrypt/decrypt is needed.
 
 **Wire shapes.** Byte layouts for `EncryptionKey`, `DecryptionKey`, and `Ciphertext` (HPKE rows) live in [`../wire-formats.md`](../wire-formats.md) §2.1–§2.3.
 
@@ -31,11 +31,11 @@ aad    = b""       (empty by default; callers do NOT pass AAD)
 
 **Caveats / audit notes.**
 - AAD is hardcoded empty; callers cannot bind external context to a ciphertext via this layer.
-- Implementations across TS/Rust/Move use **independent** HPKE libraries — wire-compatibility is verified by the round-trip tests in `worker-components/vss-common/src/pke_hpke_x25519_chacha20poly1305.rs:166-307` and `contracts/pke/tests/`.
+- Implementations across TS/Rust/Move use **independent** HPKE libraries — wire-compatibility is verified by the round-trip tests in `worker-components/vss-common/src/pke_hpke_x25519_chacha20poly1305.rs` and the Move unit tests in `contracts/pke/sources/pke_hpke_x25519_chacha20poly1305.move`.
 
 ## 2. X-Wing + HKDF-SHA256 + ChaCha20-Poly1305 (scheme `0x02`)
 
-A KEM-DEM PKE whose KEM is **X-Wing** ([draft-connolly-cfrg-xwing-kem-11](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/)): ML-KEM-768 + X25519 joined by the SHA3-256 combiner. The network uses it for every key: epoch keys (registered with each epoch change), point-to-point dealings and masked openings, request envelopes and response keys.
+A KEM-DEM PKE whose KEM is **X-Wing** ([draft-connolly-cfrg-xwing-kem-11](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/)): ML-KEM-768 + X25519 joined by the SHA3-256 combiner. The network uses it for every key: epoch keys (registered with each epoch change), point-to-point dealings, request envelopes and response keys.
 
 **Construction.**
 ```
@@ -79,4 +79,4 @@ Neither `x-wing` nor `@noble/post-quantum` has a published third-party audit. `m
 - Cross-language fixtures: `test-fixtures/xwing-pke-cross-impl.json`. Rust and TS derandomized ciphertexts must be byte-identical, and each side decrypts the other's checked-in randomized ciphertext.
 - Move golden bytes come from the same fixture (`contracts/pke/sources/pke_xwing.move`, `pke.move`).
 
-**Node key.** Each node has exactly one X-Wing key per epoch change, registered with `epoch_change::register(epoch_change, bcs(RegData { pk, endpoint }))` for one transition attempt (`epoch_change` is the attempt's epoch-change id: the address of its `epoch_change` session, not the epoch number; [`../protocols.md`](../protocols.md) §6.5). The key is `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))` from a fresh random 32-byte `epoch_seed` that the maintainer persists in its state store before registering. During the transition the key receives the DKG/DKR dealings and masked openings. If the attempt reaches DONE, it becomes `epoch_change` of the state view and the key is the node's request-envelope key for the whole epoch (clients use `NodeView.epoch_key`, not the node's latest key). Its seed is erased once the epoch is over and the buffer window has passed. If the attempt FAILS, the key is never used for requests, and the node erases its seed (and everything else of that attempt) as soon as it sees the failure; the retry is a new `epoch_change` session and registers a new key. A version switch carries the current epoch change's keys over in the handoff ([`../protocols.md`](../protocols.md) §2.3).
+**Node key.** Each node has exactly one X-Wing key per epoch change, registered with `epoch_change::register(epoch_change, bcs(HolderInfo { pk }))` for one transition attempt (`epoch_change` is the attempt's epoch-change id: the address of its `epoch_change` session, not the epoch number; [`../protocols.md`](../protocols.md) §6.5). The key is `keygen_from_seed(KDF(epoch_seed, "xwing-epoch-dk"))` from a random 32-byte `epoch_seed` that the node persists in its state store before registering. During the transition the key receives the DKG/DKR dealings. If the attempt reaches DONE, it becomes `epoch_change` of the state view and the key is the node's request-envelope key for the whole epoch (clients use `NodeView.epoch_key`, not the node's latest key). Its seed is erased once the epoch is over and the buffer window has passed. If the attempt FAILS, the key is never used for requests, and the maintainer erases its seed (and everything else tagged with that attempt) as soon as it sees the failure; the retry is a new `epoch_change` session and registers a new key. A version switch carries the current epoch change's keys over in the handoff ([`../protocols.md`](../protocols.md) §2.3).

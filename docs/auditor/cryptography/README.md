@@ -8,12 +8,12 @@ Protocols: [`../protocols.md`](../protocols.md). Byte layouts: [`../wire-formats
 
 | Primitive | Where | Used for |
 |---|---|---|
-| X-Wing PKE (scheme 2) | [`pke.md`](./pke.md) §2 | Epoch keys, point-to-point dealings and masked openings, request envelopes, responses |
+| X-Wing PKE (scheme 2) | [`pke.md`](./pke.md) §2 | Epoch keys, point-to-point dealings, request envelopes, responses |
 | SHA3-256 KDF and HMAC | [`symmetric.md`](./symmetric.md) | Epoch-key and dealing-seed derivation (KDF) |
-| Pilvi distributed PRF over $R_q$ | `worker-components/pilvi/SPEC.md` (normative) | Secrets, shares, partials, robust decoding, DKR opening and digest |
+| Pilvi distributed PRF over $R_q$ | `worker-components/pilvi/SPEC.md` (normative) | Secrets, shares, partials, robust decoding, DKR reconstruction and its hash |
 | `pq_vss` dealing (hash commitments, Π_LA) | `worker-components/pilvi/SPEC.md` §11, [`../protocols.md`](../protocols.md) §6.1–§6.2, [`../wire-formats.md`](../wire-formats.md) §5 | DKG and DKR dealings |
 | Pilvi parameters, threshold policy, security status | [`pilvi-security.md`](./pilvi-security.md) | How the parameters were checked, why the threshold is not configurable, proven and open claims, concerns about the paper |
-| Ed25519 | RFC 8032; `worker-components/network-node/src/pq/wire.rs` | Nodes' signed pull requests and masked openings |
+| Ed25519 | RFC 8032; `worker-components/network-node/src/pq/wire.rs` | Nodes' account keys: transactions, and the aggregate shares an old holder serves in `pq_recon` (signed, [`../wire-formats.md`](../wire-formats.md) §5.8). Pull requests are unsigned. |
 
 ## Notation
 
@@ -27,9 +27,9 @@ Protocols: [`../protocols.md`](../protocols.md). Byte layouts: [`../wire-formats
 | Component | RNG | Usage |
 |-----------|-----|-------|
 | TS SDK | WebCrypto `crypto.getRandomValues` / Node `crypto.randomBytes` | Response keys, X-Wing encapsulation coins |
-| Rust node | `rand::rngs::OsRng` | Epoch seeds, DKR seeds, X-Wing encapsulation coins |
+| Rust node | `rand::rngs::OsRng` | Epoch seeds, dealing seeds, X-Wing encapsulation coins |
 
-Dealings are derandomized from per-attempt seeds so that a restarted dealer reproduces byte-identical commitments and ciphertexts: a DKG dealing from `KDF(epoch_seed, vss_session)`, a DKR dealing from `KDF(dkr_seed, vss_session)` ([`../wire-formats.md`](../wire-formats.md) §5.7; derivations in SPEC.md §11.3). The seeds are erased with the epoch change they belong to.
+Dealings are derandomized from per-session seeds so that a restarted dealer reproduces byte-identical commitments and ciphertexts: the dealer of VSS session `s` samples a random 32-byte `seed_s`, persists it before it commits, and derives the dealing from `KDF(seed_s, s)` ([`../wire-formats.md`](../wire-formats.md) §5.7; derivations in SPEC.md §11.3). The seeds are erased with the epoch change their session's material is tagged with (for a DKR dealer, the old epoch change).
 
 ## Out of scope
 

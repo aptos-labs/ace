@@ -82,6 +82,7 @@ A deployment is one **core** (at the deployment operator's account) and a chain 
 | [`docs/auditor`](./docs/auditor) | Protocol specifications (cryptography, trust model, protocols, wire formats) — start here for audit |
 | [`docs/operators`](./docs/operators) | Deployment, versions and the node's state store |
 | [`docs/developers/app-developer-guide`](./docs/developers/app-developer-guide) | App developer guide |
+| [`examples`](./examples) | Example apps (see [Examples](#examples)) |
 
 ---
 
@@ -106,7 +107,7 @@ const proof = await buildProof(label, session.getResponseEncKey()); // the app's
 const out = await session.derive(proof);                             // 32 bytes
 ```
 
-The output depends only on `(secret, contract, label)`; to separate users, put the user in the label and check it in the view. The guide, [`docs/developers/app-developer-guide/pq-prf-aptos.md`](./docs/developers/app-developer-guide/pq-prf-aptos.md), covers writing the view, binding the response key, choosing labels, the SDK calls, errors, and what happens to outputs across epochs and versions. Bytes and rules: [`docs/auditor/wire-formats.md`](./docs/auditor/wire-formats.md) §3.
+The output depends only on `(secret, contract, label)`; to separate users, put the user in the label and check it in the view. [`examples/private-notes-aptos`](./examples/private-notes-aptos) is a complete app. The guide, [`docs/developers/app-developer-guide/pq-prf-aptos.md`](./docs/developers/app-developer-guide/pq-prf-aptos.md), covers writing the view, binding the response key, choosing labels, the SDK calls, errors, and what happens to outputs across epochs and versions. Bytes and rules: [`docs/auditor/wire-formats.md`](./docs/auditor/wire-formats.md) §3.
 
 ### Threshold IBE and threshold VRF
 
@@ -228,7 +229,12 @@ The maintainer keeps the node's per-epoch seeds and shares in a store selected w
 
 ## Examples
 
-The example app for this repository's post-quantum PRF is [`scenarios/prf-label-keys`](./scenarios/prf-label-keys) (see [Post-quantum PRF](#post-quantum-prf)). Example apps for the flows release-v5 networks serve are on the `release-v5` branch.
+| Example | What it shows |
+|---------|---------------|
+| [`examples/private-notes-aptos`](./examples/private-notes-aptos) | A per-account encryption key: the label names the user, the proof is the user's signature over the label and the response key, checked against the account's authentication key. Move tests, a TypeScript client, and an end-to-end run on a local network |
+| [`scenarios/prf-label-keys`](./scenarios/prf-label-keys) | The app used by the scenarios: an admin registers an Ed25519 key per label, and the proof is that key's signature |
+
+Example apps for the flows release-v5 networks serve are on the `release-v5` branch.
 
 ## License
 

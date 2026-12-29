@@ -1,0 +1,22 @@
+{
+  "name": "private-notes-aptos",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Example app: a per-account notes key from the ACE post-quantum PRF",
+  "scripts": {
+    "typecheck": "pnpm --filter @aptos-labs/ace-sdk build && tsc --noEmit",
+    "test:move": "aptos move test --package-dir contract",
+    "e2e:localnet": "pnpm --filter @aptos-labs/ace-sdk build && tsx scripts/run-localnet.ts",
+    "demo": "tsx scripts/demo.ts"
+  },
+  "dependencies": {
+    "@aptos-labs/ace-sdk": "workspace:*",
+    "@aptos-labs/ts-sdk": "^8.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.6.0",
+    "typescript": "^5.8.3"
+  }
+}

@@ -59,12 +59,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-node-pnpm
-      - name: Typecheck, build, and test CLI
+      - name: Typecheck, build, and test CLI; typecheck examples
         run: |
           pnpm --filter @aptos-labs/ace-sdk build
           pnpm --filter @aptos-labs/ace-cli typecheck
           pnpm --filter @aptos-labs/ace-cli build
           pnpm --filter @aptos-labs/ace-cli test
+          pnpm --filter private-notes-aptos typecheck
 
   unit-tests-ts:
     name: Unit tests / TypeScript
@@ -133,6 +134,7 @@ jobs:
           for pkg in core pke secret-usage pq-vss pq-recon pq-dkg pq-dkr voting network; do
             aptos move test --package-dir "contracts/$pkg"
           done
+          aptos move test --package-dir examples/private-notes-aptos/contract
 
   scenarios:
     name: scenario / ${{ matrix.scenario }}

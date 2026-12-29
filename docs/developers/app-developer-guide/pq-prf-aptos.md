@@ -2,6 +2,8 @@
 
 This guide is for app developers. It explains what the ACE network gives your app, how to write the Move view that decides who gets it, and how to call the network from TypeScript. You do not need to know the cryptography behind it.
 
+A complete app to copy from: [`examples/private-notes-aptos`](../../../examples/private-notes-aptos) (a per-account encryption key).
+
 ## 1. What your app gets
 
 You ask the network for a value for a **label** (any bytes your app chooses). The network answers with 32 bytes that:
@@ -43,7 +45,7 @@ public fun on_ace_prf_request(label: vector<u8>, response_enc_key: vector<u8>, p
 
 - **The node serves the request only if the view returns exactly `true`.** `false`, an abort, or a failed call all mean no.
 - **It is a view.** It can read any on-chain state (balances, ownership, time, your own tables), but it cannot change state, so it cannot mark a proof as used. It does not know who sent the request: only what the proof shows.
-- **Every node calls it for every request**, through its own fullnode. Keep it cheap. A call that takes more than 30 seconds counts as a no.
+- **Every node calls it for every request**, through its own fullnode. Keep it cheap: the client waits at most 8 seconds for each node's answer, view call included.
 - **Prefer `false` to aborting** on bad input: check lengths before you parse. An abort is also a no, but `false` is clearer when you test the view.
 
 The arguments:
@@ -64,7 +66,7 @@ Every node sees the proof of every request it serves. Suppose your view accepted
 
 When the proof covers the response key, the copied proof fails with any other key. Ways to do it:
 
-- **A signature over the label and the response key** by a key your view can check, for example the user's account key, or a key the app stores per label ([`scenarios/prf-label-keys`](../../../scenarios/prf-label-keys)).
+- **A signature over the label and the response key** by a key your view can check, for example the user's account key ([`examples/private-notes-aptos`](../../../examples/private-notes-aptos)) or a key the app stores per label ([`scenarios/prf-label-keys`](../../../scenarios/prf-label-keys)).
 - **A zero-knowledge proof** that takes the response key (or its hash) as a public input.
 
 Also put in what is signed a fixed tag naming your app and your module's address, so that a signature made for your app cannot be taken for a signature on something else, or for another app.
@@ -75,7 +77,7 @@ The TypeScript SDK gives you the exact bytes: `session.getResponseEncKey()` retu
 
 The value depends only on the ACE secret, your contract and the label. Everyone your view lets through for a label gets **the same value**. So the label is where your app separates users and objects:
 
-- **One value per user:** put the user's address in the label, and have the view check that the proof comes from that address. For example `"private-notes/v1/" ‖ address`.
+- **One value per user:** put the user's address in the label, and have the view check that the proof comes from that address. [`examples/private-notes-aptos`](../../../examples/private-notes-aptos) uses `"private-notes/v1/" ‖ address`.
 - **One value per object:** put the object's id in the label, and have the view check that the requester may see that object (owns a ticket, paid, is on the list).
 - **Give labels a fixed layout** that cannot be read two ways: a prefix with a version, then fixed-length fields (an address is always 32 bytes) or BCS-encoded fields. Have the view refuse anything else.
 - **A new key means a new label.** The value for a label never changes, so to rotate a key, move to a new label (for example `v2` in the prefix) and re-encrypt.

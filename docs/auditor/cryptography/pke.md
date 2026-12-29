@@ -75,7 +75,7 @@ Neither `x-wing` nor `@noble/post-quantum` has a published third-party audit. `m
 **Wire shapes.** See [`../wire-formats.md`](../wire-formats.md) §2.1–§2.4. Public key = **1219 B** with the scheme byte. Ciphertext overhead = **1139 B + ULEB128(len)** over the plaintext: 1 scheme + 2 + 1120 KEM ct + ULEB(len+16) + 16 tag.
 
 **Tests.**
-- Draft KATs: `test-fixtures/xwing-kem-draft-vectors.json`, checked by `pke_xwing::tests::draft_kem_test_vectors` (Rust) and `tests/pke_xwing.test.ts` (TS).
+- Draft KATs: `test-fixtures/xwing-kem-draft-vectors.json`, checked by `pke_xwing::tests::draft_kem_test_vectors` (Rust) and `ts-sdk/tests/pke_xwing.test.ts` (TS).
 - Cross-language fixtures: `test-fixtures/xwing-pke-cross-impl.json`. Rust and TS derandomized ciphertexts must be byte-identical, and each side decrypts the other's checked-in randomized ciphertext.
 - Move golden bytes come from the same fixture (`contracts/pke/sources/pke_xwing.move`, `pke.move`).
 

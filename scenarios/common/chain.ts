@@ -21,7 +21,7 @@ export type MoveFunction = `${string}::${string}::${string}`;
 type EntryArg = EntryFunctionArgumentTypes | SimpleEntryFunctionArgumentTypes;
 
 export function createAptos(): Aptos {
-    return new Aptos(new AptosConfig({ network: Network.CUSTOM, fullnode: LOCALNET_URL, faucet: FAUCET_URL }));
+    return new Aptos(new AptosConfig({ network: Network.LOCAL, fullnode: LOCALNET_URL, faucet: FAUCET_URL }));
 }
 
 /** A deterministic Ed25519 account: private key bytes `seed, seed + 1, …, seed + 31`. */

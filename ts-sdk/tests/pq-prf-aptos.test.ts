@@ -4,9 +4,10 @@
 // WorkerRequest::PqPrf client side (docs/auditor/wire-formats.md §3):
 // - byte-for-byte against the Rust worker's fixture test-fixtures/pq-prf-wire-v1.json;
 // - the DerivationSession flow end to end against fake chain reads and fake workers that answer
-//   with the fixture's partials (honest, wrong, offline) behind a hook that binds the response key.
+//   with the fixture's partials (honest, wrong, offline, ...) behind a hook that binds the response
+//   key: it prints nothing, and when it fails its error says what each worker did.
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { AccountAddress, Deserializer, Serializer } from "@aptos-labs/ts-sdk";
@@ -46,9 +47,14 @@ const fx: Fixture = JSON.parse(readFileSync(resolve(__dirname, "../../test-fixtu
 const EPOCH_CHANGE = AccountAddress.fromString("0x" + fx.epoch_change_hex);
 
 // Fake chain + workers for the session test. Installed through module mocks below.
+type Behaviour =
+    | "honest" | "wrong" | "offline" | "wrong-slot" | "no-key"
+    | "refuse-404" | "hang" | "garbage" | "wrong-key";
 const fake = {
     workers: [] as string[],
-    behaviour: new Map<number, "honest" | "wrong" | "offline" | "wrong-slot" | "no-key">(),
+    behaviour: new Map<number, Behaviour>(),
+    /** Called when a "hang" worker is asked: its timeout runs from then on. */
+    onHang: () => {},
 };
 /** The fake app's proof: `SHA3-256(BCS(label) ‖ response_enc_key)`, so it binds the response key. */
 function appProof(label: Uint8Array, responseEncKey: Uint8Array): Uint8Array {
@@ -212,7 +218,14 @@ const epochDk = new pke.DecryptionKey(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1
  *  (403 unless the proof binds the label and response key), answers with the fixture partial. */
 async function fakeWorker(slot: number, body: string): Promise<Response> {
     const behaviour = fake.behaviour.get(slot) ?? "honest";
-    if (behaviour === "offline") throw new TypeError("fetch failed (worker offline)");
+    if (behaviour === "offline") {
+        const cause = Object.assign(new Error(`connect ECONNREFUSED 10.0.0.${slot}:19000`), { code: "ECONNREFUSED" });
+        throw new TypeError("fetch failed", { cause });
+    }
+    if (behaviour === "refuse-404") {
+        return new Response("this node holds no share\n of this secret ", { status: 404, statusText: "Not Found" });
+    }
+    if (behaviour === "garbage") return new Response("not hex", { status: 200 });
     expect(body.slice(0, 16)).toBe("0300000000000000"); // the epoch the fake chain is at
     const ct = pke.Ciphertext.fromHex(body.slice(16)).unwrapOrThrow("envelope");
     const pt = (await pke.decrypt({ decryptionKey: epochDk, ciphertext: ct, aad: PQ.requestAd(EPOCH_CHANGE) }))
@@ -234,12 +247,24 @@ async function fakeWorker(slot: number, body: string): Promise<Response> {
         partial = partial.slice();
         partial[2] = (slot + 1) % fx.n;
     }
-    const resp = await pke.encrypt({ encryptionKey: payload.responseEncKey, plaintext: partial, aad: payload.responseAd() });
+    const responseEk = behaviour === "wrong-key"
+        ? (await pke.keygen(pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305)).encryptionKey
+        : payload.responseEncKey;
+    const resp = await pke.encrypt({ encryptionKey: responseEk, plaintext: partial, aad: payload.responseAd() });
     return new Response(resp.toHex(), { status: 200 });
+}
+
+/** A worker that never answers: the request fails only when the client aborts it. */
+function hang(signal: AbortSignal | null | undefined): Promise<Response> {
+    fake.onHang();
+    return new Promise((_, reject) => {
+        signal?.addEventListener("abort", () => reject(new DOMException("This operation was aborted", "AbortError")));
+    });
 }
 
 const fakeFetch: typeof globalThis.fetch = async (input, init) => {
     const slot = Number(String(input).split("/").pop());
+    if (fake.behaviour.get(slot) === "hang") return hang(init?.signal);
     return fakeWorker(slot, String(init?.body));
 };
 
@@ -259,11 +284,29 @@ async function runDerive(prove: Prove = honestProve): Promise<Uint8Array> {
     });
 }
 
+/** `derive`'s error: why (first line), then one line per worker: `  <address> (<endpoint>): <what it did>`. */
+async function failure(derivation: Promise<Uint8Array>): Promise<{ why: string; lines: string[] }> {
+    const error = await derivation.then(() => undefined, (e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    const [head, ...lines] = (error as Error).message.split("\n");
+    const why = head.match(/^ACE\.PQPRF_Aptos\.DerivationSession\.derive: (.*); refusing to output a value$/)?.[1];
+    expect(why, head).toBeDefined();
+    return { why: why!, lines };
+}
+
 describe("PQPRF_Aptos.derive against fake workers (n = 4, t = 2, f = 1)", () => {
+    let printed: MockInstance[] = [];
+
     beforeEach(() => {
         fake.workers = [1, 2, 3, 4].map((k) => AccountAddress.fromString("0x" + k.toString(16).padStart(64, "0")).toStringLong());
         fake.behaviour = new Map();
-        vi.spyOn(console, "log").mockImplementation(() => {});
+        printed = (["log", "info", "warn", "error", "debug"] as const).map((level) => vi.spyOn(console, level));
+    });
+
+    afterEach(() => {
+        for (const spy of printed) expect(spy, "derive printed to the console").not.toHaveBeenCalled();
+        vi.restoreAllMocks();
+        vi.useRealTimers();
     });
 
     it("all honest: the fixture's output", async () => {
@@ -294,7 +337,37 @@ describe("PQPRF_Aptos.derive against fake workers (n = 4, t = 2, f = 1)", () => 
         expect(bytesToHex(await runDerive((ek) => { given = ek; return honestProve(ek); }))).toBe(fx.output_hex);
         expect(given!.length).toBe(1219);
         expect(bytesToHex(given!.slice(0, 3))).toBe("02c009");
-        await expect(runDerive(() => honestProve(other))).rejects.toThrow(/HTTP 403.*refusing to output a value|refusing to output a value.*HTTP 403/);
+        const { lines } = await failure(runDerive(() => honestProve(other)));
+        expect(lines).toEqual(fake.workers.map((w, slot) => `  ${w} (http://worker/${slot}): HTTP 403`));
+    });
+
+    it("the error says what each worker did: HTTP status and reason, network error, timeout", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        fake.behaviour = new Map<number, Behaviour>([[0, "refuse-404"], [1, "offline"], [2, "hang"]]);
+        const asked = new Promise<void>((resolve) => { fake.onHang = resolve; });
+        const failed = failure(runDerive());
+        await asked;
+        await vi.advanceTimersByTimeAsync(8000);
+        const { why, lines } = await failed;
+        expect(why).toBe("only 1 valid response, need 3 (n=4, t=2, f=1)");
+        const [w0, w1, w2, w3] = fake.workers;
+        expect(lines).toEqual([
+            `  ${w0} (http://worker/0): HTTP 404 Not Found: this node holds no share of this secret`,
+            `  ${w1} (http://worker/1): network error: fetch failed (connect ECONNREFUSED 10.0.0.1:19000)`,
+            `  ${w2} (http://worker/2): no response within 8 s`,
+            `  ${w3} (http://worker/3): partial received`,
+        ]);
+    });
+
+    it("the error says what each worker did: unusable responses, no epoch key", async () => {
+        fake.behaviour = new Map<number, Behaviour>([[0, "garbage"], [1, "wrong-key"], [2, "wrong-slot"], [3, "no-key"]]);
+        const [w0, w1, w2, w3] = fake.workers;
+        expect((await failure(runDerive())).lines).toEqual([
+            `  ${w0} (http://worker/0): response is not a ciphertext`,
+            `  ${w1} (http://worker/1): response does not decrypt for this request`,
+            `  ${w2} (http://worker/2): partial slot 3 != committee index 2`,
+            `  ${w3} (http://worker/3): not registered with the current epoch change`,
+        ]);
     });
 
     it("getResponseEncKey is the BCS of the session's X-Wing key", async () => {

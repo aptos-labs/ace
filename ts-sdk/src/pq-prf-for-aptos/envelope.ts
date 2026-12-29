@@ -42,7 +42,8 @@ export async function openResponse(args: {
     responseDecryptionKey: pke.DecryptionKey;
     slot: number;
 }): Promise<pilvi.Partial> {
-    const ct = pke.Ciphertext.fromHex(args.bodyHex.trim()).unwrapOrThrow("response ciphertext parse");
+    const ct = pke.Ciphertext.fromHex(args.bodyHex.trim())
+        .unwrapOrThrow(new Error("response is not a ciphertext"));
     if (ct.scheme !== pke.SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305) {
         throw new Error(`response must be X-Wing, got scheme ${ct.scheme}`);
     }
@@ -50,7 +51,7 @@ export async function openResponse(args: {
         decryptionKey: args.responseDecryptionKey,
         ciphertext: ct,
         aad: args.payload.responseAd(),
-    })).unwrapOrThrow("response decryption");
+    })).unwrapOrThrow(new Error("response does not decrypt for this request"));
     const { slot, partial } = pilvi.deserializePartial(pt);
     if (slot !== args.slot) throw new Error(`partial slot ${slot} != committee index ${args.slot}`);
     return partial;

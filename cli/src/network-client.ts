@@ -24,20 +24,38 @@ type MoveFn = `${string}::${string}::${string}`;
  */
 export const MAX_GAS_AMOUNT = 200_000;
 
-export function inferNetwork(rpcUrl: string): Network {
+const SHELBYNET_HOSTS = new Set(['api.shelbynet.shelby.xyz', 'api.shelbynet.aptoslabs.com']);
+
+/** The Aptos network `rpcUrl` belongs to, if the URL says; undefined for any other chain. */
+export function knownNetwork(rpcUrl: string): Network | undefined {
     const url = rpcUrl.toLowerCase();
     if (url.includes('mainnet')) return Network.MAINNET;
     if (url.includes('testnet')) return Network.TESTNET;
     if (url.includes('devnet'))  return Network.DEVNET;
     if (url.includes('localhost') || url.includes('127.0.0.1')) return Network.LOCAL;
-    return Network.CUSTOM;
+    let host = '';
+    try { host = new URL(url).hostname; } catch { /* not a URL: no known host */ }
+    return SHELBYNET_HOSTS.has(host) ? Network.SHELBYNET : undefined;
+}
+
+/**
+ * The `network` to give `AptosConfig` for a client of `rpcUrl`: `knownNetwork`, else DEVNET.
+ * Never CUSTOM, for which `AptosConfig` prints a note on every construction. With the fullnode
+ * given, DEVNET acts as CUSTOM does for everything the CLI does: the chain id comes from the node
+ * (only mainnet, testnet and local have one built in), and the default faucet and indexer URLs
+ * it adds are never used here. The gas station does not take this answer (see `buildAptos`).
+ */
+export function inferNetwork(rpcUrl: string): Network {
+    return knownNetwork(rpcUrl) ?? Network.DEVNET;
 }
 
 export function buildAptos(rpcUrl: string, rpcApiKey?: string, gasStationKey?: string): Aptos {
     const network = inferNetwork(rpcUrl);
     const clientConfig = rpcApiKey ? { HEADERS: { Authorization: `Bearer ${rpcApiKey}` } } : undefined;
     if (gasStationKey) {
-        const gs = gasStationTransactionSubmitter(rpcUrl, network, gasStationKey);
+        // The gas station builds its default URL from the network name: a chain the URL does not
+        // name gets none of the known gas stations.
+        const gs = gasStationTransactionSubmitter(rpcUrl, knownNetwork(rpcUrl) ?? Network.CUSTOM, gasStationKey);
         return new Aptos(new AptosConfig({
             network, fullnode: rpcUrl, clientConfig,
             pluginSettings: { TRANSACTION_SUBMITTER: gs },

@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-import { AccountAddress, Aptos, AptosConfig, ClientConfig, Deserializer, Network, Serializer } from "@aptos-labs/ts-sdk";
+import { AccountAddress, Aptos, AptosConfig, ClientConfig, Deserializer, Serializer } from "@aptos-labs/ts-sdk";
 import { sha3_256 } from "@noble/hashes/sha3";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
 import { Result } from "../result";
@@ -15,6 +15,7 @@ export { NetworkState };
 import { ContractID as AptosContractID, ProofOfPermission as AptosProofOfPermission } from "./aptos";
 import { AceDeployment } from "./deployment";
 import { ChainReader, DiscoveryChainReader, SessionPks } from "./discovery";
+import { fullnodeNetwork } from "./fullnode-network";
 import {
     ContractID as SolanaContractID,
     ProofOfPermission as SolanaProofOfPermission,
@@ -1008,6 +1009,7 @@ export async function buildPerNodeRequestCore({
  * callers can supply proxy settings, extra headers, or `http2: false` for
  * runtimes without HTTP/2 support. `apiKey` keeps ownership of the
  * `Authorization` header and is applied on top of any headers passed in.
+ * The client's `network` comes from the fullnode URL (`fullnodeNetwork`).
  */
 export function createAptos(
     aceDeployment?: Pick<AceDeployment, 'apiEndpoint' | 'apiKey' | 'clientConfig'>,
@@ -1020,9 +1022,10 @@ export function createAptos(
         ...clientConfig,
         ...(headers ? { HEADERS: headers } : {}),
     };
+    const fullnode = apiEndpoint ?? 'http://localhost:8080/v1';
     return new Aptos(new AptosConfig({
-        network: Network.CUSTOM,
-        fullnode: apiEndpoint ?? 'http://localhost:8080/v1',
+        network: fullnodeNetwork(fullnode),
+        fullnode,
         clientConfig: Object.keys(mergedClientConfig).length > 0 ? mergedClientConfig : undefined,
     }));
 }

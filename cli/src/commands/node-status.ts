@@ -13,10 +13,14 @@ export async function nodeStatusCommand(opts: { profile?: string; account?: stri
         const { nodeKey, node } = resolveProfile(opts.profile, opts.account);
         const client = NetworkClient.fromNode(node);
 
-        const [stateResult, deployResult] = await Promise.allSettled([
+        const [stateResult, deployResult, endpointsResult] = await Promise.allSettled([
             client.getStateView(),
             node.platform ? fetchDeployment(node) : Promise.resolve(null),
+            client.getRegisteredEndpoints(node.accountAddr),
         ]);
+        const registered = endpointsResult.status === 'fulfilled'
+            ? endpointsResult.value
+            : new Error(endpointsResult.reason instanceof Error ? endpointsResult.reason.message : String(endpointsResult.reason));
 
         const view = stateResult.status === 'fulfilled'
             ? stateResult.value
@@ -31,7 +35,7 @@ export async function nodeStatusCommand(opts: { profile?: string; account?: stri
             deployDiff = new Error(String(deployResult.reason));
         }
 
-        return renderNodeStatus(nodeKey, node, view, deployDiff, opts.reveal ?? false);
+        return renderNodeStatus(nodeKey, node, { view, registered, deployDiff }, opts.reveal ?? false);
     };
 
     if (opts.watch) {

@@ -9,19 +9,20 @@ import { logCommand } from '../commands/log.js';
 import { nodeStatusCommand } from '../commands/node-status.js';
 import { profileDefaultCommand, profileDeleteCommand, profileListCommand } from '../commands/profile.js';
 import { loadConfig, saveConfig } from '../config.js';
-import { isNonInteractiveNodeNew, runOnboarding, type NodeNewOptions } from '../onboarding.js';
+import { storeBackend } from '../node-runtime/state-store.js';
+import { isNonInteractiveNodeNew, runOnboarding, type NodeNewOptions } from '../onboarding/index.js';
 import { action, aliasOrAccount, withConsoleLogToStderr } from './run.js';
 
 type NodeNewFlags = NodeNewOptions & { json?: boolean; setDefault?: boolean };
 
 async function nodeNew(opts: NodeNewFlags): Promise<void> {
-    const config = loadConfig();
     const nonInteractive = isNonInteractiveNodeNew(opts);
     if (opts.json && !nonInteractive) {
-        throw new Error('--json requires non-interactive node new flags (for example --non-interactive --platform gcp).');
+        throw new Error('--json requires non-interactive node new flags (for example --non-interactive --platform local).');
     }
     const run = () => runOnboarding(opts);
     const { nodeKey, node } = opts.json ? await withConsoleLogToStderr(run) : await run();
+    const config = loadConfig();
     config.nodes[nodeKey] = node;
     if (!config.defaultNode || opts.setDefault) {
         config.defaultNode = nodeKey;
@@ -32,15 +33,16 @@ async function nodeNew(opts: NodeNewFlags): Promise<void> {
     }
     saveConfig(config);
     if (!opts.json) return console.log('\n✓ New node profile saved.\n');
-    const { alias, accountAddr, endpoint, platform, mode, image, gcp } = node;
-    console.log(JSON.stringify({ nodeKey, alias, accountAddr, endpoint, platform, mode, image, gcp }, null, 2));
+    const { alias, accountAddr, userEndpoint, peerEndpoint, platform, mode, image, gcp, docker, local } = node;
+    const stateStoreBackend = node.stateStore ? storeBackend(node.stateStore) : undefined;
+    console.log(JSON.stringify({ nodeKey, alias, accountAddr, userEndpoint, peerEndpoint, stateStoreBackend, platform, mode, image, gcp, docker, local }, null, 2));
 }
 
 function registerNodeNew(cmd: Command): void {
     cmd.command('new')
-        .description('Set up a new ACE node (profile, runtime, endpoint registration)')
-        .option('--non-interactive', 'Run without prompts (currently supports GCP only)')
-        .option('-y, --yes', 'Skip deploy confirmation and apply the generated Cloud Run deploy script')
+        .description('Set up a new ACE node: account, state store, endpoints, runtime')
+        .option('--non-interactive', 'Run without prompts (any flag below also does)')
+        .option('-y, --yes', 'Apply the generated deploy script (gcp) or docker command without asking')
         .option('--json', 'Print final machine-readable node metadata as JSON')
         .option('--set-default', 'Set the new node as the default node profile')
         .option('-d, --deployment <alias>', 'Deployment profile alias to use (defaults to default/single deployment in non-interactive mode)')
@@ -49,17 +51,24 @@ function registerNodeNew(cmd: Command): void {
         .option('--ace-addr <addr>', 'The deployment\'s core address')
         .option('--rpc-api-key <key>', 'Deployment RPC API key')
         .option('--gas-station-key <key>', 'Gas station API key')
-        .option('--platform <platform>', 'Deployment platform (non-interactive currently supports gcp)')
-        .option('--mode <mode>', 'Mode: microservices, monolith, or metadata-management-only (default: microservices)')
+        .option('--platform <platform>', 'gcp (default), docker or local')
+        .option('--mode <mode>', 'microservices (gcp), monolith (docker, local), or metadata-management-only')
         .option('--alias <alias>', 'Node profile alias')
-        .option('--image <image>', 'Worker image, e.g. aptoslabs/ace-node:3.1.0')
+        .option('--state-store <url>', 'State store URL (file://, sqlite://, redis://, postgres://, s3://); default for docker/local: a fresh file:// directory under ~/.ace/state')
+        .option('--s3-access-key-id <id>', 'Access key ID of an s3:// state store (gcp: e.g. a GCS HMAC key)')
+        .option('--s3-secret-access-key <secret>', 'Its secret')
+        .option('--user-endpoint <url>', 'URL clients send requests to (default: docker/local http://127.0.0.1:<port>; gcp the Handler URL)')
+        .option('--peer-endpoint <url>', 'URL the other nodes pull from (default: local http://127.0.0.1:<peer port>, docker http://host.docker.internal:<peer port>; gcp the Maintainer URL)')
+        .option('--port <port>', 'User port (docker, local; default: the lowest free port from 19000)')
+        .option('--peer-port <port>', 'Peer port (docker, local; default: the next free port)')
+        .option('--repo-path <path>', 'ACE checkout to build network-node from (local; default: this checkout)')
+        .option('--container-name <name>', 'Docker container name (docker)')
+        .option('--image <image>', 'Node image, e.g. aptoslabs/ace-node:3.1.0 (docker, gcp)')
         .option('--project <id>', 'GCP project ID')
         .option('--region <region>', 'Cloud Run region')
-        .option('--service-name <name>', 'Cloud Run service name for monolith mode')
-        .option('--maintainer-service-name <name>', 'Cloud Run Maintainer service name for microservices mode')
-        .option('--handler-service-name <name>', 'Cloud Run Handler service name for microservices mode')
-        .option('--handler-max-instances <n>', 'Cloud Run Handler max instances for microservices mode')
-        .option('--endpoint <url>', 'Node endpoint to register (required if not applying deploy with --yes)')
+        .option('--maintainer-service-name <name>', 'Cloud Run Maintainer service name (the peer endpoint)')
+        .option('--handler-service-name <name>', 'Cloud Run Handler service name (the user endpoint)')
+        .option('--handler-max-instances <n>', 'Cloud Run Handler max instances')
         .option('--chain-rpc-json <json>', 'JSON object of chain RPC overrides, e.g. {"aptosTestnetApi":"http://10.0.0.1:8080/v1"}')
         .action(action((opts: NodeNewFlags) => nodeNew(opts)));
 }
@@ -77,12 +86,12 @@ export function registerNode(program: Command): void {
         .option('-a, --account <addr>', 'Match profile by account address')
         .action(action((alias: string | undefined, opts: { account?: string }) => profileDefaultCommand(aliasOrAccount(alias, opts))));
     cmd.command('edit')
-        .description('Update node image, API key, gas station key, etc.')
+        .description('Update node image, state store, endpoints, ports, keys, etc.')
         .option('-p, --profile <alias>', 'Profile alias to use')
         .option('-a, --account <addr>', 'Account address of the profile to use')
         .action(action((opts: { profile?: string; account?: string }) => editNodeCommand(opts)));
     cmd.command('status')
-        .description('Show node profile, credentials, committee membership, deployment diff')
+        .description('Show node profile, endpoints (profile and on chain), state store, committee membership, deployment diff')
         .option('-p, --profile <alias>', 'Profile alias to use')
         .option('-a, --account <addr>', 'Account address of the profile to use')
         .option('-w, --watch', 'Continuously refresh (press Q to quit)')

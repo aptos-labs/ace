@@ -71,6 +71,7 @@ jobs:
             ACE_VERSION=${{ github.event_name == 'push' && github.ref_name || steps.image_tag.outputs.value }}
             ACE_IMAGE_TAG=${{ steps.image_tag.outputs.value }}
             ACE_GIT_SHA=${{ github.sha }}
+            NETWORK_NODE_FEATURES=state-store-all
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

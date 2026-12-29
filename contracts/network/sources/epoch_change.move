@@ -45,7 +45,7 @@ module ace::epoch_change {
     use std::error;
     use std::option::{Self, Option};
     use std::signer::address_of;
-    use std::string::{Self, String};
+    use std::string::String;
     use aptos_framework::event;
     use aptos_framework::object::{Self, ExtendRef};
     use aptos_framework::timestamp;

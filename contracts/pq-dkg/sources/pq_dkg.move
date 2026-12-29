@@ -258,8 +258,8 @@ module ace::pq_dkg {
         Session[session_addr].state == STATE__FAIL
     }
 
-    /// (vss_sessions, qualified) once Q is frozen.
     #[view]
+    /// (vss_sessions, qualified) once Q is frozen.
     public fun vss_sessions_and_qualified(session_addr: address): (vector<address>, vector<bool>) acquires Session {
         let session = &Session[session_addr];
         assert!(!session.qualified.is_empty(), error::invalid_state(E_SESSION_NOT_COMPLETED));

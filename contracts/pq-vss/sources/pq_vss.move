@@ -114,7 +114,6 @@ module ace::pq_vss {
     use std::error;
     use std::hash::sha3_256;
     use std::option::Option;
-    use std::string::String;
     use std::signer::address_of;
     use std::vector::range;
     use aptos_framework::event;

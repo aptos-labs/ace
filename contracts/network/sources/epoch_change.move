@@ -19,16 +19,17 @@
 /// here outlives the epoch its registration set up.
 ///
 /// State machine (`Session.state_code`):
-/// - AWAIT_KEYS (4): every holder registers (`register`) a fresh X-Wing epoch key and its
-///   endpoint for this attempt. AWAIT_KEYS ends as soon as every holder has registered, or at
+/// - AWAIT_KEYS (4): every holder registers (`register`) a fresh X-Wing epoch key for this
+///   attempt. AWAIT_KEYS ends as soon as every holder has registered, or at
 ///   `KEY_WAIT_DEADLINE_MICROS` if at least n' - f' of `nxt_nodes` (and, if a secret is reshared,
 ///   n - f of `cur_nodes`) have (f = floor((n-1)/3), `pq_vss::derived_fault_bound`). Below that at
 ///   the deadline: FAILED. `register` aborts once AWAIT_KEYS is over, so the registrations are
 ///   final from then on: every sub-session pins exactly them. A holder without a registration
 ///   is a no-key position in every sub-session: no ciphertext, its share goes through the public
 ///   reveal path and counts toward the reveal cap f. If the attempt reaches DONE, the new epoch
-///   takes the new committee's registered keys and endpoints: the key is the worker's
-///   request-envelope key and the endpoint is where clients and peers reach it.
+///   takes the new committee's registered keys, and each member's user endpoint as
+///   `worker_config` holds it then: the key is the worker's request-envelope key and the
+///   endpoint is where clients reach it.
 /// - START_DKRS (0) / START_DKGS (1): one sub-session per `touch`: a `pq_dkr` per secret to
 ///   reshare (from `cur_nodes`, which hold it under `old_epoch_change`), a `pq_dkg` per new
 ///   secret. Thresholds are derived from the committee sizes.

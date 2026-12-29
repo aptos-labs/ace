@@ -11,7 +11,7 @@ In the commands below, `ace` stands for `pnpm dev` run from `cli/` (see the root
 | Deployment operator | Publishes the core at its account $C$, deploys the first version, runs genesis | Nothing over the network: the core accepts changes only from the current version |
 | Version deployer | Anyone: deploys a version $X$ | Nothing: $X$'s key is zeroed when its last package is published |
 | Committee | Proposes and votes on epoch specs, including which version runs next | The network: every change, including a version switch, needs $n - f$ votes |
-| Node operator | Runs `network-node` for a committee member; with a state store, the node registers its two endpoints at startup when they differ from what is registered, and its epoch key with every epoch change it takes part in | Its node's account key and state store |
+| Node operator | Runs `network-node` for a committee member (set up with `ace node new`). The node registers its user and peer endpoints (`ace_core::worker_config`) when it starts, and its epoch key with every epoch change it takes part in | Its node's account key and state store |
 
 ## Before you start
 
@@ -33,15 +33,15 @@ Run `ace deployment new`. The wizard:
 | 6 | Asks for the first committee and the epoch duration, then submits `C::core::initialize(X, genesis handoff)` and `X::network::activate()` |
 | 7 | Saves the deployment profile (`aceAddr` = $C$) in `~/.ace/config.json`. It holds the operator key: keep the file safe |
 
-**The first committee** is entered as one `<account address> <endpoint>` per line:
+**The first committee** is entered as one `<account address> <user endpoint>` per line: the line each member's `ace node new` prints when it finishes ([§6](#runtimes)).
 
 | Rule | Limit |
 |---|---|
 | Committee size | 4 to 20 distinct addresses |
-| Endpoint | `http://` or `https://`, at most 256 bytes |
+| User endpoint | `http://` or `https://`, at most 256 bytes |
 | Epoch duration | at least 30 seconds |
 
-The endpoints you enter go into the genesis handoff as the committee's user endpoints. The genesis handoff has epoch 0 and no secrets and no keys. Each member's node registers its own user and peer endpoints in `ace_core::worker_config` when it starts with a state store; that resource is in the core, so it works before genesis too. The first secret comes from a proposal with `new_secrets` ([§4](#4-switch-versions-and-other-epoch-changes)).
+The user endpoints you enter go into the genesis handoff: they are the endpoints clients use in epoch 0. The genesis handoff has epoch 0 and no secrets and no keys. Every node, first committee included, registers its user and peer endpoints in `ace_core::worker_config` when it starts. `register_endpoints` is in the core, so it works before genesis: node operators start their nodes once they have the blob (step 5), while the wizard waits for the committee (step 6). The first secret comes from a proposal with `new_secrets` ([§4](#4-switch-versions-and-other-epoch-changes)).
 
 > `core::initialize` runs once and does not check the handoff. If `X::network::activate()` then rejects it, the core can never be used; a new deployment needs a new operator account. The wizard validates the committee and duration before it submits.
 
@@ -141,7 +141,7 @@ Nothing to do: no restart, no configuration change. The node reads through the c
 
 Requests are served throughout: envelopes and shares are named by epoch change, not by version, and the handoff carries the current and previous epoch change and the epoch keys.
 
-**Endpoints.** A node's endpoints are a long-term resource under its own account (`ace_core::worker_config`, in the core, so it does not depend on the version). A node with a state store registers them at startup when they differ from what is registered (`--user-endpoint` / `ACE_USER_ENDPOINT`: where clients send requests; `--peer-endpoint` / `ACE_PEER_ENDPOINT`: where the other nodes pull what its protocols serve), and a change is a restart with the new ones. The handoff carries the endpoints the new committee had registered when the epoch was set up. The epoch key is registered with each epoch-change attempt, so a node outside the committee needs nothing on chain but its endpoint before it is proposed.
+**Endpoints.** A node's endpoints are a long-term resource under its own account (`ace_core::worker_config`, in the core, so it does not depend on the version). A node with a state store registers them at startup when they differ from what is registered (`--user-endpoint` / `ACE_USER_ENDPOINT`: where clients send requests; `--peer-endpoint` / `ACE_PEER_ENDPOINT`: where the other nodes pull what its protocols serve), and a change is a restart with the new ones (`ace node edit` restarts or redeploys the node). The handoff carries the user endpoints the new committee had registered when the epoch was set up. The epoch key is registered with each epoch-change attempt, so a node outside the committee needs nothing on chain but its endpoints, registered when it starts, before it is proposed.
 
 ## 6. Node flags
 
@@ -162,7 +162,55 @@ Requests are served throughout: envelopes and shares are named by epoch change, 
 | `--max-concurrent` | | Concurrent request limit; beyond it `429` |
 | `--aptos-<chain>-api`, `--aptos-<chain>-apikey` | `ACE_APTOS_<CHAIN>_APIKEY` | Fullnodes the request verifier queries (`mainnet`, `testnet`, `localnet`, `shelbynet`, `shelby-private-beta`) |
 
-The launch commands that `ace node new` prints set neither a state store nor the peer port and peer endpoint. Before the node joins a committee, add `--state-store` (or `ACE_STATE_STORE`), `--peer-port` and `--peer-endpoint`, and publish the peer port. A handler also needs `--state-store`.
+**State store.** `ace node new` sets one for every runtime ([`state-store.md`](./state-store.md)):
+
+- **Local build, Docker.** Default: a fresh `file://` directory `~/.ace/state/<alias>` (named after the account when there is no alias). Docker mounts it into the container at the same path. Other backends work too: a local build compiles in the backend's cargo feature; Docker needs an image that has it ([Images](#images)).
+- **GCP Cloud Run.** Required, and `redis://`, `postgres://` or `s3://`: the Handler and the Maintainer run on different machines and both open it. For example GCS through its S3 API, with an HMAC key passed as `--s3-access-key-id` and `--s3-secret-access-key` ([`state-store.md`](./state-store.md#cloud-run-and-gcs)). Without `--state-store` the CLI prints the `gcloud` commands that create such a bucket and key, and creates nothing. The URL and the keys are kept in Secret Manager.
+- **Metadata only.** Required. The CLI only records it; the command it prints reads it from `ACE_STATE_STORE`.
+
+The CLI refuses a store that another node profile already uses.
+
+### Runtimes
+
+`ace node new` generates the node's account and sets its state store and both endpoints. Before it starts the node it makes sure the account can pay for transactions (a faucet, a gas station key, or it waits for you to send APT): the node registers both endpoints by transaction when it starts. Then it starts the node, or prints the `docker run` / Cloud Run deploy script and offers to run it. It ends by printing `<account address> <user endpoint>`: give that line to the deployment operator (first committee, [§1](#1-genesis-core-and-first-version)) or to the committee member who proposes adding the node.
+
+| Runtime | Processes | Ports | User endpoint (default) | Peer endpoint (default) |
+|---|---|---|---|---|
+| Local build (`--platform local`) | One monolith, built from `--repo-path` (default: this checkout) and started in the background; the CLI waits for the peer endpoint's `/healthz` | `--port`, `--peer-port` | `http://127.0.0.1:<port>` | `http://127.0.0.1:<peer port>` |
+| Docker (`--platform docker`) | One monolith container (`--container-name`), both ports published at the same numbers | `--port`, `--peer-port` | `http://127.0.0.1:<port>` | `http://host.docker.internal:<peer port>` |
+| GCP Cloud Run (`--platform gcp`, microservices) | A Handler service and a Maintainer service | 8080 in each | The Handler's URL | The Maintainer's URL |
+| Metadata only (`--mode metadata-management-only`) | Whatever the operator runs | 8080 (user), 8081 (peer) in the printed command | Required | Required |
+
+- **Ports on this machine.** By default the lowest free pair from 19000. The CLI skips ports that other node profiles use, and ports where the port itself or port + 1000 is busy: the node also takes port + 1000 on loopback for its admin status.
+- **Docker.** The container gets `--add-host=host.docker.internal:host-gateway`, so the default peer endpoint works only between nodes on one machine (a local test network). For nodes elsewhere, set `--user-endpoint` and `--peer-endpoint` to URLs that reach the published ports. For an `s3://` store, `docker run` passes `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` from its own environment.
+- **Metadata only.** `--state-store`, `--user-endpoint` and `--peer-endpoint` are required. The printed monolith command names the environment variables that hold its secrets (`ACE_ACCOUNT_SK`, `ACE_STATE_STORE`, API keys) instead of their values; `ace node status --reveal` shows the values.
+
+**Cloud Run.** A Cloud Run service exposes one port and a node serves two, so a Cloud Run node is two services. There is no Cloud Run monolith: `--platform gcp --mode monolith` is refused.
+
+| Service | Serves | Instances |
+|---|---|---|
+| Handler (`--mode handler`) | `POST /`: its URL is the user endpoint. Reads keys and shares from the state store | 1 to `--handler-max-instances` (default 10) |
+| Maintainer (`--mode maintainer --peer-port=8080`) | The peer endpoint; runs the protocols and registers both endpoints | Exactly 1 (min = max = 1) |
+
+Both are public: clients call the Handler, the other nodes pull from the Maintainer. The deploy script:
+
+1. Stores the node's secrets in Secret Manager: the account key, the state store URL and any API keys as one JSON (`ACE_CONFIG_JSON`), plus `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for an `s3://` store. The services run as the project's default compute service account, which the script lets read them. The script names the secrets but never holds their values.
+2. Deploys the Handler. Its URL is the user endpoint.
+3. Sets the peer endpoint to the Maintainer's predictable URL, `https://<maintainer service>-<project number>.<region>.run.app`, known before the Maintainer exists.
+4. Deploys the Maintainer with both endpoints.
+5. Retries `curl <peer endpoint>/healthz` up to 10 times, 3 seconds apart, and fails if it never answers.
+
+When the deployment's fullnode, a `--chain-rpc-json` fullnode or the state store host is private (an RFC 1918 address or a `*.internal` name), both services get Direct VPC egress (`--network=default --subnet=default --vpc-egress=private-ranges-only`).
+
+When Cloud Run redeploys the Maintainer (`ace node edit`, a new image), it starts the new revision before it stops the old one, so for a short time two Maintainers share the store, which [`state-store.md`](./state-store.md) says never to allow. Redeploy the Maintainer while no epoch change runs (`ace network-status`).
+
+#### Images
+
+Published images (`aptoslabs/ace-node`) are built with `NETWORK_NODE_FEATURES=state-store-all`, so they include every state store backend. A custom image needs `--build-arg NETWORK_NODE_FEATURES=…` for any store other than `file://` ([`state-store.md`](./state-store.md#backends-and-build-features)).
+
+#### Checking a node
+
+`ace node status` shows the profile's user and peer endpoints next to the ones registered on chain (`✓ registered`, or `✗ registered: <on chain>` when they differ), the state store's backend and URL with the password and query hidden (`--reveal` shows all), committee membership, and whether the current epoch lists the node's endpoint and key. `ace node ls` shows both endpoints of every profile.
 
 ### Running one protocol session by itself
 

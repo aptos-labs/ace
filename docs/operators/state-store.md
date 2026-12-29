@@ -30,7 +30,7 @@ Session material is addressed by the **role** that keeps it and the **session** 
 - **Sizing.** What a node keeps for an epoch change stays until the maintainer erases that epoch change. Per PQ secret that is its output share and every VSS share it verified for the secret (about 0.55 MB each: one per dealer and position it holds, so about n for a DKG and up to 2n for a node in both committees of a DKR), plus a DKR's reconstructed value. With n = 20, plan for roughly 25 MB per PQ secret per epoch change, and up to three epoch changes at once (the previous one in its buffer window, the current one, a running one), plus about 0.55 MB per old position and per dual session for each failed DKR attempt in the epoch.
 - **No encryption at rest.** Values are stored exactly as the node writes them: epoch seeds, dealing seeds and shares are readable by anyone who can read the backend, and nothing detects a value that was changed there. Treat the store like the account key. The `file://` backend creates its directory with mode `0700` and its files with `0600`. For every other backend, let only the node's own identity read and write it.
 - **Many processes, one URL.** Every process of the node opens the same URL: the maintainer (or monolith) and the protocol commands (`network-node pq-…`) write it, `handler` processes read it (`--state-store` is required in handler mode). The store keeps no state of its own: every query reads the backend. One key is read and written atomically; nothing spans two keys and there is no compare-and-swap, so no process writes a value under a key that another writes a different value under. The backend decides where the processes may run: `redis://`, `postgres://` and `s3://` serve processes on different machines; `file://` and `sqlite://` only processes on one host (several processes share a SQLite file; a writer that finds it locked waits up to 30 s). A handler reads what the protocols wrote at most 1 s late.
-  - **Never let two maintainers share one store.** For example, a Kubernetes rolling update with `maxSurge > 0` briefly runs two. Use the `Recreate` strategy, as the maintainer's `min/max = 1` rule already requires.
+  - **Never let two maintainers share one store.** For example, a Kubernetes rolling update with `maxSurge > 0` briefly runs two. Use the `Recreate` strategy, as the maintainer's `min/max = 1` rule already requires. A Cloud Run redeploy also briefly runs two ([Cloud Run and GCS](#cloud-run-and-gcs)).
 
 ## PQ traffic: nodes serve, recipients fetch
 
@@ -70,6 +70,8 @@ cargo build --release -p network-node --features state-store-postgres
 docker build -f worker-components/network-node/Dockerfile \
   --build-arg NETWORK_NODE_FEATURES=state-store-all -t network-node .
 ```
+
+Published images (`aptoslabs/ace-node`) are built with `state-store-all`. A local build by `ace node new` compiles in the feature its store needs.
 
 If a URL names a backend that wasn't compiled in, the worker refuses to start and names the feature you need.
 
@@ -155,6 +157,27 @@ Example AWS policy:
 
 - MinIO uses the same policy language.
 - On GCS, give the HMAC key's service account `roles/storage.objectUser` on the bucket. Use an IAM condition on the object-name prefix if the bucket is shared.
+
+## Cloud Run and GCS
+
+A node on Cloud Run (`ace node new --platform gcp`) is a Handler and a Maintainer on different machines, so its store must be `redis://`, `postgres://` or `s3://`. GCS through its S3 API needs no server of its own. Without `--state-store`, `ace node new` prints these commands and creates nothing:
+
+```sh
+gcloud storage buckets create gs://BUCKET --project PROJECT --location REGION --soft-delete-duration=0
+gcloud storage buckets add-iam-policy-binding gs://BUCKET --member serviceAccount:SA_EMAIL --role roles/storage.objectUser
+gcloud storage hmac create SA_EMAIL --project PROJECT     # prints the access ID and secret
+```
+
+- `SA_EMAIL` is the service account the Cloud Run services run as, `PROJECT_NUMBER-compute@developer.gserviceaccount.com`. The node reaches the bucket with the HMAC key, so the key's service account is the one that needs the role.
+- `--soft-delete-duration=0` turns off soft delete, which would otherwise keep deleted shares for 7 days ([no backups](#operational-rule-no-backups)). Keep object versioning off (the default) for the same reason.
+- Then pass the bucket and the key to `ace node new`:
+  ```sh
+  --state-store "s3://BUCKET/node-1?endpoint=https://storage.googleapis.com&region=auto" \
+  --s3-access-key-id <access ID> --s3-secret-access-key <secret>
+  ```
+  The CLI keeps the URL and the key in Secret Manager; the services read the key as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+- Memorystore (`redis://`) and Cloud SQL (`postgres://`) work too. On a private IP they are reachable only through the VPC: the deploy script then gives both services Direct VPC egress (`private-ranges-only`).
+- Every redeploy of the Maintainer briefly runs two Maintainers on the store ([`deployment.md`](./deployment.md#runtimes)).
 
 ## Operational rule: no backups
 

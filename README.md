@@ -128,17 +128,17 @@ Node operator                         Deployment operator / committee
                                             rpcApiKey?, gasStationKey? }
 
 (2) `pnpm dev node new` — paste blob;
-    wizard generates the account
-    key and prints a docker/gcloud
-    command to start the node
+    the wizard generates the account
+    key, sets the state store and
+    both endpoints, and starts the
+    node (or prints the docker /
+    gcloud command that does)
 
-(3) Add a state store, peer port
-    and peer endpoint to the command
-    (--state-store, --peer-port,
-    --peer-endpoint) and start the
-    node: it registers its endpoints
-    on-chain. Share the account
-    address with the committee
+(3) The node registers its user and
+    peer endpoints on chain when it
+    starts. Share the line the wizard
+    prints last, `<address> <user
+    endpoint>`, with the committee
 
                                       (4) A committee member:
                                           `pnpm dev proposal new` —
@@ -185,17 +185,17 @@ To update later: `git pull && pnpm install`.
 pnpm dev node new
 ```
 
-The guided wizard asks for the deployment blob, generates the node's account key, and prints the `docker run` or `gcloud run deploy` command to start the node (or starts a local build). Add a state store ([`docs/operators/state-store.md`](./docs/operators/state-store.md)), the peer port and the peer endpoint to that command ([`docs/operators/deployment.md`](./docs/operators/deployment.md) §6); the node registers its user and peer endpoints on-chain when it starts. At the end the wizard prints your **account address** and endpoint — send them to the committee (or, for the first committee, to the deployment operator).
+The guided wizard asks for the deployment blob and a runtime (Cloud Run, Docker, a local build, or metadata only), generates the node's account key, sets its state store and its user and peer endpoints, and starts the node (or prints the `docker run` or Cloud Run deploy script that does). The node registers both endpoints on chain when it starts, also before genesis. At the end the wizard prints `<account address> <user endpoint>`: send that line to the committee (or, for the first committee, to the deployment operator). Runtimes, ports and defaults: [`docs/operators/deployment.md`](./docs/operators/deployment.md#runtimes); stores: [`docs/operators/state-store.md`](./docs/operators/state-store.md).
 
 **Useful commands**
 
 ```bash
 pnpm dev network-status [-w]              # core, running version, committee, epoch, proposals
-pnpm dev node status    [-w]              # your node's registration and key state
+pnpm dev node status    [-w]              # endpoints (profile vs on chain), state store, registration and key state
 pnpm dev proposal new [file] [--next-version <addr>]   # propose an epoch spec (committee members)
 pnpm dev proposal review [-s <session>]   # review and vote on a proposal (interactive TUI)
 pnpm dev proposal vote <session> [-y]     # vote for a proposal by its voting session address
-pnpm dev node edit                        # update image, API key, or gas station key
+pnpm dev node edit                        # update image, state store, endpoints, ports, keys; restart or redeploy
 pnpm dev node log [--since <t>] [--until <t>] [-w]   # stream or query node logs
 pnpm dev node ls                          # list saved node profiles
 pnpm dev node delete <alias>              # delete a saved node profile
@@ -223,7 +223,7 @@ pnpm dev deployment default <alias>       # set the default deployment profile
 
 **Persistent state store** *(required for a committee member)*
 
-The maintainer keeps the node's per-epoch seeds and shares in a store selected with `--state-store <url>`. The supported backends are `file://`, `sqlite://`, `redis://`, `postgres://`, and `s3://`; all but `file://` are cargo features of `network-node`. The store must not be backed up. Without one, the node only maintains the network and holds no secrets. See [`docs/operators/state-store.md`](./docs/operators/state-store.md) for URL formats, permissions, the no-backup rule, and what happens on state loss.
+The maintainer keeps the node's per-epoch seeds and shares in a store selected with `--state-store <url>`; `ace node new` sets one for every runtime. The supported backends are `file://`, `sqlite://`, `redis://`, `postgres://`, and `s3://`; all but `file://` are cargo features of `network-node`, and published images include them all. The store must not be backed up. Without one, the node only maintains the network and holds no secrets. See [`docs/operators/state-store.md`](./docs/operators/state-store.md) for URL formats, permissions, the no-backup rule, and what happens on state loss.
 
 ---
 

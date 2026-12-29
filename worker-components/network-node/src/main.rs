@@ -200,7 +200,8 @@ struct ReconArgs {
 enum CliMode {
     /// Default — secrets + user requests in one process.
     Monolith,
-    /// Maintenance only — serves the PQ pull route for peers and handlers.
+    /// Maintenance only — runs the PQ protocols and serves the other nodes at the peer port.
+    /// Handlers do not call it: they read the state store it writes.
     Maintainer,
     /// User requests only — answered from the state store the maintainer writes.
     Handler,

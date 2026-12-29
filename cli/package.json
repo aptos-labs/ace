@@ -14,7 +14,7 @@
     "build": "tsup",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/gas-station.test.ts src/secret-usage.test.ts src/genesis.test.ts src/commands/proposal.test.ts src/version/vet.test.ts src/version/payload.test.ts src/version/address.test.ts src/node-runtime/state-store.test.ts src/node-runtime/ports.test.ts src/node-runtime/run-args.test.ts src/node-runtime/gcp-script.test.ts src/node-runtime/validate.test.ts src/onboarding/options.test.ts src/onboarding/profile.test.ts",
+    "test": "tsx --test src/gas-station.test.ts src/network-client.test.ts src/secret-usage.test.ts src/genesis.test.ts src/commands/proposal.test.ts src/version/vet.test.ts src/version/payload.test.ts src/version/address.test.ts src/node-runtime/state-store.test.ts src/node-runtime/ports.test.ts src/node-runtime/run-args.test.ts src/node-runtime/gcp-script.test.ts src/node-runtime/validate.test.ts src/onboarding/options.test.ts src/onboarding/profile.test.ts",
     "prepublishOnly": "pnpm run build"
   },
   "dependencies": {

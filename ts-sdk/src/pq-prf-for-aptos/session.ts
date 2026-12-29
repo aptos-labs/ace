@@ -9,10 +9,8 @@ import { AceDeployment, ContractID, WorkerRequest } from "../_internal/common";
 import type * as networkView from "../network-view";
 import { fetchStateView, requestEpochChange } from "./chain";
 import { collectAndDecode, decodeFailure } from "./decode";
-import { encryptRequest, openResponse } from "./envelope";
 import { PqPrfRequestPayload } from "./payload";
-
-const WORKER_TIMEOUT_MS = 8000;
+import { queryWorker } from "./worker";
 
 export interface DerivationSessionArgs {
     aceDeployment: AceDeployment;
@@ -83,13 +81,17 @@ export class DerivationSession {
         const epoch = view.epoch;
         const requestBytes = WorkerRequest.newPqPrf(payload).toBytes();
         const committee = pilvi.thresholdForCommittee(view.nodes.length);
-        const collected = await collectAndDecode(
-            committee,
-            (slot) => this.queryWorker({ node: view.nodes[slot]!, slot, epoch, epochChange, payload, requestBytes }),
-            (slot) => view.nodes[slot]!.addr.toStringLong(),
-        );
+        const collected = await collectAndDecode(committee, (slot) => queryWorker({
+            node: view.nodes[slot]!, slot, epoch, epochChange, payload, requestBytes,
+            responseDecryptionKey: this.responseDecryptionKey,
+            fetch: this.fetchImpl,
+        }));
         if (collected.decoded === undefined) {
-            throw new Error(`${where}: ${decodeFailure(collected, committee)}`);
+            const worker = (slot: number) => {
+                const node = view.nodes[slot]!;
+                return `${node.addr.toStringLong()} (${node.endpoint ?? "no endpoint"})`;
+            };
+            throw new Error(`${where}: ${decodeFailure(collected, committee, worker)}`);
         }
         return pilvi.deriveOutput(collected.decoded, payload.derivationInput());
     }
@@ -113,46 +115,6 @@ export class DerivationSession {
         this.stateView = view;
         this.payload = payload;
         return { view, epochChange, payload };
-    }
-
-    private async queryWorker(args: {
-        node: networkView.NodeView;
-        slot: number;
-        epoch: number;
-        epochChange: AccountAddress;
-        payload: PqPrfRequestPayload;
-        requestBytes: Uint8Array;
-    }): Promise<pilvi.Partial> {
-        const { node, slot, epoch, epochChange, payload, requestBytes } = args;
-        const nodeAddr = node.addr.toStringLong();
-        if (node.epochKey === undefined || node.endpoint === undefined) {
-            throw new Error("not registered with the current epoch change");
-        }
-        const body = await encryptRequest({ workerPqKey: node.epochKey, epoch, epochChange, requestBytes });
-        const resp = await this.post(node.endpoint, body);
-        if (!resp.ok) {
-            const detail = (await resp.text().catch(() => "")).trim().slice(0, 200);
-            console.log(`  [PQ-PRF] worker ${nodeAddr} (${node.endpoint}): HTTP ${resp.status}${detail ? ` - ${detail}` : ""}`);
-            throw new Error(`HTTP ${resp.status}${detail ? ` ${detail}` : ""}`);
-        }
-        const partial = await openResponse({
-            bodyHex: await resp.text(),
-            payload,
-            responseDecryptionKey: this.responseDecryptionKey,
-            slot,
-        });
-        console.log(`  [PQ-PRF] worker ${nodeAddr} (${node.endpoint}): partial received`);
-        return partial;
-    }
-
-    private async post(endpoint: string, body: string): Promise<Response> {
-        const ctrl = new AbortController();
-        const tid = setTimeout(() => ctrl.abort(), WORKER_TIMEOUT_MS);
-        try {
-            return await this.fetchImpl(endpoint, { method: "POST", body, signal: ctrl.signal });
-        } finally {
-            clearTimeout(tid);
-        }
     }
 }
 

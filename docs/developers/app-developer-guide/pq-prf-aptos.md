@@ -118,8 +118,8 @@ const value = await ACE.PQPRF_Aptos.derive({
 
 - **One response key per session.** A proof works only with the session it was made for. Calling `derive` again on the same session with the same proof works; a new session needs a new proof.
 - `create` also takes `fetch`, a replacement for the global `fetch` used for the requests to the nodes (a proxy, tests).
-- Each `derive` reads the network's current state, so it follows committee changes by itself. Requests to the nodes time out after 8 seconds each.
-- The session logs one line per node to the console (`[PQ-PRF] worker …`).
+- Each `derive` reads the network's current state, so it follows committee changes by itself. Each node has 8 seconds to answer.
+- The SDK prints nothing. When a `derive` fails, its error says what each node did (section 7).
 
 ## 7. Errors
 
@@ -130,20 +130,32 @@ const value = await ACE.PQPRF_Aptos.derive({
 | `the current epoch has no epoch change (no post-quantum secret yet)` | The network has no post-quantum secret yet | Ask the operators; the committee creates secrets by proposal |
 | `<id> is not a secret of the current epoch` | Wrong keypair id, or the committee dropped that secret | Check `ace network-status` |
 | `<id> is not a post-quantum PRF secret` | The secret exists but is for another use | Use a PQ PRF secret |
-| `refusing to output a value` | Not enough nodes gave a usable answer. The message lists each failing node and why | See below |
+| `refusing to output a value` | Not enough nodes gave a usable answer. The message says what each node did | See below |
 
-Per-node reasons in a `refusing to output a value` error:
+A `refusing to output a value` error looks like this (addresses shortened):
 
-| Reason | Meaning |
+```
+ACE.PQPRF_Aptos.DerivationSession.derive: only 1 valid response, need 3 (n=4, t=2, f=1); refusing to output a value
+  0x0eb8…c9bb (http://127.0.0.1:19000): HTTP 403 Forbidden
+  0x27b5…ec74 (http://127.0.0.1:19002): network error: fetch failed (connect ECONNREFUSED 127.0.0.1:19002)
+  0xa978…cf2e (http://127.0.0.1:19004): no response within 8 s
+  0x6e38…8433 (http://127.0.0.1:19006): partial received
+```
+
+The first line says why: `only <k> valid responses, need <t + f>`, or `no <t + f> of <k> valid responses agree on every <t>-subset` when enough nodes answered but some answers were wrong (the client refuses rather than risk a wrong value). Then one line per node of the committee: its address, its endpoint and what it did.
+
+| What the node did | Meaning |
 |---|---|
+| `partial received` | The node gave a valid answer |
 | `HTTP 403` | Your view did not return `true` for this request. If every node says 403, the request is refused: check the label, the proof and that the proof covers this session's response key |
-| `HTTP 404` | The node holds no share of this secret right now: it just joined and has not stored its share yet, or it lost it and sits out until the next epoch change. Others cover for it |
+| `HTTP 404` | The node holds no share of this secret right now: it just joined and has not stored its share yet, or it lost it and sits out until the next epoch change. Its reason follows the status. Others cover for it |
 | `HTTP 503` | The node has no key for this epoch yet, typically for a few seconds after an epoch change. Retry |
 | `HTTP 429` | The node is busy. Retry later |
 | `HTTP 400` | The node could not read the request: usually an SDK that does not match the network |
 | `not registered with the current epoch change` | The committee view lists the node without a key or endpoint |
-| `This operation was aborted` or a network error | The node did not answer within 8 seconds or is unreachable |
-| `no … of … valid responses agree` | Enough nodes answered, but some answers were wrong. The client refuses rather than risk a wrong value |
+| `network error: …` | The node is unreachable; the cause follows (connection refused, DNS, TLS) |
+| `no response within 8 s` | The node did not answer in time |
+| `response is not a ciphertext`, `response does not decrypt for this request`, `partial slot …`, `pilvi: …` | The node answered, but the answer is unusable: a faulty node, or one that does not match the SDK. Others cover for it |
 
 A request needs answers from `t + f` nodes (`f = ⌊(n−1)/3⌋`, `t = f + 1` for a committee of `n`): for 4 nodes, 3; for 7 nodes, 5. Up to `f` nodes can be down, slow or wrong.
 

@@ -6,11 +6,11 @@
 //! Modes:
 //! * `monolith` (default): one process maintains the network and its secrets and
 //!   serves user requests.
-//! * `maintainer`: maintenance only. Serves the PQ pull route on `--port`. The
-//!   per-chain Aptos RPC flags are not needed.
-//! * `handler`: user request handling only. Reads the epoch keys and shares from the
-//!   `--state-store` the maintainer writes, and forwards PQ pulls to the peer maintainer given by
-//!   `--maintainer-url`. The account and `--ace-deployment-*` flags are not needed.
+//! * `maintainer`: maintenance only. Serves what its protocols serve the other nodes, and its
+//!   health and status, on `--peer-port`. The per-chain Aptos RPC flags are not needed.
+//! * `handler`: user request handling only, on `--port`. Reads the epoch keys and shares from
+//!   the `--state-store` the maintainer writes. The account and `--ace-deployment-*` flags are
+//!   not needed.
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
@@ -100,7 +100,6 @@ impl ConnectArgs {
     }
 }
 
-/// As `vss-recipient run` of the v5 stack, plus the state store the shares are kept in.
 #[derive(Parser)]
 struct VssRecipientArgs {
     #[command(flatten)]

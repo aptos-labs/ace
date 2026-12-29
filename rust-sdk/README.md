@@ -6,6 +6,9 @@ primitives, on-chain view types (network state, DKG/DKR/VSS sessions), discovery
 deployments, and admin recovery. Wire formats are byte-identical to the other SDKs and are
 checked against the shared fixtures in `test-fixtures/`.
 
+These flows are served by release-v5 networks (see the `release-v5` branch). A network deployed
+from this repository serves the post-quantum PRF, which only the TypeScript SDK implements.
+
 Module layout follows `ts-sdk/src` one-to-one; each module's doc comment names the TS file it
 mirrors. Solana flows and WebAuthn helpers are not ported.
 
@@ -30,7 +33,7 @@ use ace_sdk::{AccountAddress, Wire};
 
 #[tokio::main]
 async fn main() -> ace_sdk::Result<()> {
-    let dep = known_deployment("shelbynet-20260731").unwrap();
+    let dep = known_deployment("shelbynet-20260923").unwrap();
     let target = Target {
         ace_deployment: &dep.ace_deployment,
         keypair_id: dep.ibe_keypair_id,

@@ -21,7 +21,7 @@
 //! checks z against the on-chain `z_hash`.
 //!
 //! **Aggregate share** (response to `GET` [`aggregate_path`]; `pq_recon` holder `i` → another
-//! holder, protocols.md §6.4 step 2). Not on chain, so it is **signed** with the sender's account
+//! holder, protocols.md §6.4 step 3). Not on chain, so it is **signed** with the sender's account
 //! key over
 //!
 //! ```text

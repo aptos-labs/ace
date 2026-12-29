@@ -75,7 +75,7 @@ A deployment is one **core** (at the deployment operator's account) and a chain 
 | [`cli`](./cli) | Operator CLI (`ace`): deployments, versions, nodes, proposals |
 | [`ts-sdk`](./ts-sdk) | TypeScript SDK (`@aptos-labs/ace-sdk`) |
 | [`rust-sdk`](./rust-sdk), [`python-sdk`](./python-sdk) | Rust and Python SDKs (threshold-IBE and threshold-VRF flows, served by release-v5 networks) |
-| [`scenarios`](./scenarios) | Localnet end-to-end tests: PQ DKG, DKR, fault tolerance, version switch |
+| [`scenarios`](./scenarios) | Localnet end-to-end tests: each PQ protocol on its own (VSS, dual VSS, DKG, DKR, reconstruction, epoch change), derivation after DKG and DKR, fault tolerance, version switch, full lifecycle |
 | [`test-fixtures`](./test-fixtures) | Cross-implementation test vectors |
 | [`docs/auditor`](./docs/auditor) | Protocol specifications (cryptography, trust model, protocols, wire formats) — start here for audit |
 | [`docs/operators`](./docs/operators) | Deployment, versions and the node's state store |
@@ -136,13 +136,16 @@ Node operator                         Deployment operator / committee
                                             rpcApiKey?, gasStationKey? }
 
 (2) `pnpm dev node new` — paste blob;
-    wizard generates keys, prints
-    a docker/gcloud command to
-    start the node, registers its
-    endpoint on-chain
+    wizard generates the account
+    key and prints a docker/gcloud
+    command to start the node
 
-(3) Add a state store (--state-store)
-    to the node; share the account
+(3) Add a state store, peer port
+    and peer endpoint to the command
+    (--state-store, --peer-port,
+    --peer-endpoint) and start the
+    node: it registers its endpoints
+    on-chain. Share the account
     address with the committee
 
                                       (4) A committee member:
@@ -190,7 +193,7 @@ To update later: `git pull && pnpm install`.
 pnpm dev node new
 ```
 
-The guided wizard asks for the deployment blob, generates node keys, prints the `docker run` or `gcloud run deploy` command to start the node, and registers your endpoint with the running version (before genesis it skips this: the deployment operator puts the first committee's endpoints into genesis). Add a state store to the printed command ([`docs/operators/state-store.md`](./docs/operators/state-store.md)). At the end it prints your **account address** — send it to the committee (or, for the first committee, to the deployment operator).
+The guided wizard asks for the deployment blob, generates the node's account key, and prints the `docker run` or `gcloud run deploy` command to start the node (or starts a local build). Add a state store ([`docs/operators/state-store.md`](./docs/operators/state-store.md)), the peer port and the peer endpoint to that command ([`docs/operators/deployment.md`](./docs/operators/deployment.md) §6); the node registers its user and peer endpoints on-chain when it starts. At the end the wizard prints your **account address** and endpoint — send them to the committee (or, for the first committee, to the deployment operator).
 
 **Useful commands**
 
@@ -228,7 +231,7 @@ pnpm dev deployment default <alias>       # set the default deployment profile
 
 **Persistent state store** *(required for a committee member)*
 
-The maintainer keeps the node's per-epoch seeds and shares in a store selected with `--state-store <url>`. The supported backends are `file://`, `sqlite://`, `redis://`, `postgres://`, and `s3://`. The store must not be backed up. Without one, the node only maintains the network and holds no secrets. See [`docs/operators/state-store.md`](./docs/operators/state-store.md) for URL formats, permissions, the no-backup rule, and what happens on state loss.
+The maintainer keeps the node's per-epoch seeds and shares in a store selected with `--state-store <url>`. The supported backends are `file://`, `sqlite://`, `redis://`, `postgres://`, and `s3://`; all but `file://` are cargo features of `network-node`. The store must not be backed up. Without one, the node only maintains the network and holds no secrets. See [`docs/operators/state-store.md`](./docs/operators/state-store.md) for URL formats, permissions, the no-backup rule, and what happens on state loss.
 
 ---
 

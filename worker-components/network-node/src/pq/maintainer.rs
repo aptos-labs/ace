@@ -115,8 +115,8 @@ pub struct PqMaintainer {
 
 impl PqMaintainer {
     /// Open the chain connection and the state store. The first network snapshot starts the epoch
-    /// clients. `user_endpoint` and `peer_endpoint` are what the node registers as its own, if
-    /// they are not registered yet.
+    /// clients. `user_endpoint` and `peer_endpoint` are the node's own: registered in
+    /// `worker_config` unless they are what is registered already.
     pub async fn start(connect: Connect, user_endpoint: String, peer_endpoint: String) -> Result<Arc<Self>> {
         let (chain, store) = (connect.chain()?, connect.store().await?);
         chain.ensure_endpoints(&user_endpoint, &peer_endpoint).await?;

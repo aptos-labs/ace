@@ -10,22 +10,22 @@
 //! the X-Wing key derived from it, with
 //! `ace::epoch_change::register` (a transaction signed by the account key) on the attempt's
 //! session: the attempt's epoch-change id. If it registered before AWAIT_KEYS ended, the key
-//! receives every share dealt in the epoch change and the DKR masked openings; if the attempt
-//! reaches DONE it is the worker's request-envelope key for the whole epoch (the `epoch_change`
-//! field of `network::state_view_bcs` names the attempt, and the request path derives its
-//! decryption key from the seed in the state store). Everything else is derived on demand and never stored:
+//! receives every share dealt to it in the epoch change; if the attempt reaches DONE it is the
+//! worker's request-envelope key for the whole epoch (the `epoch_change` field of
+//! `network::state_view_bcs` names the attempt, and the request path derives its decryption key
+//! from the seed in the state store).
 //!
-//! | Derived | KDF |
+//! | Derived | From |
 //! |---|---|
-//! | the epoch's X-Wing decryption key | `KDF(epoch_seed, "xwing-epoch-dk")` |
-//! | dealing seed of DKG VSS session `s` | `KDF(epoch_seed, s)` (32 raw address bytes) |
-//! | dealing seed of DKR dual session `s` | `KDF(dkr_seed, s)` |
+//! | the epoch's X-Wing decryption key | `KDF(epoch_seed, "xwing-epoch-dk")`, never stored |
+//! | dealing seed of VSS session `s` | `KDF(seed_s, s)` (32 raw address bytes), `seed_s` stored |
 //!
-//! **DKR dealing seed.** A DKR dealer's dual polynomials must die no later than its old share,
-//! but `epoch_seed` lives through the epoch it starts. So the seed of a dual session is stored
-//! under the *old* epoch change's tag (`shares::Tags`, the one whose share it reshares): the
-//! maintainer erases it with the old share. It is sampled and persisted before the dual dealing
-//! is committed, and only read afterwards.
+//! **Dealing seeds.** The dealer of a VSS session samples a fresh random `seed_s`, persists it
+//! under the session (`vss-dealers/<S>/dealing-seed` or `dvss-dealers/<S>/dealing-seed`) before
+//! it commits, and only reads it afterwards ([`stored_dealing_seed`]). It carries the tag the
+//! dealer's material is erased by: for a DKR's dual session, the *old* epoch change's tag
+//! (`shares::Tags`, the one whose share it reshares), so the dual polynomials die with the old
+//! share.
 //!
 //! `KDF` is `vss_common::crypto::kdf` (SHA3-256 blocks over BCS(seed) ‖ BCS(dst) ‖ len ‖ idx).
 //! Everything inside a dealing (polynomials, mask, salts, and the X-Wing `eseed` per position)

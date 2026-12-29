@@ -17,8 +17,9 @@
 //! Key management (SPEC.md §10, §11):
 //! - DKG: each dealer runs [`vss::Dealing::single`]; recipients run [`vss::verify_plaintext`] and
 //!   sum the verified contributions of the qualified dealers with [`aggregate`];
-//! - DKR Option C: dealers run [`vss::Dealing::dual`]; old holders send
-//!   [`masked_opening`]s, new holders [`decode_masked_openings`] and [`assemble_new_share`].
+//! - DKR Option C: dealers run [`vss::Dealing::dual`]; old holders exchange their
+//!   [`masked_opening`]s and run [`decode_masked_openings`] (in the node, as `pq_recon` players);
+//!   new holders run [`assemble_new_share`] on the decoded value.
 
 mod decode;
 mod dkr;

@@ -8,21 +8,20 @@
 //!
 //! * [`keys`] — one X-Wing key per worker per epoch (protocols.md §6.5): a fresh seed
 //!   sampled when an epoch-change attempt enters AWAIT_KEYS, persisted in the
-//!   state store, key `KDF(seed, "xwing-epoch-dk")` registered, with the node's
-//!   endpoint, on the attempt's `epoch_change` session (`epoch_change::register`).
-//!   It receives the attempt's shares and masked openings and, once the attempt
-//!   reaches DONE, is the epoch's request-envelope key. Per-session dealing seeds
-//!   `KDF(seed, session_addr)`.
+//!   state store, key `KDF(seed, "xwing-epoch-dk")` registered on the attempt's
+//!   `epoch_change` session (`epoch_change::register`). It receives the attempt's
+//!   shares and, once the attempt reaches DONE, is the epoch's request-envelope key.
+//!   Per-session dealing seeds: a random stored `seed_s`, used as `KDF(seed_s, session_addr)`.
 //! * [`chain`] — the [`PqChain`] trait: views and entry functions of
 //!   `epoch_change` (registrations), `pq_vss`, `pq_dkg`, `pq_dkr`, plus
 //!   [`AptosPqChain`], the implementation over the Aptos REST API, which routes
 //!   each call to the version of the ACE packages that created the session it
 //!   is about.
 //! * [`vss`] — [`PilviVss`]: Π_LA dealing / verification / reveal encoding over `pilvi::vss`.
-//! * [`wire`] — point-to-point messages, **pulled by the recipient**: signed
-//!   pull requests, dealing ciphertexts (authenticated by the on-chain
-//!   `ct_digest`) and DKR masked openings (signed by the sender's account key,
-//!   X-Wing encrypted to the recipient).
+//! * [`wire`] — point-to-point messages, **pulled by the recipient** with unsigned
+//!   requests: dealing ciphertexts (authenticated by the on-chain `ct_digest`),
+//!   `pq_recon` aggregate shares (signed by the sender's account key) and a
+//!   reconstruction's public result (checked against its on-chain hash).
 //! * [`pull`] — the pull client (HTTP) and its backoff.
 //!
 //! The process-level resources each have their own module and are opened by the first protocol

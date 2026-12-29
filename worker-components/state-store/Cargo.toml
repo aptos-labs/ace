@@ -5,7 +5,7 @@
 name = "ace-state-store"
 version = "0.1.0"
 edition = "2021"
-description = "Maintainer-side persistent state store (epoch seeds, PQ shares, pending dealings) ."
+description = "Persistent state store of the network node (epoch seeds, PQ shares, protocol material)."
 
 [lib]
 name = "ace_state_store"

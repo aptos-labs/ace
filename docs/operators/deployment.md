@@ -11,7 +11,7 @@ In the commands below, `ace` stands for `pnpm dev` run from `cli/` (see the root
 | Deployment operator | Publishes the core at its account $C$, deploys the first version, runs genesis | Nothing over the network: the core accepts changes only from the current version |
 | Version deployer | Anyone: deploys a version $X$ | Nothing: $X$'s key is zeroed when its last package is published |
 | Committee | Proposes and votes on epoch specs, including which version runs next | The network: every change, including a version switch, needs $n - f$ votes |
-| Node operator | Runs `network-node` for a committee member; the node registers its endpoint once, at startup, and its epoch key with every epoch change it takes part in | Its node's account key and state store |
+| Node operator | Runs `network-node` for a committee member; with a state store, the node registers its two endpoints at startup when they differ from what is registered, and its epoch key with every epoch change it takes part in | Its node's account key and state store |
 
 ## Before you start
 
@@ -41,7 +41,7 @@ Run `ace deployment new`. The wizard:
 | Endpoint | `http://` or `https://`, at most 256 bytes |
 | Epoch duration | at least 30 seconds |
 
-Members of the first committee do not register endpoints themselves: before genesis there is no live version to register with (`ace node new` skips the step and says so). The endpoints go into the genesis handoff. The genesis handoff has epoch 0 and no secrets and no keys. The first secret comes from a proposal with `new_secrets` ([§4](#4-switch-versions-and-other-epoch-changes)).
+The endpoints you enter go into the genesis handoff as the committee's user endpoints. The genesis handoff has epoch 0 and no secrets and no keys. Each member's node registers its own user and peer endpoints in `ace_core::worker_config` when it starts with a state store; that resource is in the core, so it works before genesis too. The first secret comes from a proposal with `new_secrets` ([§4](#4-switch-versions-and-other-epoch-changes)).
 
 > `core::initialize` runs once and does not check the handoff. If `X::network::activate()` then rejects it, the core can never be used; a new deployment needs a new operator account. The wizard validates the committee and duration before it submits.
 
@@ -141,7 +141,7 @@ Nothing to do: no restart, no configuration change. The node reads through the c
 
 Requests are served throughout: envelopes and shares are named by epoch change, not by version, and the handoff carries the current and previous epoch change and the epoch keys.
 
-**Endpoints.** A node's endpoint is a long-term resource under its own account (`ace_core::worker_config`, in the core, so it does not depend on the version): the node registers its two endpoints at startup if they are not what is registered (`--user-endpoint` / `ACE_USER_ENDPOINT`: where clients send requests; `--peer-endpoint` / `ACE_PEER_ENDPOINT`: where the other nodes pull what its protocols serve), and a change is a restart with the new ones. The handoff carries the endpoints the new committee had registered when the epoch was set up. The epoch key is registered with each epoch-change attempt, so a node outside the committee needs nothing on chain but its endpoint before it is proposed.
+**Endpoints.** A node's endpoints are a long-term resource under its own account (`ace_core::worker_config`, in the core, so it does not depend on the version). A node with a state store registers them at startup when they differ from what is registered (`--user-endpoint` / `ACE_USER_ENDPOINT`: where clients send requests; `--peer-endpoint` / `ACE_PEER_ENDPOINT`: where the other nodes pull what its protocols serve), and a change is a restart with the new ones. The handoff carries the endpoints the new committee had registered when the epoch was set up. The epoch key is registered with each epoch-change attempt, so a node outside the committee needs nothing on chain but its endpoint before it is proposed.
 
 ## 6. Node flags
 
@@ -156,17 +156,17 @@ Requests are served throughout: envelopes and shares are named by epoch change, 
 | `--account-sk` | `ACE_ACCOUNT_SK` / `accountSk` | Its Ed25519 key. Prefer the env or JSON form |
 | `--state-store` | `ACE_STATE_STORE` / `stateStore` | Required for a committee member to hold secrets, and in handler mode: the maintainer writes it, the handler reads it ([`state-store.md`](./state-store.md)) |
 | `--port` | | The user port: `POST /` (monolith, handler) |
-| `--peer-port` | | The peer port: the maintainer data server (maintainer, monolith). What the protocols serve the other nodes, and the maintainer's `/healthz` and `/status` |
+| `--peer-port` | | The peer port: the maintainer data server (maintainer, monolith). What the protocols serve the other nodes, and the maintainer's `/healthz` and `/status`. Required in maintainer mode and with a state store |
 | `--user-endpoint` | `ACE_USER_ENDPOINT` / `userEndpoint` | The URL clients reach the user port at. Required with a state store |
 | `--peer-endpoint` | `ACE_PEER_ENDPOINT` / `peerEndpoint` | The URL the other nodes reach the peer port at. Required with a state store; must be reachable from outside |
 | `--max-concurrent` | | Concurrent request limit; beyond it `429` |
 | `--aptos-<chain>-api`, `--aptos-<chain>-apikey` | `ACE_APTOS_<CHAIN>_APIKEY` | Fullnodes the request verifier queries (`mainnet`, `testnet`, `localnet`, `shelbynet`, `shelby-private-beta`) |
 
-The launch commands that `ace node new` prints do not set a state store; add `--state-store` (or `ACE_STATE_STORE`) before the node joins a committee.
+The launch commands that `ace node new` prints set neither a state store nor the peer port and peer endpoint. Before the node joins a committee, add `--state-store` (or `ACE_STATE_STORE`), `--peer-port` and `--peer-endpoint`, and publish the peer port. A handler also needs `--state-store`.
 
 ### Running one protocol session by itself
 
-A PQ session lists the key of every holder, and each holder's endpoint is a resource of its account, so one protocol can run without a network around it (the core, and the holders' endpoints, must exist). This is how the per-protocol scenarios (`test-pq-vss-protocol`, `test-pq-dkg-protocol`, `test-pq-dkr-protocol`) work, and how to debug a single session. Each protocol has its own command, named like its v5 predecessor:
+A PQ session lists the key of every holder, and each holder's endpoint is a resource of its account, so one protocol can run without a network around it (the core, and the holders' endpoints, must exist). This is how the per-protocol scenarios (`test-pq-vss-protocol`, `test-pq-dual-vss-protocol`, `test-pq-dkg-protocol`, `test-pq-dkr-protocol`, `test-pq-recon-protocol`, `test-pq-epoch-change-protocol`) work, and how to debug a single session. Each protocol has its own command:
 
 | Command | This node's part | Flags (besides the common ones) |
 |---|---|---|
@@ -178,7 +178,7 @@ A PQ session lists the key of every holder, and each holder's endpoint is a reso
 | `network-node pq-recon` | A holder of a `pq_recon` session: aggregate, reconstruct, vote, serve the result | `--recon-session` |
 | `network-node pq-epoch-change` | One committee's side of an epoch-change attempt: register the epoch key, run the DKGs and DKRs it creates, until it is over | `--epoch-change-session`, `--role source\|incoming` (`--register` with `source`) |
 
-The common flags are `--ace-deployment-api`, `--ace-deployment-apikey`, `--ace-deployment-addr` (the deployment's core address; the node reads which version runs the network from it), `--account-addr`, `--account-sk`, `--state-store` and `--peer-port` (the port of the maintainer data server, for the commands that serve: the dealer, `pq-dkg`, `pq-dkr-src`, `pq-recon`; they and the protocols they start serve there, and the peer endpoint the node registered must reach it). Every command also takes `--tag` (and, for a DKR or a dual VSS session, `--old-tag`): opaque strings a maintainer erases the command's material by. A parent protocol passes its own tags to the protocols it starts; a command run by hand needs none and its material is then never erased by the maintainer. `--pke-dk` is the decryption key of the key the session lists for the node (`pke.DecryptionKey.toBytes()`, hex). Everything else (a holder's positions, the dealer and its endpoint, the commitments, the sources of a reconstruction) the commands read from the session. A protocol that contains others runs them in its own process, the same way the commands above do: `pq-dkg` runs the dealer and holders of its VSS sessions, `pq-dkr-src` runs those and `pq-recon`. Run one process per account and state store: the protocols of a process share its chain connection, state store and port. A command that serves keeps serving peers until it is stopped. The sessions are created by `pq_vss::new_session_entry` / `new_dual_session_entry`, `pq_dkg::new_session_entry` and `pq_dkr::new_session_entry`, which take the holders' keys and endpoints as BCS `vector<Option<HolderInfo>>`; a DKR creates its dual VSS sessions and, when the dealing phase is over, its `pq_recon` session itself.
+The common flags are `--ace-deployment-api`, `--ace-deployment-apikey`, `--ace-deployment-addr` (the deployment's core address; the node reads which version runs the network from it), `--account-addr`, `--account-sk`, `--state-store` and `--peer-port` (the port of the maintainer data server, for the commands that serve: the dealer, `pq-dkg`, `pq-dkr-src`, `pq-recon`, `pq-epoch-change`; they and the protocols they start serve there, and the peer endpoint the node registered must reach it). Every command also takes `--tag` and `--old-tag` (the latter for material derived from an old share: a DKR's old holders, the first segment of a dual VSS session): opaque strings a maintainer erases the command's material by. A parent protocol passes its own tags to the protocols it starts; a command run by hand needs none and its material is then never erased by the maintainer. `--pke-dk` is the decryption key of the key the session lists for the node (`pke.DecryptionKey.toBytes()`, hex). Everything else (a holder's positions, the dealer and its endpoint, the commitments, the sources of a reconstruction) the commands read from the session. A protocol that contains others runs them in its own process, the same way the commands above do: `pq-dkg` runs the dealer and holders of its VSS sessions, `pq-dkr-src` runs those and `pq-recon`. A process serves one account, with one state store and one peer port: the protocols it runs share them. A command that serves keeps serving peers until it is stopped. The sessions are created by `pq_vss::new_session_entry` / `new_dual_session_entry`, `pq_dkg::new_session_entry` and `pq_dkr::new_session_entry`, which take the holders' keys as BCS `vector<Option<HolderInfo>>` (the endpoints come from `worker_config`); a DKR creates its dual VSS sessions and, when the dealing phase is over, its `pq_recon` session itself.
 
 ## 7. Reading rule (for any reader)
 

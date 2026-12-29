@@ -4,16 +4,17 @@
 //! Persistent state store for the network-node maintainer.
 //!
 //! Holds the post-quantum secret material that cannot be re-derived from the
-//! chain: a seed per epoch change, one share per PQ secret, and pending
-//! outbound dealing metadata (see `docs/operators/state-store.md`).
+//! chain: a seed per epoch change, one share per PQ secret, and what the PQ
+//! protocols dealt and received (see `docs/operators/state-store.md`).
 //!
 //! Layers, bottom to top:
 //!
-//! * [`StateStore`] — raw `get` / `put` / `delete` over opaque bytes. No
+//! * [`StateStore`] — raw `get` / `put` / `delete` / `list` over opaque bytes. No
 //!   transactions, no compare-and-swap. Backends are selected by URL scheme
 //!   ([`open`]); every backend except `file://` sits behind a cargo feature.
-//! * [`PqState`] — typed accessors (seed, share, scratch, pending dealing),
-//!   each scoped to an epoch change, plus garbage collection.
+//! * [`PqState`] — typed accessors: epoch seeds and ledger versions per epoch
+//!   change, session material by role and session (with its tag), the epoch
+//!   index, and erasure.
 //!
 //! **Many processes, one URL.** The maintainer, the protocol processes and the request
 //! handlers open the same URL, possibly from different machines (`redis://`, `postgres://`,
@@ -52,7 +53,7 @@ pub use sql::PostgresStore;
 pub use sql::SqliteStore;
 
 /// Raw key/value store. Keys are validated by [`validate_key`]; values are
-/// opaque bytes (ciphertext once wrapped by [`EncryptedStore`]).
+/// opaque bytes, stored as given.
 ///
 /// Semantics every backend must provide:
 /// * `put` overwrites atomically: a concurrent or post-crash `get` returns
@@ -73,8 +74,8 @@ pub trait StateStore: Send + Sync {
 
 /// Maximum key length in bytes. Comfortably below every backend's limit
 /// (S3: 1024, file names: 255 per component) and above the longest key the
-/// network node writes (about 215 bytes: a scratch name holding two 64-digit
-/// ids under a 64-digit epoch change).
+/// network node writes (about 100 bytes: a VSS share,
+/// `v1/dvss-1st-holders/<64 hex digits>/vss/<position>`).
 pub const MAX_KEY_LEN: usize = 256;
 
 /// Keys are `/`-separated segments of `[A-Za-z0-9._-]`, no empty segments and

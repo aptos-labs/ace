@@ -147,8 +147,9 @@ From then on this version is retired (§2.1). Not handed over: proposals and vot
 | live | both |
 
 - `network::touch` and `network::new_proposal` require the version to be live (`0x3000a` if the core does not point at it, `0x30001` if it is not activated). They are what starts epoch changes and hands over, so a retired version can do neither.
-- `epoch_change::touch` checks liveness too, with `epoch_state`'s codes (`0x30001` not current, `0x30002` not activated). `network::touch` calls it after its own check, so these codes show only when it is called directly.
-- Nothing else checks liveness. The other session functions (`pq_vss`, `pq_dkg`, `pq_dkr`, `pq_recon`, `voting`, `epoch_change::register` and `check_failed`) act only on the session passed to them, under that session's own rules (§2.1).
+- `epoch_change::touch` and `epoch_change::register` check liveness too, with `epoch_state`'s codes (`0x30001` not current, `0x30002` not activated). `network::touch` calls `epoch_change::touch` after its own check, so these codes show only when it is called directly.
+- `epoch_change::new_attempt` and `check_failed` are package-only: only `network` starts an epoch change (for a passed proposal or a scheduled resharing). If anyone could call `new_attempt`, they could install any committee and next version, and the current committee would reshare the secrets to it.
+- Nothing else checks liveness. The other session functions (`pq_vss`, `pq_dkg`, `pq_dkr`, `pq_recon`, `voting`) act only on the session passed to them, under that session's own rules (§2.1).
 
 **Activation.** `network::activate()` (entry, anyone):
 
@@ -341,7 +342,7 @@ struct Session has key {
 }
 ```
 
-`new_attempt(triggering_proposal_idx, next_version, nxt_nodes, duration, secrets_to_reshare, new_secret_requests)` (the current committee and the epoch change `secrets_to_reshare` are held under come from the network's current epoch, `ace::epoch_state`) aborts if either committee is outside $[4, 20]$ (`0x10004`) or a request is invalid.
+`new_attempt(triggering_proposal_idx, next_version, nxt_nodes, duration, secrets_to_reshare, new_secret_requests)` (package-only; the current committee and the epoch change `secrets_to_reshare` are held under come from the network's current epoch, `ace::epoch_state`) aborts if either committee is outside $[4, 20]$ (`0x10004`) or a request is invalid.
 
 ### 4.2 State machine
 

@@ -154,8 +154,10 @@ module ace::epoch_change {
     /// network after it (`@ace`: this version, else the attempt hands over to it when it ends).
     /// `triggering_proposal_idx`: the proposal slot it answers, if any. The returned session address
     /// is the attempt's epoch-change id. It starts in AWAIT_KEYS (see module docs), and the network
-    /// records it as the running epoch change.
-    public fun new_attempt(
+    /// records it as the running epoch change. Package-only: `network` calls it for a passed
+    /// proposal or a scheduled resharing. Anyone who could call it could install any committee and
+    /// next version, and have the current committee reshare the secrets to it.
+    public(package) fun new_attempt(
         triggering_proposal_idx: Option<u64>,
         next_version: address,
         nxt_nodes: vector<address>,
@@ -209,6 +211,7 @@ module ace::epoch_change {
     /// endpoint is not part of it: that is a long-term resource of its account
     /// (`ace_core::worker_config`). Once per holder per attempt. Aborts unless this version is live.
     public entry fun register(worker: &signer, session_addr: address, reg_data: vector<u8>) {
+        epoch_state::assert_live();
         let session = &mut Session[session_addr];
         assert!(session.state_code == STATE__AWAIT_KEYS, error::invalid_state(E_NOT_AWAITING_KEYS));
         let (found, idx) = session.holders.index_of(&address_of(worker));
@@ -358,8 +361,8 @@ module ace::epoch_change {
     /// Whether the attempt is FAILED. First applies the overall deadline: an attempt that is
     /// neither DONE nor FAILED `TRANSITION_DEADLINE_MICROS` after its creation moves to FAILED
     /// here (`network::touch` calls this, so the network rolls back even if the attempt makes no
-    /// progress). Aborts unless this version is live.
-    public fun check_failed(session_addr: address): bool {
+    /// progress). Package-only; its callers check that this version is live.
+    public(package) fun check_failed(session_addr: address): bool {
         let session = &Session[session_addr];
         if (session.state_code == STATE__FAILED) return true;
         if (session.state_code == STATE__DONE) return false;

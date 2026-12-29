@@ -38,6 +38,18 @@ describe('node profile', () => {
         assert.equal(node.userEndpoint, 'http://127.0.0.1:19000');
     });
 
+    it('a Docker form without an image of this release leaves it empty and refuses it with how to build one', () => {
+        const template = generateTemplate('docker-monolith', {
+            ...IDENTITY, defaults: { image: undefined, containerName: 'c', port: '19000', peerPort: '19001' },
+        });
+        assert.match(template, /^image\s+= ""$/m);
+        assert.match(template, /No published aptoslabs\/ace-node image of release \d+\.x was found/);
+        assert.match(template, /^# docker build -f worker-components\/network-node\/Dockerfile \\$/m);
+        assert.throws(() => parseTemplate('docker-monolith', template), /^Error: missing image \(--image\): .*NETWORK_NODE_FEATURES=state-store-all/);
+        const set = template.replace(/^image\s+= ""$/m, 'image = "ace-node:dev"');
+        assert.equal(parseTemplate('docker-monolith', set).image, 'ace-node:dev');
+    });
+
     it('a GCP form round-trips through its template with the store, its credentials and both endpoints', () => {
         const existing = {
             alias: 'gcp-1', image: 'aptoslabs/ace-node:1.0', project: 'p', region: 'us-central1',

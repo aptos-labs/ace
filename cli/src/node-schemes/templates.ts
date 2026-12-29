@@ -5,6 +5,7 @@
 
 import { CLI } from '../cli-name.js';
 import type { ChainRpcOverrides } from '../config.js';
+import { checkoutReleaseMajor, noReleaseImageNote } from '../node-image.js';
 import type { SchemeDefaults } from './defaults.js';
 import type { Scheme } from './index.js';
 import {
@@ -84,8 +85,10 @@ function header(scheme: Scheme, description: string[], t: TemplateInputs): strin
     ].join('\n');
 }
 
+/** The node's image, else the default; empty, with how to build one, when there is neither. */
 function imageLine(t: TemplateInputs): string {
-    const image = t.existing?.image ?? t.defaults.image ?? 'aptoslabs/ace-node:latest';
+    const image = t.existing?.image ?? t.defaults.image;
+    if (!image) return stringLine('image', '', noReleaseImageNote(checkoutReleaseMajor()));
     return stringLine('image', image, `Docker image. List options with \`${CLI} image ls\`.`);
 }
 

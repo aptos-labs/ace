@@ -206,7 +206,16 @@ When Cloud Run redeploys the Maintainer (`ace node edit`, a new image), it start
 
 #### Images
 
-Published images (`aptoslabs/ace-node`) are built with `NETWORK_NODE_FEATURES=state-store-all`, so they include every state store backend. A custom image needs `--build-arg NETWORK_NODE_FEATURES=…` for any store other than `file://` ([`state-store.md`](./state-store.md#backends-and-build-features)).
+A Docker or Cloud Run node needs an image of this checkout's major release: a node of another major cannot run this release's contracts. `ace node new` defaults to the newest published `aptoslabs/ace-node` image whose tag is `X.Y.Z` with the major of this checkout's release (the release tag at HEAD, else `NEXT_RELEASE`); `ace image ls` lists the published tags. When there is none, the form's `image` is empty and must be set, and without the editor `--image` is required. To build an image, from the repository root:
+
+```sh
+docker build -f worker-components/network-node/Dockerfile \
+  --build-arg NETWORK_NODE_FEATURES=state-store-all -t <image> .
+```
+
+A Docker node can run it from the local image store; for Cloud Run, push it to a registry Cloud Run can pull from. `ace node edit` keeps the node's image unless you change it.
+
+Published images are built with `NETWORK_NODE_FEATURES=state-store-all`, so they include every state store backend. A custom image needs `--build-arg NETWORK_NODE_FEATURES=…` for any store other than `file://` ([`state-store.md`](./state-store.md#backends-and-build-features)).
 
 #### Checking a node
 

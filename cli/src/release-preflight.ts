@@ -42,6 +42,22 @@ function readNextReleaseVersion(): string {
     return m[1]!;
 }
 
+function tagsAtHead(): string[] {
+    return git(['tag', '--points-at', 'HEAD']).split('\n').filter(Boolean);
+}
+
+/**
+ * This checkout's release number (X.Y.Z): the release tag at HEAD, else `NEXT_RELEASE`;
+ * undefined if neither can be read.
+ */
+export function checkoutRelease(): string | undefined {
+    let tags: string[] = [];
+    try { tags = tagsAtHead(); } catch { /* not a git checkout */ }
+    const tagged = tags.map(t => t.replace(/^v/, '')).find(t => /^\d+\.\d+\.\d+$/.test(t));
+    if (tagged) return tagged;
+    try { return readNextReleaseVersion(); } catch { return undefined; }
+}
+
 function requireCleanTree(command: string): void {
     let status: string;
     try {
@@ -74,9 +90,9 @@ function untaggedError(command: string, commit: string): Error {
 export function releasePreflight(command: string): ReleaseInfo {
     requireCleanTree(command);
     const commit = git(['rev-parse', 'HEAD']);
-    const tagsAtHead = git(['tag', '--points-at', 'HEAD']).split('\n').filter(Boolean);
-    if (tagsAtHead.length > 0) {
-        const releaseTag = tagsAtHead.find(t => /^v?\d+\.\d+\.\d+/.test(t)) ?? tagsAtHead[0]!;
+    const tags = tagsAtHead();
+    if (tags.length > 0) {
+        const releaseTag = tags.find(t => /^v?\d+\.\d+\.\d+/.test(t)) ?? tags[0]!;
         const version = releaseTag.replace(/^v/, '');
         if (!/^\d+\.\d+\.\d+$/.test(version)) {
             throw new Error(

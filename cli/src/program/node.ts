@@ -64,7 +64,7 @@ function registerNodeNew(cmd: Command): void {
         .option('--peer-port <port>', 'Peer port (docker, local; default: the next free port)')
         .option('--repo-path <path>', 'ACE checkout to build network-node from (local; default: this checkout)')
         .option('--container-name <name>', 'Docker container name (docker)')
-        .option('--image <image>', 'Node image, e.g. aptoslabs/ace-node:3.1.0 (docker, gcp)')
+        .option('--image <image>', 'Node image (docker, gcp; default: the newest published aptoslabs/ace-node X.Y.Z of this checkout\'s release major, required when there is none)')
         .option('--project <id>', 'GCP project ID')
         .option('--region <region>', 'Cloud Run region')
         .option('--maintainer-service-name <name>', 'Cloud Run Maintainer service name (the peer endpoint)')

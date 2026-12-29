@@ -13,6 +13,8 @@ const LOCAL: RuntimeChoice = {
     port: '19000', peerPort: '19001',
 };
 
+const IMAGE = { image: 'aptoslabs/ace-node:6.0.0' };
+
 const other = (over: Partial<TrackedNode>): TrackedNode => ({ rpcUrl: 'r', aceAddr: '0x1', accountAddr: '0x2', ...over });
 
 describe('runtime validation', () => {
@@ -33,8 +35,8 @@ describe('runtime validation', () => {
         }
         assert.match(runtimeErrors('gcp-cloudrun-microservices', { stateStore: 's3://b/p' }, []).join(), /needs its credentials/);
         const s3 = { accessKeyId: 'a', secretAccessKey: 'b' };
-        assert.deepEqual(runtimeErrors('gcp-cloudrun-microservices', { stateStore: 's3://b/p', stateStoreS3: s3 }, []), []);
-        assert.deepEqual(runtimeErrors('gcp-cloudrun-microservices', { stateStore: 'redis://10.0.0.3/0' }, []), []);
+        assert.deepEqual(runtimeErrors('gcp-cloudrun-microservices', { ...IMAGE, stateStore: 's3://b/p', stateStoreS3: s3 }, []), []);
+        assert.deepEqual(runtimeErrors('gcp-cloudrun-microservices', { ...IMAGE, stateStore: 'redis://10.0.0.3/0' }, []), []);
     });
 
     it('rejects equal user and peer ports, and ports or stores of another profile', () => {
@@ -47,7 +49,16 @@ describe('runtime validation', () => {
     it('requires both endpoints except on Cloud Run, where they default to the service URLs', () => {
         const noEndpoints = { ...LOCAL, userEndpoint: undefined, peerEndpoint: undefined };
         assert.deepEqual(runtimeErrors('metadata-management-only', noEndpoints, []), ['missing user endpoint (--user-endpoint)', 'missing peer endpoint (--peer-endpoint)']);
-        assert.deepEqual(runtimeErrors('gcp-cloudrun-microservices', { stateStore: 'redis://h/0' }, []), []);
+        assert.deepEqual(runtimeErrors('gcp-cloudrun-microservices', { ...IMAGE, stateStore: 'redis://h/0' }, []), []);
+    });
+
+    it('requires an image for Docker and Cloud Run, and says how to build one', () => {
+        const docker = runtimeErrors('docker-monolith', LOCAL, []);
+        assert.equal(docker.length, 1);
+        assert.match(docker[0]!, /^missing image \(--image\): .*docker build -f worker-components\/network-node\/Dockerfile/);
+        assert.match(runtimeErrors('gcp-cloudrun-microservices', { stateStore: 'redis://h/0' }, []).join(), /^missing image/);
+        assert.deepEqual(runtimeErrors('docker-monolith', { ...LOCAL, ...IMAGE }, []), []);
+        assert.deepEqual(runtimeErrors('local-build-monolith', LOCAL, []), []);
     });
 
     it('rejects endpoints the node or the deploy script would mangle', () => {

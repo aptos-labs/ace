@@ -43,7 +43,7 @@ export function defaultsFor(
     scheme: Scheme,
     blob: { aceAddr: string },
     profile: { accountAddr: string },
-    fallbackImage: string,
+    image: string | undefined,
     extras: DefaultExtras = {},
 ): SchemeDefaults {
     const prefix = defaultNamePrefix(blob.aceAddr, profile.accountAddr);
@@ -51,7 +51,7 @@ export function defaultsFor(
     switch (scheme) {
         case 'gcp-cloudrun-microservices':
             return {
-                image: fallbackImage,
+                image,
                 project: extras.defaultGcpProject,
                 region: 'us-central1',
                 maintainerServiceName: `${prefix}-${SUFFIX_MAINTAINER}`,
@@ -59,7 +59,7 @@ export function defaultsFor(
                 handlerMaxInstances:   10,
             };
         case 'docker-monolith':
-            return { image: fallbackImage, port, peerPort, containerName: `${prefix}-${SUFFIX_MONOLITH}` };
+            return { image, port, peerPort, containerName: `${prefix}-${SUFFIX_MONOLITH}` };
         case 'local-build-monolith':
             return { repoPath: extras.defaultRepoPath, port, peerPort, logMaxMb: 50 };
         case 'metadata-management-only':

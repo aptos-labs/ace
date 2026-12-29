@@ -12,7 +12,7 @@ With ACE, dApps can support privacy scenarios like these — without any single 
 
 This monorepo provides the contracts, the node binary (`network-node`), the operator CLI, SDKs and examples.
 
-**What a network deployed from this repository serves:** a post-quantum threshold PRF for Aptos apps. A client asks the network for a value derived from `(secret, contract, label)` and attaches a proof; the nodes release their partials only if the app's Aptos module accepts the proof, and the client combines them. The network does not authenticate users: the app decides. The SDK also contains threshold-IBE encryption and threshold-VRF flows (Aptos and Solana); release-v5 ACE networks serve those.
+**What a network deployed from this repository serves:** a post-quantum threshold PRF for Aptos apps. A client asks the network for a value derived from `(secret, contract, label)` and attaches a proof; the nodes release their partials only if the app's Aptos module accepts the proof, and the client combines them. The network does not authenticate users: the app decides. The SDK also contains threshold-IBE encryption and threshold-VRF flows (Aptos and Solana); release-v5 ACE networks serve those (see the `release-v5` branch).
 
 ## Design Overview
 
@@ -79,8 +79,7 @@ A deployment is one **core** (at the deployment operator's account) and a chain 
 | [`test-fixtures`](./test-fixtures) | Cross-implementation test vectors |
 | [`docs/auditor`](./docs/auditor) | Protocol specifications (cryptography, trust model, protocols, wire formats) — start here for audit |
 | [`docs/operators`](./docs/operators) | Deployment, versions and the node's state store |
-| [`docs/developers/app-developer-guide`](./docs/developers/app-developer-guide) | App developer how-tos (flows served by release-v5 networks) |
-| [`examples`](./examples) | Example apps (see [Examples](#examples)) |
+| [`docs/developers/app-developer-guide`](./docs/developers/app-developer-guide) | App developer guide |
 
 ---
 
@@ -107,19 +106,9 @@ const out = await session.derive(proof);                             // 32 bytes
 
 The output depends only on `(secret, contract, label)`; to separate users, put the user in the label and check it in the view. [`scenarios/prf-label-keys`](./scenarios/prf-label-keys) is an example app: it stores an Ed25519 public key per label, and the proof is that key's signature over `BCS(label) ‖ response_enc_key`. [`scenarios/test-pq-dkg-derive.ts`](./scenarios/test-pq-dkg-derive.ts) runs it end to end, including a proof replayed with another response key, which every node refuses. Bytes and rules: [`docs/auditor/wire-formats.md`](./docs/auditor/wire-formats.md) §3.
 
-### Flows served by release-v5 networks
+### Threshold IBE and threshold VRF
 
-The guides below cover the threshold-IBE and threshold-VRF flows, scoped to a contract, account and label. Start with the guide that matches your flow:
-
-| Guide | What it covers |
-|-------|----------------|
-| [`Aptos account access`](./docs/developers/app-developer-guide/ibe-aptos-basic.md) | Your Aptos contract decides whether Aptos account X can access object Y |
-| [`Solana account access`](./docs/developers/app-developer-guide/ibe-solana-basic.md) | Your Solana program decides whether Solana account X can access object Y |
-| [`Aptos off-chain identity access`](./docs/developers/app-developer-guide/ibe-aptos-custom.md) | Your Aptos contract decides whether off-chain identity X can access object Y |
-| [`Solana off-chain identity access`](./docs/developers/app-developer-guide/ibe-solana-custom.md) | Your Solana program decides whether off-chain identity X can access object Y |
-| [`Aptos-approved derivation`](./docs/developers/app-developer-guide/vrf-aptos.md) | Your Aptos contract decides who can derive values for a given contract, account, and label |
-
-The full guide index is at [`docs/developers/app-developer-guide`](./docs/developers/app-developer-guide).
+The SDK's threshold-IBE and threshold-VRF flows (Aptos and Solana) are served by release-v5 networks; their guides and example apps are on the `release-v5` branch.
 
 ---
 
@@ -170,7 +159,7 @@ The CLI isn't on npm yet. Clone the repo and install dependencies.
 
 Requires **Node.js ≥ 22**. `@aptos-labs/ace-sdk` is ESM-only and peers `@aptos-labs/ts-sdk@^8.0.2` (CommonJS `require` and Node 20 are not supported).
 
-> **Solana:** a network deployed from this repository serves Aptos apps only; the node has no Solana configuration. The Solana SDK flows and examples need a release-v5 network.
+> **Solana:** a network deployed from this repository serves Aptos apps only; the node has no Solana configuration. The SDK's Solana flows need a release-v5 network (see the `release-v5` branch).
 
 ```bash
 git clone git@github.com:aptos-labs/ace.git
@@ -237,15 +226,7 @@ The maintainer keeps the node's per-epoch seeds and shares in a store selected w
 
 ## Examples
 
-All three examples use flows that release-v5 networks serve; their localnet setup runs from a checkout of the `release-v5` branch.
-
-| Example | Flow | Chain | Network | Description |
-|---------|------|-------|---------|-------------|
-| [tutorial-aptos](./examples/tutorial-aptos) | Basic | Aptos | release-v5 | Step-by-step tutorial — a minimal pay-to-download marketplace; demonstrates per-item label binding. One faucet click for Alice and go. |
-| [presigned-access-aptos](./examples/presigned-access-aptos) | Custom + VRF | Aptos | release-v5 | Pre-signed access grants backed by ACE VRF-derived per-blob keys |
-| [pay-to-download-solana](./examples/pay-to-download-solana) | Basic | Solana | release-v5 | Pay-to-download with Anchor programs |
-
-The example app for this repository's post-quantum PRF is [`scenarios/prf-label-keys`](./scenarios/prf-label-keys) (see [Post-quantum PRF](#post-quantum-prf)).
+The example app for this repository's post-quantum PRF is [`scenarios/prf-label-keys`](./scenarios/prf-label-keys) (see [Post-quantum PRF](#post-quantum-prf)). Example apps for the flows release-v5 networks serve are on the `release-v5` branch.
 
 ## License
 

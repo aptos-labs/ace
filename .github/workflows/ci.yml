@@ -65,8 +65,6 @@ jobs:
           pnpm --filter @aptos-labs/ace-cli typecheck
           pnpm --filter @aptos-labs/ace-cli build
           pnpm --filter @aptos-labs/ace-cli test
-          pnpm --filter tutorial-aptos typecheck
-          pnpm --filter presigned-access-aptos typecheck
 
   unit-tests-ts:
     name: Unit tests / TypeScript

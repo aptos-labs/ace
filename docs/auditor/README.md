@@ -16,6 +16,6 @@ Audit-oriented technical specifications. These docs are versioned with the code;
 
 ## Out of scope
 
-- App-developer tutorials -> see [`../developers/app-developer-guide/`](../developers/app-developer-guide/) and [`../../examples/`](../../examples/).
+- App-developer tutorials -> see [`../developers/app-developer-guide/`](../developers/app-developer-guide/).
 - Operator runbooks -> see [`../operators/deployment.md`](../operators/deployment.md), [`../operators/state-store.md`](../operators/state-store.md), the [`../../README.md`](../../README.md) "Operator Guide" section, and `cli/`.
 - API references → see `ts-sdk/src/` JSDoc comments and `cargo doc` for the worker crates.

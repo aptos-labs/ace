@@ -5,7 +5,6 @@
 resolver = "2"
 members = [
     "rust-sdk",
-    "ace-anchor-kit",
     "worker-components/vss-common",
     "worker-components/network-node",
     "worker-components/state-store",

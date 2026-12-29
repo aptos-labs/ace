@@ -135,6 +135,7 @@ jobs:
             aptos move test --package-dir "contracts/$pkg"
           done
           aptos move test --package-dir examples/private-notes-aptos/contract
+          aptos move test --package-dir scenarios/prf-label-keys/contract
 
   scenarios:
     name: scenario / ${{ matrix.scenario }}

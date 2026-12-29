@@ -1,6 +1,5 @@
 packages:
   - "ts-sdk"
-  - "worker"
   - "cli"
   - "discovery-server"
   - "examples/*"

@@ -85,7 +85,7 @@ export function ace(cli: OperatorCli, args: string[]): Promise<string> {
 
 export interface ProposalFile {
     description: string;
-    version: AccountAddress;
+    contract: AccountAddress;
     nodes: AccountAddress[];
     epochDurationSecs: bigint;
     secretsToRetain: AccountAddress[];
@@ -103,7 +103,7 @@ export async function proposalNew(cli: OperatorCli, i: number, p: ProposalFile):
     const file = path.join(cli.home, `proposal-${Date.now()}.toml`);
     fs.writeFileSync(file, [
         `description = ${JSON.stringify(p.description)}`,
-        `version = "${p.version.toStringLong()}"`,
+        `contract = "${p.contract.toStringLong()}"`,
         `nodes = ${tomlAddrs(p.nodes)}`,
         `epoch_duration_secs = ${p.epochDurationSecs}`,
         `secrets_to_retain = ${tomlAddrs(p.secretsToRetain)}`,
@@ -117,10 +117,10 @@ export async function proposalNew(cli: OperatorCli, i: number, p: ProposalFile):
     return proposal.votingSession;
 }
 
-/** `ace version vet <version> -p node-i`, for each of `vetters`, all at once; throws unless every
+/** `ace contract vet <contract> -p node-i`, for each of `vetters`, all at once; throws unless every
  *  one passes (the command exits 1 when vetting fails). */
-export async function versionVets(cli: OperatorCli, version: AccountAddress, vetters: number[]): Promise<void> {
-    await Promise.all(vetters.map((i) => ace(cli, ['version', 'vet', version.toStringLong(), '-p', nodeAlias(i)])));
+export async function contractVets(cli: OperatorCli, contract: AccountAddress, vetters: number[]): Promise<void> {
+    await Promise.all(vetters.map((i) => ace(cli, ['contract', 'vet', contract.toStringLong(), '-p', nodeAlias(i)])));
 }
 
 /** `ace proposal vote <session> --yes -p node-i`, for each of `voters`, all at once. */

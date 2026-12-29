@@ -1,25 +1,25 @@
-# Deploying, Vetting and Switching Versions
+# Deploying, Vetting and Switching Contracts
 
-An ACE deployment is one **core** and a chain of **versions**. The core is a tiny package at the deployment operator's account $C$ that records which version runs the network. A version is the full set of ACE packages at its own address $X$. Everyone (nodes, SDKs, the CLI) holds only $C$. The design is in [`../auditor/protocols.md`](../auditor/protocols.md) §2.
+An ACE deployment is one **core** and a chain of **contracts**. The core is a tiny package at the deployment operator's account $C$ that records which contract runs the network; its address never changes. A contract is the full set of ACE protocol packages (`pke`, `secret-usage`, `pq-vss`, `pq-recon`, `pq-dkg`, `pq-dkr`, `voting`, `network`) at its own address $X$. Everyone (nodes, SDKs, the CLI) holds only $C$. The design is in [`../auditor/protocols.md`](../auditor/protocols.md) §2, which calls a contract a *version*; so do the node's log lines and the SDKs.
 
-In the commands below, `ace` stands for `pnpm dev` run from `cli/` (see the root [`README.md`](../../README.md)).
+The commands below use the operator CLI `ace`; the root [`README.md`](../../README.md#operator-guide) shows how to set it up from a checkout.
 
 ## Roles
 
 | Role | Does | Holds afterwards |
 |---|---|---|
-| Deployment operator | Publishes the core at its account $C$, deploys the first version, runs genesis | Nothing over the network: the core accepts changes only from the current version |
-| Version deployer | Anyone: deploys a version $X$ | Nothing: $X$'s key is zeroed when its last package is published |
-| Committee | Proposes and votes on epoch specs, including which version runs next | The network: every change, including a version switch, needs $n - f$ votes |
+| Deployment operator | Publishes the core at its account $C$, deploys the first contract, runs genesis | Nothing over the network: the core accepts changes only from the current contract |
+| Contract deployer | Anyone: deploys a contract $X$ | Nothing: $X$'s key is zeroed when its last package is published |
+| Committee | Proposes and votes on epoch specs, including which contract runs next | The network: every change, including a contract switch, needs $n - f$ votes |
 | Node operator | Runs `network-node` for a committee member (set up with `ace node new`). The node registers its user and peer endpoints (`ace_core::worker_config`) when it starts, and its epoch key with every epoch change it takes part in | Its node's account key and state store |
 
 ## Before you start
 
-- The aptos CLI on `PATH`. Write down its version (`aptos --version`): anyone who vets your version needs the same one.
-- A clean checkout at a release tag (`vX.Y.Z`). `ace deployment new` and `ace version deploy` refuse anything else, so that anyone can check out the tag and rebuild the same bytecode. `ACE_DEPLOYMENT_NEW_SKIP_TAG_CHECK=1` relaxes this for local experiments only (an untagged commit then takes its version from `NEXT_RELEASE`).
-- Every published `Move.toml` carries the release version and a `# ace-build: <tag> <commit>; <aptos --version>` line, stored on chain with the package. `ace version vet` prints it.
+- The aptos CLI on `PATH`. Write down its version (`aptos --version`): anyone who vets your contract needs the same one.
+- A clean checkout at a release tag (`vX.Y.Z`). `ace deployment new` and `ace contract deploy` refuse anything else, so that anyone can check out the tag and rebuild the same bytecode. `ACE_DEPLOYMENT_NEW_SKIP_TAG_CHECK=1` relaxes this for local experiments only (an untagged commit then takes its release number from `NEXT_RELEASE`).
+- Every published `Move.toml` carries the release number and a `# ace-build: <tag> <commit>; <aptos --version>` line, stored on chain with the package. `ace contract vet` prints it.
 
-## 1. Genesis: core and first version
+## 1. Genesis: core and first contract
 
 Run `ace deployment new`. The wizard:
 
@@ -28,7 +28,7 @@ Run `ace deployment new`. The wizard:
 | 1 | Release preflight (clean tree at a release tag) |
 | 2 | Asks for the network and the operator key. Funds the operator account $C$ from the network's faucet if it has one; otherwise asks you to send about 5 APT and waits for it |
 | 3 | Publishes the `core` package at $C$ (`ace_core = C`). Skipped if $C$ already has an uninitialized core; refused if $C$ already runs a deployment |
-| 4 | Deploys the first version with seed = the release tag and 2 APT for its publish gas ([§2](#2-deploy-a-version)) |
+| 4 | Deploys the first contract with seed = the release tag and 2 APT for its publish gas ([§2](#2-deploy-a-contract)) |
 | 5 | Optional Geomi API and gas-station keys; prints the deployment blob `{ rpcUrl, aceAddr, rpcApiKey?, gasStationKey? }` for node operators (`aceAddr` is $C$) |
 | 6 | Asks for the first committee and the epoch duration, then submits `C::core::initialize(X, genesis handoff)` and `X::network::activate()` |
 | 7 | Saves the deployment profile (`aceAddr` = $C$) in `~/.ace/config.json`. It holds the operator key: keep the file safe |
@@ -41,7 +41,7 @@ Run `ace deployment new`. The wizard:
 | User endpoint | `http://` or `https://`, at most 256 bytes |
 | Epoch duration | at least 30 seconds |
 
-The user endpoints you enter go into the genesis handoff: they are the endpoints clients use in epoch 0. The genesis handoff has epoch 0 and no secrets and no keys. Every node, first committee included, registers its user and peer endpoints in `ace_core::worker_config` when it starts. `register_endpoints` is in the core, so it works before genesis: node operators start their nodes once they have the blob (step 5), while the wizard waits for the committee (step 6). The first secret comes from a proposal with `new_secrets` ([§4](#4-switch-versions-and-other-epoch-changes)).
+The user endpoints you enter go into the genesis handoff: they are the endpoints clients use in epoch 0. The genesis handoff has epoch 0 and no secrets and no keys. Every node, first committee included, registers its user and peer endpoints in `ace_core::worker_config` when it starts. `register_endpoints` is in the core, so it works before genesis: node operators start their nodes once they have the blob (step 5), while the wizard waits for the committee (step 6). The first secret comes from a proposal with `new_secrets` ([§4](#4-switch-contracts-and-other-epoch-changes)).
 
 > `core::initialize` runs once and does not check the handoff. If `X::network::activate()` then rejects it, the core can never be used; a new deployment needs a new operator account. The wizard validates the committee and duration before it submits.
 
@@ -51,30 +51,30 @@ The user endpoints you enter go into the genesis handoff: they are the endpoints
 # 1. Core at the operator account C.
 aptos move publish --package-dir contracts/core --named-addresses ace_core=<C> \
   --private-key <C key> --url <rpc> --assume-yes --skip-fetch-latest-git-deps
-# 2. First version X: see §2.
+# 2. First contract X: see §2.
 # 3. Genesis. <handoff> is the BCS of `Handoff::V1` (wire-formats §4.4), e.g. from the
 #    TS SDK: networkView.Handoff.genesis({ nodes, endpoints, epochDurationSecs, startTimeMicros }).
 aptos move run --function-id <C>::core::initialize --args address:<X> hex:<handoff> --private-key <C key> --url <rpc>
 aptos move run --function-id <X>::network::activate --private-key <any key> --url <rpc>
 ```
 
-## 2. Deploy a version
+## 2. Deploy a contract
 
-Anyone can deploy a version; it does nothing until the committee votes it in.
+Anyone can deploy a contract; it does nothing until the committee votes it in.
 
 ```sh
-ace version deploy --seed <seed> [--core <C>] [--fund <apt>] [-y] [-p <profile>] [-a <account>]
+ace contract deploy --seed <seed> [--core <C>] [--fund <apt>] [-y] [-p <profile>] [-a <account>]
 ```
 
 | Option | Meaning |
 |---|---|
-| `--seed` | Resource-account seed. One version per deployer and seed. Use the release tag, or a tag plus a suffix |
+| `--seed` | Resource-account seed. One contract per deployer and seed. Use the release tag, or a tag plus a suffix |
 | `--core` | The deployment's core address (default: the profile's `aceAddr`) |
 | `--fund` | APT moved to $X$ for its publish gas (default 2). What is left stays at $X$ forever |
 | `-p`, `-a` | Node or deployment profile whose account deploys (default profile otherwise) |
 | `-y` | No confirmation prompt |
 
-It prints the version address $X$ = SHA3-256(deployer ‖ seed ‖ `0xFF`). Running it again with the same seed resumes a deployment that stopped half-way, or reuses a finished one.
+It prints the contract address $X$ = SHA3-256(deployer ‖ seed ‖ `0xFF`). Running it again with the same seed resumes a deployment that stopped half-way, or reuses a finished one.
 
 **Raw steps** (what the command runs):
 
@@ -87,68 +87,68 @@ It prints the version address $X$ = SHA3-256(deployer ‖ seed ‖ `0xFF`). Runn
    ```
 3. Publishing `network` takes $X$'s signer capability and zeroes its authentication key. Check `X::network::deployer()` = $D$.
 
-## 3. Vet a version
+## 3. Vet a contract
 
-Every committee member vets a version before backing a switch to it:
+Every committee member vets a contract before backing a switch to it:
 
 ```sh
-ace version vet <X> [--core <C>] [-p <profile>] [-a <account>]
+ace contract vet <X> [--core <C>] [-p <profile>] [-a <account>]
 ```
 
 | Check | Passes when |
 |---|---|
 | Key | $X$'s authentication key is all zeros |
-| Packages | `0x1::code::PackageRegistry` at $X$ lists exactly the eight version packages, each immutable |
+| Packages | `0x1::code::PackageRegistry` at $X$ lists exactly the eight contract packages, each immutable |
 | Code | Every module at $X$ equals, byte for byte, the module rebuilt from your local `contracts/` with `aptos move build-publish-payload` and `ace=X`, `ace_core=C`, `deployer=X::network::deployer()`; none missing, none extra |
 
-It exits 1 if any check fails. Vetting is each member's own step: `ace proposal new`, `ace proposal review` and `ace proposal vote` do not vet. For a spec whose `version` is not the current one they show the switch and the `ace version vet <X>` command to run.
+It exits 1 if any check fails. Vetting is each member's own step: `ace proposal new`, `ace proposal review` and `ace proposal vote` do not vet. For a spec whose `contract` is not the current one they show the switch and the `ace contract vet <X>` command to run.
 
 **Reproducing the build.** The rebuild matches only from the same sources and the same compiler:
 
 1. Read the build line that vetting prints from $X$'s manifest (`release <version>; built with <tag> <commit>; aptos <version>`).
 2. `git checkout <tag>` in a clean tree.
 3. Install that exact aptos CLI version.
-4. Run `ace version vet <X>` again. The output names both your sources (`git describe`) and your aptos version.
+4. Run `ace contract vet <X>` again. The output names both your sources (`git describe`) and your aptos version.
 
 **What vetting does not prove.**
 
 - It shows that $X$ runs the sources at that tag. It does not review those sources.
-- It cannot show that $X$'s epoch change works. A version whose epoch change is broken can never hand over to a fixed one: the switch away from it runs in its own code. **Every version must complete a full epoch change on a test network before a committee votes it in**, ideally one that reshares a secret and changes the committee.
+- It cannot show that $X$'s epoch change works. A contract whose epoch change is broken can never hand over to a fixed one: the switch away from it runs in its own code. **Every contract must complete a full epoch change on a test network before a committee votes it in**, ideally one that reshares a secret and changes the committee.
 
-## 4. Switch versions (and other epoch changes)
+## 4. Switch contracts (and other epoch changes)
 
-A version switch is an ordinary epoch change whose spec names another version.
+A contract switch is an ordinary epoch change whose spec names another contract.
 
 1. **Test first.** Deploy $X$ on a test deployment, switch to it, and let it complete a full epoch change there.
-2. **Propose.** A current committee member vets $X$ (§3), then runs `ace proposal new --next-version <X>`, edits the template (committee, epoch duration, secrets to keep, new secrets) and saves. Or `ace proposal new <file.toml>` with `version = "<X>"` in the file. The proposal counts as the proposer's vote. One proposal per node per epoch, none while an epoch change runs.
+2. **Propose.** A current committee member vets $X$ (§3), then runs `ace proposal new --next-contract <X>`, edits the template (committee, epoch duration, secrets to keep, new secrets) and saves. Or `ace proposal new <file.toml>` with `contract = "<X>"` in the file. The proposal counts as the proposer's vote. One proposal per node per epoch, none while an epoch change runs.
 3. **Vote.** The other members each vet $X$ (§3), then run `ace proposal review` (interactive) or `ace proposal vote <session>`. The proposal passes with $n - f$ votes, $f = \lfloor (n-1)/3 \rfloor$.
-4. **Epoch change.** The whole epoch change (DKG for new secrets, DKR for kept ones) runs in the current version. If it FAILS, nothing switches and the network stays in the current epoch and version.
-5. **Handover.** When it is DONE, the current version starts the new epoch, records $X$ as its successor and calls `core::update`: $C$ now points at $X$ with the handoff of the new epoch.
-6. **Activation.** Every committee member's node submits `X::network::activate()` until it sees $X$ active (the first one wins; the others' `E_ALREADY_ACTIVE` aborts are ignored); anyone else may submit it too. From then on $X$ is live and the old version accepts no transactions.
+4. **Epoch change.** The whole epoch change (DKG for new secrets, DKR for kept ones) runs in the current contract. If it FAILS, nothing switches and the network stays in the current epoch and contract.
+5. **Handover.** When it is DONE, the current contract starts the new epoch, records $X$ as its successor and calls `core::update`: $C$ now points at $X$ with the handoff of the new epoch.
+6. **Activation.** Every committee member's node submits `X::network::activate()` until it sees $X$ active (the first one wins; the others' `E_ALREADY_ACTIVE` aborts are ignored); anyone else may submit it too. From then on $X$ is live and the old contract accepts no transactions.
 
-`ace network-status [-w]` shows the core, the running version and its release, and, during an epoch change, the next version (marked `(version switch)`).
+`ace network-status [-w]` shows the core, the running contract and its release, and, during an epoch change, the next contract (marked `(contract switch)`).
 
 ## 5. What node operators see
 
-Nothing to do: no restart, no configuration change. The node reads through the core every iteration (every 5 seconds).
+Nothing to do: no restart, no configuration change. The node reads through the core every iteration (every 5 seconds). Its log calls a contract a *version*.
 
 | Log line | Meaning |
 |---|---|
-| `version <X> runs the network` | Normal operation on $X$ |
+| `version <X> runs the network` | Normal operation on contract $X$ |
 | `version <X> is current but not activated: using its handoff until it is` | After a handover, before activation. The node keeps serving requests with the keys and shares of the current epoch change |
-| `activated version <X>` | This node submitted the activation |
+| `activated version <X>` | This node submitted the activation of contract $X$ |
 | `no state store: maintaining the network only (no PQ secrets)` | Started without `--state-store`: the node only activates and touches the network |
 
-Requests are served throughout: envelopes and shares are named by epoch change, not by version, and the handoff carries the current and previous epoch change and the epoch keys.
+Requests are served throughout: envelopes and shares are named by epoch change, not by contract, and the handoff carries the current and previous epoch change and the epoch keys.
 
-**Endpoints.** A node's endpoints are a long-term resource under its own account (`ace_core::worker_config`, in the core, so it does not depend on the version). A node with a state store registers them at startup when they differ from what is registered (`--user-endpoint` / `ACE_USER_ENDPOINT`: where clients send requests; `--peer-endpoint` / `ACE_PEER_ENDPOINT`: where the other nodes pull what its protocols serve), and a change is a restart with the new ones (`ace node edit` restarts or redeploys the node). The handoff carries the user endpoints the new committee had registered when the epoch was set up. The epoch key is registered with each epoch-change attempt, so a node outside the committee needs nothing on chain but its endpoints, registered when it starts, before it is proposed.
+**Endpoints.** A node's endpoints are a long-term resource under its own account (`ace_core::worker_config`, in the core, so it does not depend on the contract). A node with a state store registers them at startup when they differ from what is registered (`--user-endpoint` / `ACE_USER_ENDPOINT`: where clients send requests; `--peer-endpoint` / `ACE_PEER_ENDPOINT`: where the other nodes pull what its protocols serve), and a change is a restart with the new ones (`ace node edit` restarts or redeploys the node). The handoff carries the user endpoints the new committee had registered when the epoch was set up. The epoch key is registered with each epoch-change attempt, so a node outside the committee needs nothing on chain but its endpoints, registered when it starts, before it is proposed.
 
 ## 6. Node flags
 
 | Flag | Env / `ACE_CONFIG_JSON` key | Meaning |
 |---|---|---|
 | `--mode` | | `monolith` (default), `maintainer` or `handler` |
-| `--ace-deployment-addr` | | **The core address $C$**, never a version address |
+| `--ace-deployment-addr` | | **The core address $C$**, never a contract address |
 | `--ace-deployment-api` | | Aptos fullnode of the deployment's chain |
 | `--ace-deployment-apikey` | `ACE_DEPLOYMENT_APIKEY` / `deploymentApiKey` | Its API key |
 | `--ace-deployment-gaskey` | `ACE_DEPLOYMENT_GASKEY` / `deploymentGasKey` | Gas-station key for sponsored transactions |
@@ -172,7 +172,7 @@ The CLI refuses a store that another node profile already uses.
 
 ### Runtimes
 
-`ace node new` generates the node's account and sets its state store and both endpoints. Before it starts the node it makes sure the account can pay for transactions (a faucet, a gas station key, or it waits for you to send APT): the node registers both endpoints by transaction when it starts. Then it starts the node, or prints the `docker run` / Cloud Run deploy script and offers to run it. It ends by printing `<account address> <user endpoint>`: give that line to the deployment operator (first committee, [§1](#1-genesis-core-and-first-version)) or to the committee member who proposes adding the node.
+`ace node new` generates the node's account and sets its state store and both endpoints. Before it starts the node it makes sure the account can pay for transactions (a faucet, a gas station key, or it waits for you to send APT): the node registers both endpoints by transaction when it starts. Then it starts the node, or prints the `docker run` / Cloud Run deploy script and offers to run it. It ends by printing `<account address> <user endpoint>`: give that line to the deployment operator (first committee, [§1](#1-genesis-core-and-first-contract)) or to the committee member who proposes adding the node.
 
 | Runtime | Processes | Ports | User endpoint (default) | Peer endpoint (default) |
 |---|---|---|---|---|
@@ -206,7 +206,16 @@ When Cloud Run redeploys the Maintainer (`ace node edit`, a new image), it start
 
 #### Images
 
-Published images (`aptoslabs/ace-node`) are built with `NETWORK_NODE_FEATURES=state-store-all`, so they include every state store backend. A custom image needs `--build-arg NETWORK_NODE_FEATURES=…` for any store other than `file://` ([`state-store.md`](./state-store.md#backends-and-build-features)).
+A Docker or Cloud Run node needs an image of this checkout's major release: a node of another major cannot run this release's contracts. `ace node new` defaults to the newest published `aptoslabs/ace-node` image whose tag is `X.Y.Z` with the major of this checkout's release (the release tag at HEAD, else `NEXT_RELEASE`); `ace image ls` lists the published tags. When there is none, the form's `image` is empty and must be set, and without the editor `--image` is required. To build an image, from the repository root:
+
+```sh
+docker build -f worker-components/network-node/Dockerfile \
+  --build-arg NETWORK_NODE_FEATURES=state-store-all -t <image> .
+```
+
+A Docker node can run it from the local image store; for Cloud Run, push it to a registry Cloud Run can pull from. `ace node edit` keeps the node's image unless you change it.
+
+Published images are built with `NETWORK_NODE_FEATURES=state-store-all`, so they include every state store backend. A custom image needs `--build-arg NETWORK_NODE_FEATURES=…` for any store other than `file://` ([`state-store.md`](./state-store.md#backends-and-build-features)).
 
 #### Checking a node
 
@@ -226,7 +235,7 @@ A PQ session lists the key of every holder, and each holder's endpoint is a reso
 | `network-node pq-recon` | A holder of a `pq_recon` session: aggregate, reconstruct, vote, serve the result | `--recon-session` |
 | `network-node pq-epoch-change` | One committee's side of an epoch-change attempt: register the epoch key, run the DKGs and DKRs it creates, until it is over | `--epoch-change-session`, `--role source\|incoming` (`--register` with `source`) |
 
-The common flags are `--ace-deployment-api`, `--ace-deployment-apikey`, `--ace-deployment-addr` (the deployment's core address; the node reads which version runs the network from it), `--account-addr`, `--account-sk`, `--state-store` and `--peer-port` (the port of the maintainer data server, for the commands that serve: the dealer, `pq-dkg`, `pq-dkr-src`, `pq-recon`, `pq-epoch-change`; they and the protocols they start serve there, and the peer endpoint the node registered must reach it). Every command also takes `--tag` and `--old-tag` (the latter for material derived from an old share: a DKR's old holders, the first segment of a dual VSS session): opaque strings a maintainer erases the command's material by. A parent protocol passes its own tags to the protocols it starts; a command run by hand needs none and its material is then never erased by the maintainer. `--pke-dk` is the decryption key of the key the session lists for the node (`pke.DecryptionKey.toBytes()`, hex). Everything else (a holder's positions, the dealer and its endpoint, the commitments, the sources of a reconstruction) the commands read from the session. A protocol that contains others runs them in its own process, the same way the commands above do: `pq-dkg` runs the dealer and holders of its VSS sessions, `pq-dkr-src` runs those and `pq-recon`. A process serves one account, with one state store and one peer port: the protocols it runs share them. A command that serves keeps serving peers until it is stopped. The sessions are created by `pq_vss::new_session_entry` / `new_dual_session_entry`, `pq_dkg::new_session_entry` and `pq_dkr::new_session_entry`, which take the holders' keys as BCS `vector<Option<HolderInfo>>` (the endpoints come from `worker_config`); a DKR creates its dual VSS sessions and, when the dealing phase is over, its `pq_recon` session itself.
+The common flags are `--ace-deployment-api`, `--ace-deployment-apikey`, `--ace-deployment-addr` (the deployment's core address; the node reads which contract runs the network from it), `--account-addr`, `--account-sk`, `--state-store` and `--peer-port` (the port of the maintainer data server, for the commands that serve: the dealer, `pq-dkg`, `pq-dkr-src`, `pq-recon`, `pq-epoch-change`; they and the protocols they start serve there, and the peer endpoint the node registered must reach it). Every command also takes `--tag` and `--old-tag` (the latter for material derived from an old share: a DKR's old holders, the first segment of a dual VSS session): opaque strings a maintainer erases the command's material by. A parent protocol passes its own tags to the protocols it starts; a command run by hand needs none and its material is then never erased by the maintainer. `--pke-dk` is the decryption key of the key the session lists for the node (`pke.DecryptionKey.toBytes()`, hex). Everything else (a holder's positions, the dealer and its endpoint, the commitments, the sources of a reconstruction) the commands read from the session. A protocol that contains others runs them in its own process, the same way the commands above do: `pq-dkg` runs the dealer and holders of its VSS sessions, `pq-dkr-src` runs those and `pq-recon`. A process serves one account, with one state store and one peer port: the protocols it runs share them. A command that serves keeps serving peers until it is stopped. The sessions are created by `pq_vss::new_session_entry` / `new_dual_session_entry`, `pq_dkg::new_session_entry` and `pq_dkr::new_session_entry`, which take the holders' keys as BCS `vector<Option<HolderInfo>>` (the endpoints come from `worker_config`); a DKR creates its dual VSS sessions and, when the dealing phase is over, its `pq_recon` session itself.
 
 ## 7. Reading rule (for any reader)
 
@@ -234,4 +243,4 @@ The common flags are `--ace-deployment-api`, `--ace-deployment-apikey`, `--ace-d
 2. `X::network::state_view_bcs()`. If $X$ is not activated yet (`X::network::is_active()` is false), use `C::core::handoff()` instead: it holds the epoch, committee, endpoints, epoch keys and secrets $X$ will import.
 3. If the view names a `successor`, the core moved between the two reads: start again.
 
-Never cache $X$ across reads. Send transactions to $X$; any other version aborts them. Formats: [`../auditor/wire-formats.md`](../auditor/wire-formats.md) §4.
+Never cache $X$ across reads. Send transactions to $X$; any other contract aborts them. Formats: [`../auditor/wire-formats.md`](../auditor/wire-formats.md) §4.

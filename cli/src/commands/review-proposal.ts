@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * `ace proposal review` — a live view of one proposal with a [V]ote key. A version switch shows
- * the command that vets the proposed version (`ace version vet <address>`); vetting it is the
+ * `ace proposal review` — a live view of one proposal with a [V]ote key. A contract switch shows
+ * the command that vets the proposed contract (`ace contract vet <address>`); vetting it is the
  * operator's own step before pressing [V].
  */
 

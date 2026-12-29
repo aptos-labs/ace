@@ -5,12 +5,14 @@
 
 import type { S3Credentials, TrackedNode } from '../config.js';
 import { MAX_ENDPOINT_BYTES } from '../genesis.js';
+import { checkoutReleaseMajor, missingImageError } from '../node-image.js';
 import type { Scheme } from '../node-schemes/index.js';
 import { localProfilePorts, monolithPortsError, profilePortsError } from './ports.js';
 import { isSingleHostBackend, storeBackend, storeLocalDir } from './state-store.js';
 
-/** The state store, endpoints and ports of a node. */
+/** The image, state store, endpoints and ports of a node. */
 export interface RuntimeChoice {
+    image?: string;
     stateStore?: string;
     stateStoreS3?: S3Credentials;
     userEndpoint?: string;
@@ -73,6 +75,8 @@ function portErrors(r: RuntimeChoice, others: TrackedNode[]): string[] {
  */
 export function runtimeErrors(scheme: Scheme, r: RuntimeChoice, others: TrackedNode[]): string[] {
     const errors = storeErrors(scheme, r, others);
+    const needsImage = scheme === 'docker-monolith' || scheme === 'gcp-cloudrun-microservices';
+    if (needsImage && !r.image) errors.unshift(missingImageError(checkoutReleaseMajor()));
     const needsEndpoints = scheme !== 'gcp-cloudrun-microservices';
     for (const [label, url] of [['user endpoint', r.userEndpoint], ['peer endpoint', r.peerEndpoint]] as const) {
         if (url) {

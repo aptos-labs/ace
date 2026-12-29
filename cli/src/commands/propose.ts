@@ -18,7 +18,7 @@ export type ProposeOptions = {
     profile?: string;
     account?: string;
     file?: string;
-    nextVersion?: string;
+    nextContract?: string;
 };
 
 /** Why this node cannot propose now, if it cannot. */
@@ -32,10 +32,10 @@ function cannotPropose(node: TrackedNode, view: networkView.StateView): string |
 
 async function draftFor(opts: ProposeOptions, view: networkView.StateView): Promise<ProposalDraft | null> {
     if (!opts.file) {
-        const next = opts.nextVersion ? AccountAddress.fromString(opts.nextVersion).toStringLong() : undefined;
+        const next = opts.nextContract ? AccountAddress.fromString(opts.nextContract).toStringLong() : undefined;
         return buildProposalFor(view, next);
     }
-    if (opts.nextVersion) throw new Error('--next-version fills the editor template; with a file, set `version` in the file.');
+    if (opts.nextContract) throw new Error('--next-contract fills the editor template; with a file, set `contract` in the file.');
     return proposalFromFile(opts.file, view);
 }
 
@@ -60,7 +60,7 @@ export async function proposeCommand(opts: ProposeOptions): Promise<void> {
     const view = await client.getStateView();
     console.log(`\nNode       ${node.alias ? `${node.alias}  (${node.accountAddr})` : node.accountAddr}`);
     console.log(`Core       ${client.coreAddr}`);
-    console.log(`Version    ${view.version.toStringLong()}`);
+    console.log(`Contract   ${view.version.toStringLong()}`);
     console.log(`Network    ${deriveRpcLabel(node.rpcUrl)}`);
     console.log(`ACE epoch  ${view.epoch}\n`);
     const blocked = cannotPropose(node, view);

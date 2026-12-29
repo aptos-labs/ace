@@ -18,7 +18,7 @@ const registry: RegistryPackage[] = [
 ];
 const onChain = [{ name: 'network', bytecode: 'C3' }, { name: 'pke', bytecode: 'a1b2' }, { name: 'handoff', bytecode: 'd4' }];
 
-describe('version vetting', () => {
+describe('contract vetting', () => {
     it('passes an exact match with a zero key', () => {
         assert.deepEqual(vet({ authKey: ZERO_KEY, registry, onChainModules: onChain, rebuilt }), []);
     });

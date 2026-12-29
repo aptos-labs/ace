@@ -6,17 +6,17 @@ import { describe, it } from 'node:test';
 import { AccountAddress } from '@aptos-labs/ts-sdk';
 import { networkView } from '@aptos-labs/ace-sdk';
 
-import { validateProposalToml } from './proposal.js';
+import { generateTemplate, validateProposalToml } from './proposal.js';
 
 const addr = (k: number) => AccountAddress.fromString('0x' + k.toString(16).padStart(64, '0'));
 const hexAddr = (k: number) => k.toString(16).padStart(64, '0');
-const VERSION = 0xbeef;
+const CONTRACT = 0xbeef;
 const SECRET = new networkView.Secret(addr(0xa1), addr(0xa0), 16n, 'pq');
 
 function view(n = 4, secrets = [SECRET]): networkView.StateView {
     const nodes = Array.from({ length: n }, (_, i) => new networkView.NodeView(addr(i + 1), `http://n${i + 1}`, undefined));
     return new networkView.StateView(
-        addr(VERSION), undefined, 7, 0n, 60_000_000n, nodes, secrets, undefined, undefined,
+        addr(CONTRACT), undefined, 7, 0n, 60_000_000n, nodes, secrets, undefined, undefined,
         nodes.map(() => undefined), undefined,
     );
 }
@@ -36,7 +36,7 @@ describe('proposal TOML', () => {
     it('becomes the EpochSpec bytes network::new_proposal takes', () => {
         const draft = validateProposalToml(toml({}), view())!;
         const expected = [
-            '00', hexAddr(VERSION),
+            '00', hexAddr(CONTRACT),
             '05', ...[1, 2, 3, 4, 5].map(hexAddr),
             '7800000000000000',
             '01', hexAddr(0xa1),
@@ -47,11 +47,27 @@ describe('proposal TOML', () => {
         assert.equal(draft.targetEpoch, 7);
     });
 
-    it('defaults the version to the current one and accepts another', () => {
-        assert.ok(validateProposalToml(toml({}), view())!.spec.version.equals(addr(VERSION)));
-        const other = validateProposalToml(toml({ version: `"${addr(0xc0de).toStringLong()}"` }), view())!;
+    it('defaults the contract to the current one and accepts another', () => {
+        assert.ok(validateProposalToml(toml({}), view())!.spec.version.equals(addr(CONTRACT)));
+        const other = validateProposalToml(toml({ contract: `"${addr(0xc0de).toStringLong()}"` }), view())!;
         assert.ok(other.spec.version.equals(addr(0xc0de)));
-        assert.throws(() => validateProposalToml(toml({ version: '"0x0"' }), view()), /version: must not be 0x0/);
+        assert.throws(() => validateProposalToml(toml({ contract: '"0x0"' }), view()), /contract: must not be 0x0/);
+        assert.throws(() => validateProposalToml(toml({ contract: '"zz"' }), view()), /contract: invalid address/);
+    });
+
+    it('fills the template\'s `contract` line with --next-contract', () => {
+        const filled = (t: string) => t.replace('description = ""', 'description = "switch"');
+        const stay = validateProposalToml(filled(generateTemplate(view())), view())!;
+        assert.ok(stay.spec.version.equals(addr(CONTRACT)));
+        const next = addr(0xc0de).toStringLong();
+        const template = generateTemplate(view(), next);
+        assert.match(template, new RegExp(`^contract = "${next}"$`, 'm'));
+        assert.ok(validateProposalToml(filled(template), view())!.spec.version.equals(addr(0xc0de)));
+    });
+
+    it('has no `version` key: the contract is `contract`', () => {
+        const old = toml({ version: `"${addr(0xc0de).toStringLong()}"` });
+        assert.throws(() => validateProposalToml(old, view()), /version: unknown field \(expected description, contract, /);
     });
 
     it('rejects thresholds, micros and unknown fields', () => {

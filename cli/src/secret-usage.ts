@@ -6,7 +6,7 @@ import { network as aceNetwork } from '@aptos-labs/ace-sdk';
 /** `secret_usage::MAX_NOTE_BYTES`. */
 const MAX_NOTE_BYTES = 256;
 
-/** The primitives this version supports (`ace::secret_usage`): the post-quantum threshold PRF. */
+/** The primitives this contract supports (`ace::secret_usage`): the post-quantum threshold PRF. */
 const PRIMITIVES = [
     {
         id: aceNetwork.PRIMITIVE_PILVI_DPRF_13824_Q318,

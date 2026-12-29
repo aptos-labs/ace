@@ -178,11 +178,11 @@ Anyone can deploy a version; deploying gives no power over the network.
 2. $D$ publishes the eight packages in the order of §1.4 with `aptos move publish --sender-account X --named-addresses ace=X,ace_core=C,deployer=D`.
 3. Publishing `network` runs its `init_module`, which takes $X$'s signer capability and zeroes $X$'s authentication key. $D$ can no longer sign for $X$.
 
-`X::network::deployer()` returns $D$. The CLI does all of it with `ace version deploy` ([`../operators/deployment.md`](../operators/deployment.md)).
+`X::network::deployer()` returns $D$. The CLI does all of it with `ace contract deploy` ([`../operators/deployment.md`](../operators/deployment.md)).
 
 ### 2.7 Vetting a version
 
-Before backing a switch, each committee member checks the target address $X$ with `ace version vet` (a manual step; `ace proposal new/review/vote` do not run it):
+Before backing a switch, each committee member checks the target address $X$ with `ace contract vet` (a manual step; `ace proposal new/review/vote` do not run it):
 
 | Check | Why |
 |---|---|

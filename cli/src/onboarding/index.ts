@@ -19,7 +19,7 @@ import { storeBackend } from '../node-runtime/state-store.js';
 import { assertRuntime } from '../node-runtime/validate.js';
 import { ensureAccountFunded, needsManualFunding } from './funding.js';
 import {
-    defaultGcpProject, defaultRepoPath, latestImageTag, networkDetailsFromOptions, promptNetworkDetails, type NetworkDetails,
+    defaultGcpProject, defaultRepoPath, latestReleaseImage, networkDetailsFromOptions, promptNetworkDetails, type NetworkDetails,
 } from './network.js';
 import { isNonInteractiveNodeNew, parsedFormFromOptions, schemeFromOptions, type NodeNewOptions } from './options.js';
 import { nodeFromForm } from './profile.js';
@@ -40,7 +40,7 @@ async function templateInputs(s: Setup, options: NodeNewOptions): Promise<Templa
     const onThisMachine = platform === 'local' || platform === 'docker';
     const given = options.port && options.peerPort;
     const ports = onThisMachine && !given ? (await allocatePorts(2, localProfilePorts(s.others))).map(String) as [string, string] : undefined;
-    const image = s.scheme === 'metadata-management-only' || platform === 'local' ? '' : options.image ?? await latestImageTag();
+    const image = s.scheme === 'metadata-management-only' || platform === 'local' ? undefined : options.image ?? await latestReleaseImage();
     return {
         identity: { accountAddr: s.profile.accountAddr },
         blob: { ...s.net, nodeRpcUrl: platform === 'docker' ? dockerRpcUrl(s.net.rpcUrl) : undefined },

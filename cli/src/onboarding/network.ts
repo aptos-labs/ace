@@ -6,7 +6,8 @@
 import { input } from '@inquirer/prompts';
 import { execSync } from 'child_process';
 
-import { fetchTagsRaw } from '../docker-hub.js';
+import { MAX_TAGS, fetchTagsRaw } from '../docker-hub.js';
+import { checkoutReleaseMajor, newestReleaseImage } from '../node-image.js';
 import { resolveDeployment } from '../resolve-profile.js';
 import type { NodeNewOptions } from './options.js';
 
@@ -83,13 +84,18 @@ export function defaultRepoPath(): string | undefined {
     return undefined;
 }
 
-/** Best-effort lookup of the latest aptoslabs/ace-node tag from Docker Hub. */
-export async function latestImageTag(): Promise<string> {
+/**
+ * The newest published aptoslabs/ace-node image of this checkout's release major (best effort);
+ * undefined if none is published, Docker Hub cannot be reached or the release cannot be read.
+ */
+export async function latestReleaseImage(): Promise<string | undefined> {
+    const major = checkoutReleaseMajor();
+    if (major === undefined) return undefined;
     try {
-        const tags = await fetchTagsRaw(1);
-        if (tags.length > 0) return `aptoslabs/ace-node:${tags[0]!.name}`;
-    } catch { /* fall through */ }
-    return 'aptoslabs/ace-node:latest';
+        return newestReleaseImage((await fetchTagsRaw(MAX_TAGS)).map(t => t.name), major);
+    } catch {
+        return undefined;
+    }
 }
 
 export async function promptNetworkDetails(): Promise<NetworkDetails> {

@@ -23,7 +23,7 @@ The network is **permissioned**. The committee admits and removes nodes, creates
 |-------|----------------|--------------------------|
 | **App developer** | The Aptos module with the `on_ace_prf_request` view | A view that returns `true` only for legitimate requests, and only for proofs that bind the request's response key (§7). **Their module is the access gate; the network enforces what it says.** |
 | **Requester** | Whatever proof the app accepts | Nothing; the app's view checks every request. ACE does not authenticate requesters. |
-| **Node operator** | An Ed25519 account key; one X-Wing key per epoch change; a Shamir share of every current secret; the state store holding seeds and shares | Running a node that (a) deals and receives honestly in epoch changes, (b) releases a partial only for requests the app's view accepts, (c) erases what the protocol says to erase; and vetting a version (`ace version vet`) before voting for it. |
+| **Node operator** | An Ed25519 account key; one X-Wing key per epoch change; a Shamir share of every current secret; the state store holding seeds and shares | Running a node that (a) deals and receives honestly in epoch changes, (b) releases a partial only for requests the app's view accepts, (c) erases what the protocol says to erase; and vetting a version (`ace contract vet`) before voting for it. |
 | **Deployment operator** | The core account's key | Publishing the core and running a correct genesis. No power afterwards: `core::initialize` runs once, and the core is immutable. |
 | **Version deployer** | Nothing after the deployment | Nothing; vetting shows the version's account has no key and its code matches the sources ([`protocols.md`](./protocols.md) §2.7). |
 | **RPC provider** | The fullnode API a node or client reads | **Trusted to return correct view results and chain state.** The weakest link; see §3. |
@@ -67,7 +67,7 @@ Each recipient checks its opening against the hash commitment and the Π_LA rela
 
 > **Only code the committee voted in runs the network, and nobody can change it afterwards.**
 
-The core and every package of a version are immutable; a version's account key is zero once it is deployed; the core moves only by the current version's own code at the end of an epoch change a proposal started. Each committee member vets the target version (`ace version vet`) before backing the switch ([`protocols.md`](./protocols.md) §2.7).
+The core and every package of a version are immutable; a version's account key is zero once it is deployed; the core moves only by the current version's own code at the end of an epoch change a proposal started. Each committee member vets the target version (`ace contract vet`) before backing the switch ([`protocols.md`](./protocols.md) §2.7).
 
 ---
 

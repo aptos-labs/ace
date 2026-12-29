@@ -11,6 +11,7 @@ import { profileDefaultCommand, profileDeleteCommand, profileListCommand } from 
 import { loadConfig, saveConfig } from '../config.js';
 import { storeBackend } from '../node-runtime/state-store.js';
 import { isNonInteractiveNodeNew, runOnboarding, type NodeNewOptions } from '../onboarding/index.js';
+import { CORE_AND_CONTRACT_HELP } from './contract.js';
 import { action, aliasOrAccount, withConsoleLogToStderr } from './run.js';
 
 type NodeNewFlags = NodeNewOptions & { json?: boolean; setDefault?: boolean };
@@ -63,7 +64,7 @@ function registerNodeNew(cmd: Command): void {
         .option('--peer-port <port>', 'Peer port (docker, local; default: the next free port)')
         .option('--repo-path <path>', 'ACE checkout to build network-node from (local; default: this checkout)')
         .option('--container-name <name>', 'Docker container name (docker)')
-        .option('--image <image>', 'Node image, e.g. aptoslabs/ace-node:3.1.0 (docker, gcp)')
+        .option('--image <image>', 'Node image (docker, gcp; default: the newest published aptoslabs/ace-node X.Y.Z of this checkout\'s release major, required when there is none)')
         .option('--project <id>', 'GCP project ID')
         .option('--region <region>', 'Cloud Run region')
         .option('--maintainer-service-name <name>', 'Cloud Run Maintainer service name (the peer endpoint)')
@@ -96,6 +97,7 @@ export function registerNode(program: Command): void {
         .option('-a, --account <addr>', 'Account address of the profile to use')
         .option('-w, --watch', 'Continuously refresh (press Q to quit)')
         .option('--reveal', 'Show secret values (keys, API key) in plaintext')
+        .addHelpText('after', CORE_AND_CONTRACT_HELP)
         .action(action((opts: { profile?: string; account?: string; watch?: boolean; reveal?: boolean }) => nodeStatusCommand(opts)));
     cmd.command('log')
         .description('Stream or query node logs (docker / gcp / local)')

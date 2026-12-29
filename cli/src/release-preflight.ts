@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Release preflight for commands that publish Move packages (`deployment new`, `version deploy`).
+ * Release preflight for commands that publish Move packages (`deployment new`, `contract deploy`).
  *
  * By default the repository must be a clean tree at a release tag (`vX.Y.Z`), so anyone can later
- * check out the tag and rebuild bit-identical bytecode (which `ace version vet` does). For local
+ * check out the tag and rebuild bit-identical bytecode (which `ace contract vet` does). For local
  * experiments only, `ACE_DEPLOYMENT_NEW_SKIP_TAG_CHECK=1` allows a dirty tree and, at an untagged
  * commit, takes the release version from `<repo>/NEXT_RELEASE` (tag `untagged-<sha>`).
  */
@@ -42,6 +42,22 @@ function readNextReleaseVersion(): string {
     return m[1]!;
 }
 
+function tagsAtHead(): string[] {
+    return git(['tag', '--points-at', 'HEAD']).split('\n').filter(Boolean);
+}
+
+/**
+ * This checkout's release number (X.Y.Z): the release tag at HEAD, else `NEXT_RELEASE`;
+ * undefined if neither can be read.
+ */
+export function checkoutRelease(): string | undefined {
+    let tags: string[] = [];
+    try { tags = tagsAtHead(); } catch { /* not a git checkout */ }
+    const tagged = tags.map(t => t.replace(/^v/, '')).find(t => /^\d+\.\d+\.\d+$/.test(t));
+    if (tagged) return tagged;
+    try { return readNextReleaseVersion(); } catch { return undefined; }
+}
+
 function requireCleanTree(command: string): void {
     let status: string;
     try {
@@ -74,9 +90,9 @@ function untaggedError(command: string, commit: string): Error {
 export function releasePreflight(command: string): ReleaseInfo {
     requireCleanTree(command);
     const commit = git(['rev-parse', 'HEAD']);
-    const tagsAtHead = git(['tag', '--points-at', 'HEAD']).split('\n').filter(Boolean);
-    if (tagsAtHead.length > 0) {
-        const releaseTag = tagsAtHead.find(t => /^v?\d+\.\d+\.\d+/.test(t)) ?? tagsAtHead[0]!;
+    const tags = tagsAtHead();
+    if (tags.length > 0) {
+        const releaseTag = tags.find(t => /^v?\d+\.\d+\.\d+/.test(t)) ?? tags[0]!;
         const version = releaseTag.replace(/^v/, '');
         if (!/^\d+\.\d+\.\d+$/.test(version)) {
             throw new Error(
@@ -100,7 +116,7 @@ export function printRelease(r: ReleaseInfo): void {
     console.log('Repository state:');
     console.log(`  tag    : ${r.tag}`);
     console.log(`  commit : ${r.commit.slice(0, 12)}`);
-    console.log(`  version: ${r.version}  (${source}; stamped into every Move.toml)`);
+    console.log(`  release: ${r.version}  (${source}; stamped into every Move.toml)`);
     console.log();
 }
 

@@ -98,7 +98,7 @@ function networkSection(node: TrackedNode, view: networkView.StateView | Error):
     const idx = view.nodeIndex(AccountAddress.fromString(node.accountAddr));
     const lines = [
         `${B}Network${R}  ${deriveRpcLabel(node.rpcUrl)}  |  Epoch ${view.epoch}  ${epochTimer(view)}`,
-        `  Version  : ${view.version.toStringLong()}`,
+        `  Contract : ${view.version.toStringLong()}`,
         `  Status   : ${membership(node, view)}`,
     ];
     const active = view.activeProposals();

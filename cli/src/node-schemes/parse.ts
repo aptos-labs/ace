@@ -6,6 +6,7 @@
 import { parse as parseToml } from 'smol-toml';
 
 import type { ChainRpcOverrides } from '../config.js';
+import { checkoutReleaseMajor, missingImageError } from '../node-image.js';
 import type { Scheme } from './index.js';
 import { CHAIN_RPC_KEYS } from './lines.js';
 
@@ -40,19 +41,22 @@ const FORBIDDEN_TOP = new Set([
 interface SchemaField {
     required: boolean;
     type: 'string' | 'number';
+    /** Why a missing or empty value is refused, if more than "required". */
+    missing?: () => string;
 }
 
 const opt = { required: false, type: 'string' } as const;
 const req = { required: true, type: 'string' } as const;
 const reqNum = { required: true, type: 'number' } as const;
+const image: SchemaField = { ...req, missing: () => missingImageError(checkoutReleaseMajor()) };
 const COMMON = { alias: opt, rpcApiKey: opt, gasStationKey: opt, userEndpoint: opt, peerEndpoint: opt };
 
 const SCHEMA: Record<Scheme, Record<string, SchemaField>> = {
     'gcp-cloudrun-microservices': {
-        ...COMMON, image: req, project: req, region: req, maintainerServiceName: req, handlerServiceName: req,
+        ...COMMON, image, project: req, region: req, maintainerServiceName: req, handlerServiceName: req,
         handlerMaxInstances: reqNum, stateStore: req, s3AccessKeyId: opt, s3SecretAccessKey: opt,
     },
-    'docker-monolith': { ...COMMON, image: req, containerName: req, port: req, peerPort: req, stateStore: opt },
+    'docker-monolith': { ...COMMON, image, containerName: req, port: req, peerPort: req, stateStore: opt },
     'local-build-monolith': { ...COMMON, repoPath: req, port: req, peerPort: req, logMaxMb: reqNum, stateStore: opt },
     'metadata-management-only': { ...COMMON, stateStore: req, userEndpoint: req, peerEndpoint: req },
 };
@@ -74,6 +78,7 @@ function checkKeys(scheme: Scheme, doc: Record<string, unknown>): void {
 }
 
 function readField(k: string, f: SchemaField, v: unknown): string | number | undefined {
+    if (f.required && f.missing && (v === undefined || v === '')) throw new Error(f.missing());
     if (v === undefined) {
         if (f.required) throw new Error(`Required field "${k}" is missing (uncomment it and set a value).`);
         return undefined;

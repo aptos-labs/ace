@@ -54,13 +54,13 @@ function maybeHint(msg: string, raw: unknown): string {
             `\n\nHint: the gas station rejected this transaction's entry function. If you're using a Geomi\n` +
             `gas station, check the allowlist for this station at https://geomi.dev → "Gas Stations" →\n` +
             `<your station> → "Allowed functions". Nodes call these entry functions of the running\n` +
-            `version <v>:\n` +
+            `contract <v>:\n` +
             `  • <v>::network::touch, <v>::network::new_proposal, <v>::voting::vote\n` +
             `  • <v>::epoch_change::register\n` +
             `  • <v>::pq_vss::on_share_holder_ack, <v>::pq_vss::on_share_holder_ack_at\n` +
             `  • <v>::pq_dkr::on_new_holder_digest\n` +
-            `(<v> is the running version, \`ace network-status\` shows it; it changes when the\n` +
-            `committee switches versions, so update the allowlist before such a switch completes).`
+            `(<v> is the running contract, \`ace network-status\` shows it; it changes when the\n` +
+            `committee switches contracts, so update the allowlist before such a switch completes).`
         );
     }
     // Sequence-number races.

@@ -2,13 +2,13 @@
 
 Post-quantum secrets keep worker state that cannot be re-read from chain: the seed of each epoch key, one share per PQ secret, and what the protocols that produce the shares received and dealt. The maintainer stores it in a persistent key/value store chosen with `--state-store <url>`.
 
-**Without it,** the node holds no secrets: every iteration it still reads the network, activates a new version after a handover and touches the network in its rotating slot ([`deployment.md`](./deployment.md#5-what-node-operators-see)), but it registers neither its endpoints nor a key, takes no part in PQ DKG/DKR and cannot answer requests. A committee member therefore needs a state store.
+**Without it,** the node holds no secrets: every iteration it still reads the network, activates a new contract after a handover and touches the network in its rotating slot ([`deployment.md`](./deployment.md#5-what-node-operators-see)), but it registers neither its endpoints nor a key, takes no part in PQ DKG/DKR and cannot answer requests. A committee member therefore needs a state store.
 
 **With it,** the maintainer runs the PQ node: at startup it registers the node's endpoints if they changed; it registers a fresh X-Wing key for every epoch-change attempt the node is a holder of (a member of the next committee, or of the current one when the attempt reshares a secret; one transaction each), and takes part in PQ DKG/DKR (see [PQ traffic](#pq-traffic-nodes-serve-recipients-fetch)). The request path reads the epoch keys and shares straight from the store, in the same process or in a handler process that opens the same URL.
 
 ## What is stored
 
-Session material is addressed by the **role** that keeps it and the **session** it is about (`<S>`: the session's address as 64 lowercase hex digits). Epoch-level entries (the X-Wing key's seed, the ledger version) are grouped by **epoch change** `<ec>`: the address of the epoch-change attempt's `epoch_change` session that the worker's X-Wing key is registered for (`network::state_view_bcs()` of the version that runs the network names the current, previous and running ones; every attempt has its own, and it is not the epoch number). No session key says which epoch it belongs to: every directory has a `tag` item, which says it.
+Session material is addressed by the **role** that keeps it and the **session** it is about (`<S>`: the session's address as 64 lowercase hex digits). Epoch-level entries (the X-Wing key's seed, the ledger version) are grouped by **epoch change** `<ec>`: the address of the epoch-change attempt's `epoch_change` session that the worker's X-Wing key is registered for (`network::state_view_bcs()` of the contract that runs the network names the current, previous and running ones; every attempt has its own, and it is not the epoch number). No session key says which epoch it belongs to: every directory has a `tag` item, which says it.
 
 | Item | Size | Key |
 |---|---|---|

@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * The checks that decide whether a version address X may be voted in (pure; `vetting.ts` does
- * the I/O). A version passes iff:
+ * The checks that decide whether a contract address X may be voted in (pure; `vetting.ts` does
+ * the I/O). A contract passes iff:
  *
  * - X's authentication key is zero, so no key can sign for X (`network`'s `init_module` zeroed
  *   it when it took X's signer capability);
- * - `0x1::code::PackageRegistry` at X lists exactly the version's packages, each immutable;
+ * - `0x1::code::PackageRegistry` at X lists exactly the contract's packages, each immutable;
  * - the modules at X are byte-for-byte the modules rebuilt from the local sources with X's
  *   named addresses, none missing and none extra.
  */
@@ -78,7 +78,7 @@ export function compareModules(onChain: ModuleCode[], rebuilt: ModuleCode[]): st
     return problems;
 }
 
-/** Every reason the version fails vetting; empty iff it passes. */
+/** Every reason the contract fails vetting; empty iff it passes. */
 export function vet(input: VettingInput): string[] {
     if (input.rebuilt.length === 0) return ['nothing was rebuilt to compare with'];
     return [

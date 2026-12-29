@@ -8,20 +8,20 @@
  * app `prf-label-keys` whose output never changes once the secret exists. `deployment new` and
  * `proposal review` are interactive; they run as the functions they call below their prompts.
  *
- * 1. Genesis: `deployment new` publishes the core, deploys version V and starts epoch 0 with
+ * 1. Genesis: `deployment new` publishes the core, deploys contract V and starts epoch 0 with
  *    workers 0..3 (1 h epochs). All six workers start their nodes. `ace network-status` shows it.
  * 2. A new secret: `ace proposal new` {a PQ secret} by node-0, `ace proposal vote` by node-1 and
  *    node-2; the DKG sets up epoch 1. Derive: out.
  * 3. Worker 4 joins: {workers 0..4, the secret retained, epochs of D}; the DKR sets up epoch 2.
  * 4. Worker 2 moves: it restarts with new user and peer endpoints and registers them. Derive
  *    (clients find worker 2 at the endpoint epoch 2 lists until the next epoch change). The
- *    operator deploys version X (`ace version deploy`) and vets it (`ace version vet`).
+ *    operator deploys contract X (`ace contract deploy`) and vets it (`ace contract vet`).
  * 5. Scheduled resharing: nobody proposes; epoch 2 runs out and the network reshares on its own
  *    (epoch 3, D again). Every dealing of that DKR succeeded with every holder's ACK (worker 2's
  *    at its new peer endpoint) and every new holder ACKed; epoch 3 lists worker 2's new endpoint
  *    and every node serves a derivation.
- * 6. Switch to X with a member swap: node-1..4 each vet X (`ace version vet`), then `ace proposal
- *    new` {version X, worker 5 for worker 0, 1 h epochs} by node-1, then at once `proposal
+ * 6. Switch to X with a member swap: node-1..4 each vet X (`ace contract vet`), then `ace proposal
+ *    new` {contract X, worker 5 for worker 0, 1 h epochs} by node-1, then at once `proposal
  *    review` + vote by node-2 and `ace proposal vote` by node-3 and node-4. DKR in V, handover,
  *    the nodes activate X.
  * 7. An epoch change inside X: `ace proposal new` by node-5, votes by node-1..3. V's
@@ -30,7 +30,7 @@
 
 import { AccountAddress } from '@aptos-labs/ts-sdk';
 
-import { versionAddress } from '../cli/src/version/deploy.js';
+import { contractAddress } from '../cli/src/contract/deploy.js';
 import { submitExpectAbort } from './common/chain';
 import { USAGE_PQ_PRF } from './common/ace/epoch-spec';
 import { waitForEpoch, waitForHandover, waitForScheduledEpochChange } from './common/ace/governance';
@@ -38,7 +38,7 @@ import { currentVersion, isActive, longHex, nodeAddrs, readNetwork, readStateVie
 import type { StateView } from './common/ace/state-view';
 import { assert, cleanupScenario, hex, log, runScenario, sameBytes, step, waitFor } from './common/helpers';
 import { deriveArgs, endpointsOf, restartNode, setupLifecycle, type Lifecycle } from './common/lifecycle';
-import { ace, DEPLOYMENT_ALIAS, PQ_PRF_PRIMITIVE, proposalNew, proposalVotes, versionVets, type ProposalFile } from './common/operator-cli';
+import { ace, contractVets, DEPLOYMENT_ALIAS, PQ_PRF_PRIMITIVE, proposalNew, proposalVotes, type ProposalFile } from './common/operator-cli';
 import { reviewAndVote } from './common/operator-steps';
 import { assertEpochKeys } from './common/pq';
 import { pqDeriveEventually, waitForAllSharesReady } from './common/pq-derive';
@@ -48,7 +48,7 @@ const HOUR = 3600n;
 /** Epochs from step 3 on, until the switch: one of them runs out (step 5); the next must last
  *  through step 6's proposal and its vetting by four nodes. */
 const D = 600n;
-const X_SEED = 'lifecycle-version-2';
+const X_SEED = 'lifecycle-contract-2';
 const NOT_CURRENT = /E_NOT_CURRENT|0x3000a/;
 
 let l: Lifecycle | undefined;
@@ -70,7 +70,7 @@ function assertEpoch(lc: Lifecycle, s: StateView, idx: number[], secs: bigint, k
     assert(s.secrets.length === 1 && s.secrets[0]!.expectedUsage === USAGE_PQ_PRF, `epoch ${s.epoch}: ${s.secrets.length} secrets`);
     assert(!keypairId || s.secrets[0]!.keypairId.equals(keypairId), `epoch ${s.epoch}: the secret was not retained`);
     assertEpochKeys(s);
-    log(`epoch ${s.epoch} (version ${s.version.toStringLong().slice(0, 10)}…): workers ${idx}, ${secs} s epochs`);
+    log(`epoch ${s.epoch} (contract ${s.version.toStringLong().slice(0, 10)}…): workers ${idx}, ${secs} s epochs`);
 }
 
 /** Derive through the app; once `out` exists, the output must equal it. */
@@ -81,24 +81,24 @@ async function deriveSame(lc: Lifecycle, keypairId: AccountAddress, out: Uint8Ar
     return got;
 }
 
-async function networkStatusShows(lc: Lifecycle, version: AccountAddress, epoch: bigint): Promise<void> {
+async function networkStatusShows(lc: Lifecycle, contract: AccountAddress, epoch: bigint): Promise<void> {
     const out = await ace(lc.cli, ['network-status', '-p', DEPLOYMENT_ALIAS]);
-    assert(out.includes(`Version : ${version.toStringLong()}`) && out.includes(`Epoch ${epoch}`), 'ace network-status shows the network');
+    assert(out.includes(`Contract : ${contract.toStringLong()}`) && out.includes(`Epoch ${epoch}`), 'ace network-status shows the network');
 }
 
-/** `version deploy` X by the operator, then `version vet` X; X waits for a proposal. */
+/** `contract deploy` X by the operator, then `contract vet` X; X waits for a proposal. */
 async function deployAndVetX(lc: Lifecycle): Promise<AccountAddress> {
-    await ace(lc.cli, ['version', 'deploy', '--seed', X_SEED, '--yes', '-p', DEPLOYMENT_ALIAS]);
-    const x = AccountAddress.fromString(versionAddress(lc.operator.accountAddress, X_SEED));
+    await ace(lc.cli, ['contract', 'deploy', '--seed', X_SEED, '--yes', '-p', DEPLOYMENT_ALIAS]);
+    const x = AccountAddress.fromString(contractAddress(lc.operator.accountAddress, X_SEED));
     assert(!(await isActive(x)) && (await currentVersion(lc.core)).equals(lc.v), 'X waits: the core still points at V');
-    await ace(lc.cli, ['version', 'vet', x.toStringLong(), '-p', DEPLOYMENT_ALIAS]);
+    await ace(lc.cli, ['contract', 'vet', x.toStringLong(), '-p', DEPLOYMENT_ALIAS]);
     return x;
 }
 
 async function steps1to3(lc: Lifecycle): Promise<{ keypairId: AccountAddress; out: Uint8Array }> {
     await networkStatusShows(lc, lc.v, 0n);
     step(2, 'A new secret: ace proposal new by node-0, ace proposal vote by node-1 and node-2; DKG; derive');
-    const base = { version: lc.v, secretsToRetain: [], newSecrets: [] };
+    const base = { contract: lc.v, secretsToRetain: [], newSecrets: [] };
     const e1 = await passProposal(lc, 0, [1, 2], { ...base, description: 'a PQ secret', nodes: addrs(lc, [0, 1, 2, 3]), epochDurationSecs: HOUR, newSecrets: [PQ_PRF_PRIMITIVE] });
     assertEpoch(lc, e1, [0, 1, 2, 3], HOUR);
     const keypairId = e1.secrets[0]!.keypairId;
@@ -136,8 +136,8 @@ async function steps4to5(lc: Lifecycle, keypairId: AccountAddress, out: Uint8Arr
 async function steps6to7(lc: Lifecycle, x: AccountAddress, keypairId: AccountAddress, out: Uint8Array): Promise<void> {
     step(6, 'Switch to X, worker 5 for worker 0: node-1..4 vet X; proposal new by node-1; review by node-2, votes by node-3 and node-4');
     const e3 = await readNetwork(lc.core);
-    const next = { version: x, nodes: addrs(lc, [1, 2, 3, 4, 5]), epochDurationSecs: HOUR, secretsToRetain: [keypairId], newSecrets: [] };
-    await versionVets(lc.cli, x, [1, 2, 3, 4]);
+    const next = { contract: x, nodes: addrs(lc, [1, 2, 3, 4, 5]), epochDurationSecs: HOUR, secretsToRetain: [keypairId], newSecrets: [] };
+    await contractVets(lc.cli, x, [1, 2, 3, 4]);
     const session = await proposalNew(lc.cli, 1, { ...next, description: 'switch to X; worker 5 replaces worker 0' });
     await Promise.all([reviewAndVote(lc.cli.nodes[2]!, session), proposalVotes(lc.cli, session, [3, 4])]);
     const left = Number((e3.epochStartTimeMicros + e3.epochDurationMicros) / 1000n) - Date.now();
@@ -163,7 +163,7 @@ async function main(): Promise<void> {
     const { keypairId, out } = await steps1to3(l);
     const x = await steps4to5(l, keypairId, out);
     await steps6to7(l, x, keypairId, out);
-    log('Full lifecycle: genesis, a DKG, a join, a move, a scheduled resharing, a version switch with a swap and an epoch change in X; the output never changed.');
+    log('Full lifecycle: genesis, a DKG, a join, a move, a scheduled resharing, a contract switch with a swap and an epoch change in X; the output never changed.');
 }
 
 runScenario(main, () => {

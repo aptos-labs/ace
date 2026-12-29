@@ -6,7 +6,7 @@
  *
  * - The core (`contracts/core`, named address `ace_core`) is published once, at the operator's
  *   account.
- * - A version is the packages in `VERSION_PACKAGES`, published in that order at a resource
+ * - A contract is the packages in `CONTRACT_PACKAGES`, published in that order at a resource
  *   account X with the deployer's key (`--sender-account X`). `network` comes last: its
  *   `init_module` takes X's signer capability, which zeroes X's authentication key.
  *
@@ -14,7 +14,7 @@
  * placeholders. Packages are published from a scratch copy of `contracts/` whose `Move.toml`
  * `version` lines carry the release version and which end with a `# ace-build:` comment naming
  * the build tools. Each package's manifest (its `Move.toml`) is stored on chain, so
- * `ace version vet` can show both.
+ * `ace contract vet` can show both.
  */
 
 import { spawn } from 'child_process';
@@ -31,8 +31,8 @@ export const CONTRACTS_ROOT = path.join(REPO_ROOT, 'contracts');
 
 export const CORE_PACKAGE = 'core';
 
-/** The packages of a version, in publish order (each after its dependencies; `network` last). */
-export const VERSION_PACKAGES: readonly string[] = [
+/** The packages of a contract, in publish order (each after its dependencies; `network` last). */
+export const CONTRACT_PACKAGES: readonly string[] = [
     'pke',
     'secret-usage',
     'pq-vss',
@@ -43,9 +43,9 @@ export const VERSION_PACKAGES: readonly string[] = [
     'network',
 ];
 
-/** `--named-addresses` for a version package (packages ignore names they do not use). */
-export function versionNamedAddresses(a: { version: string; core: string; deployer: string }): string {
-    return `ace=${a.version},ace_core=${a.core},deployer=${a.deployer}`;
+/** `--named-addresses` for a contract package (packages ignore names they do not use). */
+export function contractNamedAddresses(a: { contract: string; core: string; deployer: string }): string {
+    return `ace=${a.contract},ace_core=${a.core},deployer=${a.deployer}`;
 }
 
 export function coreNamedAddresses(core: string): string {
@@ -55,21 +55,21 @@ export function coreNamedAddresses(core: string): string {
 export type Scratch = { root: string; contractsDir: string };
 
 function rewriteManifests(contractsDir: string, edit: (text: string) => string): void {
-    for (const pkg of [CORE_PACKAGE, ...VERSION_PACKAGES]) {
+    for (const pkg of [CORE_PACKAGE, ...CONTRACT_PACKAGES]) {
         const file = path.join(contractsDir, pkg, 'Move.toml');
         writeFileSync(file, edit(readFileSync(file, 'utf8')), 'utf8');
     }
 }
 
 /**
- * Copy the core and version packages (without `build/` outputs) to a temp dir. With
+ * Copy the core and contract packages (without `build/` outputs) to a temp dir. With
  * `versionStr`, the package `version = "..."` line of each `Move.toml` is set to it; with
  * `buildNote`, each `Move.toml` ends with `# ace-build: <buildNote>`.
  */
 export function prepareScratch(opts: { versionStr?: string; buildNote?: string } = {}): Scratch {
     const root = mkdtempSync(path.join(os.tmpdir(), 'ace-contracts-'));
     const contractsDir = path.join(root, 'contracts');
-    for (const pkg of [CORE_PACKAGE, ...VERSION_PACKAGES]) {
+    for (const pkg of [CORE_PACKAGE, ...CONTRACT_PACKAGES]) {
         cpSync(path.join(CONTRACTS_ROOT, pkg), path.join(contractsDir, pkg), {
             recursive: true,
             filter: (src) => path.basename(src) !== 'build',

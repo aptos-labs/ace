@@ -16,7 +16,7 @@ Definitions of terms and symbols used across the ACE specification documents. Wh
 
 - **Handover** — The end of an epoch change whose spec names another version: the old version writes the handoff and calls `core::update`, after which it is read-only.
 
-- **Vetting** — The check a committee member runs (`ace version vet`) before backing a switch: the target address has a zero authentication key, exactly the eight immutable packages, and modules byte-identical to a local rebuild ([`protocols.md`](./protocols.md) §2.7).
+- **Vetting** — The check a committee member runs (`ace contract vet`) before backing a switch: the target address has a zero authentication key, exactly the eight immutable packages, and modules byte-identical to a local rebuild ([`protocols.md`](./protocols.md) §2.7).
 
 - **Genesis** — `core::initialize(first_version, genesis handoff)` by the deployment operator, then `activate`.
 

@@ -2,24 +2,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * `ace version deploy` and `ace version vet`.
+ * `ace contract deploy` and `ace contract vet`.
  *
- * A version is the ACE packages published at a resource account X of a deployer D for a seed:
- * X = sha3_256(D ‖ seed ‖ 0xFF). Anyone may deploy one; it takes over only when the committee
- * passes a proposal naming it. `vet` is the check each committee member runs before backing a
- * switch to it.
+ * A contract is the ACE protocol packages published at a resource account X of a deployer D for
+ * a seed: X = sha3_256(D ‖ seed ‖ 0xFF). The core points at the contract that runs the network.
+ * Anyone may deploy one; it takes over only when the committee passes a proposal naming it.
+ * `vet` is the check each committee member runs before backing a switch to it.
  */
 
 import { AccountAddress } from '@aptos-labs/ts-sdk';
 import { confirm } from '@inquirer/prompts';
 
 import { CLI } from '../cli-name.js';
+import { contractAddress, deployContract } from '../contract/deploy.js';
+import { formatVetting, vetContract } from '../contract/vetting.js';
 import { aptosCliVersion } from '../deploy-contracts.js';
 import { accountFromKey, buildAptos } from '../network-client.js';
 import { buildNote, printRelease, releasePreflight } from '../release-preflight.js';
 import { resolveChainEndpoint } from '../resolve-profile.js';
-import { deployVersion, versionAddress } from '../version/deploy.js';
-import { formatVetting, vetVersion } from '../version/vetting.js';
 
 const OCTAS_PER_APT = 100_000_000;
 
@@ -29,7 +29,7 @@ function parseApt(raw: string): bigint {
     return BigInt(Math.round(apt * OCTAS_PER_APT));
 }
 
-export async function versionDeployCommand(opts: {
+export async function contractDeployCommand(opts: {
     seed: string;
     core?: string;
     fund: string;
@@ -37,43 +37,43 @@ export async function versionDeployCommand(opts: {
     profile?: string;
     account?: string;
 }): Promise<void> {
-    const release = releasePreflight('version deploy');
+    const release = releasePreflight('contract deploy');
     printRelease(release);
     const ep = resolveChainEndpoint(opts.profile, opts.account);
     if (!ep.privateKey) throw new Error(`${ep.source} has no signing key; pick a profile that has one (-p <alias>).`);
     const deployer = accountFromKey(ep.privateKey);
     const core = AccountAddress.fromString(opts.core ?? ep.aceAddr).toStringLong();
     const fundOctas = parseApt(opts.fund);
-    const version = versionAddress(deployer.accountAddress, opts.seed);
+    const contract = contractAddress(deployer.accountAddress, opts.seed);
     console.log(`Deployer : ${deployer.accountAddress.toStringLong()} (${ep.source})`);
     console.log(`Core     : ${core}`);
     console.log(`Seed     : "${opts.seed}"`);
-    console.log(`Version  : ${version}`);
-    console.log(`Funding  : ${opts.fund} APT moved to the version address for its publish gas; whatever is left`);
-    console.log('           stays there for good (no key controls a version once it is deployed).');
+    console.log(`Contract : ${contract}`);
+    console.log(`Funding  : ${opts.fund} APT moved to the contract address for its publish gas; whatever is left`);
+    console.log('           stays there for good (no key controls a contract once it is deployed).');
     console.log();
-    if (!opts.yes && !(await confirm({ message: 'Deploy this version?', default: true }))) return;
+    if (!opts.yes && !(await confirm({ message: 'Deploy this contract?', default: true }))) return;
 
     const aptos = buildAptos(ep.rpcUrl, ep.rpcApiKey);
     const note = buildNote(release, await aptosCliVersion());
-    await deployVersion({
+    await deployContract({
         aptos, rpcUrl: ep.rpcUrl, deployer, core, seed: opts.seed, fundOctas,
         releaseVersion: release.version, buildNote: note,
     });
     console.log();
-    console.log(`✓ Version deployed at ${version}`);
+    console.log(`✓ Contract deployed at ${contract}`);
     console.log();
     console.log('It runs the network only after the committee passes a proposal naming it:');
-    console.log(`  ${CLI} proposal new --next-version ${version}`);
-    console.log(`  ${CLI} version vet ${version}     # what reviewers check before voting`);
+    console.log(`  ${CLI} proposal new --next-contract ${contract}`);
+    console.log(`  ${CLI} contract vet ${contract}     # what reviewers check before voting`);
 }
 
-export async function versionVetCommand(address: string, opts: { core?: string; profile?: string; account?: string }): Promise<void> {
+export async function contractVetCommand(address: string, opts: { core?: string; profile?: string; account?: string }): Promise<void> {
     const ep = resolveChainEndpoint(opts.profile, opts.account);
     const core = AccountAddress.fromString(opts.core ?? ep.aceAddr).toStringLong();
-    const version = AccountAddress.fromString(address).toStringLong();
-    const result = await vetVersion({
-        aptos: buildAptos(ep.rpcUrl, ep.rpcApiKey), core, version, log: line => console.log(line),
+    const contract = AccountAddress.fromString(address).toStringLong();
+    const result = await vetContract({
+        aptos: buildAptos(ep.rpcUrl, ep.rpcApiKey), core, contract, log: line => console.log(line),
     });
     console.log();
     for (const line of formatVetting(result)) console.log(line);

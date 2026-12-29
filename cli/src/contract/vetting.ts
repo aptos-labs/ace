@@ -5,12 +5,12 @@ import type { Aptos } from '@aptos-labs/ts-sdk';
 
 import { aptosCliVersion } from '../deploy-contracts.js';
 import { formatError } from '../format-error.js';
-import { fetchOnChainVersion, type OnChainVersion } from './on-chain.js';
-import { localSourcesLabel, rebuildVersion } from './rebuild.js';
+import { fetchOnChainContract, type OnChainContract } from './on-chain.js';
+import { localSourcesLabel, rebuildContract } from './rebuild.js';
 import { checkAuthKey, checkRegistry, compareModules } from './vet.js';
 
 export type VettingResult = {
-    version: string;
+    contract: string;
     passed: boolean;
     /** Why it fails (empty iff it passes). */
     problems: string[];
@@ -27,10 +27,10 @@ function manifestSummary(manifest: string | undefined): string {
 }
 
 async function rebuildAndCompare(
-    onChain: OnChainVersion, version: string, core: string, deployer: string, log: (line: string) => void,
+    onChain: OnChainContract, contract: string, core: string, deployer: string, log: (line: string) => void,
 ): Promise<{ problems: string[]; notes: string[] }> {
     const notes = [`rebuilt from ${localSourcesLabel()} with ${await aptosCliVersion().catch(() => 'aptos (version unknown)')}`];
-    const rebuilt = await rebuildVersion({ version, core, deployer, onPackage: dir => log(`  rebuilding ${dir} ...`) });
+    const rebuilt = await rebuildContract({ contract, core, deployer, onPackage: dir => log(`  rebuilding ${dir} ...`) });
     const moduleProblems = compareModules(onChain.modules, rebuilt.flatMap(p => p.modules));
     const problems = [...checkRegistry(onChain.registry, rebuilt), ...moduleProblems];
     if (moduleProblems.length > 0) {
@@ -43,29 +43,29 @@ async function rebuildAndCompare(
 }
 
 /**
- * Vet version address `version` for the deployment with core `core` (see `vet.ts` for the
+ * Vet contract address `contract` for the deployment with core `core` (see `vet.ts` for the
  * rule). Never throws: a failed read or rebuild is a problem in the result.
  */
-export async function vetVersion(args: {
+export async function vetContract(args: {
     aptos: Aptos;
     core: string;
-    version: string;
+    contract: string;
     log?: (line: string) => void;
 }): Promise<VettingResult> {
-    const { aptos, core, version } = args;
+    const { aptos, core, contract } = args;
     const log = args.log ?? (() => {});
-    const result: VettingResult = { version, passed: false, problems: [], notes: [] };
+    const result: VettingResult = { contract, passed: false, problems: [], notes: [] };
     try {
-        log(`Reading ${version} ...`);
-        const onChain = await fetchOnChainVersion(aptos, version);
+        log(`Reading ${contract} ...`);
+        const onChain = await fetchOnChainContract(aptos, contract);
         result.problems.push(...checkAuthKey(onChain.authKey));
         result.notes.push(`its Network manifest: ${manifestSummary(onChain.manifests.get('Network'))}`);
         if (onChain.deployer === undefined) {
-            result.problems.push('it has no network::deployer view: not an ACE version (or its network package is missing)');
+            result.problems.push('it has no network::deployer view: not an ACE contract (or its network package is missing)');
             return result;
         }
         result.notes.unshift(`deployer ${onChain.deployer}`);
-        const compared = await rebuildAndCompare(onChain, version, core, onChain.deployer, log);
+        const compared = await rebuildAndCompare(onChain, contract, core, onChain.deployer, log);
         result.problems.push(...compared.problems);
         result.notes.push(...compared.notes);
     } catch (e) {
@@ -77,8 +77,8 @@ export async function vetVersion(args: {
 
 export function formatVetting(r: VettingResult): string[] {
     const head = r.passed
-        ? `✓ version ${r.version} passed vetting`
-        : `✗ version ${r.version} FAILED vetting:`;
+        ? `✓ contract ${r.contract} passed vetting`
+        : `✗ contract ${r.contract} FAILED vetting:`;
     return [
         head,
         ...r.problems.map(p => `    - ${p}`),

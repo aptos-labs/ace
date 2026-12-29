@@ -10,25 +10,26 @@ import { action, aliasOrAccount } from './run.js';
 
 const NEW_HELP = `
 Steps: publish the core package at a new operator account C (C is the deployment's address),
-deploy the first version X (a resource account of C, seed = the release tag), print the operator
-onboarding blob, collect the first committee ("<address> <endpoint>" per node, 4..20 nodes) and
-the epoch duration, then run C::core::initialize(X, genesis handoff) and X::network::activate().
+deploy the first contract X (the protocol packages, at a resource account of C, seed = the release
+tag), print the operator onboarding blob, collect the first committee ("<address> <endpoint>" per
+node, 4..20 nodes) and the epoch duration, then run C::core::initialize(X, genesis handoff) and
+X::network::activate().
 
 Needs the aptos CLI on PATH and a clean tree at a release tag (vX.Y.Z).
 ACE_DEPLOYMENT_NEW_SKIP_TAG_CHECK=1 relaxes both (local experiments only; NEXT_RELEASE gives the
-version at an untagged commit). NODE_API_KEY, if set, is used by the aptos CLI for RPC calls.`;
+release at an untagged commit). NODE_API_KEY, if set, is used by the aptos CLI for RPC calls.`;
 
 export function registerDeployment(program: Command): void {
     const cmd = program.command('deployment').description('Create and manage ACE deployments (operator profiles)');
     cmd.command('new')
-        .description('Create a new ACE deployment: core, first version and genesis; saves an operator profile')
+        .description('Create a new ACE deployment: core, first contract and genesis; saves an operator profile')
         .addHelpText('after', NEW_HELP)
         .action(action(() => deploymentNewCommand()));
     cmd.command('ls')
         .description('List all deployment profiles')
         .action(action(() => deploymentListCommand()));
     cmd.command('delete [alias]')
-        .description('Delete a deployment profile by alias or operator address (local-only; on-chain contracts remain)')
+        .description('Delete a deployment profile by alias or operator address (local-only; the core and contracts on chain remain)')
         .option('-a, --account <addr>', 'Match deployment by operator address')
         .action(action((alias: string | undefined, opts: { account?: string }) => deploymentDeleteCommand(aliasOrAccount(alias, opts))));
     cmd.command('default [alias]')

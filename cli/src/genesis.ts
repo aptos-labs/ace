@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Genesis of a deployment: the operator's `core::initialize(first_version, handoff)` followed by
- * anyone's `<first_version>::network::activate()`. The genesis handoff names the first committee
+ * Genesis of a deployment: the operator's `core::initialize(first_contract, handoff)` followed by
+ * anyone's `<first_contract>::network::activate()`. The genesis handoff names the first committee
  * (each node with its endpoint) and the epoch duration; it carries no secrets and no keys.
  */
 
@@ -90,17 +90,17 @@ async function submit(aptos: Aptos, signer: Account, fn: `${string}::${string}::
     return resp.hash;
 }
 
-/** `core::initialize(version, handoff)` by the operator (the core account), then `network::activate()`. */
+/** `core::initialize(contract, handoff)` by the operator (the core account), then `network::activate()`. */
 export async function runGenesis(args: {
     aptos: Aptos;
     operator: Account;
-    version: string;
+    contract: string;
     members: CommitteeMember[];
     epochDurationSecs: number;
 }): Promise<{ initializeTxn: string; activateTxn: string }> {
     const core = args.operator.accountAddress.toStringLong();
     const handoff = genesisHandoff(args.members, args.epochDurationSecs, BigInt(Date.now()) * 1000n);
-    const initializeTxn = await submit(args.aptos, args.operator, `${core}::core::initialize`, [args.version, Array.from(handoff)]);
-    const activateTxn = await submit(args.aptos, args.operator, `${args.version}::network::activate`, []);
+    const initializeTxn = await submit(args.aptos, args.operator, `${core}::core::initialize`, [args.contract, Array.from(handoff)]);
+    const activateTxn = await submit(args.aptos, args.operator, `${args.contract}::network::activate`, []);
     return { initializeTxn, activateTxn };
 }

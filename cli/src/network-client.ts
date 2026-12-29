@@ -53,8 +53,8 @@ export function accountFromKey(privateKeyHex: string): Account {
 
 /**
  * Chain access for one deployment. `coreAddr` is the deployment's core: reads go through
- * `core::current()` to the version that runs the network; transactions go to a version the
- * caller names (the one its view was read from).
+ * `core::current()` to the contract (the protocol packages) that runs the network; transactions
+ * go to a contract the caller names (the one its view was read from).
  */
 export class NetworkClient {
     readonly coreAddr: string;
@@ -98,7 +98,7 @@ export class NetworkClient {
         return initialized === true;
     }
 
-    async currentVersion(): Promise<string> {
+    async currentContract(): Promise<string> {
         return (await networkView.fetchCurrentVersion(this.aptos, this.coreAddr)).toStringLong();
     }
 
@@ -116,19 +116,19 @@ export class NetworkClient {
     }
 
     /**
-     * The release version of a package at `version` (default `Network`): the `version = "..."`
-     * line of its manifest (gzip-compressed `Move.toml` in `0x1::code::PackageRegistry`). Null
-     * on any failure.
+     * The release of a package at contract address `contract` (default `Network`): the
+     * `version = "..."` line of its manifest (gzip-compressed `Move.toml` in
+     * `0x1::code::PackageRegistry`). Null on any failure.
      */
-    async getDeployedContractVersion(version: string, packageName: string = 'Network'): Promise<string | null> {
-        const manifest = await this.getPackageManifest(version, packageName);
+    async getContractRelease(contract: string, packageName: string = 'Network'): Promise<string | null> {
+        const manifest = await this.getPackageManifest(contract, packageName);
         return manifest?.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1] ?? null;
     }
 
-    async getPackageManifest(version: string, packageName: string): Promise<string | null> {
+    async getPackageManifest(contract: string, packageName: string): Promise<string | null> {
         try {
             const resource = await this.aptos.getAccountResource({
-                accountAddress: AccountAddress.fromString(version),
+                accountAddress: AccountAddress.fromString(contract),
                 resourceType: '0x1::code::PackageRegistry',
             });
             const packages = (resource as { packages?: Array<{ name: string; manifest: string }> }).packages ?? [];
@@ -148,14 +148,14 @@ export class NetworkClient {
 
 
     async submitNewProposal(
-        version: string, spec: networkView.EpochSpec, description: string, targetEpoch: number,
+        contract: string, spec: networkView.EpochSpec, description: string, targetEpoch: number,
     ): Promise<string> {
         const args = [Array.from(spec.toBytes()), description, targetEpoch];
-        return this.submit(`${version}::network::new_proposal`, args);
+        return this.submit(`${contract}::network::new_proposal`, args);
     }
 
-    async submitVote(version: string, votingSession: AccountAddress): Promise<string> {
-        return this.submit(`${version}::voting::vote`, [votingSession.toStringLong()]);
+    async submitVote(contract: string, votingSession: AccountAddress): Promise<string> {
+        return this.submit(`${contract}::voting::vote`, [votingSession.toStringLong()]);
     }
 
 

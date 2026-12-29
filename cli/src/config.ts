@@ -80,7 +80,7 @@ export interface S3Credentials {
  *
  * `aceAddr` is the deployment's core address: the core package is published at the operator's
  * account, so `aceAddr` and `adminAddress` are the same account. Every read goes through the
- * core (`core::current()` names the version that runs the network).
+ * core (`core::current()` names the contract that runs the network).
  */
 export interface TrackedDeployment {
     rpcUrl:            string;

@@ -25,15 +25,15 @@ This monorepo provides the contracts, the node binary (`network-node`), the oper
 | **App developer** | Deploys an Aptos module whose view `on_ace_prf_request(label, response_enc_key, proof)` decides which requests are served; integrates the SDK |
 | **End user** | Gets a proof the app accepts, over the request's response key |
 | **Node operator** | Runs a node for a committee member: holds a share of every secret and answers permitted requests |
-| **Committee** | The current nodes. Admits and removes nodes, creates and drops secrets, and switches the network to a new version, by proposals that need `n − f` votes |
-| **Deployment operator** | Publishes the core contract and runs genesis once. Holds no power afterwards |
+| **Committee** | The current nodes. Admits and removes nodes, creates and drops secrets, and switches the network to a new contract, by proposals that need `n − f` votes |
+| **Deployment operator** | Publishes the core and runs genesis once. Holds no power afterwards |
 
 ### Trust Assumptions
 
 - **Threshold:** a committee of `n` (4 to 20) tolerates `f = ⌊(n−1)/3⌋` faulty nodes. A secret's threshold is `t = f + 1`: no `f` nodes learn it or can answer a request on their own, and a client accepts a value only if `t + f` responses agree on it.
 - **The app module is truth:** nodes trust the app's view result. The security of an app reduces to the correctness of its module and the integrity of the chain. The module must bind the request's response key in its proof check; otherwise a node that served a request can replay the proof to the others with its own key and learn the output.
 - **Nodes run their own fullnodes** (in production): a node that relies on a shared RPC endpoint inherits the trust assumptions of that provider.
-- **Nobody else controls the contracts:** the core and every version are immutable; switching versions is a committee vote ([`docs/operators/deployment.md`](./docs/operators/deployment.md)).
+- **Nobody else controls the on-chain code:** the core and every contract are immutable; switching contracts is a committee vote ([`docs/operators/deployment.md`](./docs/operators/deployment.md)).
 
 Details: [`docs/auditor/trust-model.md`](./docs/auditor/trust-model.md).
 
@@ -64,7 +64,7 @@ App developer                 End user                      Nodes (committee of 
 
 ### Deployment Model
 
-A deployment is one **core** (at the deployment operator's account) and a chain of **versions**. The core records which version runs the network; nodes and clients hold only the core address and read the running version through it. A new version is deployed by anyone, vetted by each committee member against the source at its release tag, and takes over when a proposal naming it completes its epoch change. See [`docs/operators/deployment.md`](./docs/operators/deployment.md) and [`docs/auditor/protocols.md`](./docs/auditor/protocols.md) §2.
+A deployment is one **core** (at the deployment operator's account) and a chain of **contracts**. A contract is the set of ACE protocol packages at one address; the core records which contract runs the network. Nodes and clients hold only the core address and read the running contract through it. A new contract is deployed by anyone, vetted by each committee member against the source at its release tag, and takes over when a proposal naming it completes its epoch change. See [`docs/operators/deployment.md`](./docs/operators/deployment.md) and [`docs/auditor/protocols.md`](./docs/auditor/protocols.md) §2.
 
 ---
 
@@ -72,15 +72,15 @@ A deployment is one **core** (at the deployment operator's account) and a chain 
 
 | Package | Description |
 |---------|-------------|
-| [`contracts`](./contracts) | Move packages: `core`, and the version packages (`network`, `voting`, `pq-vss`, `pq-recon`, `pq-dkg`, `pq-dkr`, `secret-usage`, `pke`) |
+| [`contracts`](./contracts) | Move packages: `core`, and the packages of a contract (`network`, `voting`, `pq-vss`, `pq-recon`, `pq-dkg`, `pq-dkr`, `secret-usage`, `pke`) |
 | [`worker-components`](./worker-components) | Rust: `network-node` (the node), `pilvi` (post-quantum VSS and PRF), `vss-common`, `state-store` |
-| [`cli`](./cli) | Operator CLI (`ace`): deployments, versions, nodes, proposals |
+| [`cli`](./cli) | Operator CLI (`ace`): deployments, contracts, nodes, proposals |
 | [`ts-sdk`](./ts-sdk) | TypeScript SDK (`@aptos-labs/ace-sdk`) |
 | [`rust-sdk`](./rust-sdk), [`python-sdk`](./python-sdk) | Rust and Python SDKs (threshold-IBE and threshold-VRF flows, served by release-v5 networks) |
-| [`scenarios`](./scenarios) | Localnet end-to-end tests: each PQ protocol on its own (VSS, dual VSS, DKG, DKR, reconstruction, epoch change), derivation after DKG and DKR, fault tolerance, version switch, full lifecycle |
+| [`scenarios`](./scenarios) | Localnet end-to-end tests: each PQ protocol on its own (VSS, dual VSS, DKG, DKR, reconstruction, epoch change), derivation after DKG and DKR, fault tolerance, contract switch, full lifecycle |
 | [`test-fixtures`](./test-fixtures) | Cross-implementation test vectors |
 | [`docs/auditor`](./docs/auditor) | Protocol specifications (cryptography, trust model, protocols, wire formats) — start here for audit |
-| [`docs/operators`](./docs/operators) | Deployment, versions and the node's state store |
+| [`docs/operators`](./docs/operators) | Deployment, contracts and the node's state store |
 | [`docs/developers/app-developer-guide`](./docs/developers/app-developer-guide) | App developer guide |
 | [`examples`](./examples) | Example apps (see [Examples](#examples)) |
 
@@ -107,7 +107,7 @@ const proof = await buildProof(label, session.getResponseEncKey()); // the app's
 const out = await session.derive(proof);                             // 32 bytes
 ```
 
-The output depends only on `(secret, contract, label)`; to separate users, put the user in the label and check it in the view. [`examples/private-notes-aptos`](./examples/private-notes-aptos) is a complete app. The guide, [`docs/developers/app-developer-guide/pq-prf-aptos.md`](./docs/developers/app-developer-guide/pq-prf-aptos.md), covers writing the view, binding the response key, choosing labels, the SDK calls, errors, and what happens to outputs across epochs and versions. Bytes and rules: [`docs/auditor/wire-formats.md`](./docs/auditor/wire-formats.md) §3.
+The output depends only on `(secret, contract, label)`; to separate users, put the user in the label and check it in the view. [`examples/private-notes-aptos`](./examples/private-notes-aptos) is a complete app. The guide, [`docs/developers/app-developer-guide/pq-prf-aptos.md`](./docs/developers/app-developer-guide/pq-prf-aptos.md), covers writing the view, binding the response key, choosing labels, the SDK calls, errors, and what happens to outputs across epochs and contract switches. Bytes and rules: [`docs/auditor/wire-formats.md`](./docs/auditor/wire-formats.md) §3.
 
 ### Threshold IBE and threshold VRF
 
@@ -154,7 +154,7 @@ Node operator                         Deployment operator / committee
     its shares
 ```
 
-To deploy a new network, or to deploy, vet and switch to a new version, see [`docs/operators/deployment.md`](./docs/operators/deployment.md).
+To deploy a new network, or to deploy, vet and switch to a new contract, see [`docs/operators/deployment.md`](./docs/operators/deployment.md).
 
 **Install**
 
@@ -190,9 +190,9 @@ The guided wizard asks for the deployment blob and a runtime (Cloud Run, Docker,
 **Useful commands**
 
 ```bash
-pnpm dev network-status [-w]              # core, running version, committee, epoch, proposals
+pnpm dev network-status [-w]              # core, running contract, committee, epoch, proposals
 pnpm dev node status    [-w]              # endpoints (profile vs on chain), state store, registration and key state
-pnpm dev proposal new [file] [--next-version <addr>]   # propose an epoch spec (committee members)
+pnpm dev proposal new [file] [--next-contract <addr>]  # propose an epoch spec (committee members)
 pnpm dev proposal review [-s <session>]   # review and vote on a proposal (interactive TUI)
 pnpm dev proposal vote <session> [-y]     # vote for a proposal by its voting session address
 pnpm dev node edit                        # update image, state store, endpoints, ports, keys; restart or redeploy
@@ -201,19 +201,19 @@ pnpm dev node ls                          # list saved node profiles
 pnpm dev node delete <alias>              # delete a saved node profile
 pnpm dev node default <alias>             # set the default node profile
 
-# Versions (anyone deploys; every committee member vets before voting)
-pnpm dev version deploy --seed <seed>     # deploy a version; prints its address (requires tagged clean commit)
-pnpm dev version vet <addr>               # check a version against the local sources
+# Contracts (anyone deploys; every committee member vets before voting)
+pnpm dev contract deploy --seed <seed>    # deploy a contract; prints its address (requires tagged clean commit)
+pnpm dev contract vet <addr>              # check a contract against the local sources
 
 # Deployment operator
-pnpm dev deployment new                   # core, first version and genesis (requires tagged clean commit)
+pnpm dev deployment new                   # core, first contract and genesis (requires tagged clean commit)
 pnpm dev deployment edit                  # edit RPC URL, API keys, alias of a deployment profile
 pnpm dev deployment ls                    # list deployment profiles
 pnpm dev deployment delete <alias>        # delete a deployment profile (local-only)
 pnpm dev deployment default <alias>       # set the default deployment profile
 ```
 
-Vetting is each committee member's own step: run `version vet <addr>` before proposing or voting for a version switch. `proposal new`, `proposal review` and `proposal vote` show the switch and that command; they do not vet.
+Vetting is each committee member's own step: run `contract vet <addr>` before proposing or voting for a contract switch. `proposal new`, `proposal review` and `proposal vote` show the switch and that command; they do not vet.
 
 **Fullnodes** *(optional for testing, recommended for production)*
 

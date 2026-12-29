@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Release preflight for commands that publish Move packages (`deployment new`, `version deploy`).
+ * Release preflight for commands that publish Move packages (`deployment new`, `contract deploy`).
  *
  * By default the repository must be a clean tree at a release tag (`vX.Y.Z`), so anyone can later
- * check out the tag and rebuild bit-identical bytecode (which `ace version vet` does). For local
+ * check out the tag and rebuild bit-identical bytecode (which `ace contract vet` does). For local
  * experiments only, `ACE_DEPLOYMENT_NEW_SKIP_TAG_CHECK=1` allows a dirty tree and, at an untagged
  * commit, takes the release version from `<repo>/NEXT_RELEASE` (tag `untagged-<sha>`).
  */
@@ -100,7 +100,7 @@ export function printRelease(r: ReleaseInfo): void {
     console.log('Repository state:');
     console.log(`  tag    : ${r.tag}`);
     console.log(`  commit : ${r.commit.slice(0, 12)}`);
-    console.log(`  version: ${r.version}  (${source}; stamped into every Move.toml)`);
+    console.log(`  release: ${r.version}  (${source}; stamped into every Move.toml)`);
     console.log();
 }
 

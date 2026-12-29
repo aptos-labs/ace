@@ -18,17 +18,17 @@ import { buildNote, printRelease, releasePreflight, SKIP_TAG_CHECK_ENV, type Rel
 import { plainLabeler } from '../../cli/src/render/format.js';
 import { renderProposal } from '../../cli/src/render/proposal.js';
 import type { TrackedNode } from '../../cli/src/config.js';
-import { deployVersion } from '../../cli/src/version/deploy.js';
+import { deployContract } from '../../cli/src/contract/deploy.js';
 import { LOCALNET_URL } from './config';
 import { assert, log } from './helpers';
 
-/** What `deployment new` moves to the first version's account (its `VERSION_FUND_OCTAS`). */
-const FIRST_VERSION_FUND_OCTAS = 200_000_000n;
+/** What `deployment new` moves to the first contract's account (its `CONTRACT_FUND_OCTAS`). */
+const FIRST_CONTRACT_FUND_OCTAS = 200_000_000n;
 
 /**
  * `ace deployment new` after its prompts (network: localnet; operator key: `operator`, funded;
  * committee: `members`; epoch duration): release preflight, publish the core at the operator's
- * account, deploy the first version (seed: the release tag), genesis.
+ * account, deploy the first contract (seed: the release tag), genesis.
  */
 export async function deploymentNew(operator: Account, members: CommitteeMember[], epochDurationSecs: number): Promise<{
     core: AccountAddress;
@@ -50,12 +50,12 @@ export async function deploymentNew(operator: Account, members: CommitteeMember[
     } finally {
         removeScratch(scratch);
     }
-    const version = await deployVersion({
-        aptos, rpcUrl: LOCALNET_URL, deployer: operator, core, seed: release.tag, fundOctas: FIRST_VERSION_FUND_OCTAS,
+    const version = await deployContract({
+        aptos, rpcUrl: LOCALNET_URL, deployer: operator, core, seed: release.tag, fundOctas: FIRST_CONTRACT_FUND_OCTAS,
         releaseVersion: release.version, buildNote: note,
     });
-    await runGenesis({ aptos, operator, version, members, epochDurationSecs });
-    log(`deployment new: core ${core}, first version ${version} (seed "${release.tag}"), ${members.length} nodes`);
+    await runGenesis({ aptos, operator, contract: version, members, epochDurationSecs });
+    log(`deployment new: core ${core}, first contract ${version} (seed "${release.tag}"), ${members.length} nodes`);
     return { core: AccountAddress.fromString(core), version: AccountAddress.fromString(version), release };
 }
 

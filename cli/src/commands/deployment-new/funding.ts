@@ -35,8 +35,8 @@ export async function fundOperator(args: { aptos: Aptos; addr: string; network: 
         console.log('  ✓ Operator funded.\n');
         return;
     }
-    console.log(`The operator account needs APT: it publishes the core, funds the first version's account`);
-    console.log(`(which pays for publishing the version packages) and sends the genesis transactions.`);
+    console.log(`The operator account needs APT: it publishes the core, funds the first contract's account`);
+    console.log(`(which pays for publishing the contract packages) and sends the genesis transactions.`);
     console.log(`About ${args.neededApt} APT is enough on ${args.network}.`);
     console.log();
     console.log(`Send funds to:\n  ${args.addr}\n`);

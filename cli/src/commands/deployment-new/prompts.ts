@@ -43,7 +43,7 @@ export async function promptNetwork(): Promise<{ network: NetworkName; rpcUrl: s
 
 export async function promptOperatorKey(): Promise<Account> {
     const mode = await select({
-        message: 'Operator signing key (its account holds the core contract and runs genesis — keep it safe):',
+        message: 'Operator signing key (its account holds the core and runs genesis — keep it safe):',
         choices: [
             { name: 'Generate a fresh Ed25519 keypair (recommended for new deployments)', value: 'generate' },
             { name: 'Import an existing private key', value: 'import' },

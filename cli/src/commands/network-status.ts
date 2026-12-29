@@ -14,7 +14,7 @@ export async function networkStatusCommand(opts: { profile?: string; account?: s
         const { rpcUrl, aceAddr, rpcApiKey } = resolveChainEndpoint(opts.profile, opts.account);
         const client = new NetworkClient(rpcUrl, aceAddr, rpcApiKey);
         const view = await client.getStateView();
-        const release = await client.getDeployedContractVersion(view.version.toStringLong());
+        const release = await client.getContractRelease(view.version.toStringLong());
         const label = profileLabeler(loadConfig().nodes, rpcUrl, client.coreAddr);
         return renderNetworkState(view, { rpcUrl, core: client.coreAddr, release, label });
     };

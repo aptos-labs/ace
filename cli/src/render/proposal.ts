@@ -37,9 +37,9 @@ function secretChanges(spec: networkView.EpochSpec, view: networkView.StateView)
 export function specChanges(spec: networkView.EpochSpec, view: networkView.StateView, label: AddrLabeler): string[] {
     const out: string[] = [];
     if (!spec.version.equals(view.version)) {
-        out.push(`  ${Y}Version  : switch ${view.version.toStringLong()}${R}`);
+        out.push(`  ${Y}Contract : switch ${view.version.toStringLong()}${R}`);
         out.push(`  ${Y}           →      ${B}${spec.version.toStringLong()}${R}`);
-        out.push(`  ${D}           (check it: ${CLI} version vet ${spec.version.toStringLong()})${R}`);
+        out.push(`  ${D}           (check it: ${CLI} contract vet ${spec.version.toStringLong()})${R}`);
     }
     out.push(...committeeChanges(spec, view, label));
     if (spec.epochDurationSecs * 1_000_000n !== view.epochDurationMicros) {

@@ -12,7 +12,7 @@ import { renderProposal } from './proposal.js';
 export type NetworkContext = {
     rpcUrl: string;
     core: string;
-    /** The running version's release (its `Network` manifest `version`), if readable. */
+    /** The running contract's release (its `Network` manifest `version`), if readable. */
     release: string | null;
     label: AddrLabeler;
 };
@@ -21,10 +21,10 @@ function header(view: networkView.StateView, ctx: NetworkContext): string[] {
     const release = ctx.release ? `  ${D}(release ${ctx.release})${R}` : '';
     const lines = [
         `${B}ACE Network${R}  ${deriveRpcLabel(ctx.rpcUrl)}  |  ${B}Epoch ${view.epoch}${R}  ${epochTimer(view)}`,
-        `Core    : ${ctx.core}`,
-        `Version : ${view.version.toStringLong()}${release}`,
+        `Core     : ${ctx.core}`,
+        `Contract : ${view.version.toStringLong()}${release}`,
     ];
-    if (view.successor) lines.push(`${Y}Handed over to ${view.successor.toStringLong()}${R}`);
+    if (view.successor) lines.push(`${Y}Handed over to contract ${view.successor.toStringLong()}${R}`);
     if (view.epochChange) lines.push(`${D}Epoch set up by epoch change ${view.epochChange.toStringLong()}${R}`);
     return [...lines, ''];
 }
@@ -60,10 +60,10 @@ function epochChange(view: networkView.StateView, label: AddrLabeler): string[] 
     const switching = !info.nextVersion.equals(view.version);
     const lines = [
         `${B}Epoch change${R}  ${info.failed ? `${E}FAILED (rolls back on the next touch)${R}` : `${Y}running${R}`}`,
-        `  Session      : ${info.sessionAddr.toStringLong()}`,
-        `  Cause        : ${cause}`,
-        `  Next nodes   : ${info.nxtNodes.length}`,
-        `  Next version : ${info.nextVersion.toStringLong()}${switching ? `  ${Y}(version switch)${R}` : ''}`,
+        `  Session       : ${info.sessionAddr.toStringLong()}`,
+        `  Cause         : ${cause}`,
+        `  Next nodes    : ${info.nxtNodes.length}`,
+        `  Next contract : ${info.nextVersion.toStringLong()}${switching ? `  ${Y}(contract switch)${R}` : ''}`,
     ];
     lines.push(`  ${D}Its nodes register their endpoint and epoch key with this epoch change.${R}`);
     return [...lines, ''];

@@ -8,22 +8,22 @@ import * as path from 'path';
 import {
     CONTRACTS_ROOT,
     REPO_ROOT,
-    VERSION_PACKAGES,
+    CONTRACT_PACKAGES,
+    contractNamedAddresses,
     prepareScratch,
     removeScratch,
     runAptos,
-    versionNamedAddresses,
 } from '../deploy-contracts.js';
 import { parsePublishPayload, type BuiltPackage } from './payload.js';
 
 /**
- * Rebuild a version's packages from the local Move sources (`<repo>/contracts`) with the
- * version's named addresses, as `aptos move publish` would publish them: one
+ * Rebuild a contract's packages from the local Move sources (`<repo>/contracts`) with the
+ * contract's named addresses, as `aptos move publish` would publish them: one
  * `aptos move build-publish-payload` per package. The build runs in a scratch copy, so the
  * checkout gets no build outputs.
  */
-export async function rebuildVersion(args: {
-    version: string;
+export async function rebuildContract(args: {
+    contract: string;
     core: string;
     deployer: string;
     onPackage?: (dir: string) => void;
@@ -31,13 +31,13 @@ export async function rebuildVersion(args: {
     const scratch = prepareScratch();
     try {
         const built: BuiltPackage[] = [];
-        for (const dir of VERSION_PACKAGES) {
+        for (const dir of CONTRACT_PACKAGES) {
             args.onPackage?.(dir);
             const jsonFile = path.join(scratch.root, `${dir}.json`);
             await runAptos([
                 'move', 'build-publish-payload',
                 '--package-dir', path.join(scratch.contractsDir, dir),
-                '--named-addresses', versionNamedAddresses(args),
+                '--named-addresses', contractNamedAddresses(args),
                 '--skip-fetch-latest-git-deps',
                 '--json-output-file', jsonFile,
                 '--assume-yes',

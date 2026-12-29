@@ -37,7 +37,7 @@ cd examples/private-notes-aptos
 pnpm test:move
 ```
 
-**End to end on a local network.** Needs the aptos CLI and the node binary (`cargo build` at the repository root; the script runs it unless `ACE_SKIP_CARGO_BUILD` is set). The script starts a localnet, publishes the ACE core and one version, starts 4 nodes, has the committee create a post-quantum PRF secret, publishes this app, and then:
+**End to end on a local network.** Needs the aptos CLI and the node binary (`cargo build` at the repository root; the script runs it unless `ACE_SKIP_CARGO_BUILD` is set). The script starts a localnet, publishes the ACE core and one contract, starts 4 nodes, has the committee create a post-quantum PRF secret, publishes this app, and then:
 
 1. Alice derives her secret and seals a note; in a new session she derives it again and opens the note.
 2. Bob asks for Alice's secret with his own signature: every node refuses (HTTP 403).

@@ -26,13 +26,13 @@ export type ProposalDraft = {
     targetEpoch: number;
 };
 
-const KEYS = ['description', 'version', 'nodes', 'epoch_duration_secs', 'secrets_to_retain', 'new_secrets'];
+const KEYS = ['description', 'contract', 'nodes', 'epoch_duration_secs', 'secrets_to_retain', 'new_secrets'];
 const MAX_EPOCH_DURATION_SECS = 18446744073709551615n / 1_000_000n;
 
 function templateHeader(view: networkView.StateView): string[] {
     const n = view.nodes.length;
     return [
-        `# ACE epoch proposal, generated from epoch ${view.epoch} of version ${view.version.toStringLong()}`,
+        `# ACE epoch proposal, generated from epoch ${view.epoch} of contract ${view.version.toStringLong()}`,
         `# Edit this file, save, and close your editor to validate and submit.`,
         `# To cancel: delete all content, or quit your editor with a non-zero exit (e.g. :cq in vim).`,
         `#`,
@@ -46,15 +46,17 @@ function templateHeader(view: networkView.StateView): string[] {
     ];
 }
 
-function generateTemplate(view: networkView.StateView, nextVersion?: string): string {
+/** The editor template: the current spec, with `contract` set to `nextContract` if given. */
+export function generateTemplate(view: networkView.StateView, nextContract?: string): string {
     const secs = view.epochDurationMicros / 1_000_000n;
     const retain = view.secrets.map(s => `    "${s.keypairId.toStringLong()}",  # ${secretLabel(s)}`);
     return [
         ...templateHeader(view),
-        `# The version that runs the network from the next epoch on. Keep the current version to stay;`,
-        `# another version's address switches to it at the end of the epoch change. Each member vets a`,
-        `# new version (\`${CLI} version vet <address>\`) before proposing or voting for it.`,
-        `version = "${nextVersion ?? view.version.toStringLong()}"`,
+        `# The contract (the protocol packages the core points at) that runs the network from the next`,
+        `# epoch on. Keep the current contract to stay; another contract's address switches to it at the`,
+        `# end of the epoch change. Each member vets a new contract (\`${CLI} contract vet <address>\`)`,
+        `# before proposing or voting for it.`,
+        `contract = "${nextContract ?? view.version.toStringLong()}"`,
         ``,
         `# The next committee: ${MIN_COMMITTEE} to ${MAX_COMMITTEE} distinct nodes. Each node registers its user and peer`,
         `# endpoints (core worker_config) when it starts, and its epoch key with the epoch change, so`,
@@ -105,11 +107,11 @@ function parseDescription(raw: unknown): string {
     return description;
 }
 
-function parseVersion(raw: unknown, view: networkView.StateView): AccountAddress {
+function parseContract(raw: unknown, view: networkView.StateView): AccountAddress {
     if (raw === undefined) return view.version;
-    const version = parseAddr(raw, 'version');
-    if (version.equals(AccountAddress.ZERO)) throw new Error('version: must not be 0x0');
-    return version;
+    const contract = parseAddr(raw, 'contract');
+    if (contract.equals(AccountAddress.ZERO)) throw new Error('contract: must not be 0x0');
+    return contract;
 }
 
 function parseNodes(raw: unknown): AccountAddress[] {
@@ -149,7 +151,7 @@ function tomlToDraft(doc: Record<string, unknown>, view: networkView.StateView):
     const rawNew = doc['new_secrets'] ?? [];
     if (!Array.isArray(rawNew)) throw new Error('new_secrets: must be an array of primitive ids or request objects');
     const spec = new networkView.EpochSpec(
-        parseVersion(doc['version'], view),
+        parseContract(doc['contract'], view),
         parseNodes(doc['nodes']),
         parseDurationSecs(doc['epoch_duration_secs']),
         parseRetain(doc['secrets_to_retain'] ?? [], view),
@@ -185,6 +187,6 @@ export async function proposalFromFile(filePath: string, view: networkView.State
 }
 
 /** Open $EDITOR with a template from the current state; null if the user cancelled. */
-export async function buildProposalFor(view: networkView.StateView, nextVersion?: string): Promise<ProposalDraft | null> {
-    return buildFromEditor(generateTemplate(view, nextVersion), c => validateProposalToml(c, view), { fileTag: 'proposal' });
+export async function buildProposalFor(view: networkView.StateView, nextContract?: string): Promise<ProposalDraft | null> {
+    return buildFromEditor(generateTemplate(view, nextContract), c => validateProposalToml(c, view), { fileTag: 'proposal' });
 }

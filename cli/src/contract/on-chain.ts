@@ -7,10 +7,10 @@ import { AccountAddress, type Aptos } from '@aptos-labs/ts-sdk';
 import type { ModuleCode } from './payload.js';
 import type { RegistryPackage } from './vet.js';
 
-/** What a version address holds, read at one ledger version. */
-export type OnChainVersion = {
+/** What a contract address holds, read at one ledger version. */
+export type OnChainContract = {
     authKey: string;
-    /** `network::deployer()`; undefined if the address has no such view (not a version). */
+    /** `network::deployer()`; undefined if the address has no such view (not a contract). */
     deployer: string | undefined;
     registry: RegistryPackage[];
     modules: ModuleCode[];
@@ -50,10 +50,10 @@ async function fetchRegistry(aptos: Aptos, accountAddress: AccountAddress, ledge
     }
 }
 
-async function fetchDeployer(aptos: Aptos, version: string, ledgerVersion: bigint): Promise<string | undefined> {
+async function fetchDeployer(aptos: Aptos, contract: string, ledgerVersion: bigint): Promise<string | undefined> {
     try {
         const [deployer] = await aptos.view({
-            payload: { function: `${version}::network::deployer`, typeArguments: [], functionArguments: [] },
+            payload: { function: `${contract}::network::deployer`, typeArguments: [], functionArguments: [] },
             options: { ledgerVersion },
         });
         return AccountAddress.fromString(String(deployer)).toStringLong();
@@ -62,8 +62,8 @@ async function fetchDeployer(aptos: Aptos, version: string, ledgerVersion: bigin
     }
 }
 
-export async function fetchOnChainVersion(aptos: Aptos, version: string): Promise<OnChainVersion> {
-    const accountAddress = AccountAddress.fromString(version);
+export async function fetchOnChainContract(aptos: Aptos, contract: string): Promise<OnChainContract> {
+    const accountAddress = AccountAddress.fromString(contract);
     const ledgerVersion = BigInt((await aptos.getLedgerInfo()).ledger_version);
     const [info, registry, modules, deployer] = await Promise.all([
         // `GET /accounts/X` has no ledger-version parameter: the key is read at the latest version,
@@ -83,7 +83,7 @@ export async function fetchOnChainVersion(aptos: Aptos, version: string): Promis
             moduleNames: p.modules.map(m => m.name),
         })),
         modules: modules.map((m, i) => {
-            if (!m.abi?.name) throw new Error(`module ${i} at ${version} has no ABI name`);
+            if (!m.abi?.name) throw new Error(`module ${i} at ${contract} has no ABI name`);
             return { name: m.abi.name, bytecode: m.bytecode.replace(/^0x/, '').toLowerCase() };
         }),
         manifests: new Map(packages.map(p => [p.name, unzipManifest(p.manifest)])),

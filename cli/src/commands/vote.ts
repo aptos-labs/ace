@@ -12,9 +12,8 @@ import { NetworkClient } from '../network-client.js';
 import { profileLabeler } from '../render/format.js';
 import { renderProposal } from '../render/proposal.js';
 import { resolveProfile } from '../resolve-profile.js';
-import { versionSwitchGate } from '../version/gate.js';
 
-export type VoteOptions = { profile?: string; account?: string; yes?: boolean; skipVersionVetting?: boolean };
+export type VoteOptions = { profile?: string; account?: string; yes?: boolean };
 
 function parseSession(raw: string): AccountAddress {
     try {
@@ -47,12 +46,6 @@ export async function voteCommand(sessionAddr: string, opts: VoteOptions): Promi
     const label = profileLabeler(loadConfig().nodes, node.rpcUrl, client.coreAddr);
     for (const line of renderProposal(slot, proposal, view, label)) console.log(line);
     console.log();
-    const gate = await versionSwitchGate({
-        client, view, target: proposal.epochSpec.version, skipVetting: opts.skipVersionVetting, log: l => console.log(l),
-    });
-    for (const line of gate.lines) console.log(line);
-    if (!gate.allowed) throw new Error('Vote not submitted.');
-
     if (!opts.yes && !(await confirm({ message: 'Submit vote?', default: true }))) return console.log('Cancelled.');
     console.log('Submitting vote...');
     try {

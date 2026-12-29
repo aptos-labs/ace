@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * `ace proposal review` — a live view of one proposal with a [V]ote key. A proposal that
- * switches to another version is vetted once (`version/vetting.ts`); [V] stays disabled while
- * vetting runs and when it fails, unless `--skip-version-vetting` was given.
+ * `ace proposal review` — a live view of one proposal with a [V]ote key. A version switch shows
+ * the command that vets the proposed version (`ace version vet <address>`); vetting it is the
+ * operator's own step before pressing [V].
  */
 
 import { AccountAddress } from '@aptos-labs/ts-sdk';
@@ -17,7 +17,6 @@ import { NetworkClient } from '../network-client.js';
 import { B, C, D, E, G, R, Y, profileLabeler, type AddrLabeler } from '../render/format.js';
 import { renderProposal } from '../render/proposal.js';
 import { resolveProfile } from '../resolve-profile.js';
-import { versionSwitchGate, type GateDecision } from '../version/gate.js';
 
 type Found = { view: networkView.StateView; slot: number; proposal: networkView.ProposalView };
 
@@ -35,14 +34,11 @@ class ReviewSession {
     fetchError = '';
     lastAction = '';
     voting = false;
-    private gates = new Map<string, GateDecision | 'running'>();
-    private vetProgress = '';
 
     constructor(
         readonly client: NetworkClient,
         readonly session: AccountAddress,
         readonly me: AccountAddress,
-        readonly skipVetting: boolean,
         readonly label: AddrLabeler,
     ) {}
 
@@ -52,23 +48,9 @@ class ReviewSession {
             const hit = view.activeProposals().find(a => a.proposal.votingSession.equals(this.session));
             this.found = hit ? { view, ...hit } : undefined;
             this.fetchError = hit ? '' : `${E}No active proposal with this session address.${R}`;
-            if (hit) this.startVetting(view, hit.proposal.epochSpec.version);
         } catch (e) {
             this.fetchError = `${E}Fetch error: ${formatError(e)}${R}`;
         }
-    }
-
-    private startVetting(view: networkView.StateView, target: AccountAddress): void {
-        const key = target.toStringLong();
-        if (this.gates.has(key)) return;
-        this.gates.set(key, 'running');
-        versionSwitchGate({ client: this.client, view, target, skipVetting: this.skipVetting, log: l => { this.vetProgress = l.trim(); } })
-            .then(d => this.gates.set(key, d))
-            .catch(e => this.gates.set(key, { allowed: false, lines: [`✗ vetting failed: ${formatError(e)}`] }));
-    }
-
-    gate(): GateDecision | 'running' | undefined {
-        return this.found && this.gates.get(this.found.proposal.epochSpec.version.toStringLong());
     }
 
     /** Why this node cannot vote now ('' if it can). */
@@ -81,9 +63,7 @@ class ReviewSession {
         if (idx < 0) return `${D}You are not a committee member — observer only${R}`;
         if (idx === slot) return `${C}You are the proposer (your proposal is your vote)${R}`;
         if (proposal.votes[idx]) return `${G}You already voted${R}`;
-        const gate = this.gate();
-        if (gate === undefined || gate === 'running') return `${D}Vetting the proposed version ... ${this.vetProgress}${R}`;
-        return gate.allowed ? '' : `${E}Voting disabled: the proposed version failed vetting${R}`;
+        return '';
     }
 
     vote(): void {
@@ -100,13 +80,11 @@ class ReviewSession {
         if (!this.found) return `  ${this.fetchError || `${D}Loading...${R}`}\n\n  ${D}[Q] Quit${R}`;
         const { view, slot, proposal } = this.found;
         const role = view.nodeIndex(this.me) >= 0 ? `${G}committee member${R}` : `${D}observer${R}`;
-        const gate = this.gate();
         const blocker = this.blocker();
         return [
             `${B}  Proposal Review${R}  ${D}(epoch ${proposal.targetEpoch} → ${proposal.targetEpoch + 1})${R}`, '',
             `  You      : ${this.me.toStringLong()}  ${D}(${role})${R}`, '',
             ...renderProposal(slot, proposal, view, this.label), '',
-            ...(gate && gate !== 'running' ? gate.lines.map(l => `  ${l}`) : []),
             `  ${countdown(view)}`, '',
             ...(blocker ? [`  ${blocker}`] : []),
             ...(this.lastAction ? [`  ${this.lastAction}`] : []), '',
@@ -131,7 +109,7 @@ function enterScreen(): () => void {
 }
 
 export async function reviewProposalCommand(opts: {
-    session?: string; profile?: string; account?: string; skipVersionVetting?: boolean;
+    session?: string; profile?: string; account?: string;
 }): Promise<void> {
     const raw = opts.session ?? (await input({ message: 'Voting session address' })).trim();
     let session: AccountAddress;
@@ -139,7 +117,7 @@ export async function reviewProposalCommand(opts: {
     const { node } = resolveProfile(opts.profile, opts.account);
     const client = NetworkClient.fromNode(node);
     const label = profileLabeler(loadConfig().nodes, node.rpcUrl, client.coreAddr);
-    const review = new ReviewSession(client, session, AccountAddress.fromString(node.accountAddr), !!opts.skipVersionVetting, label);
+    const review = new ReviewSession(client, session, AccountAddress.fromString(node.accountAddr), label);
 
     const restore = enterScreen();
     let running = true;

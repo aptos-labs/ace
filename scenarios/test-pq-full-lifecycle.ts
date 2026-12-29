@@ -20,9 +20,10 @@
  *    (epoch 3, D again). Every dealing of that DKR succeeded with every holder's ACK (worker 2's
  *    at its new peer endpoint) and every new holder ACKed; epoch 3 lists worker 2's new endpoint
  *    and every node serves a derivation.
- * 6. Switch to X with a member swap: `ace proposal new` {version X, worker 5 for worker 0, 1 h
- *    epochs} by node-1 (vets X), then at once `proposal review` + vote by node-2 and `ace
- *    proposal vote` by node-3 and node-4 (each vets X). DKR in V, handover, the nodes activate X.
+ * 6. Switch to X with a member swap: node-1..4 each vet X (`ace version vet`), then `ace proposal
+ *    new` {version X, worker 5 for worker 0, 1 h epochs} by node-1, then at once `proposal
+ *    review` + vote by node-2 and `ace proposal vote` by node-3 and node-4. DKR in V, handover,
+ *    the nodes activate X.
  * 7. An epoch change inside X: `ace proposal new` by node-5, votes by node-1..3. V's
  *    `network::touch` aborts (E_NOT_CURRENT).
  */
@@ -37,7 +38,7 @@ import { currentVersion, isActive, longHex, nodeAddrs, readNetwork, readStateVie
 import type { StateView } from './common/ace/state-view';
 import { assert, cleanupScenario, hex, log, runScenario, sameBytes, step, waitFor } from './common/helpers';
 import { deriveArgs, endpointsOf, restartNode, setupLifecycle, type Lifecycle } from './common/lifecycle';
-import { ace, DEPLOYMENT_ALIAS, PQ_PRF_PRIMITIVE, proposalNew, proposalVotes, type ProposalFile } from './common/operator-cli';
+import { ace, DEPLOYMENT_ALIAS, PQ_PRF_PRIMITIVE, proposalNew, proposalVotes, versionVets, type ProposalFile } from './common/operator-cli';
 import { reviewAndVote } from './common/operator-steps';
 import { assertEpochKeys } from './common/pq';
 import { pqDeriveEventually, waitForAllSharesReady } from './common/pq-derive';
@@ -133,9 +134,10 @@ async function steps4to5(lc: Lifecycle, keypairId: AccountAddress, out: Uint8Arr
 }
 
 async function steps6to7(lc: Lifecycle, x: AccountAddress, keypairId: AccountAddress, out: Uint8Array): Promise<void> {
-    step(6, 'Switch to X, worker 5 for worker 0: proposal new by node-1; review by node-2, votes by node-3 and node-4');
+    step(6, 'Switch to X, worker 5 for worker 0: node-1..4 vet X; proposal new by node-1; review by node-2, votes by node-3 and node-4');
     const e3 = await readNetwork(lc.core);
     const next = { version: x, nodes: addrs(lc, [1, 2, 3, 4, 5]), epochDurationSecs: HOUR, secretsToRetain: [keypairId], newSecrets: [] };
+    await versionVets(lc.cli, x, [1, 2, 3, 4]);
     const session = await proposalNew(lc.cli, 1, { ...next, description: 'switch to X; worker 5 replaces worker 0' });
     await Promise.all([reviewAndVote(lc.cli.nodes[2]!, session), proposalVotes(lc.cli, session, [3, 4])]);
     const left = Number((e3.epochStartTimeMicros + e3.epochDurationMicros) / 1000n) - Date.now();

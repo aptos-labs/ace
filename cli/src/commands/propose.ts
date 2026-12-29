@@ -12,7 +12,6 @@ import { NetworkClient } from '../network-client.js';
 import { plainLabeler } from '../render/format.js';
 import { specChanges } from '../render/proposal.js';
 import { resolveProfile } from '../resolve-profile.js';
-import { versionSwitchGate } from '../version/gate.js';
 import { buildProposalFor, proposalFromFile, type ProposalDraft } from './proposal.js';
 
 export type ProposeOptions = {
@@ -20,7 +19,6 @@ export type ProposeOptions = {
     account?: string;
     file?: string;
     nextVersion?: string;
-    skipVersionVetting?: boolean;
 };
 
 /** Why this node cannot propose now, if it cannot. */
@@ -70,11 +68,6 @@ export async function proposeCommand(opts: ProposeOptions): Promise<void> {
 
     const draft = await draftFor(opts, view);
     if (!draft) return console.log('Cancelled.');
-    const gate = await versionSwitchGate({
-        client, view, target: draft.spec.version, skipVetting: opts.skipVersionVetting, log: l => console.log(l),
-    });
-    for (const line of gate.lines) console.log(line);
-    if (!gate.allowed) throw new Error('Proposal not submitted.');
 
     console.log(`\nProposal: ${draft.description}`);
     for (const line of specChanges(draft.spec, view, plainLabeler)) console.log(line);

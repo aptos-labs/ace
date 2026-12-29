@@ -19,7 +19,6 @@ import { plainLabeler } from '../../cli/src/render/format.js';
 import { renderProposal } from '../../cli/src/render/proposal.js';
 import type { TrackedNode } from '../../cli/src/config.js';
 import { deployVersion } from '../../cli/src/version/deploy.js';
-import { versionSwitchGate } from '../../cli/src/version/gate.js';
 import { LOCALNET_URL } from './config';
 import { assert, log } from './helpers';
 
@@ -60,19 +59,13 @@ export async function deploymentNew(operator: Account, members: CommitteeMember[
     return { core: AccountAddress.fromString(core), version: AccountAddress.fromString(version), release };
 }
 
-/**
- * `ace proposal review -s <session> -p <node>` with [V] pressed: show the proposal, vet the
- * version it names (the screen's gate) and vote once the gate allows it.
- */
+/** `ace proposal review -s <session> -p <node>` with [V] pressed: show the proposal and vote. */
 export async function reviewAndVote(node: TrackedNode, session: AccountAddress): Promise<void> {
     const client = NetworkClient.fromNode(node);
     const view = await client.getStateView();
     const hit = view.activeProposals().find((a) => a.proposal.votingSession.equals(session));
     assert(hit !== undefined, `no active proposal with session ${session.toStringLong()}`);
     for (const line of renderProposal(hit.slot, hit.proposal, view, plainLabeler)) console.log(`    review ${node.alias} | ${line}`);
-    const gate = await versionSwitchGate({ client, view, target: hit.proposal.epochSpec.version });
-    for (const line of gate.lines) console.log(`    review ${node.alias} | ${line}`);
-    assert(gate.allowed, `${node.alias}: the review refuses to vote`);
     const hash = await client.submitVote(view.version.toStringLong(), session);
     log(`${node.alias} reviewed and voted (txn ${hash})`);
 }

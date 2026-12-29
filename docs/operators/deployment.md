@@ -101,7 +101,7 @@ ace version vet <X> [--core <C>] [-p <profile>] [-a <account>]
 | Packages | `0x1::code::PackageRegistry` at $X$ lists exactly the eight version packages, each immutable |
 | Code | Every module at $X$ equals, byte for byte, the module rebuilt from your local `contracts/` with `aptos move build-publish-payload` and `ace=X`, `ace_core=C`, `deployer=X::network::deployer()`; none missing, none extra |
 
-It exits 1 if any check fails. `ace proposal new`, `ace proposal review` and `ace proposal vote` run the same vetting for a spec whose `version` is not the current one and refuse to back it if it fails. `--skip-version-vetting` overrides this with a warning; use it only on test networks.
+It exits 1 if any check fails. Vetting is each member's own step: `ace proposal new`, `ace proposal review` and `ace proposal vote` do not vet. For a spec whose `version` is not the current one they show the switch and the `ace version vet <X>` command to run.
 
 **Reproducing the build.** The rebuild matches only from the same sources and the same compiler:
 
@@ -120,8 +120,8 @@ It exits 1 if any check fails. `ace proposal new`, `ace proposal review` and `ac
 A version switch is an ordinary epoch change whose spec names another version.
 
 1. **Test first.** Deploy $X$ on a test deployment, switch to it, and let it complete a full epoch change there.
-2. **Propose.** A current committee member runs `ace proposal new --next-version <X>`, edits the template (committee, epoch duration, secrets to keep, new secrets) and saves. Or `ace proposal new <file.toml>` with `version = "<X>"` in the file. The proposal counts as the proposer's vote. One proposal per node per epoch, none while an epoch change runs.
-3. **Vote.** The other members run `ace proposal review` (interactive) or `ace proposal vote <session>`. Each vets $X$ first. The proposal passes with $n - f$ votes, $f = \lfloor (n-1)/3 \rfloor$.
+2. **Propose.** A current committee member vets $X$ (§3), then runs `ace proposal new --next-version <X>`, edits the template (committee, epoch duration, secrets to keep, new secrets) and saves. Or `ace proposal new <file.toml>` with `version = "<X>"` in the file. The proposal counts as the proposer's vote. One proposal per node per epoch, none while an epoch change runs.
+3. **Vote.** The other members each vet $X$ (§3), then run `ace proposal review` (interactive) or `ace proposal vote <session>`. The proposal passes with $n - f$ votes, $f = \lfloor (n-1)/3 \rfloor$.
 4. **Epoch change.** The whole epoch change (DKG for new secrets, DKR for kept ones) runs in the current version. If it FAILS, nothing switches and the network stays in the current epoch and version.
 5. **Handover.** When it is DONE, the current version starts the new epoch, records $X$ as its successor and calls `core::update`: $C$ now points at $X$ with the handoff of the new epoch.
 6. **Activation.** Every committee member's node submits `X::network::activate()` until it sees $X$ active (the first one wins; the others' `E_ALREADY_ACTIVE` aborts are ignored); anyone else may submit it too. From then on $X$ is live and the old version accepts no transactions.

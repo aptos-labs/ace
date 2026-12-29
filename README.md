@@ -1,14 +1,16 @@
 # ACE
 
-ACE is a protocol for access-controlling encrypted data with smart contracts.
+ACE lets smart contracts decide who gets a secret value, without any single party holding the secret.
 
 > ⚠️ **Prototype**: ACE is currently a prototype and not yet ready for production use.
 
-With ACE, dApps can support privacy scenarios like these — without any single party holding a decryption key:
-- **Pay-to-decrypt**: Alice sells her album as encrypted files; Bob can only decrypt after paying.
-- **Time-locked release**: A journalist encrypts a story that auto-releases on January 1, 2027. Until then, no one can decrypt it.
-- **ZK-gated access**: A DeFi protocol gates content to users who can prove age ≥ 18 via a zero-knowledge proof, without revealing the actual age.
-- **The general pattern**: Encrypt now; let a contract decide who can decrypt later.
+An app asks the ACE network for a value for a label of its choice; the network answers only if the app's Aptos module says yes, and only the asking client can read the answer. The same label always gives the same 32 bytes, and nobody can compute them without the network. Apps use them as keys:
+- **Per-user encryption keys**: each user gets their own key, from any device, by proving control of their account.
+- **Pay-to-decrypt**: Bob gets the key for Alice's album only after his payment is on chain.
+- **Time-locked release**: the key for a story is released from January 1, 2027 on.
+- **ZK-gated access**: the key is released to users who prove, with a zero-knowledge proof, that they are over 18.
+
+The network is designed to stay secure against attackers with quantum computers.
 
 This monorepo provides the contracts, the node binary (`network-node`), the operator CLI, SDKs and examples.
 
@@ -104,7 +106,7 @@ const proof = await buildProof(label, session.getResponseEncKey()); // the app's
 const out = await session.derive(proof);                             // 32 bytes
 ```
 
-The output depends only on `(secret, contract, label)`; to separate users, put the user in the label and check it in the view. [`scenarios/prf-label-keys`](./scenarios/prf-label-keys) is an example app: it stores an Ed25519 public key per label, and the proof is that key's signature over `BCS(label) ‖ response_enc_key`. [`scenarios/test-pq-dkg-derive.ts`](./scenarios/test-pq-dkg-derive.ts) runs it end to end, including a proof replayed with another response key, which every node refuses. Bytes and rules: [`docs/auditor/wire-formats.md`](./docs/auditor/wire-formats.md) §3.
+The output depends only on `(secret, contract, label)`; to separate users, put the user in the label and check it in the view. The guide, [`docs/developers/app-developer-guide/pq-prf-aptos.md`](./docs/developers/app-developer-guide/pq-prf-aptos.md), covers writing the view, binding the response key, choosing labels, the SDK calls, errors, and what happens to outputs across epochs and versions. Bytes and rules: [`docs/auditor/wire-formats.md`](./docs/auditor/wire-formats.md) §3.
 
 ### Threshold IBE and threshold VRF
 

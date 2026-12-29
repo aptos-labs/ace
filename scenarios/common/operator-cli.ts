@@ -117,6 +117,12 @@ export async function proposalNew(cli: OperatorCli, i: number, p: ProposalFile):
     return proposal.votingSession;
 }
 
+/** `ace version vet <version> -p node-i`, for each of `vetters`, all at once; throws unless every
+ *  one passes (the command exits 1 when vetting fails). */
+export async function versionVets(cli: OperatorCli, version: AccountAddress, vetters: number[]): Promise<void> {
+    await Promise.all(vetters.map((i) => ace(cli, ['version', 'vet', version.toStringLong(), '-p', nodeAlias(i)])));
+}
+
 /** `ace proposal vote <session> --yes -p node-i`, for each of `voters`, all at once. */
 export async function proposalVotes(cli: OperatorCli, session: AccountAddress, voters: number[]): Promise<void> {
     await Promise.all(voters.map((i) => ace(cli, ['proposal', 'vote', session.toStringLong(), '--yes', '-p', nodeAlias(i)])));

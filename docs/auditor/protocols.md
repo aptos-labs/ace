@@ -182,7 +182,7 @@ Anyone can deploy a version; deploying gives no power over the network.
 
 ### 2.7 Vetting a version
 
-Before backing a switch, each node checks the target address $X$ (`ace version vet`; `ace proposal new/review/vote` run it automatically for a spec whose `version` is not the current one):
+Before backing a switch, each committee member checks the target address $X$ with `ace version vet` (a manual step; `ace proposal new/review/vote` do not run it):
 
 | Check | Why |
 |---|---|

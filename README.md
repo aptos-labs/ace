@@ -213,7 +213,7 @@ pnpm dev deployment delete <alias>        # delete a deployment profile (local-o
 pnpm dev deployment default <alias>       # set the default deployment profile
 ```
 
-`proposal new`, `proposal review` and `proposal vote` vet a proposed version switch before backing it (`--skip-version-vetting` overrides this, with a warning).
+Vetting is each committee member's own step: run `version vet <addr>` before proposing or voting for a version switch. `proposal new`, `proposal review` and `proposal vote` show the switch and that command; they do not vet.
 
 **Fullnodes** *(optional for testing, recommended for production)*
 

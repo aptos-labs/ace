@@ -6,8 +6,8 @@
  *
  * A version is the ACE packages published at a resource account X of a deployer D for a seed:
  * X = sha3_256(D ‖ seed ‖ 0xFF). Anyone may deploy one; it takes over only when the committee
- * passes a proposal naming it. `vet` is the check `proposal review` / `proposal vote` run before
- * backing such a switch.
+ * passes a proposal naming it. `vet` is the check each committee member runs before backing a
+ * switch to it.
  */
 
 import { AccountAddress } from '@aptos-labs/ts-sdk';

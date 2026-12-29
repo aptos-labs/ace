@@ -52,8 +52,8 @@ function generateTemplate(view: networkView.StateView, nextVersion?: string): st
     return [
         ...templateHeader(view),
         `# The version that runs the network from the next epoch on. Keep the current version to stay;`,
-        `# another version's address switches to it at the end of the epoch change. A new version is`,
-        `# vetted before anyone votes for it (\`${CLI} version vet <address>\`).`,
+        `# another version's address switches to it at the end of the epoch change. Each member vets a`,
+        `# new version (\`${CLI} version vet <address>\`) before proposing or voting for it.`,
         `version = "${nextVersion ?? view.version.toStringLong()}"`,
         ``,
         `# The next committee: ${MIN_COMMITTEE} to ${MAX_COMMITTEE} distinct nodes. Each node registers its user and peer`,

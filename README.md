@@ -127,7 +127,7 @@ Node operator                         Deployment operator / committee
                                           { rpcUrl, aceAddr (core),
                                             rpcApiKey?, gasStationKey? }
 
-(2) `pnpm dev node new` — paste blob;
+(2) `ace node new` — paste blob;
     the wizard generates the account
     key, sets the state store and
     both endpoints, and starts the
@@ -141,11 +141,11 @@ Node operator                         Deployment operator / committee
     endpoint>`, with the committee
 
                                       (4) A committee member:
-                                          `pnpm dev proposal new` —
+                                          `ace proposal new` —
                                           proposes adding the node
 
                                       (5) Other members:
-                                          `pnpm dev proposal review`
+                                          `ace proposal review`
                                           (or `proposal vote <session>`)
                                           until n − f have voted
 
@@ -158,7 +158,7 @@ To deploy a new network, or to deploy, vet and switch to a new contract, see [`d
 
 **Install**
 
-The CLI isn't on npm yet. Clone the repo and install dependencies.
+The CLI isn't on npm yet. Clone the repo, install dependencies and build the SDK the CLI uses.
 
 Requires **Node.js ≥ 22**. `@aptos-labs/ace-sdk` is ESM-only and peers `@aptos-labs/ts-sdk@^8.0.2` (CommonJS `require` and Node 20 are not supported).
 
@@ -168,21 +168,23 @@ Requires **Node.js ≥ 22**. `@aptos-labs/ace-sdk` is ESM-only and peers `@aptos
 git clone git@github.com:aptos-labs/ace.git
 cd ace
 pnpm install
+pnpm --filter @aptos-labs/ace-sdk build
 ```
 
-All CLI commands below run as `pnpm dev <subcommand>` from the `cli/` directory:
+Then define `ace`, from the repository root:
 
 ```bash
-cd cli
-pnpm dev <subcommand>
+alias ace="$PWD/cli/node_modules/.bin/tsx $PWD/cli/src/index.ts"
 ```
 
-To update later: `git pull && pnpm install`.
+`ace` runs the CLI from this checkout's sources, from any directory; relative paths (a proposal file, say) are read from the directory you run it in. To keep it, put the same line in your shell profile with `$PWD` replaced by the checkout's path. All commands below are written as `ace …`.
+
+To update later: `git pull && pnpm install && pnpm --filter @aptos-labs/ace-sdk build`.
 
 **Onboard a new node**
 
 ```bash
-pnpm dev node new
+ace node new
 ```
 
 The guided wizard asks for the deployment blob and a runtime (Cloud Run, Docker, a local build, or metadata only), generates the node's account key, sets its state store and its user and peer endpoints, and starts the node (or prints the `docker run` or Cloud Run deploy script that does). The node registers both endpoints on chain when it starts, also before genesis. At the end the wizard prints `<account address> <user endpoint>`: send that line to the committee (or, for the first committee, to the deployment operator). Runtimes, ports and defaults: [`docs/operators/deployment.md`](./docs/operators/deployment.md#runtimes); stores: [`docs/operators/state-store.md`](./docs/operators/state-store.md).
@@ -190,30 +192,30 @@ The guided wizard asks for the deployment blob and a runtime (Cloud Run, Docker,
 **Useful commands**
 
 ```bash
-pnpm dev network-status [-w]              # core, running contract, committee, epoch, proposals
-pnpm dev node status    [-w]              # endpoints (profile vs on chain), state store, registration and key state
-pnpm dev proposal new [file] [--next-contract <addr>]  # propose an epoch spec (committee members)
-pnpm dev proposal review [-s <session>]   # review and vote on a proposal (interactive TUI)
-pnpm dev proposal vote <session> [-y]     # vote for a proposal by its voting session address
-pnpm dev node edit                        # update image, state store, endpoints, ports, keys; restart or redeploy
-pnpm dev node log [--since <t>] [--until <t>] [-w]   # stream or query node logs
-pnpm dev node ls                          # list saved node profiles
-pnpm dev node delete <alias>              # delete a saved node profile
-pnpm dev node default <alias>             # set the default node profile
+ace network-status [-w]              # core, running contract, committee, epoch, proposals
+ace node status    [-w]              # endpoints (profile vs on chain), state store, registration and key state
+ace proposal new [file] [--next-contract <addr>]   # propose an epoch spec (committee members)
+ace proposal review [-s <session>]   # review and vote on a proposal (interactive TUI)
+ace proposal vote <session> [-y]     # vote for a proposal by its voting session address
+ace node edit                        # update image, state store, endpoints, ports, keys; restart or redeploy
+ace node log [--since <t>] [--until <t>] [-w]   # stream or query node logs
+ace node ls                          # list saved node profiles
+ace node delete <alias>              # delete a saved node profile
+ace node default <alias>             # set the default node profile
 
-# Contracts (anyone deploys; every committee member vets before voting)
-pnpm dev contract deploy --seed <seed>    # deploy a contract; prints its address (requires tagged clean commit)
-pnpm dev contract vet <addr>              # check a contract against the local sources
+# Contracts: the protocol packages the core points at (anyone deploys; every committee member vets before voting)
+ace contract deploy --seed <seed>    # deploy a contract; prints its address (requires tagged clean commit)
+ace contract vet <addr>              # check a contract against the local sources
 
 # Deployment operator
-pnpm dev deployment new                   # core, first contract and genesis (requires tagged clean commit)
-pnpm dev deployment edit                  # edit RPC URL, API keys, alias of a deployment profile
-pnpm dev deployment ls                    # list deployment profiles
-pnpm dev deployment delete <alias>        # delete a deployment profile (local-only)
-pnpm dev deployment default <alias>       # set the default deployment profile
+ace deployment new                   # core, first contract and genesis (requires tagged clean commit)
+ace deployment edit                  # edit RPC URL, API keys, alias of a deployment profile
+ace deployment ls                    # list deployment profiles
+ace deployment delete <alias>        # delete a deployment profile (local-only)
+ace deployment default <alias>       # set the default deployment profile
 ```
 
-Vetting is each committee member's own step: run `contract vet <addr>` before proposing or voting for a contract switch. `proposal new`, `proposal review` and `proposal vote` show the switch and that command; they do not vet.
+Vetting is each committee member's own step: run `ace contract vet <addr>` before proposing or voting for a contract switch. `proposal new`, `proposal review` and `proposal vote` show the switch and that command; they do not vet.
 
 **Fullnodes** *(optional for testing, recommended for production)*
 

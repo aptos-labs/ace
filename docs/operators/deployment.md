@@ -2,7 +2,7 @@
 
 An ACE deployment is one **core** and a chain of **contracts**. The core is a tiny package at the deployment operator's account $C$ that records which contract runs the network; its address never changes. A contract is the full set of ACE protocol packages (`pke`, `secret-usage`, `pq-vss`, `pq-recon`, `pq-dkg`, `pq-dkr`, `voting`, `network`) at its own address $X$. Everyone (nodes, SDKs, the CLI) holds only $C$. The design is in [`../auditor/protocols.md`](../auditor/protocols.md) §2, which calls a contract a *version*; so do the node's log lines and the SDKs.
 
-In the commands below, `ace` stands for `pnpm dev` run from `cli/` (see the root [`README.md`](../../README.md)).
+The commands below use the operator CLI `ace`; the root [`README.md`](../../README.md#operator-guide) shows how to set it up from a checkout.
 
 ## Roles
 

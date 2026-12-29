@@ -8,6 +8,7 @@ import { CLI } from '../cli-name.js';
 import { deriveRpcLabel, type TrackedNode } from '../config.js';
 import type { DiffRow } from '../deployment-check.js';
 import { isLocalNodeAlive } from '../local-process.js';
+import { redactStoreUrl, storeBackend } from '../node-runtime/state-store.js';
 import { B, C, D, E, G, R, Y, epochTimer, shortAddr } from './format.js';
 
 const MASK = '••••••••';
@@ -15,10 +16,7 @@ const MASK = '••••••••';
 export function deployLabel(node: TrackedNode): string {
     if (node.mode === 'metadata-management-only') return 'external runtime (metadata management only)';
     if (node.platform === 'gcp') {
-        if (node.mode === 'microservices') {
-            return `GCP Cloud Run microservices (handler=${node.gcp?.handlerServiceName ?? '?'}, maintainer=${node.gcp?.maintainerServiceName ?? '?'})`;
-        }
-        return `GCP Cloud Run (${node.gcp?.serviceName ?? '?'})`;
+        return `GCP Cloud Run microservices (handler=${node.gcp?.handlerServiceName ?? '?'}, maintainer=${node.gcp?.maintainerServiceName ?? '?'})`;
     }
     if (node.platform === 'docker') return `Docker (${node.docker?.containerName ?? '?'})`;
     return 'local build';
@@ -37,19 +35,50 @@ function diffSection(heading: string | undefined, rows: DiffRow[]): string[] {
     return lines;
 }
 
+const row = (label: string, value: string) => `  ${label.padEnd(14)}: ${value}`;
+
 function credentials(nodeKey: string, node: TrackedNode, reveal: boolean): string[] {
     const secret = (v: string | undefined) => (v ? (reveal ? v : MASK) : `${D}(not set)${R}`);
-    const row = (label: string, value: string) => `  ${label.padEnd(14)}: ${value}`;
     return [
         `${B}Node: ${node.alias ?? shortAddr(node.accountAddr)}${R}  ${D}(${nodeKey})${R}`, '',
         row('account addr', node.accountAddr),
-        row('account sk', secret(node.accountSk)),
-        row('endpoint', node.endpoint ?? `${D}(not set)${R}`), '',
+        row('account sk', secret(node.accountSk)), '',
         row('core', node.aceAddr),
         row('RPC URL', node.rpcUrl),
         row('API key', secret(node.rpcApiKey)),
         row('gas key', secret(node.gasStationKey)),
+        ...(node.stateStoreS3 ? [row('S3 key', `${node.stateStoreS3.accessKeyId}  secret ${secret(node.stateStoreS3.secretAccessKey)}`)] : []),
         ...(reveal ? [] : [`  ${D}(use --reveal to show secrets)${R}`]), '',
+    ];
+}
+
+/** One endpoint: the profile's, and what the node registered in the core. */
+function endpointRow(label: string, profile: string | undefined, registered: string | undefined): string {
+    const mine = profile ?? `${D}(not set)${R}`;
+    if (registered === undefined) return row(label, mine);
+    if (registered === profile) return row(label, `${mine}  ${G}✓ registered${R}`);
+    return row(label, `${mine}  ${E}✗ registered: ${registered}${R}`);
+}
+
+function storeRow(node: TrackedNode, reveal: boolean): string {
+    if (!node.stateStore) return row('state store', `${Y}none: the node holds no secrets and takes no part in DKG/DKR${R}`);
+    let backend: string;
+    try { backend = storeBackend(node.stateStore); } catch (e) { return row('state store', `${E}${(e as Error).message}${R}`); }
+    return row('state store', `${backend}  ${reveal ? node.stateStore : redactStoreUrl(node.stateStore)}`);
+}
+
+/** The profile's endpoints next to the ones registered in the core (`worker_config`), and the state store. */
+function endpointsSection(node: TrackedNode, registered: RegisteredEndpoints, reveal: boolean): string[] {
+    const onChain = registered instanceof Error || registered === null ? undefined : registered;
+    const note = registered instanceof Error
+        ? [`  ${E}Could not read the registered endpoints: ${registered.message}${R}`]
+        : registered === null ? [`  ${Y}No endpoints registered on chain yet: the node registers them when it starts.${R}`] : [];
+    return [
+        `${B}Endpoints${R}  ${D}(profile; on chain: core worker_config)${R}`,
+        endpointRow('user endpoint', node.userEndpoint, onChain?.user),
+        endpointRow('peer endpoint', node.peerEndpoint, onChain?.peer),
+        ...note,
+        storeRow(node, reveal), '',
     ];
 }
 
@@ -59,7 +88,7 @@ function membership(node: TrackedNode, view: networkView.StateView): string {
     const n = view.nodes[idx]!;
     const endpoint = n.endpoint === undefined
         ? (view.epochChange ? `  ${Y}no endpoint registered for this epoch${R}` : '')
-        : (node.endpoint && n.endpoint !== node.endpoint ? `  ${Y}on-chain endpoint ${n.endpoint} differs from the profile${R}` : '');
+        : (node.userEndpoint && n.endpoint !== node.userEndpoint ? `  ${Y}this epoch lists the user endpoint ${n.endpoint}, not the profile's${R}` : '');
     const key = view.epochChange && !n.epochKey ? `  ${Y}no key registered for this epoch${R}` : '';
     return `${G}committee member${R}${endpoint}${key}`;
 }
@@ -118,17 +147,22 @@ function deploymentSection(node: TrackedNode, diff: DiffRow[] | Error | null): s
     return lines;
 }
 
-/** Profile credentials, committee membership and deployment drift of one node. */
-export function renderNodeStatus(
-    nodeKey: string,
-    node: TrackedNode,
-    view: networkView.StateView | Error,
-    deployDiff: DiffRow[] | Error | null,
-    reveal = false,
-): string {
+/** The endpoints `worker_config` holds for a node; null if it registered none. */
+export type RegisteredEndpoints = { user: string; peer: string } | null | Error;
+
+/** What `node status` reads from the chain and the runtime. */
+export interface NodeStatusData {
+    view: networkView.StateView | Error;
+    registered: RegisteredEndpoints;
+    deployDiff: DiffRow[] | Error | null;
+}
+
+/** Profile credentials, endpoints, state store, committee membership and deployment drift of one node. */
+export function renderNodeStatus(nodeKey: string, node: TrackedNode, data: NodeStatusData, reveal = false): string {
     return [
         ...credentials(nodeKey, node, reveal),
-        ...networkSection(node, view),
-        ...deploymentSection(node, deployDiff),
+        ...endpointsSection(node, data.registered, reveal),
+        ...networkSection(node, data.view),
+        ...deploymentSection(node, data.deployDiff),
     ].join('\n');
 }

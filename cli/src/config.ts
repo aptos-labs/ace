@@ -12,16 +12,15 @@ export type Platform = 'gcp' | 'docker' | 'local';
 
 /**
  * Deployment mode:
- *   * `monolith`      — one Cloud Run service does everything.
- *   * `microservices` — Maintainer (internal, min=max=1) + Handler (public,
- *                       scales) pair, talking to each other via the Handler's
- *                       service account + the Maintainer's URL (PQ pulls are forwarded there).
+ *   * `monolith`      — one process serves the user port and the peer port.
+ *   * `microservices` — a Maintainer (public, min=max=1: the peer endpoint) and a Handler
+ *                       (public, scales: the user endpoint) that open the same state store.
  *   * `metadata-management-only` — runtime is externally managed. The CLI
  *                       persists credentials/on-chain metadata only and does
  *                       not emit or run deployment commands.
  *
- * `docker` and `local` are always monolith today. Missing field defaults to
- * `monolith` for backwards compat with v2.2.x-and-earlier tracked nodes.
+ * `docker` and `local` are always monolith; `gcp` is always microservices. Missing field
+ * defaults to `monolith`.
  */
 export type Mode = 'monolith' | 'microservices' | 'metadata-management-only';
 
@@ -38,30 +37,41 @@ export interface ChainRpcOverrides {
     aptosShelbyPrivateBetaApikey?: string;
 }
 
+/** Cloud Run microservices: a Maintainer (the peer endpoint) and a Handler (the user endpoint). */
 export interface GcpConfig {
     project: string;
     region: string;
-    /** Monolith mode: name of the single Cloud Run service. Required iff mode='monolith'. */
-    serviceName?: string;
-    /** Microservices mode — internal-only Maintainer service. Required iff mode='microservices'. */
-    maintainerServiceName?: string;
-    /** Microservices mode — public Handler service. Required iff mode='microservices'. */
-    handlerServiceName?: string;
-    /** Microservices mode — Cloud Run autoscaling cap on the Handler. */
-    handlerMaxInstances?: number;
+    /** Public Cloud Run service pinned at min=max=1: the peer endpoint. */
+    maintainerServiceName: string;
+    /** Public Cloud Run service that scales: the user endpoint. */
+    handlerServiceName: string;
+    /** Cloud Run autoscaling cap on the Handler. */
+    handlerMaxInstances: number;
 }
 
 export interface DockerConfig {
     containerName: string;
+    /** The user port (`--port`), published on the host at the same number. */
     port: string;
+    /** The peer port (`--peer-port`), published on the host at the same number. */
+    peerPort: string;
 }
 
 export interface LocalConfig {
     repoPath: string;
+    /** The user port (`--port`). */
     port: string;
+    /** The peer port (`--peer-port`). */
+    peerPort: string;
     pid?: number;         // PID of the background process started by the CLI
     logFile?: string;     // Absolute path to the log file
     logMaxMb?: number;    // Max log file size in MB for logrotate config
+}
+
+/** Credentials for an `s3://` state store, given to the node as `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`. */
+export interface S3Credentials {
+    accessKeyId: string;
+    secretAccessKey: string;
 }
 
 /**
@@ -102,7 +112,14 @@ export interface TrackedNode {
     accountAddr:    string;
     accountSk?:     string;
     alias?:         string;
-    endpoint?:      string;
+    /** Where clients send requests (`--user-endpoint`), registered in `worker_config`. */
+    userEndpoint?:  string;
+    /** Where the other nodes pull from (`--peer-endpoint`), registered in `worker_config`. */
+    peerEndpoint?:  string;
+    /** The state store URL every process of the node opens (`--state-store`). Secret: it may hold a password. */
+    stateStore?:    string;
+    /** Credentials of an `s3://` state store, for runtimes that get them from the profile (Cloud Run). Secret. */
+    stateStoreS3?:  S3Credentials;
     image?:         string;
     platform?:      Platform;
     /** Deployment mode. Missing = `monolith` for backwards compat with older configs. */
@@ -180,7 +197,7 @@ export function loadConfig(): Config {
                     accountAddr:  n.accountAddr,
                     accountSk:    n.accountSk,
                     alias:        n.alias,
-                    endpoint:     n.endpoint,
+                    userEndpoint: n.endpoint,
                     image:        n.image,
                     platform:     n.platform,
                     gcp:          n.gcp,

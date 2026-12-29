@@ -106,6 +106,15 @@ export class NetworkClient {
         return networkView.fetchStateView(this.aptos, this.coreAddr);
     }
 
+    /** The endpoints `worker` registered in the core (`worker_config`); null if it registered none. */
+    async getRegisteredEndpoints(worker: string): Promise<{ user: string; peer: string } | null> {
+        const fn = (name: string) => `${this.coreAddr}::worker_config::${name}`;
+        const [has] = await this.view(fn('has_endpoints'), [worker]);
+        if (has !== true) return null;
+        const [[user], [peer]] = await Promise.all([this.view(fn('get_user_endpoint'), [worker]), this.view(fn('get_peer_endpoint'), [worker])]);
+        return { user: String(user), peer: String(peer) };
+    }
+
     /**
      * The release version of a package at `version` (default `Network`): the `version = "..."`
      * line of its manifest (gzip-compressed `Move.toml` in `0x1::code::PackageRegistry`). Null

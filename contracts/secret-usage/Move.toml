@@ -2,12 +2,13 @@
 name = "SecretUsage"
 version = "1.0.0"
 authors = []
+upgrade_policy = "immutable"
 
 [addresses]
-ace = "0xcafe"
+ace = "_"
 
-[dependencies.Group]
-local = "../group"
+[dev-addresses]
+ace = "0xcafe"
 
 [dependencies.AptosFramework]
 git = "https://github.com/aptos-labs/aptos-framework.git"

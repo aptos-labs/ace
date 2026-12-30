@@ -5,16 +5,15 @@ import { exec } from 'child_process';
 import { promisify } from 'util';
 import type { ChainRpcOverrides, TrackedNode } from './config.js';
 import {
+    CLOUD_RUN_PORT,
     DEFAULT_CONTAINER_CONCURRENCY,
     DEFAULT_VPC_EGRESS,
     DEFAULT_VPC_NETWORK,
     DEFAULT_VPC_SUBNET,
-    GCP_CONFIG_ENV,
-    GCP_SECRET_ENV,
-    gcpConfigSecretId,
-    gcpSecretId,
-    rpcUrlsNeedVpcEgress,
-} from './onboarding.js';
+    gcpNeedsVpcEgress,
+} from './node-runtime/gcp.js';
+import { GCP_CONFIG_ENV, GCP_S3_ENV, GCP_SECRET_ENV, gcpConfigSecretId, gcpSecretId } from './node-runtime/gcp-secrets.js';
+import { dockerLaunchOf } from './node-runtime/launch.js';
 
 const execAsync = promisify(exec);
 
@@ -34,13 +33,17 @@ export type FetchedDeployment =
     | { kind: 'microservices'; maintainer: ParsedArgs; handler: ParsedArgs };
 
 interface ParsedArgs {
+    mode?: string;
+    stateStore?: string;
+    userEndpoint?: string;
+    peerEndpoint?: string;
+    peerPort?: string;
     api?: string;
     addr?: string;
     apikey?: string;
     gaskey?: string;
     accountAddr?: string;
     accountSk?: string;
-    pkeDk?: string;
     port?: string;
     image?: string;
     chainRpc: ChainRpcOverrides;
@@ -57,7 +60,7 @@ interface ParsedArgs {
 }
 
 // CLI flag → TrackedNode.chainRpc key. Matches `chainRpcArgs()` in onboarding.ts
-// and the `--*-api/--*-apikey/--*-rpc` flag set declared in worker-components/network-node/src/main.rs.
+// and the `--*-api/--*-apikey` flag set declared in worker-components/network-node/src/main.rs.
 const CHAIN_RPC_FLAGS: Record<string, keyof ChainRpcOverrides> = {
     'aptos-mainnet-api':       'aptosMainnetApi',
     'aptos-mainnet-apikey':    'aptosMainnetApikey',
@@ -69,9 +72,6 @@ const CHAIN_RPC_FLAGS: Record<string, keyof ChainRpcOverrides> = {
     'aptos-shelbynet-apikey':  'aptosShelbynetApikey',
     'aptos-shelby-private-beta-api':    'aptosShelbyPrivateBetaApi',
     'aptos-shelby-private-beta-apikey': 'aptosShelbyPrivateBetaApikey',
-    'solana-mainnet-beta-rpc': 'solanaMainnetBetaRpc',
-    'solana-testnet-rpc':      'solanaTestnetRpc',
-    'solana-devnet-rpc':       'solanaDevnetRpc',
 };
 
 const CHAIN_RPC_SECRET: Partial<Record<keyof ChainRpcOverrides, boolean>> = {
@@ -96,13 +96,17 @@ function parseNodeArgs(args: string[]): ParsedArgs {
         const m = arg.match(/^--([^=]+)=([\s\S]*)$/);
         if (!m) continue;
         const [, k, v] = m;
-        if      (k === 'ace-deployment-api')    p.api = v;
+        if      (k === 'mode')                  p.mode = v;
+        else if (k === 'state-store')           p.stateStore = v;
+        else if (k === 'user-endpoint')         p.userEndpoint = v;
+        else if (k === 'peer-endpoint')         p.peerEndpoint = v;
+        else if (k === 'peer-port')             p.peerPort = v;
+        else if (k === 'ace-deployment-api')    p.api = v;
         else if (k === 'ace-deployment-addr')   p.addr = v;
         else if (k === 'ace-deployment-apikey') p.apikey = v;
         else if (k === 'ace-deployment-gaskey') p.gaskey = v;
         else if (k === 'account-addr')          p.accountAddr = v;
         else if (k === 'account-sk')            p.accountSk = v;
-        else if (k === 'pke-dk')                p.pkeDk = v;
         else if (k === 'port')                  p.port = v;
         else if (k in CHAIN_RPC_FLAGS)          p.chainRpc[CHAIN_RPC_FLAGS[k]!] = v;
     }
@@ -172,19 +176,12 @@ export async function fetchDeployment(node: TrackedNode): Promise<FetchedDeploym
             return { kind: 'mono', args };
         }
         if (node.platform === 'gcp' && node.gcp) {
-            const { project, region, serviceName, maintainerServiceName, handlerServiceName } = node.gcp;
-            if (serviceName) {
-                const args = await fetchGcpDeployment(serviceName, project, region);
-                return { kind: 'mono', args };
-            }
-            if (maintainerServiceName && handlerServiceName) {
-                const [maintainer, handler] = await Promise.all([
-                    fetchGcpDeployment(maintainerServiceName, project, region),
-                    fetchGcpDeployment(handlerServiceName, project, region),
-                ]);
-                return { kind: 'microservices', maintainer, handler };
-            }
-            return new Error('No Cloud Run service name on this profile');
+            const { project, region, maintainerServiceName, handlerServiceName } = node.gcp;
+            const [maintainer, handler] = await Promise.all([
+                fetchGcpDeployment(maintainerServiceName, project, region),
+                fetchGcpDeployment(handlerServiceName, project, region),
+            ]);
+            return { kind: 'microservices', maintainer, handler };
         }
         if (node.platform === 'local')
             return null; // local processes aren't introspectable; skip diff
@@ -288,72 +285,78 @@ function addVpcRows(
     }
 }
 
+/** The chain RPC overrides a Docker node runs with (a localnet API through the Docker host). */
+function dockerChainRpc(node: TrackedNode): ChainRpcOverrides {
+    try { return dockerLaunchOf(node).chainRpc ?? {}; } catch { return node.chainRpc ?? {}; }
+}
+
+/** A Docker monolith: everything is in its arguments. */
 function computeDiffMono(node: TrackedNode, running: ParsedArgs): DiffRow[] {
     const rows: DiffRow[] = [];
     const add = makeAdder(rows);
-    const gcpSecretPrefix = node.platform === 'gcp' ? node.gcp?.serviceName : undefined;
     add('api',          node.nodeRpcUrl ?? node.rpcUrl, running.api);
     add('addr',         node.aceAddr,                   running.addr);
-    addSecretRow(add, 'apikey', node.rpcApiKey, running.apikey, running, gcpSecretPrefix, GCP_SECRET_ENV.deploymentApiKey);
-    addSecretRow(add, 'gaskey', node.gasStationKey, running.gaskey, running, gcpSecretPrefix, GCP_SECRET_ENV.deploymentGasKey);
+    addSecretRow(add, 'apikey', node.rpcApiKey, running.apikey, running, undefined, GCP_SECRET_ENV.deploymentApiKey);
+    addSecretRow(add, 'gaskey', node.gasStationKey, running.gaskey, running, undefined, GCP_SECRET_ENV.deploymentGasKey);
     add('account-addr', node.accountAddr, running.accountAddr);
-    addSecretRow(add, 'account-sk', node.accountSk, running.accountSk, running, gcpSecretPrefix, GCP_SECRET_ENV.accountSk);
-    addSecretRow(add, 'pke-dk', node.pkeDk, running.pkeDk, running, gcpSecretPrefix, GCP_SECRET_ENV.pkeDk);
-    if (node.image     || running.image)         add('image',     node.image,         running.image);
-
-    addChainRpcRows(add, node.chainRpc ?? {}, running, gcpSecretPrefix);
-
-    if (node.platform === 'gcp') {
-        const expectedVpc = rpcUrlsNeedVpcEgress(node.chainRpc);
-        addVpcRows(add, running, {
-            network: expectedVpc ? DEFAULT_VPC_NETWORK : undefined,
-            subnet:  expectedVpc ? DEFAULT_VPC_SUBNET  : undefined,
-            egress:  expectedVpc ? DEFAULT_VPC_EGRESS  : undefined,
-        });
-    }
+    addSecretRow(add, 'account-sk', node.accountSk, running.accountSk, running, undefined, GCP_SECRET_ENV.accountSk);
+    add('state-store', node.stateStore, running.stateStore, true);
+    add('user-endpoint', node.userEndpoint, running.userEndpoint);
+    add('peer-endpoint', node.peerEndpoint, running.peerEndpoint);
+    add('port', node.docker?.port, running.port);
+    add('peer-port', node.docker?.peerPort, running.peerPort);
+    if (node.image || running.image) add('image', node.image, running.image);
+    addChainRpcRows(add, dockerChainRpc(node), running);
     return rows;
 }
 
+/** The state store and an `s3://` store's credentials, as secret references of one Cloud Run service. */
+function addStoreSecretRows(add: Adder, node: TrackedNode, running: ParsedArgs, prefix: string): void {
+    addGcpSecretRow(add, 'state-store', prefix, 'ACE_STATE_STORE', node.stateStore, running, running.stateStore);
+    for (const envName of [GCP_S3_ENV.accessKeyId, GCP_S3_ENV.secretAccessKey]) {
+        const actual = secretRefName(running.secretEnv[envName]);
+        const expected = node.stateStoreS3 ? gcpSecretId(prefix, envName) : undefined;
+        if (actual || expected) add(envName, expected, actual, true);
+    }
+}
+
 /**
- * Microservices diff: the worker config is split across two Cloud Run services.
- *   - Maintainer carries the chain/admin secrets (api/addr/apikey/gaskey/account-addr/account-sk).
- *   - Handler carries pke-dk + per-chain RPC overrides + the always-on `--maintainer-url`.
- *   - Both share the image and pke-dk; we diff both copies so drift on either side surfaces.
- *   - VPC: maintainer follows the same chainRpc rule as monolith; handler is hard-wired
- *     to network=default, subnet=default, egress=all-traffic (see gcpDeployCmdMicroservices).
+ * Microservices diff: the node is two Cloud Run services that share the config secret.
+ *   - The Maintainer carries the deployment, account and endpoint arguments.
+ *   - The Handler carries the per-chain RPC overrides.
+ *   - Both carry the image, the state store (config secret) and the VPC rule.
  */
-function computeDiffMicroservices(
-    node: TrackedNode, maintainer: ParsedArgs, handler: ParsedArgs,
-): DiffRow[] {
+function computeDiffMicroservices(node: TrackedNode, maintainer: ParsedArgs, handler: ParsedArgs): DiffRow[] {
     const rows: DiffRow[] = [];
     const addM = makeAdder(rows, 'maintainer');
     const addH = makeAdder(rows, 'handler');
-    const gcpSecretPrefix = node.platform === 'gcp' ? node.gcp?.maintainerServiceName : undefined;
+    const prefix = node.gcp!.maintainerServiceName;
 
+    addM('mode', 'maintainer', maintainer.mode);
     addM('api',  node.nodeRpcUrl ?? node.rpcUrl, maintainer.api);
     addM('addr', node.aceAddr,                   maintainer.addr);
-    addSecretRow(addM, 'apikey', node.rpcApiKey, maintainer.apikey, maintainer, gcpSecretPrefix, GCP_SECRET_ENV.deploymentApiKey);
-    addSecretRow(addM, 'gaskey', node.gasStationKey, maintainer.gaskey, maintainer, gcpSecretPrefix, GCP_SECRET_ENV.deploymentGasKey);
+    addSecretRow(addM, 'apikey', node.rpcApiKey, maintainer.apikey, maintainer, prefix, GCP_SECRET_ENV.deploymentApiKey);
+    addSecretRow(addM, 'gaskey', node.gasStationKey, maintainer.gaskey, maintainer, prefix, GCP_SECRET_ENV.deploymentGasKey);
     addM('account-addr', node.accountAddr, maintainer.accountAddr);
-    addSecretRow(addM, 'account-sk', node.accountSk, maintainer.accountSk, maintainer, gcpSecretPrefix, GCP_SECRET_ENV.accountSk);
-    addSecretRow(addM, 'pke-dk', node.pkeDk, maintainer.pkeDk, maintainer, gcpSecretPrefix, GCP_SECRET_ENV.pkeDk);
-    if (node.image     || maintainer.image)         addM('image',     node.image,         maintainer.image);
+    addSecretRow(addM, 'account-sk', node.accountSk, maintainer.accountSk, maintainer, prefix, GCP_SECRET_ENV.accountSk);
+    addM('user-endpoint', node.userEndpoint, maintainer.userEndpoint);
+    addM('peer-endpoint', node.peerEndpoint, maintainer.peerEndpoint);
+    addM('peer-port', String(CLOUD_RUN_PORT), maintainer.peerPort);
+    addStoreSecretRows(addM, node, maintainer, prefix);
+    if (node.image || maintainer.image) addM('image', node.image, maintainer.image);
 
-    addSecretRow(addH, 'pke-dk', node.pkeDk, handler.pkeDk, handler, gcpSecretPrefix, GCP_SECRET_ENV.pkeDk);
-    if (node.image || handler.image)                addH('image',     node.image,         handler.image);
-    addChainRpcRows(addH, node.chainRpc ?? {}, handler, gcpSecretPrefix);
+    addH('mode', 'handler', handler.mode);
+    addH('port', String(CLOUD_RUN_PORT), handler.port);
+    addStoreSecretRows(addH, node, handler, prefix);
+    if (node.image || handler.image) addH('image', node.image, handler.image);
+    addChainRpcRows(addH, node.chainRpc ?? {}, handler, prefix);
 
-    const expectedMaintVpc = rpcUrlsNeedVpcEgress(node.chainRpc);
-    addVpcRows(addM, maintainer, {
-        network: expectedMaintVpc ? DEFAULT_VPC_NETWORK : undefined,
-        subnet:  expectedMaintVpc ? DEFAULT_VPC_SUBNET  : undefined,
-        egress:  expectedMaintVpc ? DEFAULT_VPC_EGRESS  : undefined,
-    });
-    addVpcRows(addH, handler, {
-        network: DEFAULT_VPC_NETWORK,
-        subnet:  DEFAULT_VPC_SUBNET,
-        egress:  'all-traffic',
-    });
+    const vpc = node.stateStore && gcpNeedsVpcEgress({ rpcUrl: node.rpcUrl, chainRpc: node.chainRpc, stateStore: node.stateStore });
+    const expected = vpc
+        ? { network: DEFAULT_VPC_NETWORK, subnet: DEFAULT_VPC_SUBNET, egress: DEFAULT_VPC_EGRESS }
+        : {};
+    addVpcRows(addM, maintainer, expected);
+    addVpcRows(addH, handler, expected);
     return rows;
 }
 

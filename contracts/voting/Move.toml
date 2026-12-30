@@ -2,12 +2,15 @@
 name = "Voting"
 version = "1.0.0"
 authors = []
+upgrade_policy = "immutable"
 
 [addresses]
-ace = "0xcafe"
+ace = "_"
+ace_core = "_"
 
-[dependencies.WorkerConfig]
-local = "../worker_config"
+[dev-addresses]
+ace = "0xcafe"
+ace_core = "0xc0"
 
 [dependencies.AptosFramework]
 git = "https://github.com/aptos-labs/aptos-framework.git"

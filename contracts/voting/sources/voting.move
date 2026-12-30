@@ -1,3 +1,4 @@
+/// Approval voting among a fixed set of voters: a session passes once `threshold` of them voted.
 module ace::voting {
     use std::signer::address_of;
     use std::vector::range;
@@ -86,7 +87,7 @@ module ace::voting {
         session.state_code == STATE__PASSED
     }
 
-    /// Returns (votes, threshold) for external view composition (e.g. network::state_view_v0_bcs).
+    /// Returns (votes, threshold) for external view composition (`network::state_view_bcs`).
     public fun session_votes_and_threshold(session_addr: address): (vector<bool>, u64) acquires Session {
         let session = borrow_global<Session>(session_addr);
         (session.votes, session.threshold)

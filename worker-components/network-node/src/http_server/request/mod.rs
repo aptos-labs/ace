@@ -1,22 +1,25 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
+//! `POST /`: the body is a hex-encoded `PqEnvelope`: the epoch, and an X-Wing ciphertext to this
+//! node's key for that epoch holding a BCS `WorkerRequest::PqPrf` (wire-formats §3.1, §3.3). Any
+//! other ciphertext is refused with 400 and a text body saying so.
+
 mod body;
-mod dispatch;
 mod metadata;
 mod parse;
 
+pub(crate) use self::parse::store_unavailable;
+
 use std::time::Instant;
 
-use axum::{body::Bytes, extract::State, http::StatusCode};
+use axum::{body::Bytes, extract::State, response::Response};
 
+use super::flows;
 use super::outcome::{finish_response, new_handling_session_id, Outcome, RequestContext};
 use super::state::AppState;
 
-pub(crate) async fn handle_request(
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Result<String, StatusCode> {
+pub(crate) async fn handle_request(State(state): State<AppState>, body: Bytes) -> Response {
     let handling_session_id = new_handling_session_id();
     let start = Instant::now();
     let mut ctx = RequestContext::default();
@@ -33,13 +36,26 @@ async fn handle_request_inner(state: &AppState, body: &[u8], ctx: &mut RequestCo
         Ok(bytes) => bytes,
         Err(outcome) => return outcome,
     };
-    let request = match parse::decrypt_and_parse_request(state, &ct_bytes, ctx) {
-        Ok(request) => request,
+    handle_pq_envelope(state, &ct_bytes, ctx).await
+}
+
+#[cfg(test)]
+pub(crate) async fn test_open_pq(
+    secrets: &dyn crate::secrets::RequestSecrets,
+    ct_bytes: &[u8],
+    ctx: &mut RequestContext,
+) -> Result<(crate::verify::PqPrfRequestPayload, ace_state_store::EpochIndex), Outcome> {
+    parse::decrypt_and_parse_pq_request(secrets, ct_bytes, ctx).await
+}
+
+/// PQ envelope (wire-formats §3.1, §3.3): a scheme-2 ciphertext to this node's per-epoch X-Wing
+/// key, read from the state store.
+async fn handle_pq_envelope(state: &AppState, ct_bytes: &[u8], ctx: &mut RequestContext) -> Outcome {
+    let Some(secrets) = state.secrets.as_deref() else { return parse::no_state_store() };
+    let (payload, index) = match parse::decrypt_and_parse_pq_request(secrets, ct_bytes, ctx).await {
+        Ok(r) => r,
         Err(outcome) => return outcome,
     };
-    let snapshot = match parse::fetch_snapshot(state).await {
-        Ok(snapshot) => snapshot,
-        Err(outcome) => return outcome,
-    };
-    dispatch::dispatch_request(state, &snapshot, request, ctx).await
+    metadata::record_pq_prf(ctx, &payload);
+    flows::handle_pq_prf(state, secrets, &payload, &index, ctx).await
 }

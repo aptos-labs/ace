@@ -1,0 +1,62 @@
+// Copyright (c) Aptos Labs
+// SPDX-License-Identifier: Apache-2.0
+
+//! Node-side plumbing for post-quantum (Pilvi dPRF) secrets: per-epoch keys,
+//! PQ DKG and mask-and-open DKR (`docs/auditor/protocols.md` §6).
+//!
+//! Layers:
+//!
+//! * [`keys`] — one X-Wing key per worker per epoch (protocols.md §6.5): a fresh seed
+//!   sampled when an epoch-change attempt enters AWAIT_KEYS, persisted in the
+//!   state store, key `KDF(seed, "xwing-epoch-dk")` registered on the attempt's
+//!   `epoch_change` session (`epoch_change::register`). It receives the attempt's
+//!   shares and, once the attempt reaches DONE, is the epoch's request-envelope key.
+//!   Per-session dealing seeds: a random stored `seed_s`, used as `KDF(seed_s, session_addr)`.
+//! * [`chain`] — the [`PqChain`] trait: views and entry functions of
+//!   `epoch_change` (registrations), `pq_vss`, `pq_dkg`, `pq_dkr`, plus
+//!   [`AptosPqChain`], the implementation over the Aptos REST API, which routes
+//!   each call to the version of the ACE packages that created the session it
+//!   is about.
+//! * [`vss`] — [`PilviVss`]: Π_LA dealing / verification / reveal encoding over `pilvi::vss`.
+//! * [`wire`] — point-to-point messages, **pulled by the recipient** with unsigned
+//!   requests: dealing ciphertexts (authenticated by the on-chain `ct_digest`),
+//!   `pq_recon` aggregate shares (signed by the sender's account key) and a
+//!   reconstruction's public result (checked against its on-chain hash).
+//! * [`pull`] — the pull client (HTTP) and its backoff.
+//!
+//! The process-level resources each have their own module and are opened by the first protocol
+//! that uses them, which later ones get back: the chain connection ([`chain::init_or_get`]), the
+//! state store (`crate::state_store::init_or_get`) and the maintainer data server
+//! (`crate::maintainer_data_server`, where a protocol serves what its peers pull). A protocol
+//! knows only those it uses.
+//! * [`shares`] — what a node keeps of the sessions it takes part in, and where.
+//! * [`protocols`] — the protocols, each a flat `run(cfg, shutdown_rx)` that is also a
+//!   `network-node` command: VSS recipient, VSS dealer, DKG, DKR, reconstruction and the
+//!   epoch change, which starts the others.
+//! * `epoch_cli` — one async client per epoch, walking it through its four phases: set up,
+//!   serve, hand over, serve a bit more.
+//! * [`retention`] — which epoch changes' material a node keeps, decided
+//!   locally from one network snapshot, and the guard against stale
+//!   snapshots (ledger versions).
+//! * [`maintainer`] — [`PqMaintainer`]: wires the node into the maintainer
+//!   loop (epoch clients from the network snapshot, erasure of the epoch
+//!   changes no longer needed).
+
+pub mod chain;
+mod epoch_cli;
+pub mod keys;
+pub mod maintainer;
+pub mod protocols;
+pub mod pull;
+pub mod retention;
+pub mod shares;
+pub mod types;
+pub mod vss;
+pub mod wire;
+
+pub use chain::{AptosPqChain, PqChain};
+pub use maintainer::{NetworkObservation, PqMaintainer, RunningEpochChange};
+pub use protocols::{dkg, dkr_dst, dkr_src, epoch_change, recon, vss_dealer, vss_recipient};
+pub use protocols::common::Connect;
+pub use types::{Addr, VssLayout};
+pub use vss::PilviVss;

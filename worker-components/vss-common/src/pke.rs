@@ -14,9 +14,12 @@ use curve25519_dalek::{ristretto::CompressedRistretto, Scalar};
 use serde::{Deserialize, Serialize};
 
 use crate::pke_hpke_x25519_chacha20poly1305 as hpke_scheme;
+use crate::pke_xwing as xwing_scheme;
 
 pub const SCHEME_ELGAMAL_OTP_RISTRETTO255: u8 = 0;
 pub const SCHEME_HPKE_X25519_HKDF_SHA256_CHACHA20POLY1305: u8 = 1;
+/// X-Wing (ML-KEM-768 + X25519) + HKDF-SHA256 + ChaCha20-Poly1305. See `pke_xwing`.
+pub const SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305: u8 = 2;
 
 // ── EncryptionKey ─────────────────────────────────────────────────────────────
 
@@ -24,6 +27,8 @@ pub const SCHEME_HPKE_X25519_HKDF_SHA256_CHACHA20POLY1305: u8 = 1;
 pub enum EncryptionKey {
     ElGamalOtpRistretto255(ElGamalOtpRistretto255EncKey),
     HpkeX25519ChaCha20Poly1305(hpke_scheme::EncryptionKey),
+    /// Tag 2. Appended; never reorder variants (BCS tag = declaration index).
+    XWing(xwing_scheme::EncryptionKey),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,6 +43,8 @@ pub struct ElGamalOtpRistretto255EncKey {
 pub enum Ciphertext {
     ElGamalOtpRistretto255(ElGamalOtpRistretto255Ciphertext),
     HpkeX25519ChaCha20Poly1305(hpke_scheme::Ciphertext),
+    /// Tag 2. Appended; never reorder variants (BCS tag = declaration index).
+    XWing(xwing_scheme::Ciphertext),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -75,6 +82,13 @@ pub fn pke_decrypt(dk_bytes: &[u8], ct: &Ciphertext) -> Result<Vec<u8>> {
             }
             let dk = hpke_scheme::DecryptionKey::from_bytes(&dk_bytes[1..])?;
             hpke_scheme::decrypt(&dk, inner, b"")
+        }
+        Ciphertext::XWing(inner) => {
+            if dk_bytes[0] != SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305 {
+                return Err(anyhow!("PKE scheme mismatch: dk={}, ct=XWing", dk_bytes[0]));
+            }
+            let dk = xwing_scheme::DecryptionKey::from_bytes(&dk_bytes[1..])?;
+            xwing_scheme::decrypt(&dk, inner, b"")
         }
     }
 }
@@ -132,4 +146,82 @@ fn elgamal_otp_ristretto255_decrypt(
     // Decrypt
     let otp = crate::crypto::kdf(&seed, b"OTP/ELGAMAL_OTP_RISTRETTO255", ct.sym_ciph.len());
     Ok(otp.iter().zip(ct.sym_ciph.iter()).map(|(a, b)| a ^ b).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CROSS_IMPL: &str = include_str!("../../../test-fixtures/xwing-pke-cross-impl.json");
+
+    #[test]
+    fn xwing_outer_enum_tag_and_dispatch() {
+        let fx: serde_json::Value = serde_json::from_str(CROSS_IMPL).unwrap();
+        let hx = |v: &serde_json::Value| hex::decode(v.as_str().unwrap()).unwrap();
+
+        // EncryptionKey: [0x02][inner]
+        let mut ek_outer = vec![SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305];
+        ek_outer.extend(hx(&fx["encryption_key_inner_hex"]));
+        let ek: EncryptionKey = bcs::from_bytes(&ek_outer).unwrap();
+        assert!(matches!(ek, EncryptionKey::XWing(_)));
+        assert_eq!(bcs::to_bytes(&ek).unwrap(), ek_outer);
+        assert_eq!(ek_outer.len(), 1 + 2 + 1216);
+
+        // A derand fixture ciphertext decrypts via the generic dispatcher.
+        let case = &fx["derand_cases"][1];
+        let mut ct_outer = vec![SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305];
+        ct_outer.extend(hx(&case["ciphertext_inner_hex"]));
+        let mut dk_bytes = vec![SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305];
+        dk_bytes.extend(hx(&fx["decryption_key_inner_hex"]));
+        // The generic dispatcher binds no AD; the fixture case uses AD, so it must fail here
+        // and succeed through the scheme module with the right AD.
+        assert!(pke_decrypt_bytes(&dk_bytes, &ct_outer).is_err());
+        let ct: Ciphertext = bcs::from_bytes(&ct_outer).unwrap();
+        let Ciphertext::XWing(inner) = &ct else { panic!("expected XWing variant") };
+        let dk = xwing_scheme::DecryptionKey::from_bytes(&dk_bytes[1..]).unwrap();
+        assert_eq!(
+            xwing_scheme::decrypt(&dk, inner, &hx(&case["ad_hex"])).unwrap(),
+            hx(&case["plaintext_hex"])
+        );
+        let case0 = &fx["derand_cases"][0]; // empty AD
+        let mut ct0 = vec![SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305];
+        ct0.extend(hx(&case0["ciphertext_inner_hex"]));
+        assert_eq!(pke_decrypt_bytes(&dk_bytes, &ct0).unwrap(), hx(&case0["plaintext_hex"]));
+
+        // Scheme mismatch is rejected.
+        let mut wrong = dk_bytes.clone();
+        wrong[0] = SCHEME_HPKE_X25519_HKDF_SHA256_CHACHA20POLY1305;
+        assert!(pke_decrypt_bytes(&wrong, &ct0).is_err());
+
+        // Generic encrypt -> decrypt round trip through the outer enum.
+        let ct = crate::crypto::try_pke_encrypt(&ek, b"generic").unwrap();
+        assert_eq!(bcs::to_bytes(&ct).unwrap()[0], SCHEME_XWING_HKDF_SHA256_CHACHA20POLY1305);
+        assert_eq!(pke_decrypt(&dk_bytes, &ct).unwrap(), b"generic");
+
+        // Invalid ML-KEM key: try_pke_encrypt errors instead of panicking.
+        if let EncryptionKey::XWing(mut inner) = ek {
+            inner.pk[0] = 0xff;
+            inner.pk[1] |= 0x0f;
+            assert!(crate::crypto::try_pke_encrypt(&EncryptionKey::XWing(inner), b"x").is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_tags_unchanged() {
+        let mut hpke = vec![1u8, 0x20];
+        hpke.extend([7u8; 32]);
+        assert!(matches!(
+            bcs::from_bytes::<EncryptionKey>(&hpke).unwrap(),
+            EncryptionKey::HpkeX25519ChaCha20Poly1305(_)
+        ));
+        let mut elg = vec![0u8, 0x20];
+        elg.extend([1u8; 32]);
+        elg.push(0x20);
+        elg.extend([2u8; 32]);
+        assert!(matches!(
+            bcs::from_bytes::<EncryptionKey>(&elg).unwrap(),
+            EncryptionKey::ElGamalOtpRistretto255(_)
+        ));
+        assert!(bcs::from_bytes::<EncryptionKey>(&[3u8, 0]).is_err());
+    }
 }

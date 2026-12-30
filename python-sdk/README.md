@@ -2,9 +2,11 @@
 
 Python SDK for ACE (Aptos Confidential Extension). This package mirrors the
 core crypto and wire-format surface of `@aptos-labs/ace-sdk` for Python
-callers.
+callers. Its network flows are served by release-v5 networks (see the `release-v5`
+branch); a network deployed from this repository serves the post-quantum PRF, which only
+the TypeScript SDK implements.
 
-The SDK currently includes:
+The SDK includes:
 
 - BCS helpers for the wire formats ACE uses.
 - Scheme-tagged BLS12-381 G1/G2 group wrappers.
@@ -14,7 +16,7 @@ The SDK currently includes:
 - Scheme-tagged Ed25519 signing helpers for reconstructor/admin flows.
 - Threshold IBE primitives.
 - Known deployment metadata and network state view decoders.
-- Discovery snapshot decoding for the keyless discovery service.
+- Discovery snapshot decoding for the discovery service (no API key needed).
 - Aptos IBE encryption helpers.
 - Worker decryption request helpers for basic and custom flows.
 - Disaster-recovery master-secret reconstruction helpers.
@@ -43,7 +45,7 @@ The API follows Python naming conventions (`from_bytes`, `to_hex`,
 the TypeScript SDK.
 
 The default PKE scheme is HPKE and does not require native system libraries.
-The legacy `ElGamalOtpRistretto255` scheme requires libsodium >= 1.0.18 with
+The `ElGamalOtpRistretto255` scheme requires libsodium >= 1.0.18 with
 the `crypto_core_ristretto255_*` APIs. Install it with your system package
 manager, or set `ACE_SDK_LIBSODIUM_PATH` to the library path.
 

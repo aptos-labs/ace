@@ -5,7 +5,8 @@ import { confirm } from '@inquirer/prompts';
 import { loadConfig, saveConfig, deriveRpcLabel } from '../config.js';
 import { CLI } from '../cli-name.js';
 import { isLocalNodeAlive, killLocalNode } from '../local-process.js';
-import { deployLabel } from '../render-state.js';
+import { redactStoreUrl } from '../node-runtime/state-store.js';
+import { deployLabel } from '../render/node-status.js';
 
 const D = '\x1b[2m', R = '\x1b[0m', B = '\x1b[1m', G = '\x1b[32m', E = '\x1b[31m';
 
@@ -26,7 +27,8 @@ export function profileListCommand(): void {
         console.log(`  ${label}${defTag}`);
         console.log(`    Network : ${deriveRpcLabel(node.rpcUrl)}`);
         console.log(`    Account : ${node.accountAddr}`);
-        if (node.endpoint) console.log(`    Endpoint: ${node.endpoint}`);
+        if (node.userEndpoint) console.log(`    User    : ${node.userEndpoint}`);
+        if (node.peerEndpoint) console.log(`    Peer    : ${node.peerEndpoint}`);
         if (node.platform === 'local') {
             const alive = node.local?.pid ? isLocalNodeAlive(node.local.pid) : false;
             const procStatus = node.local?.pid
@@ -71,13 +73,19 @@ export async function profileDeleteCommand(aliasOrKey: string): Promise<void> {
         console.log(`\n  Don't forget to stop the container:\n`);
         console.log(`  docker rm -f ${node.docker.containerName}`);
     } else if (node.platform === 'gcp' && node.gcp) {
-        console.log(`\n  Don't forget to delete the Cloud Run service:\n`);
-        console.log(`  gcloud run services delete ${node.gcp.serviceName} --project ${node.gcp.project} --region ${node.gcp.region}`);
+        console.log(`\n  Don't forget to delete the Cloud Run services:\n`);
+        for (const svc of [node.gcp.maintainerServiceName, node.gcp.handlerServiceName]) {
+            console.log(`  gcloud run services delete ${svc} --project ${node.gcp.project} --region ${node.gcp.region}`);
+        }
     } else if (node.platform === 'local' && node.local?.pid) {
         if (isLocalNodeAlive(node.local.pid)) {
             killLocalNode(node.local.pid);
             console.log(`\n  Background process stopped (pid=${node.local.pid}).`);
         }
+    }
+    if (node.stateStore) {
+        console.log(`\n  The state store ${redactStoreUrl(node.stateStore)} still holds this node's secret shares; delete it`);
+        console.log('  once the node is out of the committee (docs/operators/state-store.md, "no backups").');
     }
 }
 

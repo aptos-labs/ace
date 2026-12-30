@@ -1,19 +1,11 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-mod basic;
-mod custom;
-mod reconstruction;
-mod timing;
-mod vrf;
-mod vrf_share;
+pub(crate) mod pq_prf;
 
 use super::outcome::{Outcome, Reason};
 
-pub(crate) use basic::handle_basic_flow;
-pub(crate) use custom::handle_custom_flow;
-pub(crate) use reconstruction::handle_reconstruction;
-pub(crate) use vrf::handle_threshold_vrf;
+pub(crate) use pq_prf::handle_pq_prf;
 
 fn forbidden(e: anyhow::Error) -> Outcome {
     Outcome::Rejected {

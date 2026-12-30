@@ -1,0 +1,16 @@
+[package]
+name = "AceCore"
+version = "1.0.0"
+authors = []
+upgrade_policy = "immutable"
+
+[addresses]
+ace_core = "_"
+
+[dev-addresses]
+ace_core = "0xc0"
+
+[dependencies.AptosFramework]
+git = "https://github.com/aptos-labs/aptos-framework.git"
+rev = "mainnet"
+subdir = "aptos-framework"

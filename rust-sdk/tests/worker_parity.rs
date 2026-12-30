@@ -9,7 +9,7 @@
 use ace_sdk::group::bls12381fr::{eval_poly, fr_from_le_bytes, fr_to_le_bytes, Fr};
 use ace_sdk::group::{bls12381g1, bls12381g2, Element};
 use ace_sdk::wire::Wire;
-use ace_sdk::{network, pke, t_ibe, utils};
+use ace_sdk::{network, pke, utils};
 use ark_ff::UniformRand;
 
 fn rand_fr() -> Fr {
@@ -126,159 +126,20 @@ fn pke_interop_both_directions() {
     }
 }
 
-/// Split `secret` into a 2-of-3 sharing; returns (shares as Fr, coefficient list).
-fn split_2_of_3(secret: Fr) -> Vec<Fr> {
-    let coefs = [secret, rand_fr()];
-    (1..=3u64).map(|i| eval_poly(&coefs, Fr::from(i))).collect()
-}
-
 #[test]
-fn worker_extracted_ibe_shares_verify_and_decrypt_in_sdk() {
-    // primitive -> (scheme the SDK expects, how to build the tagged base / share-pk elements)
-    for primitive in [
-        network::PRIMITIVE_BFIBE_BLS12381_SHORTPK_OTP_HMAC,
-        network::PRIMITIVE_BFIBE_BLS12381_SHORTSIG_AEAD,
-        network::PRIMITIVE_BFIBE_BLS12381_SHORTSIG_AEADSTREAM,
-    ] {
-        let scheme = if primitive == network::PRIMITIVE_BFIBE_BLS12381_SHORTSIG_AEADSTREAM {
-            1
-        } else {
-            primitive
-        };
-        let msk = t_ibe::keygen_for_testing(scheme).unwrap();
-        let mpk = t_ibe::derive_public_key(&msk);
-        let (secret, base): (Fr, Element) = match scheme {
-            0 => {
-                let m = msk.as_shortpk_otp_hmac().unwrap();
-                (m.scalar, Element::Bls12381G1(m.base))
-            }
-            _ => {
-                let m = msk.as_shortsig_aead().unwrap();
-                (m.scalar, Element::Bls12381G2(m.base))
-            }
-        };
-        let id = b"worker-parity/identity";
-        let ct = t_ibe::encrypt(&mpk, id, b"plaintext for parity").unwrap();
-
-        let shares_fr = split_2_of_3(secret);
-        let mut sdk_shares = vec![];
-        for (i, s) in shares_fr.iter().enumerate() {
-            let eval_point = i as u64 + 1;
-            // the worker's exact extraction routine -> hex of the tagged share
-            let hex = network_node::crypto::partial_extract_idk_share(
-                primitive,
-                id,
-                &fr_to_le_bytes(s),
-                eval_point,
-            )
-            .unwrap();
-            let share = t_ibe::IdentityDecryptionKeyShare::from_hex(&hex).unwrap();
-            assert_eq!(
-                share.scheme(),
-                scheme,
-                "stream shares are tagged as shortsig"
-            );
-            let share_pk = match &base {
-                Element::Bls12381G1(b) => {
-                    Element::Bls12381G1(b.scale(&bls12381g1::PrivateScalar::from_fr(*s)))
-                }
-                Element::Bls12381G2(b) => {
-                    Element::Bls12381G2(b.scale(&bls12381g2::PrivateScalar::from_fr(*s)))
-                }
-            };
-            assert!(
-                t_ibe::verify_share(&base, &share_pk, id, &share).unwrap(),
-                "primitive {primitive} share {eval_point}"
-            );
-            assert!(!t_ibe::verify_share(&base, &share_pk, b"wrong id", &share).unwrap());
-            sdk_shares.push(share);
-        }
-        assert_eq!(
-            t_ibe::decrypt(&sdk_shares[..2], &ct).unwrap(),
-            b"plaintext for parity"
-        );
-        assert_eq!(
-            t_ibe::decrypt(&sdk_shares[1..], &ct).unwrap(),
-            b"plaintext for parity"
-        );
-        assert!(t_ibe::decrypt(&sdk_shares[..1], &ct).is_err());
-    }
-}
-
-#[test]
-fn worker_vrf_shares_verify_and_reconstruct_in_sdk() {
+fn contract_id_encodings_agree() {
     use ace_sdk::aptos::common::ContractID;
-    use ace_sdk::aptos::flows::CurrentSessionPks;
-    use ace_sdk::aptos::vrf::{
-        reconstruct_threshold_vrf, verify_threshold_vrf_share, ThresholdVrfRequestPayload,
-        ThresholdVrfShare,
-    };
     use ace_sdk::AccountAddress;
 
-    let keypair_id = AccountAddress([0x11; 32]);
-    let account = AccountAddress([0x22; 32]);
     let module_addr = AccountAddress([0x33; 32]);
-    let label = b"vrf/label".to_vec();
-    let chain_id = 118u8;
-
-    // The SDK's VRF input bytes must equal the worker's `ThresholdVrfInput` BCS -- proven
-    // indirectly: the worker hashes its own input, and the SDK verifies the share against its own.
-    let payload = ThresholdVrfRequestPayload {
-        keypair_id,
-        epoch: 5,
-        contract_id: ContractID::new_aptos(chain_id, module_addr, "acl"),
-        label: label.clone(),
-        account_address: account,
-        response_enc_key: pke::derive_encryption_key(&pke::keygen(pke::DEFAULT_SCHEME).unwrap()),
-    };
-    let input = payload.to_vrf_input_bytes();
-
     let worker_cid =
         network_node::verify::ContractId::Aptos(network_node::verify::AptosContractId {
-            chain_id,
+            chain_id: 118,
             module_addr: module_addr.0,
             module_name: "acl".into(),
         });
-    // ContractID encodings agree too.
-    assert_eq!(
-        bcs::to_bytes(&worker_cid).unwrap(),
-        payload.contract_id.to_bytes()
-    );
-
-    let secret = rand_fr();
-    let shares_fr = split_2_of_3(secret);
-    let g2 = bls12381g2::generator();
-    let pks = CurrentSessionPks {
-        base_point: Element::Bls12381G2(g2),
-        share_pks: shares_fr
-            .iter()
-            .map(|s| Element::Bls12381G2(g2.scale(&bls12381g2::PrivateScalar::from_fr(*s))))
-            .collect(),
-    };
-    let mut shares = vec![];
-    for (i, s) in shares_fr.iter().enumerate() {
-        let bytes = network_node::crypto::partial_derive_threshold_vrf_share(
-            &keypair_id.0,
-            &worker_cid,
-            &account.0,
-            &label,
-            &fr_to_le_bytes(s),
-            i as u64 + 1,
-            ace_sdk::group::SCHEME_BLS12381G2,
-        )
-        .unwrap();
-        let share = ThresholdVrfShare::from_bytes(&bytes).unwrap();
-        assert!(
-            verify_threshold_vrf_share(&share, i, &pks, &input),
-            "vrf share {}",
-            i + 1
-        );
-        assert!(!verify_threshold_vrf_share(&share, i, &pks, b"other input"));
-        shares.push(share);
-    }
-    let out = reconstruct_threshold_vrf(&shares[..2]).unwrap();
-    assert_eq!(reconstruct_threshold_vrf(&shares[1..]).unwrap(), out);
-    assert_eq!(out.len(), 32);
+    let sdk_cid = ContractID::new_aptos(118, module_addr, "acl");
+    assert_eq!(bcs::to_bytes(&worker_cid).unwrap(), sdk_cid.to_bytes());
 }
 
 #[test]

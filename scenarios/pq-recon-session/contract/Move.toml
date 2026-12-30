@@ -1,0 +1,19 @@
+[package]
+name = "PqReconSessionEntry"
+version = "1.0.0"
+
+[addresses]
+scenario = "_"
+ace = "_"
+ace_core = "_"
+
+[dev-addresses]
+scenario = "0xbeef"
+ace = "0xcafe"
+ace_core = "0xc0"
+
+[dependencies.PqRecon]
+local = "../../../contracts/pq-recon"
+
+[dependencies.PqVSS]
+local = "../../../contracts/pq-vss"

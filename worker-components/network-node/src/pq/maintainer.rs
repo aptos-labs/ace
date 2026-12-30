@@ -1,0 +1,187 @@
+// Copyright (c) Aptos Labs
+// SPDX-License-Identifier: Apache-2.0
+
+//! Maintainer glue for the PQ protocols (monolith and maintainer modes, only with `--state-store`).
+//!
+//! * opens the process's chain connection, state store and pull server, and keeps one epoch
+//!   client for each epoch this node has material of ([`super::epoch_cli`]); the pull server
+//!   serves its peers what they pull ([`crate::maintainer_data_server`]);
+//! * learns the versions of the ACE packages from the maintainer loop every iteration
+//!   ([`PqMaintainer::set_versions`]: the current one, and the one endpoint reads go to), which
+//!   routes the node's chain calls (`chain::versions`);
+//! * acts on the maintainer loop's one network snapshot per iteration
+//!   (`network::state_view_bcs`, [`PqMaintainer::on_state`]), unless it is older than one
+//!   already used ([`SnapshotGuard`]). While the current version is not activated, the snapshot
+//!   is the state that version starts from (the handoff in the core: the predecessor's final
+//!   epoch), so the epoch changes shown, and with them what is kept, do not change across a
+//!   handover;
+//! * records ledger versions before handing sessions to the epoch clients;
+//! * erases the material of every epoch change it no longer needs ([`erase_unneeded`];
+//!   protocols.md §6.5), and keeps the store's epoch index (`v1/epoch/<N>`, the epoch change whose
+//!   key serves epoch N) matching what it keeps ([`sync_epoch_index`]). The request path reads
+//!   the index, the epoch keys and the shares from the state store itself (`crate::secrets`).
+
+use super::epoch_cli::Clients;
+use super::chain::{AptosPqChain, PqChain};
+use super::protocols::common::Connect;
+use ace_state_store::PqState;
+use super::retention::{erase_unneeded, sync_epoch_index, ShownEpochChanges, SnapshotGuard};
+use super::types::Addr;
+use crate::wlog;
+use anyhow::Result;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long the previous epoch change's material (its seed, decryption key, old shares and
+/// their mask shares `A(β_i)`) is kept after this node first sees the new (current, previous)
+/// pair: the buffer window during which previous-epoch requests are still served.
+pub const BUFFER_WINDOW: Duration = Duration::from_secs(30);
+
+struct Watermark {
+    current: Option<Addr>,
+    previous: Option<Addr>,
+    since: Instant,
+}
+
+/// The running epoch change, as one snapshot shows it.
+#[derive(Clone, Debug)]
+pub struct RunningEpochChange {
+    pub session: Addr,
+    pub nxt_nodes: Vec<Addr>,
+    /// The attempt has FAILED (final).
+    pub failed: bool,
+}
+
+/// What the maintainer loop read from `network::state_view_bcs` this iteration.
+pub struct NetworkObservation {
+    pub epoch: u64,
+    /// Ledger version the snapshot was read at; `None` if the response had no usable header
+    /// (then nothing is erased on it and no version is recorded from it).
+    pub ledger_version: Option<u64>,
+    pub cur_nodes: Vec<Addr>,
+    pub epoch_change: Option<RunningEpochChange>,
+    /// The epoch change that set up the current epoch, and the one before it.
+    pub pq_current: Option<Addr>,
+    pub pq_previous: Option<Addr>,
+    /// `session` of every current secret (the session whose output the committee holds).
+    pub pq_secret_sessions: Vec<Addr>,
+    /// `(keypair_id, expected_usage)` of every current secret.
+    pub pq_secrets: Vec<(Addr, u64)>,
+}
+
+impl NetworkObservation {
+    pub fn shown(&self) -> ShownEpochChanges {
+        ShownEpochChanges {
+            current: self.pq_current,
+            previous: self.pq_previous,
+            running: self.epoch_change.as_ref().map(|e| e.session),
+            running_failed: self.epoch_change.as_ref().is_some_and(|e| e.failed),
+        }
+    }
+
+    /// A node can contribute before joining, or after voting to leave.
+    fn participating_in(&self, me: &Addr) -> Option<&RunningEpochChange> {
+        self.epoch_change
+            .as_ref()
+            .filter(|e| !e.failed && (self.cur_nodes.contains(me) || e.nxt_nodes.contains(me)))
+    }
+
+    /// The epoch changes the view built from this snapshot lets node `me` store material for:
+    /// the running epoch change if it has not FAILED and `me` is in its old or new committee;
+    /// the current one if there are PQ secrets and `me` is in the committee (their sessions are
+    /// in the view, so a late node may still store its share under it).
+    pub fn handed_epoch_changes(&self, me: &Addr) -> Vec<Addr> {
+        let mut out = Vec::new();
+        if let Some(e) = self.participating_in(me) {
+            out.push(e.session);
+        }
+        if let Some(c) = self.pq_current {
+            if !self.pq_secret_sessions.is_empty() && self.cur_nodes.contains(me) {
+                out.push(c);
+            }
+        }
+        out
+    }
+}
+
+pub struct PqMaintainer {
+    chain: Arc<AptosPqChain>,
+    store: Arc<PqState>,
+    connect: Connect,
+    clients: Mutex<Clients>,
+    watermark: Mutex<Option<Watermark>>,
+    guard: SnapshotGuard,
+}
+
+impl PqMaintainer {
+    /// Open the chain connection and the state store. The first network snapshot starts the epoch
+    /// clients. `user_endpoint` and `peer_endpoint` are the node's own: registered in
+    /// `worker_config` unless they are what is registered already.
+    pub async fn start(connect: Connect, user_endpoint: String, peer_endpoint: String) -> Result<Arc<Self>> {
+        let (chain, store) = (connect.chain()?, connect.store().await?);
+        chain.ensure_endpoints(&user_endpoint, &peer_endpoint).await?;
+        wlog!("network-node: [pq] node started (backend {})", "pilvi::vss");
+        Ok(Arc::new(PqMaintainer {
+            connect,
+            chain,
+            store,
+            clients: Mutex::default(),
+            watermark: Mutex::new(None),
+            guard: SnapshotGuard::default(),
+        }))
+    }
+
+    /// Once per maintainer iteration: `current` is `core::current()`, `read` the version
+    /// endpoint reads go to (`None`: the current one).
+    pub fn set_versions(&self, current: Addr, read: Option<Addr>) {
+        self.chain.set_versions(current, read);
+    }
+
+    /// The state store the node's protocols write and its request path reads.
+    pub fn store(&self) -> Arc<PqState> {
+        self.store.clone()
+    }
+
+    /// One maintainer iteration on one network snapshot: unless the snapshot is older than one
+    /// already used, store its ledger version for the epoch changes it hands to the node, update
+    /// the epoch clients, list the served epochs in the store's epoch index (which the request
+    /// path reads), and erase what nothing needs any more. A snapshot without a ledger version is
+    /// used the same way, except that nothing is recorded or erased.
+    pub async fn on_state(&self, obs: &NetworkObservation) {
+        if let Err(newest) = self.guard.admit(obs.ledger_version) {
+            wlog!(
+                "network-node: [pq] snapshot at ledger version {} is older than one already used ({}): skipped",
+                obs.ledger_version.unwrap_or_default(),
+                newest
+            );
+            return;
+        }
+        let handed = obs.handed_epoch_changes(&self.chain.me());
+        if let Err(e) = self.guard.record_all(&self.store, &handed, obs.ledger_version).await {
+            wlog!("network-node: [pq] {:#}", e);
+            return;
+        }
+        let shown = obs.shown();
+        let buffer_passed = self.buffer_passed(&shown);
+        self.clients.lock().unwrap().reconcile(&self.connect, self.chain.me(), obs, !buffer_passed);
+        let secrets: Vec<(Addr, Addr)> =
+            obs.pq_secrets.iter().zip(&obs.pq_secret_sessions).map(|((kid, _), session)| (*kid, *session)).collect();
+        if let Err(e) = sync_epoch_index(&self.store, obs.epoch, &shown, buffer_passed, obs.ledger_version.is_some(), &secrets).await {
+            wlog!("network-node: [pq] epoch index: {:#}", e);
+        }
+        let erased = erase_unneeded(&self.store, &shown, obs.ledger_version, buffer_passed).await;
+        self.guard.forget(&erased);
+    }
+
+    /// Whether [`BUFFER_WINDOW`] has passed since this node first saw `net`'s (current, previous).
+    fn buffer_passed(&self, net: &ShownEpochChanges) -> bool {
+        let mut w = self.watermark.lock().unwrap();
+        match w.as_ref() {
+            Some(m) if m.current == net.current && m.previous == net.previous => m.since.elapsed() >= BUFFER_WINDOW,
+            _ => {
+                *w = Some(Watermark { current: net.current, previous: net.previous, since: Instant::now() });
+                false
+            }
+        }
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "PrfLabelKeysDemo"
+version = "1.0.0"
+
+[addresses]
+admin = "_"
+
+[dev-addresses]
+admin = "0xcafe"
+
+[dependencies.AptosFramework]
+git = "https://github.com/aptos-labs/aptos-framework.git"
+rev = "mainnet"
+subdir = "aptos-framework"

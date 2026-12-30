@@ -1,80 +1,50 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-/// Registry for ACE threshold-secret usages.
+/// Secret usages and secret metadata.
 ///
-/// Primitive id `i` corresponds to bit `1 << i` in a secret usage mask. The
-/// group scheme remains an implementation detail derived from that mask.
+/// Primitive id `i` corresponds to bit `1 << i` in a secret usage mask. This version supports one
+/// primitive: the post-quantum threshold PRF (Pilvi distributed weak PRF over R_q, ePrint
+/// 2025/1691 Fig. 7; DKG/DKR via `ace::pq_dkg` / `ace::pq_dkr`; docs/auditor/protocols.md §6).
+/// The name carries the parameter set: lattice dimension 54 x 256 = 13824, log2 q ~ 318. A
+/// future parameter set gets a new primitive id.
 module ace::secret_usage {
     use std::error;
     use std::string::{Self, String};
-    use ace::group;
 
     const E_UNSUPPORTED_USAGE: u64 = 1;
-    const E_INCONSISTENT_GROUP_SCHEME: u64 = 2;
     const E_NOTE_TOO_LONG: u64 = 3;
 
-    const NO_GROUP_SCHEME: u8 = 255;
+    const PRIMITIVE__PILVI_DPRF_13824_Q318: u8 = 4;
+    const USAGE__PILVI_DPRF_13824_Q318: u64 = 16;
 
-    const PRIMITIVE__BFIBE_BLS12381_SHORTPK_OTP_HMAC: u8 = 0;
-    const PRIMITIVE__BFIBE_BLS12381_SHORTSIG_AEAD: u8 = 1;
-    const PRIMITIVE__BLS12381_THRESHOLD_VRF: u8 = 2;
-    // Streaming + seekable sibling of shortsig-aead. Same G2 IBE half; only the client-side
-    // DEM/API differs. A distinct primitive/usage lets on-chain policy authorize "encrypt stream"
-    // separately from "encrypt block".
-    const PRIMITIVE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM: u8 = 3;
-
-    const USAGE__BFIBE_BLS12381_SHORTPK_OTP_HMAC: u64 = 1;
-    const USAGE__BFIBE_BLS12381_SHORTSIG_AEAD: u64 = 2;
-    const USAGE__BLS12381_THRESHOLD_VRF: u64 = 4;
-    const USAGE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM: u64 = 8;
-
-    const SUPPORTED_USAGE_MASK: u64 = 15;
+    const SUPPORTED_USAGE_MASK: u64 = 16;
     const MAX_NOTE_BYTES: u64 = 256;
 
+    /// A secret to create: its usage mask and a free-form note.
     struct SecretRequest has copy, drop, store {
         expected_usage: u64,
         note: String,
     }
 
-    #[view]
-    public fun primitive_bfibe_bls12381_shortpk_otp_hmac(): u8 {
-        PRIMITIVE__BFIBE_BLS12381_SHORTPK_OTP_HMAC
+    /// A secret as held in an epoch: its id (the `pq_dkg` session that created it), the session
+    /// whose output its current holders store, and its usage and note. A resharing needs nothing
+    /// else about the secret, so a secret handed over from another version reshares like any.
+    struct Secret has copy, drop, store {
+        keypair_id: address,
+        session: address,
+        expected_usage: u64,
+        note: String,
     }
 
     #[view]
-    public fun primitive_bfibe_bls12381_shortsig_aead(): u8 {
-        PRIMITIVE__BFIBE_BLS12381_SHORTSIG_AEAD
+    public fun primitive_pilvi_dprf_13824_q318(): u8 {
+        PRIMITIVE__PILVI_DPRF_13824_Q318
     }
 
     #[view]
-    public fun primitive_bls12381_threshold_vrf(): u8 {
-        PRIMITIVE__BLS12381_THRESHOLD_VRF
-    }
-
-    #[view]
-    public fun primitive_bfibe_bls12381_shortsig_aeadstream(): u8 {
-        PRIMITIVE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM
-    }
-
-    #[view]
-    public fun usage_bfibe_bls12381_shortpk_otp_hmac(): u64 {
-        USAGE__BFIBE_BLS12381_SHORTPK_OTP_HMAC
-    }
-
-    #[view]
-    public fun usage_bfibe_bls12381_shortsig_aead(): u64 {
-        USAGE__BFIBE_BLS12381_SHORTSIG_AEAD
-    }
-
-    #[view]
-    public fun usage_bls12381_threshold_vrf(): u64 {
-        USAGE__BLS12381_THRESHOLD_VRF
-    }
-
-    #[view]
-    public fun usage_bfibe_bls12381_shortsig_aeadstream(): u64 {
-        USAGE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM
+    public fun usage_pilvi_dprf_13824_q318(): u64 {
+        USAGE__PILVI_DPRF_13824_Q318
     }
 
     #[view]
@@ -89,22 +59,8 @@ module ace::secret_usage {
 
     #[view]
     public fun usage_for_primitive(primitive: u8): u64 {
-        if (primitive == PRIMITIVE__BFIBE_BLS12381_SHORTPK_OTP_HMAC) {
-            USAGE__BFIBE_BLS12381_SHORTPK_OTP_HMAC
-        } else if (primitive == PRIMITIVE__BFIBE_BLS12381_SHORTSIG_AEAD) {
-            USAGE__BFIBE_BLS12381_SHORTSIG_AEAD
-        } else if (primitive == PRIMITIVE__BLS12381_THRESHOLD_VRF) {
-            USAGE__BLS12381_THRESHOLD_VRF
-        } else if (primitive == PRIMITIVE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM) {
-            USAGE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM
-        } else {
-            abort error::invalid_argument(E_UNSUPPORTED_USAGE)
-        }
-    }
-
-    #[view]
-    public fun primitive_group_scheme(primitive: u8): u8 {
-        usage_group_scheme(usage_for_primitive(primitive))
+        assert!(primitive == PRIMITIVE__PILVI_DPRF_13824_Q318, error::invalid_argument(E_UNSUPPORTED_USAGE));
+        USAGE__PILVI_DPRF_13824_Q318
     }
 
     public fun new_request(expected_usage: u64, note: String): SecretRequest {
@@ -120,54 +76,39 @@ module ace::secret_usage {
         request.note
     }
 
-    public fun validate_request(request: &SecretRequest): u8 {
+    public fun validate_request(request: &SecretRequest) {
         validate_metadata(request.expected_usage, &request.note)
     }
 
-    public fun validate_metadata(expected_usage: u64, note: &String): u8 {
-        let scheme = usage_group_scheme(expected_usage);
+    /// Aborts unless `expected_usage` is a non-empty subset of the supported usages and `note`
+    /// is at most `MAX_NOTE_BYTES` long.
+    public fun validate_metadata(expected_usage: u64, note: &String) {
+        assert!(usage_supported(expected_usage), error::invalid_argument(E_UNSUPPORTED_USAGE));
         assert!(string::length(note) <= MAX_NOTE_BYTES, error::invalid_argument(E_NOTE_TOO_LONG));
-        scheme
     }
 
     public fun usage_supported(expected_usage: u64): bool {
         expected_usage != 0 && (expected_usage | SUPPORTED_USAGE_MASK) == SUPPORTED_USAGE_MASK
     }
 
-    public fun usage_group_scheme(expected_usage: u64): u8 {
-        assert!(usage_supported(expected_usage), error::invalid_argument(E_UNSUPPORTED_USAGE));
-
-        let scheme = NO_GROUP_SCHEME;
-        if (has_usage(expected_usage, USAGE__BFIBE_BLS12381_SHORTPK_OTP_HMAC)) {
-            scheme = merge_group_scheme(scheme, group::scheme_bls12381_g1());
-        };
-        if (has_usage(expected_usage, USAGE__BFIBE_BLS12381_SHORTSIG_AEAD)) {
-            scheme = merge_group_scheme(scheme, group::scheme_bls12381_g2());
-        };
-        if (has_usage(expected_usage, USAGE__BLS12381_THRESHOLD_VRF)) {
-            scheme = merge_group_scheme(scheme, group::scheme_bls12381_g2());
-        };
-        if (has_usage(expected_usage, USAGE__BFIBE_BLS12381_SHORTSIG_AEADSTREAM)) {
-            scheme = merge_group_scheme(scheme, group::scheme_bls12381_g2());
-        };
-
-        scheme
+    public fun new_secret(keypair_id: address, session: address, expected_usage: u64, note: String): Secret {
+        validate_metadata(expected_usage, &note);
+        Secret { keypair_id, session, expected_usage, note }
     }
 
-    public fun request_group_scheme(request: &SecretRequest): u8 {
-        usage_group_scheme(request.expected_usage)
+    public fun secret_keypair_id(secret: &Secret): address {
+        secret.keypair_id
     }
 
-    fun has_usage(expected_usage: u64, usage: u64): bool {
-        (expected_usage & usage) != 0
+    public fun secret_session(secret: &Secret): address {
+        secret.session
     }
 
-    fun merge_group_scheme(current: u8, next: u8): u8 {
-        if (current == NO_GROUP_SCHEME) {
-            next
-        } else {
-            assert!(current == next, error::invalid_argument(E_INCONSISTENT_GROUP_SCHEME));
-            current
-        }
+    public fun secret_expected_usage(secret: &Secret): u64 {
+        secret.expected_usage
+    }
+
+    public fun secret_note(secret: &Secret): String {
+        secret.note
     }
 }

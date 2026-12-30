@@ -9,6 +9,10 @@ client. Clients using `@aptos-labs/ace-sdk` point their `AceDeployment.discovery
 at this service; the SDK then makes **zero fullnode calls** for enc/dec/VRF
 operations (it still POSTs directly to worker nodes for shares, which needs no key).
 
+It serves release-v5 deployments (see the `release-v5` branch). The contracts in this
+repository have no `discovery_view_v0_bcs()`, and the SDK's post-quantum PRF client reads the
+chain through `AceDeployment.apiEndpoint` and never uses `discoveryUrl`.
+
 Because the snapshot is identical for every client and constant within an epoch, the
 service caches it for a short TTL and is trivially CDN-cacheable.
 
@@ -65,5 +69,5 @@ docker run -p 8080:8080 \
   -e ACE_DISCOVERY_API_KEY=… ace-discovery
 ```
 
-> Requires the contract to expose `network::discovery_view_v0_bcs()` (added
-> alongside this service). Against an older deployment, `GET /bcs` and `/json` return 502.
+> Requires the contract to expose `network::discovery_view_v0_bcs()`. Against a deployment
+> without it, `GET /bcs` and `/json` return 502.

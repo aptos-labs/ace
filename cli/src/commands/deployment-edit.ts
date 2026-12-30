@@ -24,7 +24,7 @@ function generateTemplate(dep: TrackedDeployment, deploymentKey: string): string
 #
 #   * Empty string ("") clears an optional field.
 #   * Lines starting with "#" are comments and ignored.
-#   * Identity fields (admin address / private key, contract address, deploy
+#   * Identity fields (operator address / private key, core address, deploy
 #     metadata) are shown commented-out for reference. Uncommenting any of
 #     them will be rejected when you save — to change those, delete and
 #     recreate the profile via \`${CLI} deployment delete\` + \`${CLI} deployment new\`.
@@ -32,7 +32,7 @@ function generateTemplate(dep: TrackedDeployment, deploymentKey: string): string
 # Profile ID: ${deploymentKey}
 #
 # ── Read-only identity (commented for reference; do NOT uncomment) ────────────
-# (Admin private key is intentionally NOT shown here — see ~/.ace/config.json
+# (Operator private key is intentionally NOT shown here — see ~/.ace/config.json
 #  if you need it. This file is a temporary copy and minimizing what lands in
 #  it minimizes credential leakage from editor swap files / crash dumps / etc.)
 #  aceAddr          = "${dep.aceAddr}"

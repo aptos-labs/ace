@@ -11,276 +11,164 @@
  * the node profile.
  */
 
-import * as path from 'path';
-
-import { loadConfig, saveConfig, nodeMode, type TrackedNode } from '../config.js';
+import { loadConfig, saveConfig, type TrackedNode } from '../config.js';
 import { buildFromEditor } from '../editor.js';
 import { resolveProfile } from '../resolve-profile.js';
-import {
-    gcpDeployCmd, gcpDeployCmdMicroservices, dockerRunCmd, localRunArgs,
-    writeLogrotateConf, runLogrotate, rpcUrlsNeedVpcEgress,
-} from '../onboarding.js';
-import { spawnLocalNode, killLocalNode, isLocalNodeAlive } from '../local-process.js';
-import { fetchDeployment, computeDiff } from '../deployment-check.js';
-import { gcloudReady, dockerReady, maybeAutoRun } from '../auto-deploy.js';
-import {
-    schemeOf, generateTemplate, parseTemplate,
-    type TemplateInputs, type ParsedNodeForm,
-} from '../node-schemes.js';
+import { schemeOf, generateTemplate, parseTemplate, type Scheme, type TemplateInputs, type ParsedNodeForm } from '../node-schemes/index.js';
+import { runtimeDefaults } from '../node-schemes/defaults.js';
+import { rpcUrlsNeedVpcEgress } from '../node-runtime/gcp.js';
+import { s3Credentials } from '../node-runtime/launch.js';
+import { redactStoreUrl } from '../node-runtime/state-store.js';
+import { assertRuntime } from '../node-runtime/validate.js';
+import { deployGcp, printMetadataRunCmd, startDocker, startLocal } from '../onboarding/start.js';
 
-const G = '\x1b[32m', E = '\x1b[31m', D = '\x1b[2m', R = '\x1b[0m';
+const D = '\x1b[2m', R = '\x1b[0m', Y = '\x1b[33m';
 
 /** Convert a TrackedNode into the seed values shown in the template. */
 function templateInputsFromNode(node: TrackedNode): TemplateInputs {
     return {
-        identity: {
-            accountAddr: node.accountAddr,
-            pkeEk:       node.pkeEk ?? '',
-        },
-        blob: {
-            rpcUrl:        node.rpcUrl,
-            aceAddr:       node.aceAddr,
-            rpcApiKey:     node.rpcApiKey,
-            gasStationKey: node.gasStationKey,
-            nodeRpcUrl:    node.nodeRpcUrl,
-        },
+        identity: { accountAddr: node.accountAddr },
+        blob: { rpcUrl: node.rpcUrl, aceAddr: node.aceAddr, rpcApiKey: node.rpcApiKey, gasStationKey: node.gasStationKey, nodeRpcUrl: node.nodeRpcUrl },
         defaults: {},
         existing: {
-            alias:                  node.alias,
-            image:                  node.image,
-            rpcApiKey:              node.rpcApiKey,
-            gasStationKey:          node.gasStationKey,
-            chainRpc:               node.chainRpc,
-            project:                node.gcp?.project,
-            region:                 node.gcp?.region,
-            serviceName:            node.gcp?.serviceName,
-            maintainerServiceName:  node.gcp?.maintainerServiceName,
-            handlerServiceName:     node.gcp?.handlerServiceName,
-            handlerMaxInstances:    node.gcp?.handlerMaxInstances,
-            port:                   node.docker?.port ?? node.local?.port,
-            containerName:          node.docker?.containerName,
-            repoPath:               node.local?.repoPath,
-            logMaxMb:               node.local?.logMaxMb,
-            endpoint:               node.endpoint,
+            ...node.gcp,
+            alias:             node.alias,
+            image:             node.image,
+            rpcApiKey:         node.rpcApiKey,
+            gasStationKey:     node.gasStationKey,
+            chainRpc:          node.chainRpc,
+            port:              node.docker?.port ?? node.local?.port,
+            peerPort:          node.docker?.peerPort ?? node.local?.peerPort,
+            containerName:     node.docker?.containerName,
+            repoPath:          node.local?.repoPath,
+            logMaxMb:          node.local?.logMaxMb,
+            stateStore:        node.stateStore,
+            s3AccessKeyId:     node.stateStoreS3?.accessKeyId,
+            s3SecretAccessKey: node.stateStoreS3?.secretAccessKey,
+            userEndpoint:      node.userEndpoint,
+            peerEndpoint:      node.peerEndpoint,
         },
     };
 }
 
-function applyEdits(node: TrackedNode, edit: ParsedNodeForm): TrackedNode {
-    const merged: TrackedNode = { ...node };
-    merged.alias         = edit.alias;
-    merged.endpoint      = edit.endpoint ?? merged.endpoint;
-    merged.image         = edit.image ?? merged.image;
-    merged.rpcApiKey     = edit.rpcApiKey;
-    merged.gasStationKey = edit.gasStationKey;
-    merged.chainRpc      = edit.chainRpc;
-
-    if (node.gcp) {
-        merged.gcp = {
-            ...node.gcp,
-            project:                edit.project               ?? node.gcp.project,
-            region:                 edit.region                ?? node.gcp.region,
-            serviceName:            edit.serviceName,
-            maintainerServiceName:  edit.maintainerServiceName,
-            handlerServiceName:     edit.handlerServiceName,
-            handlerMaxInstances:    edit.handlerMaxInstances,
-        };
-    }
-    if (node.docker) {
-        merged.docker = {
+function applyPlatformEdits(node: TrackedNode, edit: ParsedNodeForm): Pick<TrackedNode, 'gcp' | 'docker' | 'local'> {
+    return {
+        gcp: node.gcp && {
+            project:               edit.project ?? node.gcp.project,
+            region:                edit.region ?? node.gcp.region,
+            maintainerServiceName: edit.maintainerServiceName ?? node.gcp.maintainerServiceName,
+            handlerServiceName:    edit.handlerServiceName ?? node.gcp.handlerServiceName,
+            handlerMaxInstances:   edit.handlerMaxInstances ?? node.gcp.handlerMaxInstances,
+        },
+        docker: node.docker && {
             containerName: edit.containerName ?? node.docker.containerName,
-            port:          edit.port          ?? node.docker.port,
-        };
-    }
-    if (node.local) {
-        merged.local = {
+            port:          edit.port ?? node.docker.port,
+            peerPort:      edit.peerPort ?? node.docker.peerPort,
+        },
+        local: node.local && {
             ...node.local,
-            repoPath:  edit.repoPath ?? node.local.repoPath,
-            port:      edit.port     ?? node.local.port,
-            logMaxMb:  edit.logMaxMb ?? node.local.logMaxMb,
-        };
-    }
-    return merged;
+            repoPath: edit.repoPath ?? node.local.repoPath,
+            port:     edit.port ?? node.local.port,
+            peerPort: edit.peerPort ?? node.local.peerPort,
+            logMaxMb: edit.logMaxMb ?? node.local.logMaxMb,
+        },
+    };
+}
+
+/** An endpoint left unset falls back to the scheme's default for the new ports (local, Docker) or stays. */
+function applyEdits(scheme: Scheme, node: TrackedNode, edit: ParsedNodeForm): TrackedNode {
+    const platform = applyPlatformEdits(node, edit);
+    const ports = platform.local ?? platform.docker;
+    const d = runtimeDefaults(scheme, { accountAddr: node.accountAddr, port: ports?.port, peerPort: ports?.peerPort });
+    return {
+        ...node,
+        ...platform,
+        alias:         edit.alias,
+        image:         edit.image ?? node.image,
+        rpcApiKey:     edit.rpcApiKey,
+        gasStationKey: edit.gasStationKey,
+        chainRpc:      edit.chainRpc,
+        stateStore:    edit.stateStore ?? node.stateStore,
+        stateStoreS3:  scheme === 'gcp-cloudrun-microservices' ? s3Credentials(edit) : node.stateStoreS3,
+        userEndpoint:  edit.userEndpoint ?? d.userEndpoint ?? node.userEndpoint,
+        peerEndpoint:  edit.peerEndpoint ?? d.peerEndpoint ?? node.peerEndpoint,
+    };
 }
 
 function diffSummary(before: TrackedNode, after: TrackedNode): string[] {
     const lines: string[] = [];
-    const keys: (keyof TrackedNode)[] = ['alias', 'endpoint', 'image', 'rpcApiKey', 'gasStationKey'];
-    for (const k of keys) {
-        const a = before[k];
-        const b = after[k];
-        if (a !== b) lines.push(`    ${String(k).padEnd(20)} ${a ?? '(unset)'} → ${b ?? '(unset)'}`);
+    const show = (k: string, a?: string, b?: string) => {
+        if (a !== b) lines.push(`    ${k.padEnd(20)} ${a ?? '(unset)'} → ${b ?? '(unset)'}`);
+    };
+    for (const k of ['alias', 'userEndpoint', 'peerEndpoint', 'image', 'rpcApiKey', 'gasStationKey'] as const) show(k, before[k], after[k]);
+    const store = (n: TrackedNode) => (n.stateStore ? redactStoreUrl(n.stateStore) : '(unset)');
+    if (before.stateStore !== after.stateStore) lines.push(`    ${'stateStore'.padEnd(20)} ${store(before)} → ${store(after)}`);
+    for (const k of ['stateStoreS3', 'chainRpc', 'gcp', 'docker', 'local'] as const) {
+        if (JSON.stringify(before[k] ?? {}) !== JSON.stringify(after[k] ?? {})) lines.push(`    ${k.padEnd(20)} changed`);
     }
-    const aRpc = JSON.stringify(before.chainRpc ?? {});
-    const bRpc = JSON.stringify(after.chainRpc  ?? {});
-    if (aRpc !== bRpc) lines.push(`    chainRpc             changed`);
-    const aGcp = JSON.stringify(before.gcp ?? {});
-    const bGcp = JSON.stringify(after.gcp  ?? {});
-    if (aGcp !== bGcp) lines.push(`    gcp                  changed`);
-    const aDocker = JSON.stringify(before.docker ?? {});
-    const bDocker = JSON.stringify(after.docker  ?? {});
-    if (aDocker !== bDocker) lines.push(`    docker               changed`);
-    const aLocal = JSON.stringify(before.local ?? {});
-    const bLocal = JSON.stringify(after.local  ?? {});
-    if (aLocal !== bLocal) lines.push(`    local                changed`);
     return lines;
+}
+
+async function editForm(nodeKey: string, node: TrackedNode, scheme: Scheme): Promise<TrackedNode | null> {
+    const warning =
+        `⚠ The editor will display this node's API keys and state store URL in plaintext.\n` +
+        `  Don't share-screen, paste into chat, or commit the file's contents while it's open.\n` +
+        `  (Backed by a 0600 temp file that's deleted when you exit the editor.)\n`;
+    const others = Object.entries(loadConfig().nodes).filter(([k]) => k !== nodeKey).map(([, n]) => n);
+    return buildFromEditor(generateTemplate(scheme, templateInputsFromNode(node)), c => {
+        const updated = applyEdits(scheme, node, parseTemplate(scheme, c));
+        const ports = updated.local ?? updated.docker;
+        assertRuntime(scheme, { ...updated, port: ports?.port, peerPort: ports?.peerPort }, others);
+        return updated;
+    }, { fileTag: 'node-edit', preWarning: warning });
+}
+
+/** Re-deploy (GCP), restart (Docker, local), or print the run command (metadata only). */
+async function applyRuntime(scheme: Scheme, nodeKey: string, node: TrackedNode): Promise<void> {
+    switch (scheme) {
+        case 'metadata-management-only':
+            console.log('This CLI only saved local profile metadata; it did not update a running service.');
+            console.log('Not automatic: the node registers its endpoints at startup; restart it with the new ones.');
+            return printMetadataRunCmd(node);
+        case 'gcp-cloudrun-microservices':
+            if (rpcUrlsNeedVpcEgress(node.chainRpc)) {
+                console.log(`${D}A private RPC URL was detected; the script adds --network/--subnet/--vpc-egress so Cloud Run can reach it via VPC.${R}`);
+            }
+            await deployGcp(node, { nonInteractive: false });
+            return;
+        case 'docker-monolith':
+            await startDocker(node, { nonInteractive: false }, true);
+            return;
+        case 'local-build-monolith': {
+            const { pid } = await startLocal(nodeKey, node);
+            const config = loadConfig();
+            const saved = config.nodes[nodeKey];
+            if (saved?.local) saved.local.pid = pid;
+            saveConfig(config);
+        }
+    }
 }
 
 export async function editNodeCommand(opts: { profile?: string; account?: string }): Promise<void> {
     const { nodeKey, node } = resolveProfile(opts.profile, opts.account);
     const label = node.alias ?? nodeKey;
     const scheme = schemeOf(node);
-
     console.log(`\nEditing node: ${label} (scheme: ${scheme})\n`);
 
-    const warning =
-        `⚠ The editor will display this node's API keys in plaintext.\n` +
-        `  Don't share-screen, paste into chat, or commit the file's contents while it's open.\n` +
-        `  (Backed by a 0600 temp file that's deleted when you exit the editor.)\n`;
-
-    const inputs = templateInputsFromNode(node);
-    const edit = await buildFromEditor(
-        generateTemplate(scheme, inputs),
-        c => parseTemplate(scheme, c),
-        { fileTag: 'node-edit', preWarning: warning },
-    );
-    if (!edit) return;
-
-    const updatedNode = applyEdits(node, edit);
+    const updatedNode = await editForm(nodeKey, node, scheme);
+    if (!updatedNode) return;
     const changes = diffSummary(node, updatedNode);
     if (changes.length === 0) {
         console.log('No effective changes — nothing to save.');
         return;
     }
-
     const config = loadConfig();
     config.nodes[nodeKey] = updatedNode;
     saveConfig(config);
     console.log(`\n✓ Profile "${label}" saved:\n${changes.join('\n')}\n`);
-
-    // Emit the deploy command (or restart, for local).
-    const nodeArgs = {
-        accountAddr: node.accountAddr,
-        accountSk:   node.accountSk ?? '',
-        pkeDk:       node.pkeDk ?? '',
-    };
-    const { image, rpcApiKey, gasStationKey } = updatedNode;
-    const chainRpc = updatedNode.chainRpc;
-    const mode = nodeMode(updatedNode);
-
-    if (mode === 'metadata-management-only') {
-        console.log('Metadata-management-only profile saved.');
-        console.log('This CLI only saved local profile metadata; it did not update a running service.');
-        if (node.endpoint !== updatedNode.endpoint) {
-            console.log('Not automatic: node edit does not update endpoint registration on-chain.');
-        }
-        console.log('Apply these changes through the deployment system that runs this node.');
-        return;
+    if (node.stateStore && node.stateStore !== updatedNode.stateStore) {
+        console.log(`${Y}⚠ The node now opens another state store: it holds no shares there until the next resharing ` +
+            `(docs/operators/state-store.md, "What happens on state loss").${R}\n`);
     }
-
-    if (node.platform === 'gcp' && updatedNode.gcp) {
-        if (rpcUrlsNeedVpcEgress(chainRpc)) {
-            console.log(`${D}A private RPC URL was detected; the command below adds --network/--subnet/--vpc-egress so Cloud Run can reach it via VPC.${R}`);
-        }
-        const cmd = mode === 'microservices'
-            ? gcpDeployCmdMicroservices(
-                {
-                    project:                updatedNode.gcp.project,
-                    region:                 updatedNode.gcp.region,
-                    maintainerServiceName:  updatedNode.gcp.maintainerServiceName!,
-                    handlerServiceName:     updatedNode.gcp.handlerServiceName!,
-                    handlerMaxInstances:    updatedNode.gcp.handlerMaxInstances!,
-                },
-                image!, nodeArgs, node.rpcUrl, node.aceAddr, rpcApiKey, gasStationKey, chainRpc,
-            )
-            : gcpDeployCmd(
-                updatedNode.gcp.serviceName!, image!, updatedNode.gcp.project, updatedNode.gcp.region,
-                nodeArgs, node.rpcUrl, node.aceAddr, rpcApiKey, gasStationKey, chainRpc,
-            );
-        console.log('Re-deploy command:\n');
-        console.log(cmd.display);
-        console.log();
-        await maybeAutoRun(cmd.run, gcloudReady(), 'Apply this now?', cmd.env);
-    } else if (node.platform === 'docker' && updatedNode.docker) {
-        const cmd = [
-            `docker rm -f ${updatedNode.docker.containerName} &&`,
-            dockerRunCmd(
-                updatedNode.docker.containerName, image!, updatedNode.docker.port,
-                nodeArgs, node.nodeRpcUrl ?? node.rpcUrl, node.aceAddr, rpcApiKey, gasStationKey, chainRpc,
-            ),
-        ].join('\n');
-        console.log('Restart command:\n');
-        console.log(cmd);
-        console.log();
-        await maybeAutoRun(cmd, dockerReady(), 'Apply this now?');
-    } else if (node.platform === 'local' && updatedNode.local) {
-        if (updatedNode.local.pid && isLocalNodeAlive(updatedNode.local.pid)) {
-            console.log(`Stopping old process (pid=${updatedNode.local.pid})...`);
-            killLocalNode(updatedNode.local.pid);
-            await new Promise(r => setTimeout(r, 500));
-        }
-        const binaryPath = path.join(updatedNode.local.repoPath, 'target', 'release', 'network-node');
-        const runArgs = localRunArgs(
-            updatedNode.local.port, nodeArgs, node.rpcUrl, node.aceAddr, rpcApiKey, gasStationKey, chainRpc,
-        );
-        const logFile = updatedNode.local.logFile ?? '';
-        if (updatedNode.local.logMaxMb && logFile) {
-            runLogrotate(writeLogrotateConf(logFile, updatedNode.local.logMaxMb));
-        }
-        const pid = spawnLocalNode(binaryPath, runArgs, logFile);
-        const config2 = loadConfig();
-        const n2 = config2.nodes[nodeKey];
-        if (n2 && n2.local) n2.local.pid = pid;
-        saveConfig(config2);
-        console.log(`Node restarted in background  pid=${pid}  log=${logFile}`);
-        return;
-    } else {
-        return;
-    }
-
-    // GCP monolith: poll for sync. Microservices: skip (two services; revisit).
-    if (node.platform !== 'gcp' || mode !== 'monolith') return;
-
-    console.log('\nWatching deployment for sync...  [Q to stop]\n');
-
-    if (process.stdin.isTTY) process.stdin.setRawMode(true);
-    process.stdin.resume();
-    process.stdin.setEncoding('utf8');
-
-    let stop = false;
-    process.stdin.on('data', (key: string) => {
-        if (key === 'q' || key === 'Q' || key === '\x03') stop = true;
-    });
-
-    const restore = () => {
-        if (process.stdin.isTTY) process.stdin.setRawMode(false);
-        process.stdin.pause();
-    };
-    process.once('SIGINT',  () => { restore(); process.exit(0); });
-    process.once('SIGTERM', () => { restore(); process.exit(0); });
-
-    while (!stop) {
-        const dep = await fetchDeployment(updatedNode);
-        if (dep instanceof Error) {
-            process.stdout.write(`\r\x1b[K  ${E}✗ ${dep.message}${R}`);
-        } else if (dep === null) {
-            break;
-        } else {
-            const diff = computeDiff(updatedNode, dep);
-            const outdated = diff.filter(r => !r.match);
-            if (outdated.length === 0) {
-                process.stdout.write(`\r\x1b[K${G}✓ Deployment is in sync.${R}\n`);
-                stop = true;
-                break;
-            } else {
-                const fields = outdated.map(r => r.field).join(', ');
-                process.stdout.write(`\r\x1b[K  ${D}✗ ${outdated.length} field(s) still outdated: ${fields}${R}`);
-            }
-        }
-        const deadline = Date.now() + 2000;
-        while (!stop && Date.now() < deadline) {
-            await new Promise(r => setTimeout(r, 100));
-        }
-    }
-    restore();
+    await applyRuntime(scheme, nodeKey, updatedNode);
 }

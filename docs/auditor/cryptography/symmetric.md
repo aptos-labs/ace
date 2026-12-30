@@ -1,5 +1,12 @@
 # Symmetric primitives
 
+| Primitive | Used by |
+|-----------|---------|
+| KDF (§1) | the node's per-epoch derivations ([`../protocols.md`](../protocols.md) §6.5): the epoch X-Wing key `KDF(epoch_seed, "xwing-epoch-dk")` and the dealing seed `KDF(seed_s, s)` of VSS session `s`, where `seed_s` is a random seed its dealer persists before it commits (`worker-components/network-node/src/pq/keys.rs`); PKE scheme `0x00` |
+| HMAC-SHA3-256 (§2) | PKE scheme `0x00` only (`worker-components/vss-common/src/{pke.rs,crypto.rs}`, `ts-sdk/src/pke/elgamal_otp_ristretto255.ts`) |
+
+The randomness inside a dealing (polynomials, masks, salts, X-Wing `eseed`s) is derived from the dealing seed by the VSS backend with its own SHAKE-based expansion (`worker-components/pilvi/SPEC.md`), not with this KDF.
+
 ## 1. KDF
 
 A SHA3-256-based deterministic KDF that mirrors `ts-sdk/src/utils.ts::kdf`.
@@ -19,11 +26,11 @@ return output
 ```
 where `BCS(bytes) = ULEB128(bytes.len()) || bytes` and `target_len_total` is the **original** requested length (not the decreasing remaining).
 
-Source: `worker-components/vss-common/src/crypto.rs:26-48` (Rust), `ts-sdk/src/utils.ts` (TS).
+Source: `worker-components/vss-common/src/crypto.rs::kdf` (Rust), `ts-sdk/src/utils.ts` (TS).
 
 **Audit notes.**
 - Domain separation is provided by `dst`. `seed.len()` is also covered (via the BCS length prefix), so colliding `(seed, dst)` requires colliding the entire SHA3-256 input.
-- `target_len` is included in the per-block hash, so the same `(seed, dst, block_idx)` produces a different block for a different `target_len`. This is non-standard relative to HKDF and serves no obvious security purpose — but it's harmless and matches the TS / on-chain Move spec.
+- `target_len` is included in the per-block hash, so the same `(seed, dst, block_idx)` produces a different block for a different `target_len`. This is non-standard relative to HKDF and serves no obvious security purpose — but it's harmless and matches the TS implementation.
 - SHA3-256 is used (Keccak), not SHA-256. Sponge construction → no length-extension risk.
 
 ## 2. HMAC-SHA3-256
@@ -39,7 +46,7 @@ hmac_sha3_256(key[32], msg) → [32]
   outer := SHA3-256(opad || inner)
   return outer
 ```
-Source: `worker-components/vss-common/src/crypto.rs:76-96` (Rust), `ts-sdk/src/utils.ts` (TS).
+Source: `worker-components/vss-common/src/crypto.rs::hmac_sha3_256` (Rust), `ts-sdk/src/utils.ts` (TS).
 
 **Audit notes.**
 - HMAC is overkill on a sponge primitive (SHA3-256 is not vulnerable to length-extension), but the construction is well-understood and the cost is one extra hash.

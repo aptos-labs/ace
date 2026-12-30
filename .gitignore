@@ -9,9 +9,6 @@ build/
 # Rust/Cargo
 target/
 
-# Anchor
-.anchor/
-
 # IDE
 .idea/
 .vscode/

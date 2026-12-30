@@ -1,305 +1,225 @@
 // Copyright (c) Aptos Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Secrets provider abstraction for the three deployment modes.
+//! What the request path is answered from: this node's epoch decryption keys and PQ shares,
+//! read from the state store.
 //!
-//! * `Monolith` / `Maintainer` use [`SecretsProvider::Local`], reading directly
-//!   from the in-process share map that the URH / state-polling loop populates.
-//! * `Handler` uses [`SecretsProvider::Remote`], which polls a peer
-//!   maintainer's `/secrets` endpoint and caches the snapshot for 1 second
-//!   (singleflight via the RwLock's write lock — stale callers serialize on
-//!   it and re-check after acquiring).
+//! The request path and the maintainer share nothing but the store, so they can run in one
+//! process, in two, or on two machines (`--state-store` names a backend several processes may
+//! open, `ace-state-store`). The protocols write a seed per epoch change and a share per DKG or
+//! DKR session, and the maintainer erases them when they are no longer needed (`pq::retention`);
+//! a request is served from whatever is in the store.
 //!
-//! The PKE decryption key is **not** carried in the snapshot — both maintainer
-//! and handler receive it via CLI flag. That avoids transmitting a long-lived
-//! identity secret across processes; the snapshot only carries per-epoch
-//! material.
+//! **PQ epoch keys.** A request names the epoch it is for. The store's epoch index
+//! (`v1/epoch/<N>`, kept by the maintainer) says which epoch change set that epoch up and, for
+//! each secret of the epoch, which session produced this node's share of it. That epoch change's
+//! seed gives the node's X-Wing decryption key (protocols.md §6.5).
 //!
-//! No "in committee" flag: an empty `shares` map means "can't serve" whether
-//! that's because the node is genuinely not in the committee or because URH
-//! reconstruction hasn't completed yet. The handler's lookup-miss path returns
-//! NotFound in both cases, which is the right answer for both.
+//! **PQ shares.** A share is ≈ 538 KiB and never changes under its producing session; its record
+//! carries the usage mask of its secret, which the protocol read from the chain when it created
+//! the share. No share means the node sits out of that secret, whether it is outside the
+//! committee or has not finished a resharing yet.
+//!
+//! Reads are cached for [`CACHE_TTL`], a read that found nothing for [`MISS_TTL`]: a key or share
+//! erased from the store is still served for the first, and one just written is served after the
+//! second.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use ace_state_store::{EpochIndex, PqState};
+use vss_common::pke_xwing;
 
-/// JSON wire format returned by the maintainer's `GET /secrets`.
-///
-/// Modeled as a tagged enum even though there's only one variant today —
-/// it lets us evolve the shape (add fields, change structure, retire old
-/// variants) without breaking handlers on a different release. Cheap
-/// forward-compat insurance, mirrors the `WorkerRequest` pattern
-/// on the request side.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(tag = "schema")]
-pub enum SecretsSnapshotWire {
-    #[serde(rename = "v1")]
-    V1 { shares: Vec<ShareWire> },
-}
+use crate::pq::keys::share_dk;
+use crate::pq::shares::load_share;
+use crate::pq::types::Addr;
 
-/// Per-(keypair, epoch) share with its evaluation point and originating group
-/// scheme baked in.
-///
-/// `eval_point` is captured **at the time the URH task registered the share**,
-/// so stale-buffer-window entries served after a committee change use the
-/// right value for the epoch they belong to.
-///
-/// `group_scheme` is the underlying VSS group (e.g. BLS12381G1). The handler
-/// validates it against the requested primitive's implementation group.
-///
-/// `expected_usage` is the on-chain ACE primitive usage mask. Handlers must
-/// check it before deriving either IBE or VRF shares.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct ShareWire {
-    pub keypair_id: String,
-    pub epoch: u64,
-    pub eval_point: u64,
-    /// 32-byte BLS scalar (little-endian), `0x`-prefixed hex.
-    pub scalar_le32_hex: String,
-    pub group_scheme: u8,
-    pub expected_usage: u64,
-    pub note: String,
-}
+/// How long a read of the store is reused.
+pub const CACHE_TTL: Duration = Duration::from_secs(5);
 
-/// Parsed, in-memory form of a snapshot.
-#[derive(Clone, Debug, Default)]
-pub struct Snapshot {
-    pub entries: Arc<HashMap<(String, u64), ShareEntry>>,
-}
+/// How long a read that found nothing is reused: short, so an index entry, key or share written
+/// just now serves soon.
+const MISS_TTL: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Debug)]
-pub struct ShareEntry {
-    pub scalar_le32: [u8; 32],
-    pub group_scheme: u8,
-    pub expected_usage: u64,
-    pub eval_point: u64,
-    pub note: String,
-}
-
-impl Snapshot {
-    pub fn lookup(&self, keypair_id: &str, epoch: u64) -> Option<ShareEntry> {
-        // `HashMap<(String, u64), _>::get` needs an owned key here — there's
-        // no `Borrow<(String, u64)>` impl for `(&str, u64)`.
-        self.entries.get(&(keypair_id.to_string(), epoch)).cloned()
-    }
-}
-
-// ── Local provider (monolith + maintainer) ───────────────────────────────────
-
-/// Live view of the maintainer's in-process state. Cheap clone per request;
-/// the map is small (typically <10 entries).
+/// One PQ share this worker holds, with the on-chain usage mask of its secret.
 #[derive(Clone)]
-pub struct LocalSecrets {
-    pub shares: Arc<RwLock<HashMap<(String, u64), ShareEntry>>>,
+pub struct PqShareEntry {
+    pub share: Arc<pilvi::Share>,
+    pub expected_usage: u64,
 }
 
-impl LocalSecrets {
-    pub async fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            entries: Arc::new(self.shares.read().await.clone()),
-        }
+impl PqShareEntry {
+    pub fn new(share: pilvi::Share, expected_usage: u64) -> Self {
+        PqShareEntry { share: Arc::new(share), expected_usage }
     }
 
-    pub async fn snapshot_wire(&self) -> SecretsSnapshotWire {
-        let entries = self.shares.read().await;
-        let mut shares: Vec<ShareWire> = entries
-            .iter()
-            .map(|((kp, epoch), e)| ShareWire {
-                keypair_id: kp.clone(),
-                epoch: *epoch,
-                eval_point: e.eval_point,
-                scalar_le32_hex: format!("0x{}", hex::encode(e.scalar_le32)),
-                group_scheme: e.group_scheme,
-                expected_usage: e.expected_usage,
-                note: e.note.clone(),
-            })
-            .collect();
-        shares.sort_by_key(|s| (s.epoch, s.keypair_id.clone()));
-        SecretsSnapshotWire::V1 { shares }
+    pub fn slot(&self) -> u8 {
+        self.share.index()
     }
 }
 
-// ── Remote provider (handler) ────────────────────────────────────────────────
-
-/// Singleflight 1-second TTL cache over `GET {maintainer_url}`.
-///
-/// Single `RwLock` covers both fast-path reads (cache fresh ⇒ `read()` and
-/// return) and the singleflight gate (cache stale ⇒ acquire `write()`,
-/// re-check, fetch). The "re-check after acquiring write" is necessary
-/// because while we waited for the write lock, another task may have already
-/// done the fetch — re-checking the timestamp short-circuits the redundant
-/// fetch.
-pub struct RemoteSecrets {
-    maintainer_url: String,
-    client: reqwest::Client,
-    state: RwLock<Option<(Arc<Snapshot>, Instant)>>,
-    ttl: Duration,
+impl std::fmt::Debug for PqShareEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqShareEntry")
+            .field("slot", &self.slot())
+            .field("expected_usage", &self.expected_usage)
+            .finish_non_exhaustive()
+    }
 }
 
-impl RemoteSecrets {
-    pub fn new(maintainer_url: String) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .expect("build reqwest client for RemoteSecrets");
-        Self {
-            maintainer_url,
-            client,
-            state: RwLock::new(None),
-            ttl: Duration::from_secs(1),
-        }
-    }
+type Cached<T> = (Instant, T);
 
-    pub async fn snapshot(&self) -> Result<Arc<Snapshot>> {
-        // Fast path: cache fresh ⇒ return immediately under a read lock.
-        if let Some((snap, at)) = self.state.read().await.as_ref() {
-            if at.elapsed() < self.ttl {
-                return Ok(snap.clone());
+fn ttl(found: bool) -> Duration {
+    if found {
+        CACHE_TTL
+    } else {
+        MISS_TTL
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    epochs: HashMap<u64, Cached<Option<EpochIndex>>>,
+    keys: HashMap<Addr, Cached<Option<Arc<pke_xwing::DecryptionKey>>>>,
+    shares: HashMap<Addr, Cached<Option<PqShareEntry>>>,
+}
+
+/// The node's request secrets, read from the state store.
+pub struct StoreSecrets {
+    store: Arc<PqState>,
+    cache: Mutex<Cache>,
+}
+
+impl StoreSecrets {
+    pub fn new(store: Arc<PqState>) -> Self {
+        StoreSecrets { store, cache: Mutex::default() }
+    }
+}
+
+/// What the request path reads: the node's epoch keys and shares.
+#[async_trait::async_trait]
+pub trait RequestSecrets: Send + Sync {
+    /// What the node serves for epoch `epoch`: the epoch change that set it up and the session
+    /// behind each secret's share; `None` if the node serves no such epoch.
+    async fn epoch_index(&self, epoch: u64) -> Result<Option<EpochIndex>>;
+    /// This worker's X-Wing decryption key for epoch change `ec`; `None` if it holds no seed.
+    async fn epoch_dk(&self, ec: &Addr) -> Result<Option<Arc<pke_xwing::DecryptionKey>>>;
+    /// This worker's share of the output of DKG or DKR session `session`.
+    async fn share(&self, session: &Addr) -> Result<Option<PqShareEntry>>;
+}
+
+#[async_trait::async_trait]
+impl RequestSecrets for StoreSecrets {
+    async fn epoch_index(&self, epoch: u64) -> Result<Option<EpochIndex>> {
+        if let Some((at, entry)) = self.cache.lock().unwrap().epochs.get(&epoch) {
+            if at.elapsed() < ttl(entry.is_some()) {
+                return Ok(entry.clone());
             }
         }
-        // Slow path: take write lock (also acts as the singleflight gate).
-        // Re-check after acquiring: another stale caller may have already
-        // refreshed.
-        let mut guard = self.state.write().await;
-        if let Some((snap, at)) = guard.as_ref() {
-            if at.elapsed() < self.ttl {
-                return Ok(snap.clone());
-            }
-        }
-        let fresh = Arc::new(self.fetch().await?);
-        *guard = Some((fresh.clone(), Instant::now()));
-        Ok(fresh)
+        let entry = self.store.get_epoch_index(epoch).await.context("read the epoch index")?;
+        let mut cache = self.cache.lock().unwrap();
+        cache.epochs.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+        cache.epochs.insert(epoch, (Instant::now(), entry.clone()));
+        Ok(entry)
     }
 
-    async fn fetch(&self) -> Result<Snapshot> {
-        let resp = self
-            .client
-            .get(&self.maintainer_url)
-            .send()
+    async fn epoch_dk(&self, ec: &Addr) -> Result<Option<Arc<pke_xwing::DecryptionKey>>> {
+        if let Some((at, dk)) = self.cache.lock().unwrap().keys.get(ec) {
+            if at.elapsed() < ttl(dk.is_some()) {
+                return Ok(dk.clone());
+            }
+        }
+        let dk = share_dk(&self.store, ec).await.context("read the epoch seed")?.map(Arc::new);
+        let mut cache = self.cache.lock().unwrap();
+        cache.keys.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+        cache.keys.insert(*ec, (Instant::now(), dk.clone()));
+        Ok(dk)
+    }
+
+    async fn share(&self, session: &Addr) -> Result<Option<PqShareEntry>> {
+        if let Some((at, entry)) = self.cache.lock().unwrap().shares.get(session) {
+            if at.elapsed() < ttl(entry.is_some()) {
+                return Ok(entry.clone());
+            }
+        }
+        let entry = load_share(&self.store, session)
             .await
-            .with_context(|| format!("GET {} failed", self.maintainer_url))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "GET {} returned {}: {}",
-                self.maintainer_url, status, body
-            ));
-        }
-        let wire: SecretsSnapshotWire = resp.json().await.context("decode SecretsSnapshotWire")?;
-        let SecretsSnapshotWire::V1 { shares } = wire;
-        let mut entries: HashMap<(String, u64), ShareEntry> = HashMap::new();
-        for sh in shares {
-            let scalar_bytes = hex::decode(sh.scalar_le32_hex.trim_start_matches("0x"))
-                .with_context(|| format!("decode scalar for keypair_id={}", sh.keypair_id))?;
-            if scalar_bytes.len() != 32 {
-                return Err(anyhow!(
-                    "scalar for keypair_id={} has length {} (want 32)",
-                    sh.keypair_id, scalar_bytes.len()
-                ));
-            }
-            let mut scalar = [0u8; 32];
-            scalar.copy_from_slice(&scalar_bytes);
-            entries.insert(
-                (sh.keypair_id, sh.epoch),
-                ShareEntry {
-                    scalar_le32: scalar,
-                    group_scheme: sh.group_scheme,
-                    expected_usage: sh.expected_usage,
-                    eval_point: sh.eval_point,
-                    note: sh.note,
-                },
-            );
-        }
-        Ok(Snapshot {
-            entries: Arc::new(entries),
-        })
+            .context("read the share")?
+            .map(|r| PqShareEntry::new(r.share, r.expected_usage));
+        let mut cache = self.cache.lock().unwrap();
+        cache.shares.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+        cache.shares.insert(*session, (Instant::now(), entry.clone()));
+        Ok(entry)
     }
 }
 
-// ── Enum facade used by http_server ──────────────────────────────────────────
-
-pub enum SecretsProvider {
-    Local(LocalSecrets),
-    Remote(Arc<RemoteSecrets>),
+/// `0x` + 64 lowercase hex digits.
+pub fn epoch_change_str(ec: &[u8; 32]) -> String {
+    format!("0x{}", hex::encode(ec))
 }
 
-impl SecretsProvider {
-    pub async fn snapshot(&self) -> Result<Arc<Snapshot>> {
-        match self {
-            SecretsProvider::Local(l) => Ok(Arc::new(l.snapshot().await)),
-            SecretsProvider::Remote(r) => r.snapshot().await,
-        }
+/// Parse an epoch change written as `0x` + 64 hex digits (the `0x` is optional).
+pub fn parse_epoch_change(s: &str) -> Result<[u8; 32]> {
+    let h = s.strip_prefix("0x").unwrap_or(s);
+    if h.len() != 64 {
+        return Err(anyhow!("epoch change {s:?} must be 64 hex digits"));
     }
+    let b = hex::decode(h).with_context(|| format!("epoch change {s:?}"))?;
+    Ok(b.try_into().expect("64 hex digits are 32 bytes"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pq::shares::store_share;
+    use ace_state_store::{MemoryStore, Role};
 
-    #[tokio::test]
-    async fn snapshot_wire_roundtrip() {
-        let mut shares: HashMap<(String, u64), ShareEntry> = HashMap::new();
-        shares.insert(
-            ("0xkp".to_string(), 5),
-            ShareEntry {
-                scalar_le32: [0xab; 32],
-                group_scheme: 0,
-                expected_usage: crate::secret_usage::USAGE_BFIBE_BLS12381_SHORTPK_OTP_HMAC,
-                eval_point: 2,
-                note: "legacy ibe".to_string(),
-            },
-        );
-        shares.insert(
-            ("0xkp".to_string(), 6),
-            ShareEntry {
-                scalar_le32: [0xcd; 32],
-                group_scheme: 1,
-                expected_usage: crate::secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD,
-                eval_point: 2,
-                note: "default ibe".to_string(),
-            },
-        );
+    async fn store() -> Arc<PqState> {
+        Arc::new(PqState::open(Arc::new(MemoryStore::new())).await.unwrap())
+    }
 
-        let local = LocalSecrets {
-            shares: Arc::new(RwLock::new(shares)),
-        };
-
-        let wire = local.snapshot_wire().await;
-        let json = serde_json::to_string(&wire).unwrap();
-        // Ensure the version tag is on the wire — that's the whole point of
-        // the tagged-enum shape.
-        assert!(json.contains("\"schema\":\"v1\""), "json missing schema tag: {json}");
-        let parsed: SecretsSnapshotWire = serde_json::from_str(&json).unwrap();
-        let SecretsSnapshotWire::V1 { shares } = parsed;
-        assert_eq!(shares.len(), 2);
-        assert_eq!(shares[0].epoch, 5);
-        assert_eq!(shares[0].group_scheme, 0);
-        assert_eq!(
-            shares[0].expected_usage,
-            crate::secret_usage::USAGE_BFIBE_BLS12381_SHORTPK_OTP_HMAC
-        );
-        assert_eq!(shares[0].note, "legacy ibe");
-        assert_eq!(shares[1].epoch, 6);
-        assert_eq!(shares[1].group_scheme, 1);
-        assert_eq!(
-            shares[1].expected_usage,
-            crate::secret_usage::USAGE_BFIBE_BLS12381_SHORTSIG_AEAD
-        );
-        assert_eq!(shares[1].note, "default ibe");
+    fn a_share() -> pilvi::Share {
+        pilvi::DualPolynomial::from_seed(&[1u8; 32], 2, 1).unwrap().eval_old(3).unwrap()
     }
 
     #[tokio::test]
-    async fn snapshot_wire_empty_when_no_shares() {
-        let local = LocalSecrets {
-            shares: Arc::new(RwLock::new(HashMap::new())),
-        };
-        let SecretsSnapshotWire::V1 { shares } = local.snapshot_wire().await;
-        assert!(shares.is_empty());
+    async fn serves_what_the_store_holds_and_nothing_else() {
+        let st = store().await;
+        let secrets = StoreSecrets::new(st.clone());
+        let (ec, session) = ([5u8; 32], [8u8; 32]);
+        assert!(secrets.epoch_dk(&ec).await.unwrap().is_none());
+        assert!(secrets.share(&session).await.unwrap().is_none());
+        assert!(secrets.epoch_index(3).await.unwrap().is_none());
+
+        let share = a_share();
+        st.put_epoch_seed(&ec, &[1u8; 32]).await.unwrap();
+        store_share(&st, Some("t"), &session, 16, &share).await.unwrap();
+        let index = EpochIndex { epoch_change: ec, secrets: vec![([9u8; 32], session)] };
+        st.put_epoch_index(3, &index).await.unwrap();
+
+        let fresh = StoreSecrets::new(st);
+        assert!(fresh.epoch_dk(&ec).await.unwrap().is_some());
+        let entry = fresh.share(&session).await.unwrap().unwrap();
+        assert_eq!((entry.slot(), entry.expected_usage), (share.index(), 16));
+        assert_eq!(fresh.epoch_index(3).await.unwrap(), Some(index));
+        assert_eq!(fresh.epoch_index(4).await.unwrap(), None);
+        assert!(fresh.share(&[6u8; 32]).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_second_process_sees_a_share_the_first_wrote() {
+        let mem = Arc::new(MemoryStore::new());
+        let writer = PqState::open(mem.clone()).await.unwrap();
+        let reader = StoreSecrets::new(Arc::new(PqState::open(mem).await.unwrap()));
+        let session = [9u8; 32];
+        assert!(reader.share(&session).await.unwrap().is_none());
+        store_share(&writer, None, &session, 16, &a_share()).await.unwrap();
+        // The earlier miss is reused until it expires, never longer.
+        assert!(reader.share(&session).await.unwrap().is_none());
+        tokio::time::sleep(MISS_TTL + Duration::from_millis(50)).await;
+        assert!(reader.share(&session).await.unwrap().is_some());
+        let _ = Role::Shares;
     }
 }

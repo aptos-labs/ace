@@ -57,7 +57,7 @@ export async function deploymentDeleteCommand(aliasOrKey: string): Promise<void>
             `Delete the local profile entry for "${label}"?  ` +
             `(The deployment at ${dep.aceAddr} keeps running — this only removes the local ` +
             `record of the operator key + RPC URL. After genesis the operator key has no on-chain ` +
-            `role, but it is also the account that deployed the first contract.)`,
+            `role, but it is also the account that deployed the first ACE contract.)`,
         default: false,
     });
     if (!ok) { console.log('Cancelled.'); return; }

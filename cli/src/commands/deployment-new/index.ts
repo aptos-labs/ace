@@ -108,19 +108,19 @@ function printDone(dep: TrackedDeployment, contract: string, key: string, releas
     console.log('══════════════════════════════════════════════════════════════════════');
     console.log('  Deployment complete.');
     console.log();
-    console.log(`  Profile alias    : ${dep.alias}`);
-    console.log(`  Core address     : ${dep.aceAddr}   (the deployment's address; share this)`);
-    console.log(`  Running contract : ${contract}   (the protocol packages the core points at)`);
-    console.log(`  Release          : ${release.tag} / v${release.version}`);
-    console.log(`  Network          : ${dep.network}`);
-    console.log(`  Saved profile    : ~/.ace/config.json (entry "${key}")`);
+    console.log(`  Profile alias        : ${dep.alias}`);
+    console.log(`  Core address         : ${dep.aceAddr}   (the deployment's address; share this)`);
+    console.log(`  Running ACE contract : ${contract}   (the protocol packages the core points at)`);
+    console.log(`  Release              : ${release.tag} / v${release.version}`);
+    console.log(`  Network              : ${dep.network}`);
+    console.log(`  Saved profile        : ~/.ace/config.json (entry "${key}")`);
     console.log();
     console.log('  The operator private key is stored in the profile; keep ~/.ace/config.json safe.');
     console.log();
     console.log('  Next steps:');
     console.log(`    ${CLI} network-status -w             # live monitor the running network`);
     console.log(`    ${CLI} deployment ls                 # list saved deployment profiles`);
-    console.log(`    ${CLI} contract deploy --seed <s>    # deploy a new contract for the committee to switch to`);
+    console.log(`    ${CLI} contract deploy --seed <s>    # deploy a new ACE contract for the committee to switch to`);
     console.log('══════════════════════════════════════════════════════════════════════');
 }
 
@@ -136,12 +136,12 @@ export async function deploymentNewCommand(): Promise<void> {
 
     const note = buildNote(release, await aptosCliVersion());
     await publishCore(aptos, operator, rpcUrl, release, note);
-    console.log(`Deploying the first contract (seed "${release.tag}") ...`);
+    console.log(`Deploying the first ACE contract (seed "${release.tag}") ...`);
     const contract = await deployContract({
         aptos, rpcUrl, deployer: operator, core, seed: release.tag, fundOctas: CONTRACT_FUND_OCTAS,
         releaseVersion: release.version, buildNote: note,
     });
-    console.log(`  ✓ First contract at ${contract}\n`);
+    console.log(`  ✓ First ACE contract at ${contract}\n`);
 
     const geomi = await promptGeomiKeys(network);
     printOperatorBlob(JSON.stringify({ rpcUrl, aceAddr: core, rpcApiKey: geomi.sharedNodeApiKey, gasStationKey: geomi.gasStationApiKey }));

@@ -98,13 +98,13 @@ function networkSection(node: TrackedNode, view: networkView.StateView | Error):
     const idx = view.nodeIndex(AccountAddress.fromString(node.accountAddr));
     const lines = [
         `${B}Network${R}  ${deriveRpcLabel(node.rpcUrl)}  |  Epoch ${view.epoch}  ${epochTimer(view)}`,
-        `  Contract : ${view.version.toStringLong()}`,
-        `  Status   : ${membership(node, view)}`,
+        `  ACE contract : ${view.version.toStringLong()}`,
+        `  Status       : ${membership(node, view)}`,
     ];
     const active = view.activeProposals();
-    if (active.length === 0) return [...lines, '  Proposals: none', ''];
+    if (active.length === 0) return [...lines, '  Proposals    : none', ''];
     const voted = (p: networkView.ProposalView) => idx >= 0 && p.votes[idx] === true;
-    lines.push(`  Proposals: ${active.length} active  (voted on ${active.filter(a => voted(a.proposal)).length}/${active.length})`);
+    lines.push(`  Proposals    : ${active.length} active  (voted on ${active.filter(a => voted(a.proposal)).length}/${active.length})`);
     for (const { proposal } of active) {
         const sess = proposal.votingSession.toStringLong();
         lines.push(`    ${C}${sess}${R}  ${voted(proposal) ? `${G}voted${R}` : `${D}not voted${R}`}`);

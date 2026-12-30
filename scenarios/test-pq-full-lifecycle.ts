@@ -83,7 +83,7 @@ async function deriveSame(lc: Lifecycle, keypairId: AccountAddress, out: Uint8Ar
 
 async function networkStatusShows(lc: Lifecycle, contract: AccountAddress, epoch: bigint): Promise<void> {
     const out = await ace(lc.cli, ['network-status', '-p', DEPLOYMENT_ALIAS]);
-    assert(out.includes(`Contract : ${contract.toStringLong()}`) && out.includes(`Epoch ${epoch}`), 'ace network-status shows the network');
+    assert(out.includes(`ACE contract : ${contract.toStringLong()}`) && out.includes(`Epoch ${epoch}`), 'ace network-status shows the network');
 }
 
 /** `contract deploy` X by the operator, then `contract vet` X; X waits for a proposal. */

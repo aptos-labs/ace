@@ -77,8 +77,8 @@ export async function vetContract(args: {
 
 export function formatVetting(r: VettingResult): string[] {
     const head = r.passed
-        ? `✓ contract ${r.contract} passed vetting`
-        : `✗ contract ${r.contract} FAILED vetting:`;
+        ? `✓ ACE contract ${r.contract} passed vetting`
+        : `✗ ACE contract ${r.contract} FAILED vetting:`;
     return [
         head,
         ...r.problems.map(p => `    - ${p}`),

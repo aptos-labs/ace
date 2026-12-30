@@ -58,11 +58,11 @@ export async function proposeCommand(opts: ProposeOptions): Promise<void> {
     const { node } = resolveProfile(opts.profile, opts.account);
     const client = NetworkClient.fromNode(node);
     const view = await client.getStateView();
-    console.log(`\nNode       ${node.alias ? `${node.alias}  (${node.accountAddr})` : node.accountAddr}`);
-    console.log(`Core       ${client.coreAddr}`);
-    console.log(`Contract   ${view.version.toStringLong()}`);
-    console.log(`Network    ${deriveRpcLabel(node.rpcUrl)}`);
-    console.log(`ACE epoch  ${view.epoch}\n`);
+    console.log(`\nNode         ${node.alias ? `${node.alias}  (${node.accountAddr})` : node.accountAddr}`);
+    console.log(`Core         ${client.coreAddr}`);
+    console.log(`ACE contract ${view.version.toStringLong()}`);
+    console.log(`Network      ${deriveRpcLabel(node.rpcUrl)}`);
+    console.log(`ACE epoch    ${view.epoch}\n`);
     const blocked = cannotPropose(node, view);
     if (blocked) throw new Error(blocked);
 

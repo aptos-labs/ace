@@ -32,7 +32,7 @@ const MAX_EPOCH_DURATION_SECS = 18446744073709551615n / 1_000_000n;
 function templateHeader(view: networkView.StateView): string[] {
     const n = view.nodes.length;
     return [
-        `# ACE epoch proposal, generated from epoch ${view.epoch} of contract ${view.version.toStringLong()}`,
+        `# ACE epoch proposal, generated from epoch ${view.epoch} of ACE contract ${view.version.toStringLong()}`,
         `# Edit this file, save, and close your editor to validate and submit.`,
         `# To cancel: delete all content, or quit your editor with a non-zero exit (e.g. :cq in vim).`,
         `#`,
@@ -52,10 +52,10 @@ export function generateTemplate(view: networkView.StateView, nextContract?: str
     const retain = view.secrets.map(s => `    "${s.keypairId.toStringLong()}",  # ${secretLabel(s)}`);
     return [
         ...templateHeader(view),
-        `# The contract (the protocol packages the core points at) that runs the network from the next`,
-        `# epoch on. Keep the current contract to stay; another contract's address switches to it at the`,
-        `# end of the epoch change. Each member vets a new contract (\`${CLI} contract vet <address>\`)`,
-        `# before proposing or voting for it.`,
+        `# The ACE contract (the protocol packages the core points at) that runs the network from the`,
+        `# next epoch on. Keep the current ACE contract to stay; another ACE contract's address switches`,
+        `# to it at the end of the epoch change. Each member vets a new ACE contract`,
+        `# (\`${CLI} contract vet <address>\`) before proposing or voting for it.`,
         `contract = "${nextContract ?? view.version.toStringLong()}"`,
         ``,
         `# The next committee: ${MIN_COMMITTEE} to ${MAX_COMMITTEE} distinct nodes. Each node registers its user and peer`,

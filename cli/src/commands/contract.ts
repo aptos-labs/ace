@@ -45,14 +45,14 @@ export async function contractDeployCommand(opts: {
     const core = AccountAddress.fromString(opts.core ?? ep.aceAddr).toStringLong();
     const fundOctas = parseApt(opts.fund);
     const contract = contractAddress(deployer.accountAddress, opts.seed);
-    console.log(`Deployer : ${deployer.accountAddress.toStringLong()} (${ep.source})`);
-    console.log(`Core     : ${core}`);
-    console.log(`Seed     : "${opts.seed}"`);
-    console.log(`Contract : ${contract}`);
-    console.log(`Funding  : ${opts.fund} APT moved to the contract address for its publish gas; whatever is left`);
-    console.log('           stays there for good (no key controls a contract once it is deployed).');
+    console.log(`Deployer     : ${deployer.accountAddress.toStringLong()} (${ep.source})`);
+    console.log(`Core         : ${core}`);
+    console.log(`Seed         : "${opts.seed}"`);
+    console.log(`ACE contract : ${contract}`);
+    console.log(`Funding      : ${opts.fund} APT moved to the ACE contract address for its publish gas; whatever is`);
+    console.log('               left stays there for good (no key controls the address once it is deployed).');
     console.log();
-    if (!opts.yes && !(await confirm({ message: 'Deploy this contract?', default: true }))) return;
+    if (!opts.yes && !(await confirm({ message: 'Deploy this ACE contract?', default: true }))) return;
 
     const aptos = buildAptos(ep.rpcUrl, ep.rpcApiKey);
     const note = buildNote(release, await aptosCliVersion());
@@ -61,7 +61,7 @@ export async function contractDeployCommand(opts: {
         releaseVersion: release.version, buildNote: note,
     });
     console.log();
-    console.log(`✓ Contract deployed at ${contract}`);
+    console.log(`✓ ACE contract deployed at ${contract}`);
     console.log();
     console.log('It runs the network only after the committee passes a proposal naming it:');
     console.log(`  ${CLI} proposal new --next-contract ${contract}`);

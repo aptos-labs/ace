@@ -29,7 +29,7 @@ program.command('image').description('Inspect available ACE worker images')
 
 program
     .command('network-status')
-    .description('Show the running network through the core: contract, epoch, committee, secrets, epoch change, proposals')
+    .description('Show the running network through the core: ACE contract, epoch, committee, secrets, epoch change, proposals')
     .option('-p, --profile <alias>', 'Node or deployment profile alias to use')
     .option('-a, --account <addr>', 'Account address (node or operator) of the profile to use')
     .option('-w, --watch', 'Continuously refresh (press Q to quit)')

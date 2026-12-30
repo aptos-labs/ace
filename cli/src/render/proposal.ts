@@ -18,7 +18,7 @@ function committeeChanges(spec: networkView.EpochSpec, view: networkView.StateVi
     for (const a of removed) out.push(`    ${E}- ${label(a)}${R}`);
     const { t: curT } = secretThreshold(cur.size);
     const { t: nxtT } = secretThreshold(nxt.size);
-    if (cur.size !== nxt.size) out.push(`  Size     : ${cur.size} → ${G}${nxt.size}${R} nodes (secret threshold ${curT} → ${G}${nxtT}${R})`);
+    if (cur.size !== nxt.size) out.push(`  Size         : ${cur.size} → ${G}${nxt.size}${R} nodes (secret threshold ${curT} → ${G}${nxtT}${R})`);
     return out;
 }
 
@@ -37,14 +37,14 @@ function secretChanges(spec: networkView.EpochSpec, view: networkView.StateView)
 export function specChanges(spec: networkView.EpochSpec, view: networkView.StateView, label: AddrLabeler): string[] {
     const out: string[] = [];
     if (!spec.version.equals(view.version)) {
-        out.push(`  ${Y}Contract : switch ${view.version.toStringLong()}${R}`);
-        out.push(`  ${Y}           →      ${B}${spec.version.toStringLong()}${R}`);
-        out.push(`  ${D}           (check it: ${CLI} contract vet ${spec.version.toStringLong()})${R}`);
+        out.push(`  ${Y}ACE contract : switch ${view.version.toStringLong()}${R}`);
+        out.push(`  ${Y}               →      ${B}${spec.version.toStringLong()}${R}`);
+        out.push(`  ${D}               (check it: ${CLI} contract vet ${spec.version.toStringLong()})${R}`);
     }
     out.push(...committeeChanges(spec, view, label));
     if (spec.epochDurationSecs * 1_000_000n !== view.epochDurationMicros) {
         const from = Number(view.epochDurationMicros / 1_000_000n);
-        out.push(`  Epoch dur: ${fmtSecs(from)} → ${G}${fmtSecs(Number(spec.epochDurationSecs))}${R}`);
+        out.push(`  Epoch dur    : ${fmtSecs(from)} → ${G}${fmtSecs(Number(spec.epochDurationSecs))}${R}`);
     }
     out.push(...secretChanges(spec, view));
     if (out.length === 0) out.push(`  ${D}(no change: a resharing of the current secrets to the same committee)${R}`);
@@ -53,7 +53,7 @@ export function specChanges(spec: networkView.EpochSpec, view: networkView.State
 
 function voteLines(p: networkView.ProposalView, view: networkView.StateView, label: AddrLabeler): string[] {
     const passed = p.votingPassed ? `${G}yes${R}` : 'no';
-    const out = [`  Votes    : ${p.voteCount()}/${proposalQuorum(view.nodes.length)}  passed: ${passed}`];
+    const out = [`  Votes        : ${p.voteCount()}/${proposalQuorum(view.nodes.length)}  passed: ${passed}`];
     view.nodes.forEach((n, i) => {
         // Pad before colouring so escape bytes do not count as width.
         const visible = (p.votes[i] ? '✓ voted' : '✗ not voted').padEnd(11);
@@ -66,9 +66,9 @@ function voteLines(p: networkView.ProposalView, view: networkView.StateView, lab
 export function renderProposal(slot: number, p: networkView.ProposalView, view: networkView.StateView, label: AddrLabeler): string[] {
     const proposer = view.nodes[slot]?.addr.toStringLong() ?? `slot ${slot}`;
     return [
-        `  Session  : ${C}${p.votingSession.toStringLong()}${R}`,
-        `  Proposer : ${label(proposer)}`,
-        `  Proposal : ${p.description || `${p.epochSpec.nodes.length} nodes`}`,
+        `  Session      : ${C}${p.votingSession.toStringLong()}${R}`,
+        `  Proposer     : ${label(proposer)}`,
+        `  Proposal     : ${p.description || `${p.epochSpec.nodes.length} nodes`}`,
         ...specChanges(p.epochSpec, view, label),
         ...voteLines(p, view, label),
     ];

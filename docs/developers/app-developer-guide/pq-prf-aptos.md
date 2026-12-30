@@ -8,9 +8,9 @@ A complete app to copy from: [`examples/private-notes-aptos`](../../../examples/
 
 You ask the network for a value for a **label** (any bytes your app chooses). The network answers with 32 bytes that:
 
-- **are always the same** for the same ACE secret, your contract and the label, whoever asks and whenever;
+- **are always the same** for the same ACE secret, your app contract (the Move module with your view, [§3](#3-write-the-view)) and the label, whoever asks and whenever;
 - **look random** and cannot be guessed or computed by anyone who is not given them, including people who know every other label's value;
-- **are released only when your contract says so**: every node asks your Move view whether to answer the request.
+- **are released only when your app contract says so**: every node asks your Move view whether to answer the request.
 
 No one holds the secret the values come from. Each node of the network's committee holds a share of it, and a value needs answers from enough nodes. The client checks the answers and refuses to output a value if too many nodes misbehave. The scheme is designed to stay secure against attackers with quantum computers.
 
@@ -36,7 +36,7 @@ What the network does not do:
 
 ## 3. Write the view
 
-Publish a module with this view at the address your app uses:
+Your app contract is a Move module with this view, published at the address your app uses:
 
 ```move
 #[view]
@@ -56,7 +56,7 @@ The arguments:
 | `response_enc_key` | The session's response key, 1219 bytes. Treat it as opaque bytes that your proof must cover |
 | `proof` | Whatever your app's client sent. ACE does not parse it. The whole request is limited to 1 MiB of hex |
 
-The value depends on the module's chain id, address and name. Upgrading the module at the same address keeps every value. Publishing it at another address gives new values.
+The value depends on the app contract's chain id, module address and module name (the SDK's `contractId`). Upgrading the module at the same address keeps every value. Publishing it at another address gives new values.
 
 ## 4. Bind the response key
 
@@ -75,7 +75,7 @@ The TypeScript SDK gives you the exact bytes: `session.getResponseEncKey()` retu
 
 ## 5. Choose labels
 
-The value depends only on the ACE secret, your contract and the label. Everyone your view lets through for a label gets **the same value**. So the label is where your app separates users and objects:
+The value depends only on the ACE secret, your app contract and the label. Everyone your view lets through for a label gets **the same value**. So the label is where your app separates users and objects:
 
 - **One value per user:** put the user's address in the label, and have the view check that the proof comes from that address. [`examples/private-notes-aptos`](../../../examples/private-notes-aptos) uses `"private-notes/v1/" ‖ address`.
 - **One value per object:** put the object's id in the label, and have the view check that the requester may see that object (owns a ticket, paid, is on the list).
@@ -100,7 +100,7 @@ const aceDeployment = new ACE.AceDeployment({
   contractAddr: AccountAddress.fromString("0x<core>"),  // the network's core address
 });
 const keypairId = AccountAddress.fromString("0x<pq-prf-secret>");
-const contractId = ACE.ContractID.newAptos({ chainId, moduleAddr: appAddress, moduleName: "my_app" });
+const contractId = ACE.ContractID.newAptos({ chainId, moduleAddr: appAddress, moduleName: "my_app" }); // your app contract
 
 const session = await ACE.PQPRF_Aptos.DerivationSession.create({ aceDeployment, keypairId, contractId, label });
 const proof = await buildProof(label, session.getResponseEncKey()); // your app's proof, covering the response key
@@ -159,14 +159,14 @@ The first line says why: `only <k> valid responses, need <t + f>`, or `no <t + f
 
 A request needs answers from `t + f` nodes (`f = ⌊(n−1)/3⌋`, `t = f + 1` for a committee of `n`): for 4 nodes, 3; for 7 nodes, 5. Up to `f` nodes can be down, slow or wrong.
 
-## 8. Values across epochs and versions
+## 8. Values across epochs and ACE contract switches
 
-The network changes over time: the committee changes at epoch changes, and the committee can switch the network to a new version of the ACE contracts. **Your values do not change.** The committee reshares each secret it keeps to the next committee, and a value depends only on the secret, your contract and the label, not on who holds the shares. A switch to a new version keeps the secrets.
+The network changes over time: the committee changes at epoch changes, and the committee can switch the network to a new ACE contract (the protocol packages the network runs). **Your values do not change.** The committee reshares each secret it keeps to the next committee, and a value depends only on the secret, your app contract and the label, not on who holds the shares. A switch to a new ACE contract keeps the secrets.
 
 What does change a value:
 
 - **Another secret.** Each secret gives different values. If the committee drops a secret, no one can get its values any more, so make sure the network you use keeps the secret your data depends on.
-- **Another contract** (chain id, module address or module name).
+- **Another app contract** (chain id, module address or module name).
 - **Another label.**
 
 Around an epoch change a few nodes may answer 404 or 503 for a short time; the others cover for them, and a retry after a few seconds succeeds.

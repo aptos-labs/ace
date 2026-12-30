@@ -5,9 +5,9 @@
  * The private-notes app end to end on a local post-quantum ACE network, built with the
  * repository's scenario helpers (`scenarios/common`):
  *
- * 1. Localnet, the ACE core and one contract, a committee of 4 nodes.
+ * 1. Localnet, the ACE core and one ACE contract, a committee of 4 nodes.
  * 2. The committee creates one PQ PRF secret (a DKG).
- * 3. The app module is published.
+ * 3. The app contract is published.
  * 4. Alice derives her notes secret and seals a note; later, in a new session, she derives it
  *    again and opens the note.
  * 5. Bob signs a request for Alice's label with his own key: every node refuses.
@@ -37,11 +37,11 @@ const COMMITTEE = [0, 1, 2, 3];
 let net: PqNetwork | undefined;
 
 async function setUp(): Promise<NotesApp> {
-    step(1, 'Local ACE network: core, one contract, 4 nodes');
+    step(1, 'Local ACE network: core, one ACE contract, 4 nodes');
     net = await setupPqNetwork({ totalWorkers: COMMITTEE.length, genesisCommittee: COMMITTEE });
     step(2, 'The committee creates a PQ PRF secret');
     const keypairId = await runPqDkg(net);
-    step(3, 'Publish the private-notes app');
+    step(3, 'Publish the private-notes app contract');
     const admin = net.actors.appAdmin;
     await publishMovePackage({ packageDir: CONTRACT_DIR, signer: admin, namedAddresses: { app: admin.accountAddress } });
     return { aceDeployment: net.aceDeployment, keypairId, chainId: CHAIN_ID, appAddress: admin.accountAddress };

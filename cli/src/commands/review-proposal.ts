@@ -83,7 +83,7 @@ class ReviewSession {
         const blocker = this.blocker();
         return [
             `${B}  Proposal Review${R}  ${D}(epoch ${proposal.targetEpoch} → ${proposal.targetEpoch + 1})${R}`, '',
-            `  You      : ${this.me.toStringLong()}  ${D}(${role})${R}`, '',
+            `  You          : ${this.me.toStringLong()}  ${D}(${role})${R}`, '',
             ...renderProposal(slot, proposal, view, this.label), '',
             `  ${countdown(view)}`, '',
             ...(blocker ? [`  ${blocker}`] : []),
